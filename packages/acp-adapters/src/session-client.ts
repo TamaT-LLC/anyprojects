@@ -218,6 +218,8 @@ export type AcpSessionEvent =
     }
   | {
       readonly type: "PermissionRequested";
+      /** この要求が応答・取消・切断で失効すると中断する。同じ RPC ID の再利用とは独立。 */
+      readonly requestSignal: AbortSignal;
       readonly syntheticToolCallId?: true;
       readonly mcpServerConflict?: true;
       readonly invalidWrapperArguments?: true;
@@ -885,6 +887,7 @@ interface PendingRpcRequest {
 }
 
 interface PendingPermissionEntry {
+  readonly lifetime: AbortController;
   readonly requestId: string;
   readonly jsonRpcId: string | number;
   readonly jsonRpcKey: string;
@@ -2258,6 +2261,7 @@ export class AcpSessionClient {
     if (this.pendingPermissionByRpcKey.get(entry.jsonRpcKey) === entry.requestId) {
       this.pendingPermissionByRpcKey.delete(entry.jsonRpcKey);
     }
+    entry.lifetime.abort();
   }
 
   public resolvePermission(requestId: string, resolution: PermissionResolution): boolean {
@@ -3133,7 +3137,9 @@ export class AcpSessionClient {
     }
 
     const jsonRpcKey = toJsonRpcIdKey(jsonRpcId);
+    const lifetime = new AbortController();
     this.pendingPermissions.set(requestId, {
+      lifetime,
       requestId,
       jsonRpcId,
       jsonRpcKey,
@@ -3148,6 +3154,7 @@ export class AcpSessionClient {
 
     this.emitEvent({
       type: "PermissionRequested",
+      requestSignal: lifetime.signal,
       ...(!explicitId ? { syntheticToolCallId: true } : {}),
       ...(evidence.invalidWrapperArguments ? { invalidWrapperArguments: true } : {}),
       ...(conflict ? { mcpServerConflict: true } : {}),
@@ -4178,8 +4185,7 @@ export class AcpSessionClient {
     this.processClosed = true;
     this.detachStdout?.();
     this.detachStdout = undefined;
-    this.pendingPermissions.clear();
-    this.pendingPermissionByRpcKey.clear();
+    for (const entry of this.pendingPermissions.values()) this.deletePendingPermissionEntry(entry);
     this.pendingElicitations.clear();
     this.pendingElicitationByRpcKey.clear();
 
@@ -4219,8 +4225,7 @@ export class AcpSessionClient {
     this.processClosed = true;
     this.detachStdout?.();
     this.detachStdout = undefined;
-    this.pendingPermissions.clear();
-    this.pendingPermissionByRpcKey.clear();
+    for (const entry of this.pendingPermissions.values()) this.deletePendingPermissionEntry(entry);
     this.pendingElicitations.clear();
     this.pendingElicitationByRpcKey.clear();
 

@@ -49,7 +49,7 @@ function createTempGitRepo(baseDir: string): string {
 function writeSilentMockAcp(dir: string): string {
   const scriptPath = join(dir, "mock-silent-acp.mjs");
   const script = `
-import { existsSync,writeFileSync } from "node:fs";
+import { existsSync,readFileSync,writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -61,6 +61,15 @@ const approvals = [];
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (!msg.method && (msg.id === 904 || msg.id === 905)) {
+    if (msg.error) {
+      writeFileSync("error-" + msg.id + ".txt", String(msg.error.code));
+      return;
+    }
+    const result = msg.result.outcome;
+    writeFileSync("outcome-" + msg.id + ".txt", result.optionId ?? result.outcome);
+    return;
+  }
   if (!msg.method && reviewSession && [901,902,903].includes(msg.id)) {
     approvals[msg.id - 901] = msg.result?.outcome?.optionId;
     if (approvals[0] && approvals[1] && approvals[2]) {
@@ -98,6 +107,27 @@ rl.on("line", (line) => {
   }
   if (msg.method === "session/prompt") {
     const text = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+    if (text.includes("REQUEST_FOLDER_WRITE")) {
+      activePromptId = msg.id;
+      writeFileSync("ready.txt", "ready");
+      let id = 904;
+      const interval = setInterval(() => {
+        const path = "request-" + id + ".txt";
+        if (!existsSync(path)) return;
+        const {kind, rawInput, cancelPrevious} = JSON.parse(readFileSync(path, "utf8"));
+        if (cancelPrevious) {
+          send({jsonrpc:"2.0",method:"$/cancel_request",params:{requestId:904}});
+        }
+        send({jsonrpc:"2.0",id:cancelPrevious ? 904 : id,method:"session/request_permission",params:{
+          sessionId:msg.params.sessionId,
+          toolCall:{toolCallId:"folder-" + id,title:kind,kind,rawInput},
+          options:[{optionId:"allow_once",name:"Allow",kind:"allow_once"},
+                   {optionId:"reject_once",name:"Reject",kind:"reject_once"}],
+        }});
+        if (++id > 905 || !text.includes("TWO_REQUESTS")) clearInterval(interval);
+      }, 20);
+      return;
+    }
     if (text.includes("FIRST_FOLDER_WRITE")) {
       writeFileSync("first.txt",process.cwd());
       const interval=setInterval(()=>{
@@ -534,6 +564,580 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       );
     }
   });
+
+  async function setupFolderPermission(
+    mode: "standard" | "auto_trusted" = "auto_trusted",
+    twice = false,
+  ) {
+    const { server, dir, coordBridge } = await setupProject();
+    const { commandQueue: queue, sessionManager } = server;
+    const projectId = "proj-mcp";
+    const threadId = "folder-chat";
+    const repoId = "local";
+    const attach = async (id: string) => {
+      const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir(`ap-${id}-`));
+      await queue.enqueueClientCommand(
+        randomUUID(),
+        { type: "AttachRepository", projectId, repoId: id, rootPath, kind: "folder" },
+        undefined,
+        checkoutIdentity,
+      );
+      return rootPath;
+    };
+    const rootPath = await attach(repoId);
+    await queue.enqueueClientCommand("mode", {
+      type: "UpdateProjectSettings",
+      projectId,
+      permissionMode: mode,
+    });
+    const share = (sharedWrite: boolean, id = repoId) =>
+      queue.enqueueClientCommand(randomUUID(), {
+        type: "SetFolderSharedWrite",
+        projectId,
+        repoId: id,
+        sharedWrite,
+      });
+    const startWriter = async () => {
+      const result = await coordBridge.callTool("spawn_worker", {
+        taskTitle: "writer",
+        prompt: "FIRST_FOLDER_WRITE",
+        repoId,
+      });
+      expect(result.isError, JSON.stringify(result.raw)).toBe(false);
+      await vi.waitFor(() => expect(existsSync(join(rootPath, "first.txt"))).toBe(true), {
+        timeout: 8000,
+      });
+      return () => writeFileSync(join(rootPath, "release.txt"), "ok");
+    };
+    // Chat 起動後に共有設定を切り替え、ターン途中の権限要求を再現する。
+    const workspace = join(dir, "data", "chats", threadId, "workspace");
+    await queue.enqueueClientCommand("chat", {
+      type: "StartChat",
+      projectId,
+      threadId,
+      userMessageId: randomUUID(),
+      text: twice ? "REQUEST_FOLDER_WRITE TWO_REQUESTS" : "REQUEST_FOLDER_WRITE",
+    });
+    await vi.waitFor(() => expect(existsSync(join(workspace, "ready.txt"))).toBe(true), {
+      timeout: 8000,
+    });
+    const request = ({
+      id = 904,
+      kind = "execute",
+      command = `touch "${rootPath}/edit.md"`,
+      cancelPrevious = false,
+    }: {
+      id?: number;
+      kind?: "execute" | "read" | "search";
+      command?: string;
+      cancelPrevious?: boolean;
+    } = {}) => {
+      const path = join(workspace, `request-${id}.txt`);
+      const rawInput = kind === "execute" ? { command } : { file_path: join(rootPath, "edit.md") };
+      writeFileSync(`${path}.tmp`, JSON.stringify({ kind, rawInput, cancelPrevious }));
+      renameSync(`${path}.tmp`, path);
+    };
+    const outcome = (id = 904) =>
+      existsSync(join(workspace, `outcome-${id}.txt`))
+        ? readFileSync(join(workspace, `outcome-${id}.txt`), "utf8")
+        : null;
+    const permissions = () =>
+      Object.values(queue.getState().permissions).filter((p) => p.threadId === threadId);
+    const pending = () =>
+      vi.waitFor(
+        () => {
+          const approval = permissions().find((p) => p.status === "pending");
+          if (!approval) throw new Error("承認要求がありません");
+          return approval;
+        },
+        { timeout: 5000 },
+      );
+    const waiting = () => sessionManager["activeTurns"].get(threadId)?.waitingFolderLockCount;
+    const locks = sessionManager["folderWriters"];
+    const approve = (permissionId: string) =>
+      queue.enqueueClientCommand(randomUUID(), {
+        type: "ResolvePermission",
+        projectId,
+        permissionId,
+        decision: "approved",
+      });
+    return {
+      queue,
+      sessionManager,
+      projectId,
+      threadId,
+      repoId,
+      rootPath,
+      attach,
+      approve,
+      share,
+      startWriter,
+      request,
+      outcome,
+      cancellationCode: () => readFileSync(join(workspace, "error-904.txt"), "utf8"),
+      permissions,
+      pending,
+      waiting,
+      locks,
+    };
+  }
+
+  it.each(["ResolvePermission", "BatchResolvePermissions", "ResolveDecision"] as const)(
+    "%s は Worker の書き込み中にも承認を確定し、ACP への許可だけを直列化する",
+    async (type) => {
+      const ctx = await setupFolderPermission();
+      const { queue, projectId, threadId, rootPath, locks } = ctx;
+      const release = await ctx.startWriter();
+      ctx.request();
+      const { id, escalationReason } = await ctx.pending();
+      expect(escalationReason).toMatchObject({ code: "unassigned_local_folder" });
+      await ctx.share(true);
+      await queue.enqueueClientCommand(
+        "approve",
+        type === "ResolveDecision"
+          ? { type, projectId, decisionId: `decision:perm:${id}`, optionId: "approve" }
+          : type === "BatchResolvePermissions"
+            ? { type, projectId, permissionIds: [id], decision: "approved" }
+            : { type, projectId, permissionId: id, decision: "approved" },
+      );
+      expect(queue.getState().permissions[id]?.status).toBe("approved");
+      expect(ctx.waiting()).toBe(1);
+      expect(ctx.outcome()).toBeNull();
+      if (type === "BatchResolvePermissions") {
+        await queue.enqueueClientCommand("cancel", { type: "CancelTurn", projectId, threadId });
+        await vi.waitFor(() => expect(ctx.outcome()).toBe("cancelled"));
+      }
+      release();
+      if (type === "BatchResolvePermissions") {
+        await vi.waitFor(() => expect(locks.tryAcquire("probe", rootPath)).toBe(true));
+        locks.release("probe");
+        return;
+      }
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+      expect(ctx.waiting()).toBe(0);
+      expect(locks.tryAcquire("probe", rootPath)).toBe(false);
+    },
+  );
+
+  it("複数フォルダの承認後に接続を解除した場合、ACP に拒否を返し全対象のロックを解放する", async () => {
+    const ctx = await setupFolderPermission();
+    const { queue, projectId, repoId, rootPath, locks } = ctx;
+    // 担当 Worker がいると切断自体が禁止されるので、別の Chat で共有ロックを保持する。
+    await ctx.share(true);
+    await queue.enqueueClientCommand("owner", {
+      type: "StartChat",
+      projectId,
+      threadId: "owner",
+      userMessageId: randomUUID(),
+      text: "STAY_RUNNING",
+    });
+    await vi.waitFor(
+      () => expect(queue.getActiveTurnForThread("owner")?.status).toBe("streaming"),
+      { timeout: 5000 },
+    );
+    await ctx.share(false);
+    const free = await ctx.attach("extra");
+    ctx.request({ command: `cp "${free}/x" "${rootPath}/y"` });
+    await ctx.approve((await ctx.pending()).id);
+    expect(ctx.waiting()).toBe(1);
+    await queue.enqueueClientCommand("detach", { type: "DetachRepository", projectId, repoId });
+    await queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId,
+      threadId: "owner",
+    });
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
+    expect(ctx.waiting()).toBe(0);
+    expect(locks.tryAcquireAll("probe", [free, rootPath])).toBe(true);
+    locks.release("probe");
+  });
+
+  it("循環を閉じる複数フォルダの承認を取り消しても、先に許可した操作のロックは維持する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const { locks, rootPath } = ctx;
+    ctx.request();
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"));
+    const free = await ctx.attach("extra");
+    const busy = await ctx.attach("other");
+    locks.tryAcquire("writer", busy);
+    const waiting = locks.acquire("writer", [rootPath]);
+    ctx.request({ id: 905, command: `cp "${free}/x" "${busy}/y"` });
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome(905)).toBe("cancelled"));
+    expect(locks.tryAcquire("probe", free)).toBe(true);
+    expect(locks.tryAcquire("probe", rootPath)).toBe(false);
+    locks.release("probe");
+    await ctx.queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId: ctx.projectId,
+      threadId: ctx.threadId,
+    });
+    expect(await waiting).toBe(true);
+    locks.release("writer");
+  });
+
+  it.each(["standard", "unassigned"] as const)(
+    "人手承認時に有効だった共通許可が待機中に取り消された場合は拒否する (%s)",
+    async (scenario) => {
+      const ctx = await setupFolderPermission(
+        scenario === "standard" ? "standard" : "auto_trusted",
+      );
+      const release = await ctx.startWriter();
+      if (scenario === "standard") await ctx.share(true);
+      ctx.request();
+      const { id, escalationReason } = await ctx.pending();
+      expect(escalationReason?.code).toBe(
+        scenario === "standard" ? "standard_mode" : "unassigned_local_folder",
+      );
+      if (scenario === "unassigned") await ctx.share(true);
+      await ctx.approve(id);
+      expect(ctx.waiting()).toBe(1);
+      await ctx.share(false);
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
+      expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+      ctx.locks.release("probe");
+    },
+  );
+
+  it("今回限りの承認は共有を有効にしなくてもロック解放後に配信する", async () => {
+    const ctx = await setupFolderPermission();
+    const release = await ctx.startWriter();
+    ctx.request();
+    const { id, escalationReason } = await ctx.pending();
+    expect(escalationReason?.code).toBe("unassigned_local_folder");
+    await ctx.approve(id);
+    expect(ctx.waiting()).toBe(1);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+  });
+
+  it.each(["sh script.sh", "python3 -c 'run()'"])(
+    "auto_trusted でも対象を特定できないコマンドは共通許可先の全ロックを待つ (%s)",
+    async (command) => {
+      const ctx = await setupFolderPermission();
+      const release = await ctx.startWriter();
+      const free = await ctx.attach("extra");
+      await ctx.share(true);
+      await ctx.share(true, "extra");
+      ctx.request({ command });
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      expect(ctx.outcome()).toBeNull();
+      expect(ctx.permissions()).toEqual([]);
+      expect(ctx.locks.tryAcquire("probe", free)).toBe(true);
+      ctx.locks.release("probe");
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+      expect(ctx.locks.tryAcquire("probe", free)).toBe(false);
+      expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+    },
+  );
+
+  it("対象を特定できないコマンドの人手承認は消失したフォルダを除き、共通許可先と未割り当ての両方を直列化する", async () => {
+    const ctx = await setupFolderPermission("standard");
+    const release = await ctx.startWriter();
+    const shared = await ctx.attach("extra");
+    await ctx.share(true, "extra");
+    const missing = await ctx.attach("missing");
+    rmSync(missing, { recursive: true });
+    ctx.request({ command: "sh script.sh" });
+    const { id } = await ctx.pending();
+    await ctx.approve(id);
+    expect(ctx.queue.getState().permissions[id]?.status).toBe("approved");
+    expect(ctx.waiting()).toBe(1);
+    expect(ctx.outcome()).toBeNull();
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+    expect(ctx.locks.tryAcquire("probe", shared)).toBe(false);
+    expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+    expect(ctx.locks.tryAcquire("probe", missing)).toBe(true);
+    ctx.locks.release("probe");
+  });
+
+  it("パスを持たない内蔵 MCP の権限要求は共通許可先のロックを待たない", async () => {
+    const ctx = await setupFolderPermission();
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    const turn = ctx.sessionManager["activeTurns"].get(ctx.threadId);
+    const session = turn?.sessionHandle;
+    if (!turn || !session?.acpSessionId) throw new Error("Chat セッションがありません");
+    // アダプターの即時許可を経ずに SessionManager へ届いた場合を再現する。
+    const resolve = vi.spyOn(session.client, "resolvePermission");
+    const request = ctx.sessionManager["handleAcpEvent"](turn, session, {
+      type: "PermissionRequested",
+      requestSignal: new AbortController().signal,
+      sessionId: session.acpSessionId,
+      requestId: "checkpoint-request",
+      toolCallId: "checkpoint-call",
+      toolName: "mcp__anyprojects__checkpoint",
+      title: "checkpoint",
+      toolKind: "edit",
+      mcpServer: "anyprojects",
+      rawInput: { summary: "作業中", nextSteps: "検証" },
+      options: [],
+    });
+    try {
+      expect(ctx.waiting()).toBe(0);
+      expect(resolve).toHaveBeenCalledWith("checkpoint-request", { decision: "approved" });
+    } finally {
+      release();
+      await request;
+      resolve.mockRestore();
+    }
+  });
+
+  it("共通許可先が使用中でも読み取りや検索を待たせない", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    ctx.request({ kind: "read" });
+    ctx.request({ id: 905, kind: "search" });
+    await vi.waitFor(() =>
+      expect([ctx.outcome(), ctx.outcome(905)]).toEqual(["allow_once", "allow_once"]),
+    );
+    expect(ctx.waiting()).toBe(0);
+    release();
+  });
+
+  it.each(["read", "search"] as const)(
+    "自動許可の書き込みがロック待ちでも同じターンの後続の %s を許可する",
+    async (kind) => {
+      const ctx = await setupFolderPermission("auto_trusted", true);
+      const release = await ctx.startWriter();
+      await ctx.share(true);
+      ctx.request();
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      ctx.request({ id: 905, kind });
+      await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+      expect(ctx.outcome()).toBeNull();
+      expect(ctx.waiting()).toBe(1);
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+    },
+  );
+
+  it.each(["auto_trusted", "standard"] as const)(
+    "ロック待ちを個別に取り消し、同じ RPC ID の次の要求に旧許可を渡さない (%s)",
+    async (mode) => {
+      const ctx = await setupFolderPermission(mode, true);
+      const release = await ctx.startWriter();
+      const other = await ctx.attach("other");
+      await ctx.share(true);
+      ctx.request();
+      if (mode === "standard") await ctx.approve((await ctx.pending()).id);
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      ctx.request({ id: 905, command: `touch "${other}/other.md"`, cancelPrevious: true });
+      await vi.waitFor(() => expect(ctx.cancellationCode()).toBe("-32800"));
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(0));
+      const next = await ctx.pending();
+      expect(next.acpRequestId).toBe("904");
+      expect(next.inputSummary).toContain("other.md");
+      release();
+      await vi.waitFor(() => expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true), {
+        timeout: 5000,
+      });
+      ctx.locks.release("probe");
+      expect(ctx.outcome()).toBeNull();
+      await ctx.queue.enqueueClientCommand("deny", {
+        type: "ResolvePermission",
+        projectId: ctx.projectId,
+        permissionId: next.id,
+        decision: "denied",
+      });
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"));
+    },
+  );
+
+  it("自動許可のロック待ち中も別の承認カードを登録し、ターン取消で両方を終了する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    const other = await ctx.attach("other");
+    await ctx.share(true);
+    ctx.request();
+    await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+    ctx.request({ id: 905, command: `touch "${other}/other.md"` });
+    const { id } = await ctx.pending();
+    expect(ctx.outcome()).toBeNull();
+    const turn = ctx.sessionManager["activeTurns"].get(ctx.threadId);
+    expect(turn?.folderPermissionTasks.size).toBe(1);
+    await ctx.queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId: ctx.projectId,
+      threadId: ctx.threadId,
+    });
+    await turn?.completionPromise;
+    expect(turn?.folderPermissionTasks.size).toBe(0);
+    expect(ctx.queue.getState().permissions[id]?.status).toBe("cancelled");
+    expect([ctx.outcome(), ctx.outcome(905)]).toEqual(["cancelled", "cancelled"]);
+    release();
+  });
+
+  it("自動許可のロック取得で例外が起きても要求を取り消し後続の許可を処理する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    const acquire = vi.spyOn(ctx.locks, "acquire").mockRejectedValueOnce(new Error("取得失敗"));
+    try {
+      ctx.request();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("cancelled"));
+      expect(ctx.waiting()).toBe(0);
+      ctx.request({ id: 905, kind: "read" });
+      await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+    } finally {
+      acquire.mockRestore();
+      release();
+    }
+  });
+
+  it.each(["initial", "after_wait"])(
+    "承認カードの登録が失敗したら ACP の要求を取り消し、保留状態を残さない (%s)",
+    async (phase) => {
+      const ctx = await setupFolderPermission();
+      const enqueue = ctx.queue.enqueue.bind(ctx.queue);
+      const dispatch = vi.spyOn(ctx.queue, "enqueue").mockImplementation(async (input) => {
+        if (input.command.type === "RequestPermission") throw new Error("登録失敗");
+        return enqueue(input);
+      });
+      try {
+        if (phase === "after_wait") {
+          await ctx.share(true);
+          ctx.locks.tryAcquire("writer", ctx.rootPath);
+        }
+        ctx.request();
+        if (phase === "after_wait") {
+          await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+          await ctx.share(false);
+          ctx.locks.release("writer");
+        }
+        await vi.waitFor(() => expect(ctx.outcome()).toBe("cancelled"));
+        expect(ctx.waiting()).toBe(0);
+        expect(ctx.sessionManager["pendingPermissions"].size).toBe(0);
+        expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+        ctx.locks.release("probe");
+      } finally {
+        dispatch.mockRestore();
+        ctx.locks.release("writer");
+      }
+    },
+  );
+
+  it("承認後のロック待ちにリンク先が別の接続フォルダへ変わったら拒否する", async () => {
+    const ctx = await setupFolderPermission("standard");
+    const release = await ctx.startWriter();
+    const other = await ctx.attach("other");
+    const link = join(ctx.rootPath, "link");
+    mkdirSync(link);
+    ctx.request({ command: `touch "${link}/edit.md"` });
+    await ctx.approve((await ctx.pending()).id);
+    expect(ctx.waiting()).toBe(1);
+    renameSync(link, join(ctx.rootPath, "old"));
+    symlinkSync(other, link, "junction");
+    expect(ctx.locks.tryAcquire("other-writer", other)).toBe(true);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
+    expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+    ctx.locks.release("probe");
+    ctx.locks.release("other-writer");
+  });
+
+  it("起動待ちの Chat は、先行ターンが追加で承認を受けるフォルダを占有しない", async () => {
+    const ctx = await setupFolderPermission("standard", true);
+    const { queue, projectId, threadId, rootPath, locks } = ctx;
+    const extra = await ctx.attach("extra");
+    ctx.request();
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"));
+    await ctx.share(true);
+    await ctx.share(true, "extra");
+    await queue.enqueueClientCommand("start", {
+      type: "StartChat",
+      projectId,
+      threadId: "starting",
+      turnId: "start-turn",
+      userMessageId: randomUUID(),
+      text: "STAY_RUNNING",
+    });
+    expect(queue.getActiveTurnForThread("starting")?.status).toBe("requested");
+    ctx.request({ id: 905, command: `touch "${extra}/edit.md"` });
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+    await queue.enqueueClientCommand("cancel", { type: "CancelTurn", projectId, threadId });
+    await vi.waitFor(() => expect(locks.ownsAll("start-turn", [rootPath, extra])).toBe(true));
+  });
+
+  it.each([true, false])(
+    "共通許可済みの競合は承認を求めず待機し、解放時の共有設定 (%s) を確認する",
+    async (shared) => {
+      const ctx = await setupFolderPermission();
+      const release = await ctx.startWriter();
+      await ctx.share(true);
+      ctx.request();
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      expect(ctx.permissions()).toEqual([]);
+      expect(ctx.outcome()).toBeNull();
+      if (!shared) await ctx.share(false);
+      release();
+      if (shared) {
+        await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+        expect(ctx.permissions()).toEqual([]);
+      } else {
+        expect((await ctx.pending()).escalationReason).toMatchObject({
+          code: "unassigned_local_folder",
+        });
+        expect(ctx.outcome()).toBeNull();
+        expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+        ctx.locks.release("probe");
+      }
+      expect(ctx.waiting()).toBe(0);
+    },
+  );
+
+  it("同じターンの自動許可が取り消されても、並行して承認された操作のロックを維持する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    ctx.request();
+    const { id } = await ctx.pending();
+    await ctx.approve(id);
+    await ctx.share(true);
+    ctx.request({ id: 905 });
+    await vi.waitFor(() => expect(ctx.waiting()).toBe(2));
+    await ctx.share(false);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+    expect((await ctx.pending()).escalationReason?.code).toBe("unassigned_local_folder");
+    expect(ctx.outcome(905)).toBeNull();
+    expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+  });
+
+  it.each(["approved", "denied"] as const)(
+    "standard では新しく共有したフォルダを承認時だけ確保する (%s)",
+    async (decision) => {
+      const ctx = await setupFolderPermission("standard");
+      await ctx.share(true);
+      ctx.request();
+      const { id, escalationReason } = await ctx.pending();
+      expect(escalationReason).toEqual({ code: "standard_mode" });
+      const release = await ctx.startWriter();
+      await ctx.queue.enqueueClientCommand("resolve", {
+        type: "ResolvePermission",
+        projectId: ctx.projectId,
+        permissionId: id,
+        decision,
+      });
+      if (decision === "approved") {
+        expect(ctx.waiting()).toBe(1);
+        expect(ctx.outcome()).toBeNull();
+        release();
+        await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+        return;
+      }
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"));
+      release();
+      await vi.waitFor(() => expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true));
+      ctx.locks.release("probe");
+    },
+  );
 
   it("別の書き込み Worker が先に起動した場合は finish の再通知を終了まで保留する", async () => {
     const { server, coordBridge } = await setupProject(true);
