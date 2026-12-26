@@ -391,8 +391,17 @@ export function selectArenaRepository(
   source?: string | null,
 ) {
   if (requested !== undefined) return selectGitRepository(state, projectId, requested);
-  const preferred = selectRepository(state, projectId, source ?? undefined);
-  if (preferred && preferred.kind !== "folder") return preferred;
+  if (source != null) {
+    const repo = state.repositories[source];
+    if (!repo || repo.projectId !== projectId)
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Source repository is not connected to this project.",
+      );
+    if (repo.kind !== "folder") return repo;
+  }
+  const primary = findPrimaryRepo(state, projectId);
+  if (primary && primary.kind !== "folder") return primary;
   return Object.values(state.repositories).find(
     (r) => r.projectId === projectId && r.kind !== "folder",
   );

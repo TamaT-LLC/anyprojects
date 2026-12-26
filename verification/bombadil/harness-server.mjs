@@ -4795,7 +4795,14 @@ export async function startHarnessServer(options = {}) {
             : `Arena — ${prompt.slice(0, 32)}`;
         const workerThreadIds = [];
         const ops = [];
-        const gitRepos = projectRepositories(project.id).filter((r) => r.kind !== "folder");
+        const repositories = projectRepositories(project.id);
+        if (
+          payload.repoId === undefined &&
+          resolvedSourceThread.repoId != null &&
+          !repositories.some((repo) => repo.id === resolvedSourceThread.repoId)
+        )
+          return rejectRepository();
+        const gitRepos = repositories.filter((r) => r.kind !== "folder");
         const targetArenaRepo =
           payload.repoId === undefined
             ? (gitRepos.find((r) => r.id === resolvedSourceThread.repoId) ??
