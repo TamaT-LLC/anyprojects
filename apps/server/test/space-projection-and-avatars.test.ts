@@ -1,5 +1,15 @@
-import { existsSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
-import { request } from "node:http";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { open } from "node:fs/promises";
+import { IncomingMessage, request, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +25,7 @@ import { MainDb } from "../src/db/main-db.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { FolderTurnLocks } from "../src/runtime/session-manager.js";
+import { AvatarStore, streamAvatar } from "../src/space/avatar-store.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const base = {
@@ -245,8 +256,23 @@ it("ローカル限定VRM、重複排除、割当、容量、GC、リンク拒�
     renameSync(path, `${path}.real`);
     symlinkSync(`${path}.real`, path);
     expect((await get()).status).toBe(404);
+    const repair = async () => {
+      const result = (await (await post()).json()) as Result;
+      expect(result.asset.id).toBe(asset.id);
+      expect(result.state.slots.you).toBe(asset.id);
+      expect(result.state.assets).toHaveLength(1);
+      expect(lstatSync(path).isFile()).toBe(true);
+      expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(glb());
+    };
+    await repair();
+    expect(existsSync(`${path}.real`)).toBe(true);
+    for (const length of [1, asset.byteLength]) {
+      writeFileSync(path, Buffer.alloc(length));
+      expect((await get()).status).toBe(404);
+      await repair();
+    }
     rmSync(path);
-    renameSync(`${path}.real`, path);
+    await repair();
     h.mainDb.writer
       .prepare("UPDATE avatar_assets SET byte_length=?")
       .run(MAX_VRM_TOTAL_QUOTA_BYTES);
@@ -302,4 +328,40 @@ it("承認後のターン途中の待機をスレッド順で重複なく投影�
   });
   locks.release("1");
   expect(locks.snapshot().size).toBe(0);
+});
+it("起動時の整理に失敗しても HTTP を利用できる", async () => {
+  const error = new Error("FS unavailable");
+  const sweep = vi.spyOn(AvatarStore.prototype, "sweep").mockRejectedValueOnce(error);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const h = await harness();
+    try {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("アバター"), error);
+      expect((await h.api()).status).toBe(200);
+    } finally {
+      await h.close();
+    }
+  } finally {
+    sweep.mockRestore();
+    warn.mockRestore();
+  }
+});
+it.each([true, false])("応答切断でファイルを閉じる（転送前 %s）", async (early) => {
+  const socket = new Socket();
+  const res = new ServerResponse(new IncomingMessage(socket));
+  const file = await open(import.meta.filename, "r");
+  try {
+    if (early) res.destroy();
+    const done = streamAvatar(file, 10, res);
+    if (early) await done;
+    else {
+      res.destroy();
+      res.emit("close");
+      await expect(done).rejects.toBeDefined();
+    }
+    expect(file.fd).toBe(-1);
+  } finally {
+    await file.close();
+    socket.destroy();
+  }
 });

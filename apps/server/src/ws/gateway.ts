@@ -2100,7 +2100,11 @@ export class WsGateway {
       return { host: this.host, port: this.port, wsUrl: this.wsUrl, baseWsUrl: this.baseWsUrl };
     }
 
-    await this.avatars?.sweep();
+    try {
+      await this.avatars?.sweep();
+    } catch (error) {
+      console.warn("アバターの孤立ファイルを整理できませんでした", error);
+    }
     const httpServer = createServer((req, res) => {
       let url: URL;
       try {

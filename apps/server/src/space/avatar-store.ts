@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { lstat, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   MAX_VRM_ASSET_BYTES,
   MAX_VRM_ASSET_COUNT,
@@ -140,12 +142,18 @@ export class AvatarStore {
     const { assets, slots, variants } = this.state();
     const existing = assets.find((a) => a.sha256 === sha256);
     if (existing) {
-      try {
-        await (await this.verifiedFile(existing)).close();
+      const file = await this.verifiedFile(existing).catch((error: unknown) => {
+        if (
+          (error instanceof Failure && error.status === 404) ||
+          (error instanceof Error && "code" in error && error.code === "ENOENT")
+        )
+          return null;
+        throw error;
+      });
+      if (file) {
+        await file.close();
         if (k) this.assign(k, existing.id);
         return existing;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
     const used = new Set([...Object.values(slots), ...Object.values(variants)]);
@@ -219,15 +227,8 @@ export class AvatarStore {
           const asset = this.state().assets.find((a) => a.sha256 === hash);
           if (!asset) throw new Failure(404);
           const file = await this.verifiedFile(asset);
-          res.writeHead(200, {
-            "Content-Type": "model/gltf-binary",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Cache-Control": "private, max-age=31536000, immutable",
-          });
-          const stream = file.createReadStream({ start: 0, end: asset.byteLength - 1 });
-          res.on("close", () => stream.destroy());
-          stream.on("error", () => res.destroy()).pipe(res);
+          // 低速な受信側が CAS の更新を止めないよう、転送は直列処理から切り離す。
+          void streamAvatar(file, asset.byteLength, res).catch(() => res.destroy());
           return;
         }
         let asset: Asset | undefined;
@@ -272,5 +273,22 @@ export class AvatarStore {
         }),
       );
     }
+  }
+}
+
+export async function streamAvatar(file: FileHandle, byteLength: number, res: ServerResponse) {
+  try {
+    if (res.destroyed || res.closed || res.writableEnded) return;
+    res.writeHead(200, {
+      "Content-Type": "model/gltf-binary",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cache-Control": "private, max-age=31536000, immutable",
+    });
+
+    const stream = file.createReadStream({ autoClose: true, start: 0, end: byteLength - 1 });
+    await pipeline(stream, res);
+  } finally {
+    await file.close();
   }
 }
