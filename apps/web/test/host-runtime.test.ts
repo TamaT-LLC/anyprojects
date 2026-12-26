@@ -514,6 +514,22 @@ it("Mobile の起動時のホストが後から判明しても、切り替え前
   const removed = await launch("a", ({ switchTo }) => switchTo("b", ["b"]));
   removed.switchTo("a", undefined, true);
   expect(rules(removed)).toEqual({});
+  // 判明する前に同じ ID で登録し直しても、解除前の下書きは戻さない。
+  const readded = await launch("a", ({ switchTo }) => {
+    switchTo("b", ["b"]);
+    switchTo("b");
+  });
+  readded.switchTo("a", undefined, true);
+  expect(rules(readded)).toEqual({});
+  const reopened = await launch("a", ({ switchTo }) => {
+    switchTo("b", ["b"]);
+    switchTo("a", undefined, true);
+  });
+  expect(rules(reopened)).toEqual({});
+  // デモの一覧に登録済みのホストがないことは、登録の解除とはみなさない。
+  const demo = await launch("a", ({ switchTo }) => switchTo(DEMO_HOST_ID, [DEMO_HOST_ID], true));
+  demo.switchTo("a", undefined, true);
+  expect(rules(demo)).toEqual({ p: demo.draft("起動直後") });
   expect(rules(await launch("b", () => {}))).toEqual({});
   const disposed = await launch("a", ({ dispose }) => dispose());
   disposed.switchTo("a", undefined, true);

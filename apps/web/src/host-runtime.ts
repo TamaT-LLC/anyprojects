@@ -1151,22 +1151,27 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     });
     let receivedHostStateEvent = false;
     const initialHostId = mobileBridge.getActiveHostId();
-    /** 起動時のホストが分かる前に切り替わった下書きを、判明した時点でそのホストに戻す。 */
-    const returnHeldRuleDrafts = (
-      hostId: string | null,
-      held: Record<string, RuleDraftState>,
-      switchedTo: string | null,
-    ) => {
+    /** 起動時のホストが分かる前に切り替わった下書き。判明した時点でそのホストに戻す。 */
+    let heldRuleDrafts: {
+      readonly drafts: Record<string, RuleDraftState>;
+      readonly switchedTo: string | null;
+      /** 保留してから一覧に残り続けたホスト。デモの一覧しか届いていない間は `null`。 */
+      registered: ReadonlySet<string> | null;
+    } | null = null;
+    const returnHeldRuleDrafts = (hostId: string | null) => {
+      const held = heldRuleDrafts;
+      heldRuleDrafts = null;
       // 切り替え先と同じ ID は切り替え後の値なので、起動時のホストとはみなさない。
-      if (disposed || !hostId || hostId === switchedTo) return;
-      const activeHostId = mobileActiveHostId();
-      if (hostId === activeHostId) {
-        setRuleDraftsByProject({ ...held, ...dirtyRuleDrafts() });
-      } else if (
-        activeHostId === DEMO_HOST_ID ||
-        mobileHosts().some((host) => host.hostId === hostId)
-      ) {
-        mobileRuleDraftsByHost.set(hostId, { ...held, ...mobileRuleDraftsByHost.get(hostId) });
+      if (disposed || !held || !hostId || hostId === held.switchedTo) return;
+      // 登録を解除したホストには、同じ ID で登録し直した後も戻さない。
+      if (held.registered && !held.registered.has(hostId)) return;
+      if (hostId === mobileActiveHostId()) {
+        setRuleDraftsByProject({ ...held.drafts, ...dirtyRuleDrafts() });
+      } else {
+        mobileRuleDraftsByHost.set(hostId, {
+          ...held.drafts,
+          ...mobileRuleDraftsByHost.get(hostId),
+        });
       }
     };
     const syncPushSettingsForHost = (hostId: string | null) => {
@@ -1237,14 +1242,20 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
         } else if (!snapshot.hostSwitched) {
           draftHostId = snapshot.activeHostId;
         } else if (initialHostId) {
-          const held = dirtyRuleDrafts();
-          if (Object.keys(held).length > 0)
-            void initialHostId
-              .then((hostId) => returnHeldRuleDrafts(hostId, held, snapshot.activeHostId))
-              .catch(() => {
-                // 起動時のホストを特定できない下書きは、別のホストに混ぜずに捨てる。
-              });
+          const drafts = dirtyRuleDrafts();
+          if (Object.keys(drafts).length > 0) {
+            heldRuleDrafts = { drafts, switchedTo: snapshot.activeHostId, registered: null };
+            // 起動時のホストを特定できない下書きは、別のホストに混ぜずに捨てる。
+            void initialHostId.then(returnHeldRuleDrafts, () => returnHeldRuleDrafts(null));
+          }
         }
+      }
+      if (heldRuleDrafts && snapshot.activeHostId !== DEMO_HOST_ID) {
+        const { registered } = heldRuleDrafts;
+        const hostIds = snapshot.hosts.map((host) => host.hostId);
+        heldRuleDrafts.registered = new Set(
+          registered ? hostIds.filter((hostId) => registered.has(hostId)) : hostIds,
+        );
       }
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
@@ -1338,6 +1349,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     });
 
     onCleanup(() => {
+      heldRuleDrafts = null;
       unsubHostState();
       unsubReconnect?.();
     });
