@@ -85,3 +85,15 @@ test("CLI を直接実行すると新規ファイルの違反で失敗する", t
   assert.equal(result.status,1);
   assert.match(result.stderr,/new\.ts:1:/);
 });
+
+test("任意幅バリアントとスラッシュ修飾子をクラスごとに一度だけ数える", () => {
+  const tokens = [
+    "max-[650px]:hidden", "min-[1060px]:flex", "@max-[500px]:grid",
+    "text-[13px]/5", "bg-[var(--x)]/50", "text-[12px]/[18px]",
+    "data-[state=open]:bg-zinc-900", "data-[state=open]:w-[37px]",
+    "max-[650px]:bg-zinc-900", "hover:max-[650px]:w-[37px]",
+  ];
+  assert.deepEqual(violations("view.tsx", 'class="' + tokens.join(" ") + '"'),
+    tokens.map(token => "view.tsx:1: " + token));
+  assert.deepEqual(violations("view.tsx", 'data-[state=open]:flex items[i] [data-foo="bar"]'), []);
+});

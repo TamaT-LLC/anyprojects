@@ -3,7 +3,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const raw = /(?<![\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b|\b(?:rgba?|hsla?|oklch)\s*\(/gi;
-const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|-(?:white|black)(?=[/!\s"\x27\x60]|$)|(?:^|[\s"'\x60])!?(?:(?:[\w/-]*\[[^\]]+\][\w/-]*|[\w/-]+):)*!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\](?![:/])/g;
+const palette = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|-(?:white|black)(?=[/!]|$)/;
+const breakpoint = /(?:^|:)@?(?:min|max)-\[[^\]]+\]:/;
+const arbitrary = /(?:^|:)!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\](?![\w/-]*:)/;
 const reason = /(?:\/\/|\/\*)\s*ap-ui-ignore:\s*([^*]*)(?:\*\/|$)/;
 
 export function violations(file, source) {
@@ -17,7 +19,9 @@ export function violations(file, source) {
   }
   for (const [i,line] of lines.entries()) {
     if (file !== "tokens.css") for (const match of line.matchAll(raw)) report(i, match[0]);
-    if (!css) for (const match of line.matchAll(utility)) report(i, match[0]);
+    if (!css) for (const token of line.split(/[\s"'\x60]+/)) {
+      if (palette.test(token) || breakpoint.test(token) || arbitrary.test(token)) report(i, token);
+    }
   }
   if (css) {
     // コメントを空白に置換し、元の行番号を保つ。
