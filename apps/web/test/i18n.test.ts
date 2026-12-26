@@ -4,6 +4,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { previewUnavailableMessage } from "../src/arena-preview.js";
 import { permissionPrompt } from "../src/components/inspector-helpers.js";
 import { buildMobileNavItems } from "../src/components/MobileBottomNav.js";
+import {
+  buildSubscriptionConfigFromDraft,
+  STARTER_RECIPES,
+} from "../src/components/SubscriptionsPanel.js";
 import { TASK_STATUS_META } from "../src/components/task-meta.js";
 import { EVIDENCE_STATUS_LABELS } from "../src/evidence.js";
 import {
@@ -249,4 +253,21 @@ it("直接プレビューのエラーを日英で切り替える", () => {
   expect(t("File preview is unavailable on this connection.")).toBe(
     "File preview is unavailable on this connection.",
   );
+});
+
+it.each(["en", "ja"] as const)("Cron の下書きと編集を確認する (%s)", (lang) => {
+  setLocalePreference(lang);
+  for (const [index, schedule, tool, title] of [
+    [4, "0 9 * * 1-5", "list_workers", "定常オペレーション整理"],
+    [5, "0 10 * * 1", "propose_routing_update", "ルーティング・モデル世代検診"],
+  ] as const) {
+    const recipe = STARTER_RECIPES[index];
+    expect(recipe.label).toBe(lang === "ja" ? title : recipe.draft.name);
+    expect(recipe.draft.prompt).toContain(tool);
+    expect(buildSubscriptionConfigFromDraft({ ...recipe.draft, name: "edited" })).toMatchObject({
+      ok: true,
+      name: "edited",
+      config: { source: "cron", schedule },
+    });
+  }
 });

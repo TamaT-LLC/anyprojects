@@ -1831,21 +1831,27 @@ export class UdsMcpServer {
     const state = this.commandQueue.getState();
     const sourceThread = state.threads[grant.threadId];
     const requestedRepoId = optionalString(args, "repoId");
-    const repo =
-      requestedRepoId === undefined
-        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
+    const workspace = optionalBoolean(args, "workspace");
+    if (workspace && requestedRepoId !== undefined)
+      throw new Error("Choose either workspace or repoId");
+    const repos = this.commandQueue
+      .getRepositoriesForProject(grant.projectId)
+      .filter((r) => r.kind !== "folder");
+    const repo = workspace
+      ? undefined
+      : requestedRepoId === undefined
+        ? (repos.find((r) => r.isPrimary) ?? repos[0])
         : this.commandQueue.selectRepository(grant.projectId, requestedRepoId, state);
     if (repo?.kind === "folder")
       throw new OrchestratorError(
         "INVALID_STATE",
-        `Local folder "${repo.rootPath}" does not support Compare. Choose a Git repository.`,
+        "Local folders do not support Compare. Choose a Git repository.",
       );
-    if (!repo)
-      throw new OrchestratorError("NOT_FOUND", "Connect a repository before starting an Arena");
+    if (!repo && baseBranch !== null) throw new Error("Workspace Compare cannot use a base branch");
     const sourceRepo = sourceThread
       ? this.commandQueue.getRepositoryForThread(sourceThread, state)
       : undefined;
-    const useSource = sourceThread && sourceRepo?.id === repo.id;
+    const useSource = repo && sourceThread && sourceRepo?.id === repo.id;
     const hasExplicitBaseBranch = baseBranch !== null;
     let effectiveBaseBranch = baseBranch ?? repo?.defaultBaseBranch ?? "main";
     const coordinatorTurnId = requestTurnId ?? this.resolveCoordinatorTurnId(grant);
@@ -1853,7 +1859,7 @@ export class UdsMcpServer {
       sha256Hex(
         JSON.stringify({
           kind: "fork_arena",
-          repoId: repo.id,
+          repoId: repo?.id ?? null,
           projectId: grant.projectId,
           turnId: coordinatorTurnId,
           taskTitle,
@@ -1969,6 +1975,8 @@ export class UdsMcpServer {
         : "";
     }
 
+    if (repo && !baseCommit)
+      throw new OrchestratorError("INVALID_STATE", "Cannot resolve Git Compare base commit");
     const canonicalBaseRef = baseRemoteRef ?? `refs/heads/${effectiveBaseBranch}`;
     const arenaDedupKey = buildForkDedupKey(canonicalBaseRef);
 
@@ -2008,7 +2016,7 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "StartArena",
-        repoId: repo.id,
+        repoId: repo?.id ?? null,
         projectId: grant.projectId,
         arenaGroupId,
         sourceThreadId: grant.threadId,
@@ -2023,7 +2031,7 @@ export class UdsMcpServer {
         initialTurnIds,
         initialUserMessageIds,
         taskIds,
-        baseBranch: effectiveBaseBranch,
+        ...(repo ? { baseBranch: effectiveBaseBranch } : {}),
         ...(baseRemoteRef ? { baseRemoteRef } : {}),
         dedupKey: arenaDedupKey,
         trustLevel: requestTrustLevel,
@@ -2060,7 +2068,7 @@ export class UdsMcpServer {
               projectId: grant.projectId,
               taskId: assignedTask?.id ?? (taskIds[idx] as string) ?? wId,
               prompt,
-              baseBranch: effectiveBaseBranch,
+              baseBranch: repo ? effectiveBaseBranch : null,
               ...(baseRemoteRef ? { baseRemoteRef } : {}),
               fromCommit: baseCommit || null,
               reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
@@ -2099,7 +2107,7 @@ export class UdsMcpServer {
           workerThreadId,
           taskId,
           prompt,
-          baseBranch: effectiveBaseBranch,
+          baseBranch: repo ? effectiveBaseBranch : null,
           ...(baseRemoteRef ? { baseRemoteRef } : {}),
           fromCommit: baseCommit || null,
           reason: status === "awaiting_permission" ? "untrusted_approval" : "queued",
@@ -3402,6 +3410,9 @@ export class UdsMcpServer {
       return null;
     }
     const root = resolve(baseDataDir);
+    const thread = this.commandQueue.getState().threads[threadId];
+    if (thread?.origin === "arena" && thread.repoId === null)
+      return join(root, "workspaces", projectId, threadId);
     if (role === "chat" || projectId === CHAT_SCOPE) {
       return join(root, "chats", threadId, "workspace");
     }

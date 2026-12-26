@@ -4,6 +4,7 @@ import {
   type Decision,
   type Elicitation,
   type FailoverSuggestion,
+  GLOBAL_SCOPE,
   isUntrustedPermission,
   type Permission,
   type PrivilegedCommandSummary,
@@ -125,6 +126,22 @@ export function projectActivity(input: ActivityInput) {
   }
 
   const actionThreads = new Set<string>();
+  const surfaceThreads = Object.values(input.threadSummaries ?? {}).filter(
+    (t) =>
+      (projectId === GLOBAL_SCOPE || t.projectId === projectId) &&
+      t.status !== "archived" &&
+      (!t.library || t.library.status === "active") &&
+      t.pendingInteractiveCount,
+  );
+  const pendingInteractive = surfaceThreads.flatMap((t) => t.pendingInteractive ?? []);
+  const pendingInteractiveCount = surfaceThreads.reduce(
+    (sum, t) => sum + (t.pendingInteractiveCount ?? 0),
+    0,
+  );
+  // 操作画面が代替するのは入力待ちだけ。失敗・停止・再開の導線は残す。
+  for (const t of surfaceThreads) {
+    if (byId.get(t.id)?.status === "needs_input") actionThreads.add(t.id);
+  }
   const privilegedCommands = (input.privilegedCommands ?? []).filter(
     (command) => command.projectId === projectId && byId.has(command.threadId),
   );
@@ -295,7 +312,10 @@ export function projectActivity(input: ActivityInput) {
     externalElicitations,
     failovers,
     decisions,
+    pendingInteractive,
+    pendingInteractiveCount,
     attention:
+      pendingInteractiveCount +
       pendingPrivileged.length +
       permissions.length +
       elicitations.length +
@@ -403,6 +423,14 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
     };
   }
 
+  const surface = work.pendingInteractive.find((item) => !scopedId || item.threadId === scopedId);
+  if (surface)
+    return {
+      kind: "interactive" as const,
+      id: surface.id,
+      label: `${tr("Interactive Surfaces")} · ${surface.title}`,
+      action: tr("Inbox"),
+    };
   let limit: FailoverSuggestion | undefined;
   for (const f of work.failovers) {
     if (!scopedId || f.threadId === scopedId) {

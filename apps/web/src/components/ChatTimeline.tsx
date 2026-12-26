@@ -297,7 +297,7 @@ export interface ForkSlashSubmitInput {
 
 export interface ArenaSlashSubmitInput {
   readonly permissionMode?: PermissionMode | null;
-  readonly repoId?: string;
+  readonly repoId?: string | null;
   readonly requestPreview?: boolean;
   readonly engines: readonly EngineId[];
   readonly prompt: string;
@@ -508,6 +508,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly lastError: CommandErrorNotice | null;
   readonly isConnected: boolean;
   readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
+  readonly surfaceTarget?: { threadId: string; id: string } | undefined;
+  readonly onSurfaceLocationEnd?: () => void;
   readonly focusComposer: boolean;
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
@@ -1896,6 +1898,29 @@ export function ChatTimeline(props: ChatTimelineProps) {
     (id, pending) => pending.has(id),
   );
 
+  createEffect(() => {
+    const target = props.surfaceTarget;
+    if (!target || target.threadId !== props.thread?.id || props.historyLoading) return;
+    if (!visibleIds().includes(target.id)) {
+      if (props.loadingOlderHistory) return;
+      if (!props.hasMoreHistory || props.olderHistoryError || !props.onLoadOlderHistory?.())
+        props.onSurfaceLocationEnd?.();
+      return;
+    }
+    stickToBottom = false;
+    setPinnedStartId(target.id);
+    queueMicrotask(() => {
+      if (props.surfaceTarget !== target) return;
+      const card = Array.from(
+        scrollContainer?.querySelectorAll<HTMLElement>("[data-html-artifact-id]") ?? [],
+      ).find((el) => el.dataset.htmlArtifactId === target.id);
+      if (card) {
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "center" });
+      }
+      props.onSurfaceLocationEnd?.();
+    });
+  });
   const toggleProgress = (details: HTMLDetailsElement) => {
     const viewport = scrollContainer;
     if (!viewport) return;
@@ -2454,12 +2479,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
       case "arena": {
         if (props.startingComparison) return;
         const repoId = draftRepository().arenaRepoId;
-        if (!repoId || !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId)) {
+        if (repoId && !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId)) {
           setSlashError(tr("Connect a repository in Settings to compare changes."));
           return;
         }
         props.onStartArena({
-          repoId,
+          repoId: repoId ?? null,
           engines: parsed.engines,
           prompt: parsed.prompt,
         });
@@ -2893,7 +2918,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         const item = () => resolved() as HtmlArtifactSummary;
                         return (
                           <div class="ap-html-slot" data-timeline-item-id={itemId}>
-                            <div class="ap-html-card" data-interactive={itemId}>
+                            <div
+                              class="ap-html-card"
+                              data-interactive={itemId}
+                              data-html-artifact-id={itemId}
+                              tabIndex={-1}
+                            >
                               <header>
                                 <strong>{item().title}</strong>
                                 <span>{tr("Revision {p0}", { p0: String(item().revision) })}</span>
@@ -3695,13 +3725,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <Icon name={Terminal} size={17} />
                 <span class="ap-command-label">{tr("Commands")}</span>
               </button>
-              <Show
-                when={
-                  !isChat() &&
-                  canControlThread() &&
-                  props.repositories.some((r) => r.kind !== "folder")
-                }
-              >
+              <Show when={!isChat() && canControlThread()}>
                 <button
                   type="button"
                   class="ap-icon ap-command-toggle ap-open-compare"

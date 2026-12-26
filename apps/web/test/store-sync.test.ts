@@ -95,6 +95,121 @@ function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"):
 }
 
 describe("Workspace SolidJS Store Sync Invariants", () => {
+  it("一覧未取得の操作待ち件数を連続するタイトル変更で失わない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const thread = makeThread();
+    const summary = {
+      ...thread,
+      conflictCount: 0,
+      pendingPermissionCount: 0,
+      pendingInteractiveCount: 2,
+    };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 1,
+      state: makeSnapshot({ threadSummaries: { [thread.id]: summary } }),
+    });
+    for (const seq of [2, 3, 4]) {
+      store.onDelta({
+        t: "delta",
+        seq,
+        prevSeq: seq - 1,
+        ops: [{ op: "thread.upserted", thread: { ...thread, title: String(seq) } }],
+      });
+      expect(store.state.threadSummaries[thread.id]?.pendingInteractiveCount).toBe(2);
+      expect(store.state.threadSummaries[thread.id]?.pendingInteractive).toBeUndefined();
+    }
+  });
+  it("操作画面への移動は対象の選択確定まで待ち、別の移動やキャンセル後に再開しない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const thread = makeThread();
+    const snapshot = (seq: number) =>
+      store.onSnapshot({ t: "snapshot", epoch: "e", seq, state: makeSnapshot() });
+    store.selectSurface(thread.projectId, thread.id, "old");
+    expect(store.surfaceTarget()).toBeUndefined();
+    store.clearSurfaceTarget();
+    snapshot(1);
+    expect(store.surfaceTarget()).toBeUndefined();
+    for (const leave of [
+      () => store.selectThread("other"),
+      () => store.selectArena("compare"),
+      () => store.selectProject("other"),
+    ]) {
+      store.selectSurface(thread.projectId, thread.id, "old");
+      expect(store.surfaceTarget()?.id).toBe("old");
+      leave();
+      store.selectProjectThread(thread.projectId, thread.id);
+      expect(store.surfaceTarget()).toBeUndefined();
+    }
+    store.newChat("@global");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 2,
+      state: makeSnapshot({ projectId: "@global", threads: {} }),
+    });
+    store.selectSurface(thread.projectId, thread.id, "next");
+    expect(store.surfaceTarget()).toBeUndefined();
+    snapshot(3);
+    expect(store.surfaceTarget()?.id).toBe("next");
+  });
+  it("操作画面は最新版だけを集計し、送信・再提示・アーカイブ・ゴミ箱を反映する", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const thread = makeThread();
+    const base = {
+      kind: "interactive" as const,
+      threadId: thread.id,
+      projectId: thread.projectId,
+      turnId: "t",
+      title: "入力",
+      ordinal: 1,
+      createdAt: 1,
+      byteLength: 2,
+      sha256: "a".repeat(64),
+      untrusted: false,
+    };
+    let seq = 1;
+    store.onSnapshot({ t: "snapshot", epoch: "e", seq, state: makeSnapshot() });
+    const count = () => store.state.threadSummaries[thread.id]?.pendingInteractiveCount;
+    function present(surfaceId: string, revision: number, submittedRevision?: number) {
+      const item = {
+        ...base,
+        id: surfaceId + revision,
+        surfaceId,
+        revision,
+        ...(submittedRevision ? { submittedRevision } : {}),
+      };
+      store.onDelta({
+        t: "delta",
+        prevSeq: seq,
+        seq: ++seq,
+        ops: [{ op: "htmlArtifact.presented", item }],
+      });
+    }
+    present("a", 1);
+    expect(count()).toBe(1);
+    present("a", 1, 1);
+    expect(count()).toBe(0);
+    present("a", 2, 1);
+    present("a", 3, 1);
+    present("b", 1);
+    expect(count()).toBe(2);
+    present("a", 3, 3);
+    expect(count()).toBe(1);
+    for (const update of [
+      { status: "archived" as const },
+      { library: { status: "trashed" as const, version: 1, changedAt: 10 } },
+    ]) {
+      store.onDelta({
+        t: "delta",
+        prevSeq: seq,
+        seq: ++seq,
+        ops: [{ op: "thread.upserted", thread: { ...thread, ...update } }],
+      });
+      expect(count()).toBe(0);
+    }
+  });
   it("HTML の履歴再送では参照を維持し、信頼度が変わればカードを差し替える", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const item = {

@@ -2,6 +2,7 @@ import type {
   ArenaGroup,
   ArenaPreviewResult,
   DiffFileEntry,
+  HtmlArtifactSummary,
   Permission,
   PermissionDecision,
   Project,
@@ -82,7 +83,9 @@ import { UnifiedFilePatch } from "./DiffViewer.js";
 import { statusBadgeStyle } from "./diff-draft.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
+import { HtmlArtifactCard } from "./HtmlArtifactCard.js";
 import { Icon } from "./Icon.js";
+import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { repositoryName } from "./RepositoryControls.js";
 
 const EMPTY_TOOL_CALLS: readonly ToolCallItem[] = [];
@@ -117,6 +120,7 @@ export interface ArenaSplitViewProps {
   ) => void;
   readonly repositories: readonly ProjectRepository[];
   readonly arena: ArenaGroup;
+  readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly turns: Readonly<Record<string, Turn>>;
   readonly diffs: Readonly<Record<string, ThreadDiffPayload>>;
@@ -447,8 +451,11 @@ function adoptionReason(
 }
 
 export function ArenaSplitView(props: ArenaSplitViewProps) {
+  const workspace = () => props.arena.repoId === null;
+  const media = useMediaContext();
   const repository = () => props.repositories.find((r) => r.id === props.arena.repoId);
   const target = () => {
+    if (workspace()) return tr("Isolated Workspace");
     const repo = repository();
     return repo ? repositoryName(repo, props.repositories) : tr("Disconnected repository");
   };
@@ -552,6 +559,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   // Auto-request diffs for arena candidates when uncached or after a turn reaches a terminal state.
   // Distinguishes in-flight requests from completed responses so failures/timeouts keep retryability.
   createEffect(() => {
+    if (workspace()) return;
     const arenaId = props.arena.id;
     let currentFetched = untrack(fetchedKeys);
     if (trackedArenaId !== arenaId || !props.isConnected) {
@@ -629,12 +637,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         Object.values(attachments()).some(Boolean)),
   );
   const view = createMemo<View>(() =>
-    isFinalized() || !props.canPreview
-      ? chosenView() === "code"
-        ? "code"
-        : "summary"
-      : (chosenView() ??
-        (canSeePreview() && (sources() === undefined || hasSite()) ? "preview" : "summary")),
+    workspace() && (!chosenView() || chosenView() === "code")
+      ? "summary"
+      : isFinalized() || !props.canPreview
+        ? chosenView() === "code"
+          ? "code"
+          : "summary"
+        : (chosenView() ??
+          (canSeePreview() && (sources() === undefined || hasSite()) ? "preview" : "summary")),
   );
   const pairIds = () => pair().map((index) => props.arena.workerThreadIds[index] ?? "");
   const interactive = () =>
@@ -654,7 +664,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const hasEvidenceContext = () =>
     props.verificationSpecs !== undefined || props.verificationRuns !== undefined;
   const evidenceFor = (workerId: string): ThreadEvidenceState | undefined => {
-    if (!hasEvidenceContext()) return undefined;
+    if (workspace() || !hasEvidenceContext()) return undefined;
     const thread = props.threads[workerId];
     if (!thread) return undefined;
     const repo = resolveThreadRepositoryForEvidence(thread, props.repositories);
@@ -672,6 +682,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     isArenaDiffStale(entry, fetchedKeys()[entry.threadId] ?? null);
   const isAnswerOnlyComparison = createMemo(
     () =>
+      !workspace() &&
       props.arena.status === "ready" &&
       entries().length > 0 &&
       entries().every(
@@ -686,6 +697,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       ),
   );
   const locked = (entry: ArenaWorkerEntry) => {
+    if (workspace())
+      return (
+        !reviewable() ||
+        !props.isConnected ||
+        isFinalized() ||
+        entry.hasActiveTurn ||
+        entry.thread?.status !== "completed"
+      );
     const ev = evidenceFor(entry.threadId);
     return (
       !reviewable() ||
@@ -713,7 +732,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     if (target === "close") return reviewable() && isAnswerOnlyComparison();
     if (target === "discard") return reviewable();
     return Boolean(
-      repository() && entry && target && !locked(entry) && target.revision === revision(entry),
+      (workspace() || repository()) &&
+        entry &&
+        target &&
+        !locked(entry) &&
+        target.revision === revision(entry),
     );
   };
   const confirm = (strategy: ArenaAdoptionStrategy) => {
@@ -781,7 +804,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     );
   });
   const availableViews = createMemo(() =>
-    props.canPreview && !isFinalized() ? views : views.filter((v) => v.id !== "preview"),
+    views.filter(
+      (v) =>
+        (v.id !== "preview" || (props.canPreview && !isFinalized())) &&
+        (v.id !== "code" || !workspace()),
+    ),
   );
   const previewKey = createMemo(() =>
     canSeePreview()
@@ -1026,8 +1053,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           </span>
         </summary>
         <p>
-          {tr("Same starting commit")}{" "}
-          <code>{props.arena.baseCommit.slice(0, 8) || tr("unavailable")}</code>{" "}
+          <Show when={!workspace()} fallback={<strong>{tr("Isolated Workspace")}</strong>}>
+            {tr("Same starting commit")}{" "}
+            <code>{props.arena.baseCommit.slice(0, 8) || tr("unavailable")}</code>
+          </Show>{" "}
           {tr("· Shared context v{p0}", { p0: props.arena.contextVersion })}
         </p>
       </details>
@@ -1115,7 +1144,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
               {(entry) => {
                 const workerEvidence = createMemo(() => evidenceFor(workerId));
                 const reason = () =>
-                  adoptionReason(entry(), stale(entry()), props, workerEvidence());
+                  workspace()
+                    ? null
+                    : adoptionReason(entry(), stale(entry()), props, workerEvidence());
                 const checks = createMemo(() =>
                   recordedChecks(
                     toolCallsByWorker().get(workerId) ?? EMPTY_TOOL_CALLS,
@@ -1123,7 +1154,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                     entry().latestTurn?.id,
                   ),
                 );
-                const warnings = createMemo(() => reviewCautions(entry(), checks()));
+                const warnings = createMemo(() =>
+                  workspace() ? [] : reviewCautions(entry(), checks()),
+                );
                 const large = () => expanded() === index();
                 const toggleFocus = () => {
                   setExpanded(large() ? null : index());
@@ -1274,20 +1307,58 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       </Show>
                     </div>
                     <Show when={view() === "summary"}>
-                      <CandidateSummary
-                        entry={entry()}
-                        checks={checks()}
-                        historyLoading={Boolean(props.historyLoadingByThread?.[workerId])}
-                        evidence={workerEvidence()}
-                        isConnected={props.isConnected}
-                        canRunVerification={props.canRunVerification}
-                        onRunVerification={
-                          props.onRunVerification
-                            ? (baseTarget) => props.onRunVerification?.(workerId, baseTarget)
-                            : undefined
+                      <Show
+                        when={!workspace()}
+                        fallback={
+                          <div class="ap-result ap-scroll">
+                            <strong>{tr("Isolated Workspace")}</strong>
+                            <p class="whitespace-pre-wrap">{entry().thread?.finishSummary}</p>
+                            <For each={props.timeline?.[workerId] ?? []}>
+                              {(id) => {
+                                const item = props.items[id];
+                                if (!item || item.threadId !== workerId) return null;
+                                if (item.kind === "message" && item.role === "assistant")
+                                  return <p class="whitespace-pre-wrap">{item.text}</p>;
+                                if (
+                                  item.kind === "html" ||
+                                  item.kind === "htmlArtifact" ||
+                                  item.kind === "interactive"
+                                )
+                                  return (
+                                    <HtmlArtifactCard
+                                      artifact={item}
+                                      request={props.requestHtmlArtifact}
+                                      ready={props.isConnected}
+                                    />
+                                  );
+                                return null;
+                              }}
+                            </For>
+                            <MediaGallery
+                              artifacts={Object.values(media?.mediaArtifacts() ?? {}).filter(
+                                (a) => a.threadId === workerId,
+                              )}
+                              mediaSession={media?.mediaSession}
+                              mediaDeliveryMode={media?.mediaDeliveryMode()}
+                            />
+                          </div>
                         }
-                        onCode={() => setView("code")}
-                      />
+                      >
+                        <CandidateSummary
+                          entry={entry()}
+                          checks={checks()}
+                          historyLoading={Boolean(props.historyLoadingByThread?.[workerId])}
+                          evidence={workerEvidence()}
+                          isConnected={props.isConnected}
+                          canRunVerification={props.canRunVerification}
+                          onRunVerification={
+                            props.onRunVerification
+                              ? (baseTarget) => props.onRunVerification?.(workerId, baseTarget)
+                              : undefined
+                          }
+                          onCode={() => setView("code")}
+                        />
+                      </Show>
                     </Show>
                     <Show when={view() === "code"}>
                       <div class="ap-version-code ap-scroll">
@@ -1363,13 +1434,19 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           data-arena-adopt={workerId}
                           class="ap-choose"
                           disabled={locked(entry())}
-                          aria-label={tr("Choose {p0}", { p0: labelFor(entry()) })}
+                          aria-label={
+                            workspace()
+                              ? tr("Select this result")
+                              : tr("Choose {p0}", { p0: labelFor(entry()) })
+                          }
                           aria-haspopup="dialog"
                           onClick={() => {
                             setDecision({ threadId: workerId, revision: revision(entry()) });
                           }}
                         >
-                          {tr("Choose {p0}", { p0: letter(index()) })}
+                          {workspace()
+                            ? tr("Select this result")
+                            : tr("Choose {p0}", { p0: letter(index()) })}
                         </button>
                       </Show>
                     </footer>
@@ -1383,6 +1460,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
 
       <Show when={decision()}>
         <ArenaDecision
+          workspace={workspace()}
           entry={selected()}
           discard={decision() === "discard" || decision() === "close"}
           close={decision() === "close"}

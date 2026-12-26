@@ -411,14 +411,22 @@ test("切断した Worker への送信は保存前に拒否し、別の対象で
     prompt: "Compare",
     engines: ["claude", "codex"],
   };
-  assert.equal((await command(arena)).t, "command.error");
-  assert.equal((await command({ ...arena, repoId: null })).t, "command.error");
+  const omitted = await command(arena);
+  assert.equal(omitted.t, "command.error");
+  assert.equal(omitted.code, "INVALID_STATE");
+  assert.deepEqual((await snapshot()).arenas, state.arenas);
   assert.equal((await command({ ...arena, repoId, fromSeq: 1 })).t, "command.error");
   assert.equal((await command({ ...arena, repoId })).t, "command.ack");
   const comparison = Object.values((await snapshot()).arenas).find(
     (entry) => entry.sourceThreadId === "w",
   );
   assert.equal(comparison?.repoId, repoId);
+  assert.equal((await command({ ...arena, repoId: null })).t, "command.ack");
+  assert.ok(
+    Object.values((await snapshot()).arenas).some(
+      (entry) => entry.sourceThreadId === "w" && entry.repoId === null && entry.baseCommit === "",
+    ),
+  );
   assert.equal((await command({ ...create, threadId: "docs", repoId: null })).t, "command.ack");
   assert.equal((await command({ ...prompt, threadId: "docs" })).t, "command.ack");
   assert.equal((await command(attach)).t, "command.ack");

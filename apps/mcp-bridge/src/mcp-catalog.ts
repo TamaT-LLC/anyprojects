@@ -394,7 +394,11 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         repoId: {
           type: "string",
           description:
-            "Connected repository ID for all candidates. Defaults to the primary repository.",
+            "Connected Git repository ID. Defaults to primary Git or isolated workspaces without Git.",
+        },
+        workspace: {
+          type: "boolean",
+          description: "Use separate non-Git workspaces. Omit repoId and baseBranch.",
         },
         taskTitle: {
           type: "string",

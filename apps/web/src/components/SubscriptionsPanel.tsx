@@ -190,6 +190,42 @@ export const STARTER_RECIPES = [
       prompt: "Check active Workers and pending reviews, and summarize anything needing attention.",
     },
   },
+  {
+    get label() {
+      return tr("Operations cockpit checkup");
+    },
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      source: "cron",
+      get name() {
+        return tr("Operations cockpit checkup");
+      },
+      schedule: "0 9 * * 1-5",
+      get prompt() {
+        return tr(
+          "Use list_workers to review active and blocked Workers and check Tasks. Read decisions with read_shared_context and propose curate_shared_context only if they need consolidation. Summarize next actions or show a triage board with present_interactive.",
+        );
+      },
+    },
+  },
+  {
+    get label() {
+      return tr("Routing and model generation checkup");
+    },
+    draft: {
+      ...DEFAULT_SUBSCRIPTION_DRAFT,
+      source: "cron",
+      get name() {
+        return tr("Routing and model generation checkup");
+      },
+      schedule: "0 10 * * 1",
+      get prompt() {
+        return tr(
+          "Use get_routing_config to inspect first-pass, final pass and clean-review rates by slot and model generation, and identify new generations. Call propose_routing_update only when concrete results or a new generation justify a change.",
+        );
+      },
+    },
+  },
 ] as const;
 
 const chipClass =
@@ -446,6 +482,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 <button
                   type="button"
                   class={chipClass}
+                  data-cron-recipe={
+                    recipe.draft.source === "cron" ? recipe.draft.schedule : undefined
+                  }
                   onClick={(ev) => {
                     setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
                     setShowError(false);

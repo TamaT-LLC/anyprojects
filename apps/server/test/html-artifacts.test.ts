@@ -656,7 +656,9 @@ it("検証済みの内容だけを通常メッセージにし、明示再送信�
     await expect(submit(bad)).rejects.toMatchObject({ code: "INVALID_STATE" });
   }
   expect(db.surfaceDraft(read)).toMatchObject({ draft: { draftVersion: 1, values: save.values } });
+  expect(db.readAllThreadSummaries().chat?.pendingInteractiveCount).toBe(1);
   const result = await submit({});
+  expect(db.readThreadSummariesByIds(["chat"])[0]?.pendingInteractiveCount).toBe(0);
   const requested = result.events.find((e) => e.eventType === "TurnRequested");
   expect(requested?.payload.surfaceSubmission).toEqual({ surfaceId: "plan", revision: 1 });
   expect(JSON.stringify(requested)).not.toContain("confirmed");

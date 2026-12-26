@@ -32,6 +32,8 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 
 ## 会話中の操作画面
 
+Inbox の「操作待ちの画面」には各スレッドの操作画面ごとに未送信の最新版だけが並ぶ。「会話で開く」で元のカードに移動する。送信すると一覧から消え、新しい版が届くと再び表示される。アーカイブやゴミ箱の中は集計しない。 `[data-interactive-inbox] [data-locate-surface]` → `[data-html-artifact-id]`.
+
 1. `[data-interactive]` の `[data-open-surface]` を押す。`source-only` では `[data-surface-pane]` にソースが表示され、送信できないことを確認する。
 2. 対応する Desktop で `[data-surface-start]` を押して入力する。1059 px をまたいで幅を変え、iframe と contentWindow が同一であることを確認する。ホスト切替時は未保存の警告と停止を確認する。
 3. `[data-surface-review]` で全項目と値を確認する。送信は `[data-surface-submit]` だけで行う。実行中・旧版・未信頼・supervisor では送信できず、送信済みの版は明示的な再送信が必要なことを確認する。

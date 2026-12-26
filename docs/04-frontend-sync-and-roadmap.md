@@ -25,6 +25,8 @@
 
 #### 操作画面と下書き
 
+`ProjectThreadSummary.pendingInteractiveCount` と `pendingInteractive` は履歴の読込範囲に関係なく、スレッドと `surfaceId` ごとに最大の `revision` が未送信の画面を数え、一覧用のメタデータを渡す。サイドバー、プロジェクト、接続ホストで入力待ちとして扱い、一括承認から除く。提示と送信を `htmlArtifact.presented` で反映する。
+
 `requestHtmlArtifact` の応答で操作画面の `schema` を受け取る。`requestSurfaceDraft` は全スコープ、`saveSurfaceDraft` と送信は local / full 限定。応答は `surfaceDraft`。ホスト別に400 ms 後に保存し、確認前・停止・切替前・背景化・破棄時には直ちに保存を試みる。未照合・背景中は送らず未保存状態を保持する。背景化で停止した画面は自動起動しない。旧版で未保存の変更が残った場合は、旧版と新版のどちらからも対象の版を確認して破棄できる。
 
 `ap-chat-stage` 内の単一の iframe を1059 px 以下で全画面にする。通常の HTML と同時2件の枠を共有する。`postMessage` v1 は送信元、opaque origin、世代 token、単調増加する seq、64 KiB の上限を検査する。`resize` とその他のメッセージは別々に毎秒30件まで受け付ける。子は入力と高さの変更をそれぞれ最新値にまとめ、入力の最後の値は確認要求より先に届ける。無効な入力を受け取ると理由を表示し、有効な入力を受け取るまで確認と送信を止める。初回の `ready` と `state` で復元する。親の停止・確認ボタンを押したときは親から `ready` を送り、子が保留中の `draft` を送った後に `ready.flushSeq` で要求の `seq` を返す。500 ms 以内に一致する応答がなければ、停止は実行し、確認は開かない。`requestSubmit` は親で値を固定して確認を開くだけで、再接続や同期でも自動送信しない。
@@ -50,9 +52,9 @@
 
 #### リポジトリの接続と対象指定
 
-- `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`rootPath` を既定とし、`additionalRootPaths` を選択順に接続する。Git の接続先だけを共通のベースブランチで検証して全件を一括保存する。Git 管理外はローカルフォルダ（`kind: "folder"`）として接続し、Worker はファイルを直接編集する。同じ接続先で書き込める Worker は同時に1件で、読み取り専用 Worker は並行して参照できる。Coordinator は専用 Workspace で動作する。Compare・差分・PR は Git に限り、ローカルフォルダの検証にはマニフェストを使う。フォルダ選択用の `requestRepositoryDirectory` は作成と同じ権限で daemon 側のディレクトリを参照する。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
+- `CreateProject` の `rootPath` と `repoId` は省略可能。既存クライアントのパス付き作成も引き続き受け付ける。`rootPath` を既定とし、`additionalRootPaths` を選択順に接続する。Git の接続先だけを共通のベースブランチで検証して全件を一括保存する。Git 管理外はローカルフォルダ（`kind: "folder"`）として接続し、Worker はファイルを直接編集する。同じ接続先で書き込める Worker は同時に1件で、読み取り専用 Worker は並行して参照できる。Coordinator は専用 Workspace で動作する。差分・PR は Git に限り、ローカルフォルダの検証にはマニフェストを使う。フォルダ選択用の `requestRepositoryDirectory` は作成と同じ権限で daemon 側のディレクトリを参照する。`AttachRepository`、`SetPrimaryRepository`、`DetachRepository` はローカルまたはリモートの `full` 権限で操作する。
 - `repositories.changed` は `projectId` と接続中の `repositories` 全件を返す。Store はその Project の一覧だけを置換する。既定変更時の `worktree.removed` と `thread.upserted` も同じ差分内で反映する。
-- `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は選択した Git リポジトリ1件で比較する。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
+- `CreateThread` と `BtwRequested` では `repoId` の省略が既定、`null` が Workspace、文字列が明示選択を表す。Coordinator 作成時は `repoId` を指定できない。`--from` は Git の分岐元を必要とし、`ForkThread` は Workspace も含めて分岐元に従う。`StartArena` は Git リポジトリ1件または隔離ワークスペース（`repoId: null`、`baseCommit: ""`）で比較する。隔離時は各候補が `<dataDir>/workspaces/<projectId>/<workerThreadId>` で作業し、完了した結果を採用しても Git の検証・マージは記録しない。切断した Worker から別の接続先を指定した場合は、その接続先のブランチを起点にする。`fromSeq` を指定した比較には元の接続先が必要。
 
 * Server -> Client（`ServerFrame`）
   * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。各アクティブスレッドのタイムラインは末尾 `DEFAULT_SNAPSHOT_TIMELINE_LIMIT`（既定 80 件）に有界化し、`timelinePagination[threadId] = { hasMore, oldestOrdinal, olderUserMessageIds?, hasMoreUserMessages? }` を加算的に付与する（`requestTimelinePage` 未対応の v0.3.2 モバイル等の旧クライアントは `timelinePagination` を無視して直近 80 件のみ表示し、軽量化の恩恵をそのまま受けられる）。進行中（`streaming`）メッセージ・実行中（`running`）ツール呼び出し・未解決（`pending`）承認/入力要求、およびそれらとウィンドウ内アイテム・検証記録が参照するターン、アクティブ Compare（Arena）スレッドの全ターンと最新ターンのツール呼び出し、ならびに各スレッドの最新ターンは必ず含める。

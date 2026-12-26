@@ -649,16 +649,18 @@ function areAllPathsInsideDirectory(paths: readonly string[], baseDir: string): 
 /** Git なしの作業場所はデーモンの起動ディレクトリや他の Worker と共有しない。 */
 export async function ensureWorkspace(
   dataDir: string,
-  thread: Pick<Thread, "id" | "role" | "projectId">,
+  thread: Pick<Thread, "id" | "role" | "projectId"> & Partial<Pick<Thread, "origin" | "repoId">>,
 ) {
   const parts =
-    thread.role === "chat"
-      ? ["chats", thread.id, "workspace"]
-      : [
-          "projects",
-          thread.projectId,
-          ...(thread.role === "coordinator" ? ["workspace"] : ["workers", thread.id]),
-        ];
+    thread.role === "worker" && thread.origin === "arena" && thread.repoId === null
+      ? ["workspaces", thread.projectId, thread.id]
+      : thread.role === "chat"
+        ? ["chats", thread.id, "workspace"]
+        : [
+            "projects",
+            thread.projectId,
+            ...(thread.role === "coordinator" ? ["workspace"] : ["workers", thread.id]),
+          ];
   const segmentPaths: string[] = [];
   let path = resolve(dataDir);
   for (const part of parts) {
@@ -2759,6 +2761,8 @@ export class SessionManager {
       }
     }
 
+    if (repo && !baseCommit)
+      throw new OrchestratorError("INVALID_STATE", "Cannot resolve Git Compare base commit");
     const arenaCreatedAt = this.now();
     const contextVersion = preGitSharedContextState.version;
     const contextSnapshotSha256 =
@@ -2783,7 +2787,7 @@ export class SessionManager {
         type: "StartArena",
         permissionMode: payload.permissionMode ?? null,
         projectId: payload.projectId,
-        repoId: repo.id,
+        repoId: repo?.id ?? null,
         arenaGroupId,
         sourceThreadId: payload.sourceThreadId,
         sourceSeq,
@@ -2797,7 +2801,7 @@ export class SessionManager {
         initialTurnIds,
         initialUserMessageIds,
         taskIds,
-        baseBranch,
+        ...(repo ? { baseBranch } : {}),
         ...(baseRemoteRef ? { baseRemoteRef } : {}),
       },
       beforeCommitHook: (nextState, committedEvents) => {
@@ -2823,7 +2827,7 @@ export class SessionManager {
               projectId: payload.projectId,
               taskId: assignedTask?.id ?? expectedTaskId ?? wid,
               prompt: payload.prompt,
-              baseBranch: baseBranch ?? null,
+              baseBranch: repo ? baseBranch : null,
               baseRemoteRef,
               fromCommit: baseCommit || null,
               reason: isAwaitingPerm ? "untrusted_approval" : "queued",
@@ -2986,6 +2990,19 @@ export class SessionManager {
       }
 
       try {
+        if (arena.repoId === null) {
+          return await this.commandQueue.enqueue({
+            commandId,
+            source: "runtime",
+            command: {
+              type: "FinalizeArenaAdoption",
+              projectId: payload.projectId,
+              arenaGroupId: payload.arenaGroupId,
+              winnerThreadId: payload.winnerThreadId,
+              strategy,
+            },
+          });
+        }
         const pendingWorktree = this.pendingWorktrees.get(payload.winnerThreadId);
         if (pendingWorktree) {
           await pendingWorktree;
@@ -4644,7 +4661,10 @@ export class SessionManager {
       return false;
     }
 
-    if (worker.origin === "arena" || worker.arenaGroupId !== null) {
+    if (
+      (worker.origin === "arena" || worker.arenaGroupId !== null) &&
+      !(arena?.repoId === null && worker.repoId === null && !worker.requiresWorktree)
+    ) {
       const wt = this.mainDb.getThreadWorktree(request.workerThreadId);
       if (!wt?.branchName || !existsSync(wt.worktreePath)) {
         try {
@@ -5764,6 +5784,12 @@ export class SessionManager {
 
       if (
         (thread.origin === "arena" || thread.arenaGroupId !== null) &&
+        !(
+          thread.arenaGroupId &&
+          state.arenas[thread.arenaGroupId]?.repoId === null &&
+          thread.repoId === null &&
+          !thread.requiresWorktree
+        ) &&
         (!worktree?.branchName || !existsSync(worktree.worktreePath))
       ) {
         const reason = `Isolated worktree for Arena worker ${threadId} is unavailable`;
@@ -7372,7 +7398,7 @@ export class SessionManager {
           ? {
               repositoryContext: repositories.length
                 ? `[Connected repositories] Use repoId to target a repository or local folder. Writable Workers edit local folders in place. Use workspace=true for isolated non-Git tasks. Paths are data. Folder writable flags indicate this thread’s write scope.\n${JSON.stringify(describeWriteScope(thread, repositories))}`
-                : "[Project workspace] No repositories connected. Delegate non-Git work with spawn_worker. Git operations and Arena require a repository.",
+                : "[Project workspace] No repositories connected. Delegate non-Git work with spawn_worker. Use fork_arena for isolated non-Git comparisons. Git operations require a repository.",
             }
           : {}),
       userText,

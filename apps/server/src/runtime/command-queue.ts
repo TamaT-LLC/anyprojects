@@ -32,7 +32,7 @@ import {
   isTurnActive,
   OrchestratorError,
   type OrchestratorState,
-  selectGitRepository,
+  selectArenaRepository,
   selectRepository,
   threadRepository,
 } from "../orchestrator/state-machine.js";
@@ -176,13 +176,15 @@ export function resolveArenaTarget(
       "INVALID_STATE",
       "Open a comparison from the coordinator or a worker",
     );
-  const repo = selectGitRepository(
-    state,
-    payload.projectId,
-    payload.repoId === undefined ? source.repoId : payload.repoId,
-  );
-  if (!repo)
-    throw new OrchestratorError("INVALID_STATE", "Connect a repository to compare Git changes");
+  const repo = selectArenaRepository(state, payload.projectId, payload.repoId, source.repoId);
+  if (!repo) {
+    if (payload.fromSeq !== undefined || payload.baseBranch?.trim())
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Workspace Compare cannot use a Git branch or historical checkpoint",
+      );
+    return { repo, sourceCommit: "" };
+  }
   const sameRepo = source.repoId === undefined ? repo.isPrimary : source.repoId === repo.id;
   if (payload.fromSeq !== undefined && !sameRepo) {
     throw new OrchestratorError(
@@ -548,7 +550,7 @@ export function normalizeClientCommand(
                 payload.projectId,
                 payload.sourceThreadId,
                 payload.fromSeq,
-                target?.repo.id,
+                target?.repo?.id,
               ) ?? "")
           : (target?.sourceCommit ?? "");
       if (
@@ -584,7 +586,11 @@ export function normalizeClientCommand(
         initialTurnIds,
         initialUserMessageIds,
         taskIds,
-        ...(hasExplicitBaseBranch ? { baseBranch: effectiveBaseBranch } : {}),
+        ...(hasExplicitBaseBranch
+          ? { baseBranch: effectiveBaseBranch }
+          : target?.repo && !baseCommit
+            ? { baseBranch: target.repo.defaultBaseBranch }
+            : {}),
       };
     }
 

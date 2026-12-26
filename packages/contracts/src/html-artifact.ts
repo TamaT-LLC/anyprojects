@@ -1,3 +1,5 @@
+import type { TimelineItem } from "./domain.js";
+
 export const HTML_ARTIFACT_MAX_BYTES = 256 * 1024;
 export const HTML_ARTIFACT_MAX_PER_TURN = 4;
 export const HTML_ARTIFACT_MAX_BYTES_PER_THREAD = 20 * 1024 * 1024;
@@ -41,4 +43,23 @@ export function normalizeHtmlArtifactTitle(value: unknown): string {
     Array.from(title).length <= HTML_ARTIFACT_MAX_TITLE_CHARS
     ? title
     : "";
+}
+
+// 呼び出し側でスレッドごとに分け、送信済みの最新版も比較してから絞り込む。
+export function pendingInteractiveSurfaces(
+  items: Iterable<TimelineItem | undefined>,
+): HtmlArtifactSummary[] {
+  const latest = new Map<string, HtmlArtifactSummary>();
+  for (const surface of items) {
+    if (surface?.kind !== "interactive") continue;
+    if (
+      surface.surfaceId &&
+      surface.revision &&
+      surface.revision >= (latest.get(surface.surfaceId)?.revision ?? 0)
+    )
+      latest.set(surface.surfaceId, surface);
+  }
+  return [...latest.values()].filter(
+    (item) => (item.submittedRevision ?? 0) < (item.revision ?? 0),
+  );
 }

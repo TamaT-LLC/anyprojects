@@ -28,7 +28,7 @@ export function HostAttentionList(props: { pool: HostSessionPool }) {
             const host = row();
             if (host?.issue) return host.issue;
             return host?.item
-              ? `${tr(titles[host.item.kind])} · ${host.projectName} · ${host.item.thread.title}`
+              ? `${tr(host.item.kind === "question" && host.item.thread.pendingInteractiveCount ? "Interactive Surfaces" : titles[host.item.kind])} · ${host.projectName} · ${host.item.thread.title}`
               : tr("No action needed");
           };
           return (

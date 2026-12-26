@@ -14,6 +14,7 @@ import {
   type ExecutionPlan,
   type ExecutionPlanNode,
   type FailoverSuggestion,
+  type HtmlArtifactSummary,
   type IntegrationTrain,
   type IssuedDeviceToken,
   isCommandAllowedForAuthContext,
@@ -32,6 +33,7 @@ import {
   type ProjectRepository,
   type ProjectThreadSummary,
   type PullRequestInfo,
+  pendingInteractiveSurfaces,
   projectContextCuration,
   type RedGreenProof,
   type RemoteAuthContext,
@@ -1186,6 +1188,30 @@ export function createWorkspaceStore(
   const lastSelectedThreadByProject = new Map<string, string>();
   // スナップショットによる選択補正と、操作による移動を区別する。
   let selectionVersion = 0;
+  type SurfaceTarget = { projectId: string; threadId: string; id: string };
+  const [surfaceTarget, setSurfaceTarget] = createSignal<SurfaceTarget>();
+  let pendingSurface: SurfaceTarget | undefined;
+  function clearSurfaceTarget() {
+    pendingSurface = undefined;
+    setSurfaceTarget(undefined);
+  }
+  function beginSelection() {
+    selectionVersion++;
+    clearSurfaceTarget();
+  }
+  function selectSurface(projectId: string, threadId: string, id: string) {
+    batch(() => {
+      selectProjectThread(projectId, threadId);
+      const target = { projectId, threadId, id };
+      if (
+        state.loadedProjectId === projectId &&
+        state.selectedThreadId === threadId &&
+        state.threads[threadId]?.projectId === projectId
+      )
+        setSurfaceTarget(target);
+      else pendingSurface = target;
+    });
+  }
 
   function rememberSelectedThreadForProject(projectId: string, threadId: string): void {
     if (!projectId || !threadId) {
@@ -1460,6 +1486,7 @@ export function createWorkspaceStore(
     conflictsByThread: Readonly<Record<string, readonly ThreadConflictInfo[]>>,
     worktreesByThread: Readonly<Record<string, ThreadWorktreeInfo>>,
     previous: ProjectThreadSummary | undefined,
+    pendingInteractive: readonly HtmlArtifactSummary[],
     hasWorktreesSnapshot = true,
   ): ProjectThreadSummary {
     const conflictCount =
@@ -1488,6 +1515,14 @@ export function createWorkspaceStore(
       ...(thread.status === "idle" && previous?.interruptedByRestart
         ? { interruptedByRestart: true }
         : {}),
+      // 件数だけ届いた場合は、未取得の一覧を「取得済みで空」に変えない。
+      ...(thread.status !== "archived" &&
+      (!thread.library || thread.library.status === "active") &&
+      previous?.pendingInteractive === undefined &&
+      previous?.pendingInteractiveCount &&
+      !pendingInteractive.length
+        ? { pendingInteractiveCount: previous.pendingInteractiveCount }
+        : { pendingInteractiveCount: pendingInteractive.length, pendingInteractive }),
       pendingPermissionCount,
       ...(pendingPrivilegedCount > 0 ? { pendingPrivilegedCount } : {}),
       ...(pendingElicitationCount > 0 ? { pendingElicitationCount } : {}),
@@ -1531,9 +1566,29 @@ export function createWorkspaceStore(
       (c) => c.threadId === threadId && c.status === "awaiting_approval",
     ).length;
   }
-  function syncActiveThreadSummary(threadId: string): void {
+  function syncActiveThreadSummary(threadId: string, surface?: HtmlArtifactSummary): void {
     const thread = state.threads[threadId];
+    const previous = state.threadSummaries[threadId];
+    const owner = thread ?? previous;
+    if (!owner) return;
+    const hidden =
+      owner.status === "archived" || (owner.library && owner.library.status !== "active");
+    const restored =
+      previous?.status === "archived" ||
+      (previous?.library && previous.library.status !== "active");
+    const pending = hidden
+      ? []
+      : restored
+        ? pendingInteractiveSurfaces((state.timeline[threadId] ?? []).map((id) => state.items[id]))
+        : surface
+          ? pendingInteractiveSurfaces([...(previous?.pendingInteractive ?? []), surface])
+          : (previous?.pendingInteractive ?? []);
     if (!thread) {
+      if (surface && previous)
+        setState("threadSummaries", threadId, {
+          pendingInteractive: pending,
+          pendingInteractiveCount: pending.length,
+        });
       return;
     }
     const nextSummary = buildThreadSummaryFromState(
@@ -1543,7 +1598,8 @@ export function createWorkspaceStore(
       countPendingElicitationsForThread(threadId, state.elicitations),
       state.conflicts,
       state.worktrees,
-      state.threadSummaries[threadId],
+      previous,
+      pending,
       true,
     );
     setState("threadSummaries", threadId, reconcile(nextSummary, { merge: true }));
@@ -2038,6 +2094,7 @@ export function createWorkspaceStore(
       case "htmlArtifact.presented": {
         setState("items", op.item.id, { ...op.item });
         ensureTimelineContains(op.item.threadId, op.item.id);
+        if (op.item.kind === "interactive") syncActiveThreadSummary(op.item.threadId, op.item);
         bumpTimelineVersion();
         break;
       }
@@ -2528,6 +2585,12 @@ export function createWorkspaceStore(
         nextConflicts,
         nextWorktrees,
         nextThreadSummaries[thread.id],
+        thread.status === "archived" || (thread.library && thread.library.status !== "active")
+          ? []
+          : (snap.threadSummaries?.[thread.id]?.pendingInteractive ??
+              pendingInteractiveSurfaces(
+                (nextTimeline[thread.id] ?? []).map((id) => nextItems[id]),
+              )),
         hasWorktreesSnapshot,
       );
     }
@@ -2872,6 +2935,17 @@ export function createWorkspaceStore(
       setState("mcpReadiness", reconcile({}));
       setState("selectedThreadId", nextSelectedThread);
       setState("selectedArenaId", nextSelectedArena);
+      const target = pendingSurface ?? surfaceTarget();
+      if (target) {
+        pendingSurface = undefined;
+        setSurfaceTarget(
+          !nextSelectedArena &&
+            target.projectId === snap.projectId &&
+            target.threadId === nextSelectedThread
+            ? target
+            : undefined,
+        );
+      }
 
       if (isEpochReset) {
         setState("issuedPairingTicket", null);
@@ -3648,7 +3722,7 @@ export function createWorkspaceStore(
   }
 
   function newChat(projectId: string = CHAT_SCOPE): void {
-    selectionVersion++;
+    beginSelection();
     pendingThreadSelection = null;
     batch(() => {
       setState("projectId", projectId);
@@ -3663,7 +3737,7 @@ export function createWorkspaceStore(
     setState("selectedThreadId", threadId);
   }
   function selectThread(threadId: string | null): void {
-    selectionVersion++;
+    beginSelection();
     pendingThreadSelection = null;
     if (state.projectId && threadId) {
       rememberSelectedThreadForProject(state.projectId, threadId);
@@ -3682,7 +3756,7 @@ export function createWorkspaceStore(
   }
 
   function selectArena(arenaId: string | null): void {
-    selectionVersion++;
+    beginSelection();
     if (arenaId) {
       const arena = state.arenas[arenaId];
       if (arena) {
@@ -3700,7 +3774,7 @@ export function createWorkspaceStore(
   }
 
   function selectProject(projectId: string): void {
-    selectionVersion++;
+    beginSelection();
     const remembered = lastSelectedThreadByProject.get(projectId) ?? null;
     if (remembered !== null) {
       rememberSelectedThreadForProject(projectId, remembered);
@@ -3730,7 +3804,7 @@ export function createWorkspaceStore(
       selectThread(threadId);
       return;
     }
-    selectionVersion++;
+    beginSelection();
     pendingThreadSelection = { projectId, threadId };
     batch(() => {
       setState("composingChat", false);
@@ -3788,7 +3862,7 @@ export function createWorkspaceStore(
 
   function resetForHostSwitch(): void {
     secretDeadline = undefined;
-    selectionVersion += 1;
+    beginSelection();
     pendingThreadSelection = null;
     lastSelectedThreadByProject.clear();
     disconnectedPrompts.clear();
@@ -3885,6 +3959,9 @@ export function createWorkspaceStore(
     releaseDisconnectedCommands,
     trackPendingCommand,
     getSelectionVersion: () => selectionVersion,
+    selectSurface,
+    surfaceTarget,
+    clearSurfaceTarget,
     newChat,
     selectThread,
     selectArena,

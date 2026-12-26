@@ -578,7 +578,7 @@ export type ArenaWinnerAdoptedEvent = DomainEventBase<
     readonly arena: ArenaGroup;
     readonly winnerThreadId: string;
     readonly loserThreadIds: readonly string[];
-    readonly strategy: "merge" | "pr";
+    readonly strategy: "merge" | "pr" | "workspace";
     readonly adoptedCommit?: string | null;
     readonly mergedIntoBranch?: string | null;
     readonly prUrl?: string | null;

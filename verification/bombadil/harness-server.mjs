@@ -18,6 +18,7 @@ import {
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   EMPTY_TEST_DELTA_SUMMARY,
 } from "../../packages/contracts/src/evidence.ts";
+import { pendingInteractiveSurfaces } from "../../packages/contracts/src/html-artifact.ts";
 import {
   isHidden,
   isTrashExpired,
@@ -2480,6 +2481,12 @@ export async function startHarnessServer(options = {}) {
     safeSend(ws, reply);
   }
   function threadSummary(thread) {
+    const pendingInteractive =
+      thread.status === "archived" || isHidden(thread)
+        ? []
+        : pendingInteractiveSurfaces(
+            Object.values(state.items).filter((item) => item.threadId === thread.id),
+          );
     return {
       library: thread.library,
       id: thread.id,
@@ -2498,6 +2505,8 @@ export async function startHarnessServer(options = {}) {
       pendingPermissionCount: Object.values(state.permissions).filter(
         (p) => p.threadId === thread.id && p.status === "pending",
       ).length,
+      pendingInteractive,
+      pendingInteractiveCount: pendingInteractive.length,
       pendingElicitationCount: Object.values(state.elicitations ?? {}).filter(
         (e) => e.threadId === thread.id && e.status === "pending",
       ).length,
@@ -4815,18 +4824,33 @@ export async function startHarnessServer(options = {}) {
             : `Arena — ${prompt.slice(0, 32)}`;
         const workerThreadIds = [];
         const ops = [];
-        const targetArenaRepo = workerRepository(
-          project.id,
-          payload.repoId === undefined ? resolvedSourceThread.repoId : payload.repoId,
-        );
-        if (!targetArenaRepo || targetArenaRepo.kind === "folder") return rejectRepository();
+        const repositories = projectRepositories(project.id);
+        if (
+          payload.repoId === undefined &&
+          resolvedSourceThread.repoId != null &&
+          !repositories.some((repo) => repo.id === resolvedSourceThread.repoId)
+        )
+          return rejectRepository();
+        const gitRepos = repositories.filter((r) => r.kind !== "folder");
+        const targetArenaRepo =
+          payload.repoId === undefined
+            ? (gitRepos.find((r) => r.id === resolvedSourceThread.repoId) ??
+              gitRepos.find((r) => r.isPrimary) ??
+              gitRepos[0])
+            : workerRepository(project.id, payload.repoId);
+        if (
+          targetArenaRepo?.kind === "folder" ||
+          (!targetArenaRepo &&
+            (payload.repoId != null || payload.fromSeq !== undefined || payload.baseBranch))
+        )
+          return rejectRepository();
         if (
           payload.fromSeq !== undefined &&
-          workerRepository(project.id, resolvedSourceThread.repoId)?.id !== targetArenaRepo.id
-        ) {
+          workerRepository(project.id, resolvedSourceThread.repoId)?.id !== targetArenaRepo?.id
+        )
           return rejectRepository("Historical comparisons must use the source repository");
-        }
-        const { id: arenaRepoId, rootPath: arenaRepoRoot } = targetArenaRepo;
+        const arenaRepoId = targetArenaRepo?.id ?? null;
+        const arenaRepoRoot = targetArenaRepo?.rootPath;
         const rawPayloadBaseBranch =
           typeof payload.baseBranch === "string"
             ? payload.baseBranch.trim().replace(/^refs\/heads\//i, "")
@@ -4845,6 +4869,7 @@ export async function startHarnessServer(options = {}) {
             projectId: project.id,
             role: "worker",
             origin: "arena",
+            requiresWorktree: !!targetArenaRepo,
             repoId: arenaRepoId,
             arenaGroupId: arenaId,
             parentThreadId: resolvedSourceThread.id,
@@ -4858,8 +4883,12 @@ export async function startHarnessServer(options = {}) {
             remindNote: null,
             finishSummary: `${eng} candidate implementation for: ${prompt.slice(0, 64)}`,
             finishNextSteps: null,
-            latestCheckpointSummary: `Completed candidate patch on ${eng}`,
-            latestCheckpointRef: `refs/anyprojects/checkpoints/${wid}/end`,
+            latestCheckpointSummary: !targetArenaRepo
+              ? null
+              : `Completed candidate patch on ${eng}`,
+            latestCheckpointRef: !targetArenaRepo
+              ? null
+              : `refs/anyprojects/checkpoints/${wid}/end`,
             conflictThreadIds: [],
             revision: 1,
             createdAt: now,
@@ -4871,16 +4900,16 @@ export async function startHarnessServer(options = {}) {
             worktreePath: `${arenaRepoRoot}/.worktrees/${wid.slice(-6)}`,
             branchName: `ap/arena-${eng}-${wid.slice(-4)}`,
             baseBranch: arenaBaseBranch,
-            baseCommit: "a1b2c3d4e5f67890",
+            baseCommit: targetArenaRepo ? "a1b2c3d4e5f67890" : "",
           };
           state.threads[wid] = workerThread;
           state.timeline[wid] = [];
-          state.worktrees[wid] = wt;
+          if (targetArenaRepo) state.worktrees[wid] = wt;
           const turn = completedArenaTurn(workerThread);
           state.turns[turn.id] = turn;
           ops.push({ op: "thread.upserted", thread: workerThread });
           ops.push({ op: "turn.upserted", turn });
-          ops.push({ op: "worktree.created", worktree: wt });
+          if (targetArenaRepo) ops.push({ op: "worktree.created", worktree: wt });
         }
         const arena = {
           id: arenaId,
@@ -4888,7 +4917,7 @@ export async function startHarnessServer(options = {}) {
           projectId: project.id,
           title,
           prompt,
-          baseCommit: "a1b2c3d4e5f67890",
+          baseCommit: targetArenaRepo ? "a1b2c3d4e5f67890" : "",
           contextVersion: sharedContext.overallVersion,
           sourceThreadId: resolvedSourceThread.id,
           sourceSeq: state.seq,
@@ -4946,7 +4975,16 @@ export async function startHarnessServer(options = {}) {
         const winnerRepo = winnerThread
           ? workerRepository(winnerThread.projectId, winnerThread.repoId)
           : undefined;
-        const arenaGate = checkAdoptionEvidenceGate(winnerThread, winnerRepo);
+        const arenaGate =
+          arena.repoId === null
+            ? {
+                ok:
+                  winnerThread?.status === "completed" &&
+                  winnerThread.repoId === null &&
+                  payload.strategy !== "pr",
+                message: "Select a completed result",
+              }
+            : checkAdoptionEvidenceGate(winnerThread, winnerRepo);
         if (!arenaGate.ok) {
           safeSend(ws, {
             t: "command.error",
