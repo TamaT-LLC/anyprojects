@@ -1,0 +1,828 @@
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+import { describe, expect, it, onTestFinished } from "vitest";
+
+const chromeBin = [
+  process.env.CHROME_BIN,
+  process.env.CHROME_PATH,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+].find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)));
+
+const fixtureSource = `
+import "./styles.css";
+import { createSignal } from "solid-js";
+import { render } from "solid-js/web";
+import { ChatTimeline } from "./components/ChatTimeline";
+import { setLocalePreference } from "./i18n/index";
+import { projectActivity } from "./project-activity";
+
+const [leftOpen, setLeftOpen] = createSignal(true);
+const [rightOpen, setRightOpen] = createSignal(false);
+const [rightPanel, setRightPanel] = createSignal("context");
+const [draft, setDraft] = createSignal("");
+const [modelId, setModelId] = createSignal("gemini-carbon");
+const [effort, setEffort] = createSignal(null);
+const [permissionMode, setPermissionMode] = createSignal("auto_trusted");
+
+const baseProject = {
+  id: "proj-layout-01",
+  name: "AnyProjects",
+  defaultCoordinatorEngine: "antigravity",
+  defaultWorkerEngine: "codex",
+  permissionMode: "auto_trusted",
+  autoFailoverEnabled: false,
+  maxConcurrentWorkers: 4,
+  maxAutonomousTurns: 6,
+  worktreeSetupScript: null,
+  routingPreset: "balanced",
+  requireIndependentReview: true,
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const baseThread = {
+  id: "thread-coord-01",
+  projectId: baseProject.id,
+  role: "coordinator",
+  origin: "primary",
+  readOnly: false,
+  arenaGroupId: null,
+  parentThreadId: null,
+  forkFromSeq: null,
+  title: "Coordinator",
+  preferredEngine: "antigravity",
+  preferredModel: "gemini-carbon",
+  preferredEffort: null,
+  status: "running",
+  remindAt: null,
+  finishSummary: null,
+  finishNextSteps: null,
+  latestCheckpointSummary: null,
+  latestCheckpointRef: null,
+  conflictThreadIds: [],
+  revision: 1,
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const activeTurn = {
+  id: "turn-active-01",
+  projectId: baseProject.id,
+  threadId: baseThread.id,
+  promptText: "Verify composer toolbar layout",
+  status: "streaming",
+  startedAt: 1000,
+  endedAt: null,
+  errorMessage: null,
+};
+
+const modelHistory = {
+  connected: true,
+  recent: [],
+  load: async () => ({
+    antigravity: {
+      models: [
+        {
+          id: "gemini-carbon",
+          label: "Gemini Carbon",
+          efforts: ["low", "medium", "high", "xhigh"],
+        },
+        {
+          id: "gemini-carbon-ultra-max-length",
+          label: "Gemini Carbon Ultra Preview 2026 Extended Enterprise Edition",
+          efforts: ["low", "medium", "high", "xhigh"],
+        },
+      ],
+      fetchFailed: false,
+    },
+  }),
+};
+
+const noop = () => {};
+
+function FixtureApp() {
+  const project = () => ({
+    ...baseProject,
+    permissionMode: permissionMode(),
+  });
+  const thread = () => ({
+    ...baseThread,
+    preferredModel: modelId(),
+    preferredEffort: effort(),
+  });
+  return (
+    <div class="ap-root flex flex-col">
+      <div class="ap-workspace">
+        <aside id="ap-left" class="ap-sidebar" hidden={!leftOpen()}>
+          <div class="ap-pane-head">
+            <span>Projects</span>
+          </div>
+        </aside>
+        <main class="ap-main">
+          <div class="ap-header">
+            <h1 class="truncate font-semibold">AnyProjects</h1>
+          </div>
+          <ChatTimeline
+            activity={projectActivity({
+              projectId: baseProject.id,
+              threads: [thread()],
+              tasks: [],
+              arenas: [],
+              proposals: [],
+              permissions: [],
+              failovers: [],
+            })}
+            onOpenPanel={noop}
+            onOpenDiff={noop}
+            onSelectArena={noop}
+            onSelectThread={noop}
+            project={project()}
+            canUpdateProjectSettings={true}
+            canUpdateThreadPermissionMode={true}
+            onUpdateProjectSettings={(input) => {
+              if (input.permissionMode) setPermissionMode(input.permissionMode);
+            }}
+            onUpdateThreadPermissionMode={noop}
+            projectName={baseProject.name}
+            showApprovalNotice={false}
+            startingComparison={false}
+            onReconnect={noop}
+            projectCount={1}
+            canResolvePermissions={true}
+            onResolvePermission={noop}
+            onApproveAndEnableAutoWorktree={noop}
+            thread={thread()}
+            threads={{ [baseThread.id]: thread() }}
+            activeTurn={activeTurn}
+            itemIds={["msg-1"]}
+            items={{
+              "msg-1": {
+                id: "msg-1",
+                kind: "message",
+                turnId: activeTurn.id,
+                role: "assistant",
+                text: "Composer toolbar layout verification fixture.",
+                status: "complete",
+                createdAt: 1000,
+              },
+            }}
+            pendingMessageIds={new Set()}
+            safeMode={{ active: false }}
+            engineCircuits={{}}
+            autonomousPaused={false}
+            autonomousTurnsSinceUser={0}
+            autonomousPauseReason={null}
+            lastError={null}
+            isConnected={true}
+            focusComposer={false}
+            onComposerFocused={noop}
+            hasProjectGoal={true}
+            loadingProject={false}
+            onOpenTour={noop}
+            repositories={[
+              {
+                id: "repo-1",
+                projectId: baseProject.id,
+                kind: "git",
+                rootPath: "/tmp/demo",
+                defaultBranch: "main",
+                createdAt: 1000,
+              },
+            ]}
+            transfer={async () => ({ t: "attachment", ok: true })}
+            uploadThreadId={baseThread.id}
+            onSendPrompt={() => true}
+            onBtwRequested={noop}
+            onForkThread={noop}
+            onStartArena={noop}
+            onCancelTurn={noop}
+            modelHistory={modelHistory}
+            switchingModel={false}
+            onSwitchEngine={noop}
+            onResumeAutonomousLoop={noop}
+            onDismissError={noop}
+            draft={draft()}
+            onDraftChange={setDraft}
+            canControlThread={true}
+          />
+        </main>
+        <aside
+          id="ap-right"
+          class="ap-inspector"
+          data-panel={rightPanel()}
+          hidden={!rightOpen()}
+        >
+          <div class="ap-pane-head">
+            <span>Inspector</span>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+window.__composerFixture = {
+  setLocale(locale) {
+    setLocalePreference(locale);
+    document.documentElement.lang = locale;
+  },
+  setPanels({ left, right, panel = "context" }) {
+    setLeftOpen(left);
+    setRightOpen(right);
+    setRightPanel(panel);
+  },
+  setDraft(text) {
+    setDraft(text);
+  },
+  setModel(id) {
+    setModelId(id);
+  },
+  setEffort(level) {
+    setEffort(level);
+  },
+};
+
+setLocalePreference("ja");
+document.documentElement.lang = "ja";
+render(() => <FixtureApp />, document.getElementById("root"));
+`;
+
+interface ControlItemMetric {
+  readonly selector: string;
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly height: number;
+  readonly centerY: number;
+}
+
+interface LayoutMetrics {
+  readonly viewportWidth: number;
+  readonly mainWidth: number;
+  readonly coarsePointer: boolean;
+  readonly controlsClientWidth: number;
+  readonly controlsScrollWidth: number;
+  readonly controlsRight: number;
+  readonly controlsHeight: number;
+  readonly settingsOpen: string | null;
+  readonly permissionSelectWidth: number;
+  readonly permissionSelectHeight: number;
+  readonly permissionModeOpacity: string;
+  readonly permissionModePosition: string;
+  readonly permissionModeHeight: number;
+  readonly permissionFieldWidth: number;
+  readonly permissionFieldVisible: boolean;
+  readonly compareVisible: boolean;
+  readonly effortVisible: boolean;
+  readonly configVisible: boolean;
+  readonly stopVisible: boolean;
+  readonly modelTriggerText: string;
+  readonly visibleRowItems: readonly ControlItemMetric[];
+}
+
+class ChromeCdpSession {
+  private readonly pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  private nextId = 0;
+  private buffer = "";
+  private sessionId = "";
+  private readonly errors: string[] = [];
+  private readonly child;
+
+  constructor(chromePath: string, userDataDir: string) {
+    const args = [
+      "--headless=new",
+      "--remote-debugging-pipe",
+      "--no-first-run",
+      "--disable-background-networking",
+      `--user-data-dir=${userDataDir}`,
+    ];
+    if (process.platform === "linux" && process.env.CI) {
+      args.push("--no-sandbox");
+    }
+    this.child = spawn(chromePath, args, {
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    });
+    const readStream = this.child.stdio[4];
+    if (!readStream || !("setEncoding" in readStream)) {
+      throw new Error("Chrome CDP read pipe unavailable");
+    }
+    readStream.setEncoding("utf8");
+    readStream.on("data", (chunk: string) => {
+      const packets = (this.buffer + chunk).split("\0");
+      this.buffer = packets.pop() ?? "";
+      for (const packet of packets) {
+        if (!packet) continue;
+        const msg = JSON.parse(packet) as {
+          id?: number;
+          method?: string;
+          params?: {
+            exceptionDetails?: {
+              text?: string;
+              exception?: { description?: string };
+            };
+          };
+          result?: unknown;
+          error?: { message?: string };
+        };
+        if (msg.method === "Runtime.exceptionThrown") {
+          const detail =
+            msg.params?.exceptionDetails?.exception?.description ??
+            msg.params?.exceptionDetails?.text ??
+            "Unknown runtime exception";
+          this.errors.push(detail);
+        }
+        if (msg.id !== undefined) {
+          const entry = this.pending.get(msg.id);
+          if (entry) {
+            this.pending.delete(msg.id);
+            if (msg.error) {
+              entry.reject(new Error(msg.error.message ?? "CDP error"));
+            } else {
+              entry.resolve(msg.result);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  private rpc(method: string, params: Record<string, unknown> = {}, sessionId?: string) {
+    const id = ++this.nextId;
+    const writeStream = this.child.stdio[3];
+    if (!writeStream || !("write" in writeStream)) {
+      throw new Error("Chrome CDP write pipe unavailable");
+    }
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP timeout: ${method}`));
+        }
+      }, 15_000);
+      timer.unref();
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+      writeStream.write(`${JSON.stringify(payload)}\0`);
+    });
+  }
+
+  async init(url: string) {
+    const target = (await this.rpc("Target.createTarget", { url: "about:blank" })) as {
+      targetId: string;
+    };
+    const attached = (await this.rpc("Target.attachToTarget", {
+      targetId: target.targetId,
+      flatten: true,
+    })) as { sessionId: string };
+    this.sessionId = attached.sessionId;
+    await this.call("Runtime.enable");
+    await this.call("Page.enable");
+    await this.call("Page.navigate", { url });
+    await this.waitFor(
+      () => "Boolean(window.__composerFixture && document.querySelector('.ap-controls'))",
+    );
+  }
+
+  call(method: string, params: Record<string, unknown> = {}) {
+    return this.rpc(method, params, this.sessionId);
+  }
+
+  async evaluate<T>(expression: string): Promise<T> {
+    const result = (await this.call("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    })) as {
+      exceptionDetails?: { exception?: { description?: string }; text?: string };
+      result?: { value: T };
+    };
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ??
+          result.exceptionDetails.text ??
+          "Runtime.evaluate failed",
+      );
+    }
+    return result.result?.value as T;
+  }
+
+  async waitFor(expressionFactory: () => string, timeoutMs = 15_000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.errors.length > 0) {
+        throw new Error(`Browser runtime error: ${this.errors.join("\n")}`);
+      }
+      const ok = await this.evaluate<boolean>(expressionFactory());
+      if (ok) return;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    throw new Error(
+      `Timed out waiting for: ${expressionFactory()}${this.errors.length ? `\nErrors: ${this.errors.join("\n")}` : ""}`,
+    );
+  }
+
+  async setViewport(width: number, height: number, options: { mobile?: boolean } = {}) {
+    const mobile = options.mobile ?? false;
+    await this.call("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile,
+    });
+    await this.call(
+      "Emulation.setTouchEmulationEnabled",
+      mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false },
+    );
+    await this.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+  }
+
+  async captureScreenshot(filePath: string) {
+    const { data } = (await this.call("Page.captureScreenshot", { format: "png" })) as {
+      data: string;
+    };
+    writeFileSync(filePath, Buffer.from(data, "base64"));
+  }
+
+  async close() {
+    const exitPromise =
+      this.child.exitCode !== null || this.child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(killTimer);
+              this.child.off("exit", done);
+              this.child.off("close", done);
+              resolve();
+            };
+            const killTimer = setTimeout(() => {
+              if (this.child.exitCode === null && this.child.signalCode === null) {
+                try {
+                  this.child.kill("SIGKILL");
+                } catch {
+                  // ignore if process already exited
+                }
+              }
+            }, 3_000);
+            killTimer.unref();
+            this.child.once("exit", done);
+            this.child.once("close", done);
+          });
+
+    try {
+      await this.rpc("Browser.close");
+    } catch {
+      // ignore if already closing
+    }
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      try {
+        this.child.kill("SIGTERM");
+      } catch {
+        // ignore if process already exited
+      }
+    }
+    await exitPromise;
+  }
+}
+
+const measureScript = `(() => {
+  const main = document.querySelector("main.ap-main");
+  const controls = document.querySelector(".ap-controls");
+  const permField = controls.querySelector(".ap-permission-field");
+  const permSelect = controls.querySelector(".ap-permission-select");
+  const permMode = controls.querySelector(".ap-permission-mode");
+  const compareBtn = controls.querySelector(".ap-open-compare");
+  const effortBtn = controls.querySelector(".ap-effort-trigger");
+  const configBadge = controls.querySelector(".ap-config");
+  const stopBtn = controls.querySelector(".ap-stop");
+  const modelTrigger = controls.querySelector(".ap-model-trigger");
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+
+  const candidates = [
+    ["attach", controls.querySelector("button[aria-label]")],
+    ["commands", controls.querySelector(".ap-command-toggle:not(.ap-open-compare)")],
+    ["compare", compareBtn],
+    ["model", modelTrigger],
+    ["effort", effortBtn],
+    ["permission", permSelect],
+    ["config", configBadge],
+    ["stop", stopBtn],
+    ["send", controls.querySelector(".ap-send")],
+  ];
+
+  const visibleRowItems = [];
+  for (const [selector, el] of candidates) {
+    if (!isVisible(el)) continue;
+    const rect = el.getBoundingClientRect();
+    visibleRowItems.push({
+      selector,
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+      centerY: rect.top + rect.height / 2,
+    });
+  }
+
+  const permSelectRect = permSelect.getBoundingClientRect();
+  const permModeStyle = getComputedStyle(permMode);
+  const permModeRect = permMode.getBoundingClientRect();
+  const permFieldRect = permField.getBoundingClientRect();
+  const controlsRect = controls.getBoundingClientRect();
+
+  return {
+    viewportWidth: window.innerWidth,
+    mainWidth: Math.round(main.getBoundingClientRect().width),
+    coarsePointer: window.matchMedia("(pointer: coarse)").matches,
+    controlsClientWidth: controls.clientWidth,
+    controlsScrollWidth: controls.scrollWidth,
+    controlsRight: controlsRect.right,
+    controlsHeight: Math.round(controlsRect.height),
+    settingsOpen: controls.getAttribute("data-settings"),
+    permissionSelectWidth: Math.round(permSelectRect.width),
+    permissionSelectHeight: Math.round(permSelectRect.height),
+    permissionModeOpacity: permModeStyle.opacity,
+    permissionModePosition: permModeStyle.position,
+    permissionModeHeight: Math.round(permModeRect.height),
+    permissionFieldWidth: Math.round(permFieldRect.width),
+    permissionFieldVisible: isVisible(permField),
+    compareVisible: isVisible(compareBtn),
+    effortVisible: isVisible(effortBtn),
+    configVisible: isVisible(configBadge),
+    stopVisible: isVisible(stopBtn),
+    modelTriggerText: (modelTrigger?.textContent ?? "").trim(),
+    visibleRowItems,
+  };
+})()`;
+
+function assertSingleRowDesktop(metrics: LayoutMetrics, label: string) {
+  expect(metrics.coarsePointer, `${label}: expected fine pointer`).toBe(false);
+  expect(metrics.stopVisible, `${label}: stop button should be visible`).toBe(true);
+  expect(metrics.permissionSelectWidth, `${label}: permission select width`).toBe(36);
+  expect(metrics.permissionModeOpacity, `${label}: desktop permission select opacity`).toBe("0");
+  expect(metrics.permissionModePosition, `${label}: desktop permission select position`).toBe(
+    "absolute",
+  );
+  expect(
+    metrics.controlsScrollWidth,
+    `${label}: horizontal overflow (${metrics.controlsScrollWidth} > ${metrics.controlsClientWidth}) items=${JSON.stringify(metrics.visibleRowItems.map((i) => ({ s: i.selector, w: Math.round(i.width), r: Math.round(i.right) })))}`,
+  ).toBeLessThanOrEqual(metrics.controlsClientWidth);
+  expect(metrics.visibleRowItems.length, `${label}: visible controls count`).toBeGreaterThanOrEqual(
+    8,
+  );
+  const baseCenterY = metrics.visibleRowItems[0]?.centerY ?? 0;
+  for (const item of metrics.visibleRowItems) {
+    expect(
+      Math.abs(item.centerY - baseCenterY),
+      `${label}: item ${item.selector} wrapped onto another row (centerY=${item.centerY}, base=${baseCenterY})`,
+    ).toBeLessThanOrEqual(4);
+    expect(
+      item.right,
+      `${label}: item ${item.selector} overflowed controls right edge (${item.right} > ${metrics.controlsRight})`,
+    ).toBeLessThanOrEqual(metrics.controlsRight + 0.5);
+  }
+  expect(metrics.controlsHeight, `${label}: toolbar height`).toBeLessThanOrEqual(58);
+}
+
+describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
+  it.skipIf(!chromeBin)(
+    "keeps desktop toolbar on 1 single row without horizontal overflow and preserves mobile/coarse layouts",
+    async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), "composer-layout-"));
+      onTestFinished(() => rm(tempDir, { recursive: true, force: true, maxRetries: 3 }));
+      const screenshotDir = process.env.COMPOSER_SCREENSHOT_DIR?.trim() || null;
+      if (screenshotDir) {
+        mkdirSync(screenshotDir, { recursive: true });
+      }
+
+      const server = await createServer({
+        configFile: fileURLToPath(new URL("../vite.config.ts", import.meta.url)),
+        root: fileURLToPath(new URL("../", import.meta.url)),
+        cacheDir: join(tempDir, "vite"),
+        server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
+        plugins: [
+          {
+            name: "composer-layout-fixture",
+            resolveId(id) {
+              if (id === "/src/composer-layout-fixture.tsx") {
+                return fileURLToPath(
+                  new URL("../src/composer-layout-fixture.tsx", import.meta.url),
+                );
+              }
+            },
+            load(id) {
+              if (id.endsWith("/src/composer-layout-fixture.tsx")) {
+                return fixtureSource;
+              }
+            },
+            configureServer(viteServer) {
+              viteServer.middlewares.use("/composer-fixture", (_req, res) => {
+                res.setHeader("Content-Type", "text/html; charset=utf-8");
+                res.end(
+                  '<!doctype html><html lang="ja"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /></head><body><div id="root"></div><script type="module" src="/src/composer-layout-fixture.tsx"></script></body></html>',
+                );
+              });
+            },
+          },
+        ],
+      });
+
+      const chrome = new ChromeCdpSession(chromeBin ?? "", join(tempDir, "profile"));
+      try {
+        await server.listen();
+        await server.transformRequest("/src/composer-layout-fixture.tsx");
+        await server.waitForRequestsIdle();
+        const url = `${server.resolvedUrls?.local[0]}composer-fixture`;
+        await chrome.init(url);
+        await chrome.waitFor(
+          () =>
+            "document.querySelector('.ap-model-trigger')?.textContent?.includes('Gemini Carbon')",
+        );
+
+        const snap = async (name: string) => {
+          if (screenshotDir) {
+            await chrome.captureScreenshot(join(screenshotDir, `${name}.png`));
+          }
+        };
+
+        const measure = () => chrome.evaluate<LayoutMetrics>(measureScript);
+
+        for (const lang of ["ja", "en"] as const) {
+          await chrome.evaluate(`window.__composerFixture.setLocale(${JSON.stringify(lang)})`);
+
+          // 1. 1280x800 fine pointer: left sidebar open, right inspector closed
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setModel("gemini-carbon"); window.__composerFixture.setDraft(""); window.__composerFixture.setEffort(null);`,
+          );
+          await chrome.setViewport(1280, 800, { mobile: false });
+          const desktopWide = await measure();
+          assertSingleRowDesktop(desktopWide, `1280x800-${lang}-wide`);
+          expect(desktopWide.modelTriggerText).toContain("Gemini Carbon");
+          await snap(`1280x800-${lang}-wide`);
+
+          // 1b. 1280x800 wide with /btw badge visible (.ap-config) + interactive permission select check
+          await chrome.evaluate(`window.__composerFixture.setDraft("/btw wide check");`);
+          await chrome.evaluate(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+          );
+          const desktopWideBtw = await measure();
+          expect(desktopWideBtw.configVisible).toBe(true);
+          assertSingleRowDesktop(desktopWideBtw, `1280x800-${lang}-wide-btw`);
+          const changedMode = await chrome.evaluate<string>(`(() => {
+            const sel = document.querySelector(".ap-permission-mode");
+            sel.value = "standard";
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            const next = document.querySelector(".ap-permission-icon")?.getAttribute("data-mode") ?? "";
+            sel.value = "auto_trusted";
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            return next;
+          })()`);
+          expect(changedMode).toBe("standard");
+
+          // 1c. Wide container (>= 800px) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setModel("gemini-carbon-ultra-max-length"); window.__composerFixture.setEffort("xhigh"); window.__composerFixture.setDraft("/ar");`,
+          );
+          await chrome.setViewport(1280, 800, { mobile: false });
+          const desktopMaxWide = await measure();
+          expect(desktopMaxWide.configVisible).toBe(true);
+          assertSingleRowDesktop(desktopMaxWide, `1280x800-${lang}-max-model-ar`);
+          await snap(`1280x800-${lang}-max-model-ar`);
+
+          // 1d. 820px main width (>= 800px lower edge) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: false, right: false });`,
+          );
+          await chrome.setViewport(820, 800, { mobile: false });
+          const main820Max = await measure();
+          expect(main820Max.mainWidth).toBeGreaterThanOrEqual(800);
+          expect(main820Max.configVisible).toBe(true);
+          assertSingleRowDesktop(main820Max, `820x800-${lang}-max-model-ar`);
+          await snap(`820x800-${lang}-max-model-ar`);
+
+          await chrome.evaluate(`window.__composerFixture.setModel("gemini-carbon");`);
+
+          // 2. 1280x800 fine pointer: both sidebars open + /btw badge + Extra high effort
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: true, panel: "context" }); window.__composerFixture.setDraft("/btw check toolbar"); window.__composerFixture.setEffort("xhigh");`,
+          );
+          await chrome.setViewport(1280, 800, { mobile: false });
+          const desktopBoth = await measure();
+          assertSingleRowDesktop(desktopBoth, `1280x800-${lang}-both-btw`);
+          await snap(`1280x800-${lang}-both-btw`);
+
+          // 3. 1060x800 fine pointer: BOTH #ap-left and #ap-right open (~420px main)
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: true, panel: "context" }); window.__composerFixture.setDraft("/btw check narrow"); window.__composerFixture.setEffort(null);`,
+          );
+          await chrome.setViewport(1060, 800, { mobile: false });
+          const narrowBoth = await measure();
+          expect(narrowBoth.mainWidth).toBeLessThanOrEqual(430);
+          assertSingleRowDesktop(narrowBoth, `1060x800-${lang}-both-context`);
+          await snap(`1060x800-${lang}-both-context`);
+
+          // 3b. 1060x800 fine pointer: BOTH sidebars open with wider diff panel (~403px main) + xhigh effort
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: true, panel: "diff" }); window.__composerFixture.setEffort("xhigh");`,
+          );
+          await chrome.setViewport(1060, 800, { mobile: false });
+          const narrowDiff = await measure();
+          expect(narrowDiff.mainWidth).toBeLessThanOrEqual(415);
+          assertSingleRowDesktop(narrowDiff, `1060x800-${lang}-both-diff`);
+          await snap(`1060x800-${lang}-both-diff`);
+
+          // 4. 800x800 fine pointer
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: false, right: false }); window.__composerFixture.setDraft(""); window.__composerFixture.setEffort(null);`,
+          );
+          await chrome.setViewport(800, 800, { mobile: false });
+          const midFine = await measure();
+          assertSingleRowDesktop(midFine, `800x800-${lang}-fine`);
+          await snap(`800x800-${lang}-fine`);
+
+          // 5. 800x800 coarse pointer (touch tablet): full-width 44px permission row
+          await chrome.setViewport(800, 800, { mobile: true });
+          const midCoarse = await measure();
+          expect(midCoarse.coarsePointer).toBe(true);
+          expect(midCoarse.permissionModeOpacity).toBe("1");
+          expect(midCoarse.permissionModePosition).toBe("relative");
+          expect(midCoarse.permissionModeHeight).toBeGreaterThanOrEqual(44);
+          expect(midCoarse.permissionFieldWidth).toBeGreaterThanOrEqual(
+            midCoarse.controlsClientWidth - 24,
+          );
+          expect(midCoarse.controlsScrollWidth).toBeLessThanOrEqual(midCoarse.controlsClientWidth);
+          await snap(`800x800-${lang}-coarse`);
+
+          // 6. 390x844 mobile collapsed (data-settings="false") and expanded (data-settings="true")
+          await chrome.setViewport(390, 844, { mobile: true });
+          const mobileCollapsed = await measure();
+          expect(mobileCollapsed.settingsOpen).toBe("false");
+          expect(mobileCollapsed.permissionFieldVisible).toBe(false);
+          expect(mobileCollapsed.compareVisible).toBe(false);
+          expect(mobileCollapsed.effortVisible).toBe(false);
+          expect(mobileCollapsed.controlsScrollWidth).toBeLessThanOrEqual(
+            mobileCollapsed.controlsClientWidth,
+          );
+          await snap(`390x844-${lang}-collapsed`);
+
+          await chrome.evaluate(
+            `document.querySelector(".ap-settings-toggle")?.click(); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
+          );
+          const mobileExpanded = await measure();
+          expect(mobileExpanded.settingsOpen).toBe("true");
+          expect(mobileExpanded.permissionFieldVisible).toBe(true);
+          expect(mobileExpanded.compareVisible).toBe(true);
+          expect(mobileExpanded.effortVisible).toBe(true);
+          expect(mobileExpanded.permissionModeOpacity).toBe("1");
+          expect(mobileExpanded.permissionModePosition).toBe("relative");
+          expect(mobileExpanded.permissionModeHeight).toBeGreaterThanOrEqual(44);
+          expect(mobileExpanded.permissionFieldWidth).toBeGreaterThanOrEqual(
+            mobileExpanded.controlsClientWidth - 16,
+          );
+          expect(mobileExpanded.controlsScrollWidth).toBeLessThanOrEqual(
+            mobileExpanded.controlsClientWidth,
+          );
+          await snap(`390x844-${lang}-expanded`);
+
+          // Reset mobile settings toggle for the next locale iteration
+          await chrome.evaluate(
+            `document.querySelector(".ap-settings-toggle")?.click(); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
+          );
+        }
+      } finally {
+        await chrome.close();
+        await server.close();
+      }
+    },
+    60_000,
+  );
+});

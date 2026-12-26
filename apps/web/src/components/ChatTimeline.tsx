@@ -3845,18 +3845,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </p>
                 </div>
               </Show>
-              <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">
-                <Show when={composerModeSummary()}>
-                  {(mode) => (
-                    <Badge
-                      data-composer-mode="true"
-                      tone={mode().badgeTone}
-                      class="ap-config min-w-0 max-w-full"
-                    >
-                      <span class="truncate">{mode().label}</span>
-                    </Badge>
-                  )}
-                </Show>
+              <Show when={composerModeSummary()}>
+                {(mode) => (
+                  <Badge
+                    data-composer-mode="true"
+                    tone={mode().badgeTone}
+                    class="ap-config min-w-0 max-w-full"
+                  >
+                    <span class="truncate">{mode().label}</span>
+                  </Badge>
+                )}
+              </Show>
+              <div class="ap-actions ml-auto flex shrink-0 items-center gap-2">
                 <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
                   {(turn) => (
                     <button
