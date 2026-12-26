@@ -1264,7 +1264,7 @@ export function hasActiveWriterOnFolder(
       id === excludeThreadId ||
       thread.role !== "worker" ||
       thread.readOnly ||
-      thread.repoId !== repoId ||
+      (thread.repoId !== repoId && !thread.additionalWriteRepoIds?.includes(repoId)) ||
       thread.status === "archived" ||
       isHidden(thread)
     )
@@ -2770,6 +2770,7 @@ function applyEventsToState(
 
       case "RepositoryAttached":
       case "RepositoryDetached":
+      case "FolderSharedWriteChanged":
       case "PrimaryRepositoryChanged": {
         const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
         const nextRepos = mutRepositories();
@@ -7657,6 +7658,7 @@ export function decide(
 
     case "AttachRepository":
     case "DetachRepository":
+    case "SetFolderSharedWrite":
     case "SetPrimaryRepository": {
       const { projectId } = command;
       if (!state.projects[projectId]) throw new OrchestratorError("NOT_FOUND", "Project not found");
@@ -7694,14 +7696,22 @@ export function decide(
           throw new OrchestratorError("NOT_FOUND", "Repository not found in this project");
         }
         repository = selected;
-        if (command.type === "SetPrimaryRepository") {
+        if (command.type === "SetFolderSharedWrite") {
+          if (selected.kind !== "folder" || typeof command.sharedWrite !== "boolean")
+            throw new OrchestratorError("INVALID_INPUT", "Expected a local folder and a boolean");
+          repository = { ...selected, sharedWrite: command.sharedWrite };
+        } else if (command.type === "SetPrimaryRepository") {
           primaryRepoId = selected.id;
         } else {
           const projectThreadIds = index.threadIdsByProject.get(projectId);
           if (projectThreadIds) {
             for (const tid of projectThreadIds) {
               const t = state.threads[tid];
-              if (t?.role !== "worker" || t.repoId !== selected.id) {
+              if (
+                t?.role !== "worker" ||
+                (t.repoId !== selected.id &&
+                  (t.readOnly || !t.additionalWriteRepoIds?.includes(selected.id)))
+              ) {
                 continue;
               }
               const arenaStatus = t.arenaGroupId ? state.arenas[t.arenaGroupId]?.status : undefined;
@@ -7759,7 +7769,9 @@ export function decide(
             ? "RepositoryAttached"
             : command.type === "DetachRepository"
               ? "RepositoryDetached"
-              : "PrimaryRepositoryChanged",
+              : command.type === "SetFolderSharedWrite"
+                ? "FolderSharedWriteChanged"
+                : "PrimaryRepositoryChanged",
         eventVersion: 1,
         commandId: ctx.commandId,
         createdAt: ctx.now,
@@ -11068,6 +11080,22 @@ export function decide(
         command.readOnly === true ||
         effectiveRouting?.slot === "review" ||
         effectiveRouting?.slot === "explore";
+      const ids = command.additionalWriteRepoIds ?? [];
+      if (
+        !Array.isArray(ids) ||
+        (readOnly && ids.length > 0) ||
+        ids.some(
+          (id) =>
+            typeof id !== "string" ||
+            state.repositories[id]?.projectId !== command.projectId ||
+            state.repositories[id]?.kind !== "folder",
+        )
+      )
+        throw new OrchestratorError(
+          "INVALID_INPUT",
+          "Additional write targets must be attached local folders for a writable Worker",
+        );
+      const additionalWriteRepoIds = [...new Set(ids)].filter((id) => id !== repo?.id).sort();
       const folderBusy = !readOnly && !!repo && hasActiveWriterOnFolder(state, repo.id);
       const isAtCapacity = runningCount >= project.maxConcurrentWorkers || folderBusy;
       // 承認待ち同士で相互に待ち続けないよう、信頼されていない重複要求には明示的に応答する。
@@ -11085,6 +11113,7 @@ export function decide(
 
       const workerThread: Thread = {
         id: command.workerThreadId,
+        ...(additionalWriteRepoIds.length ? { additionalWriteRepoIds } : {}),
         repoId: repo?.id ?? null,
         projectId: command.projectId,
         role: "worker",

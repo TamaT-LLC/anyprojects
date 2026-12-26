@@ -164,6 +164,7 @@ export class EventSink {
   private readonly stmtInsertProject: Database.Statement;
   private readonly stmtInsertRepo: Database.Statement;
   private readonly stmtAttachRepo: Database.Statement;
+  private readonly stmtSharedWrite: Database.Statement;
   private readonly stmtDetachRepo: Database.Statement;
   private readonly stmtSetPrimaryRepo: Database.Statement;
   private readonly stmtResetCoordinatorCheckpoint: Database.Statement;
@@ -329,9 +330,12 @@ export class EventSink {
       `INSERT INTO project_repositories
          (id, project_id, root_path, checkout_identity, kind, default_base_branch, is_primary, attached)
        VALUES (?, ?, ?, ?, ?, ?, 0, 1)
-       ON CONFLICT(id) DO UPDATE SET attached = 1, kind = excluded.kind, default_base_branch = excluded.default_base_branch
+       ON CONFLICT(id) DO UPDATE SET attached = 1, shared_write=0, kind = excluded.kind, default_base_branch = excluded.default_base_branch
        WHERE attached = 0 AND project_id = excluded.project_id AND root_path = excluded.root_path
          AND checkout_identity = excluded.checkout_identity`,
+    );
+    this.stmtSharedWrite = w.prepare(
+      "UPDATE project_repositories SET shared_write=? WHERE id=? AND kind='folder' AND attached=1",
     );
     this.stmtDetachRepo = w.prepare(`UPDATE project_repositories SET attached = 0 WHERE id = ?`);
     this.stmtSetPrimaryRepo = w.prepare(
@@ -374,11 +378,11 @@ export class EventSink {
       `INSERT INTO threads
          (id, project_id, repo_id, role, origin, arena_group_id, parent_thread_id,
           fork_from_seq, title, preferred_engine, preferred_model, preferred_effort,
-          status, read_only, permission_mode, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
+          status, read_only, additional_write_repo_ids_json, permission_mode, requires_worktree, requires_detached_worktree, routing_json, used_families_json, remind_at, remind_note, finish_summary, finish_next_steps,
           latest_checkpoint_summary, latest_checkpoint_ref, conflict_thread_ids_json,
           repair_attempts_since_user, pending_verification_turn_id, plan_id, plan_node_id,
           revision, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateThreadEngine = w.prepare(
       `UPDATE threads
@@ -1190,6 +1194,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
       permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
+      ...(typeof row.additional_write_repo_ids_json === "string"
+        ? { additionalWriteRepoIds: JSON.parse(row.additional_write_repo_ids_json) as string[] }
+        : {}),
       ...(Number(row.read_only ?? 0) !== 0 ? { readOnly: true } : {}),
       ...(row.requires_worktree ? { requiresWorktree: true } : {}),
       ...(Number(row.requires_detached_worktree ?? 0) !== 0
@@ -1381,6 +1388,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
 
       case "RepositoryAttached":
       case "RepositoryDetached":
+      case "FolderSharedWriteChanged":
       case "PrimaryRepositoryChanged": {
         const { repository, primaryRepoId, resetCoordinatorIds } = event.payload;
         if (event.eventType === "RepositoryAttached") {
@@ -1396,6 +1404,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             throw new Error("Repository checkout no longer matches its registration");
         } else if (event.eventType === "RepositoryDetached") {
           this.stmtDetachRepo.run(repository.id);
+        } else if (event.eventType === "FolderSharedWriteChanged") {
+          this.stmtSharedWrite.run(repository.sharedWrite ? 1 : 0, repository.id);
         }
         this.stmtSetPrimaryRepo.run(primaryRepoId, repository.projectId, primaryRepoId);
         for (const threadId of resetCoordinatorIds) {
@@ -2899,6 +2909,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       thread.preferredEffort,
       thread.status,
       thread.readOnly ? 1 : 0,
+      thread.additionalWriteRepoIds ? JSON.stringify(thread.additionalWriteRepoIds) : null,
       thread.permissionMode ?? null,
       thread.requiresWorktree ? 1 : 0,
       thread.requiresDetachedWorktree ? 1 : 0,

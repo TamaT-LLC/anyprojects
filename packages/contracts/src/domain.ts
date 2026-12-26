@@ -310,6 +310,7 @@ export function projectRootConflict(
 }
 
 export interface ProjectRepository {
+  readonly sharedWrite?: boolean;
   readonly kind?: ProjectRepositoryKind;
   /** 登録時の実体の識別子。未記録の旧データは自動で再接続しない。 */
   readonly checkoutIdentity?: string;
@@ -321,6 +322,7 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
+  readonly additionalWriteRepoIds?: readonly string[];
   readonly permissionMode?: PermissionMode | null;
   readonly library?: LibraryState;
   /** チャットを他の Project に移したとき、ここより前の履歴は画面にのみ残す。 */

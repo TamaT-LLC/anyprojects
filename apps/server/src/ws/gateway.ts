@@ -543,6 +543,14 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid review guide command");
       break;
+    case "SetFolderSharedWrite":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.repoId) ||
+        typeof payload.sharedWrite !== "boolean"
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid folder settings");
+      break;
     case "AttachRepository":
       if (
         !isNonEmptyString(payload.rootPath) ||
@@ -4647,6 +4655,21 @@ export class WsGateway {
       ) {
         throw new CommandQueueError("INVALID_COMMAND", "Invalid permission decision");
       }
+      if (
+        (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
+        payload.decision === "approved" &&
+        client.authContext.mode === "remote" &&
+        client.authContext.scope === "supervisor"
+      ) {
+        const ids =
+          payload.type === "ResolvePermission" ? [payload.permissionId] : payload.permissionIds;
+        const { permissions } = this.commandQueue.getState();
+        if (ids.some((id) => permissions[id]?.escalationReason?.code === "unassigned_local_folder"))
+          throw new CommandQueueError(
+            REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+            "Folder write access requires full scope",
+          );
+      }
       if (payload.type === "ResolvePermission") {
         const state = this.commandQueue.getState();
         const permission = state.permissions[payload.permissionId];
@@ -5229,6 +5252,19 @@ export class WsGateway {
 
         let serverDerivedSandboxMode: VerificationSandboxMode | null = null;
         if (decision.kind === "permission") {
+          const option = decision.options.find((item) => item.id === payload.optionId);
+          if (
+            scope === "supervisor" &&
+            option &&
+            option.id !== "deny" &&
+            option.action !== "deny" &&
+            this.commandQueue.getState().permissions[decision.sourceRefId]?.escalationReason
+              ?.code === "unassigned_local_folder"
+          )
+            throw new CommandQueueError(
+              REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+              "Folder write access requires full scope",
+            );
           const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
           if (linkedRunId) {
             const run = this.lookupVerificationRun(linkedRunId, decision.projectId);

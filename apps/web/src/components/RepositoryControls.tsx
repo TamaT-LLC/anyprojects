@@ -4,6 +4,7 @@ import { t as tr } from "../i18n/index.js";
 
 export type RepositoryAction =
   | Omit<Extract<ClientCommandPayload, { type: "AttachRepository" }>, "projectId">
+  | { type: "SetFolderSharedWrite"; repoId: string; sharedWrite: boolean }
   | { type: "SetPrimaryRepository" | "DetachRepository"; repoId: string };
 
 export type ChangeRepository = (action: RepositoryAction, settle: (error?: string) => void) => void;

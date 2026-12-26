@@ -34,6 +34,7 @@ export const THREAD_COLUMNS_SQL = `
   )),
   permission_mode ${THREAD_PERMISSION_SQL},
   read_only INTEGER NOT NULL DEFAULT 0,
+ additional_write_repo_ids_json TEXT,
   requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   routing_json TEXT,
@@ -450,6 +451,7 @@ CREATE TABLE IF NOT EXISTS project_repositories (
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
   checkout_identity TEXT,
+ shared_write INTEGER NOT NULL DEFAULT 0,
   kind TEXT NOT NULL DEFAULT 'git',
   default_base_branch TEXT NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 1,
@@ -966,9 +968,9 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'slot_route_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'additional_write_repo_ids_json', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
-                  WHERE name IN ('attached', 'checkout_identity', 'kind')) +
+                  WHERE name IN ('attached', 'checkout_identity', 'kind', 'shared_write')) +
                  (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name IN ('privileged','escalation_reason_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
                   WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at','kind','surface_id','revision','schema_json','submitted_revision')) +

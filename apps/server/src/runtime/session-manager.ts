@@ -383,6 +383,7 @@ interface ActiveTurnContext {
   readonly threadId: string;
   readonly turnId: string;
   readonly outboxId: string;
+  readonly folderWait: AbortController;
   cancelled: boolean;
   finished: boolean;
   sessionHandle: SessionHandle | null;
@@ -397,6 +398,7 @@ interface ActiveTurnContext {
 }
 
 interface PendingPermissionRoute {
+  readonly folders: readonly ProjectRepository[];
   readonly recordDecision: (decision: "approved" | "denied") => void;
   readonly permissionId: string;
   readonly threadId: string;
@@ -757,20 +759,117 @@ export type PermissionPolicyOutcome =
   | "deny_coordinator"
   | "escalate";
 
-function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
+function writableFolders(thread: Thread, repos: readonly ProjectRepository[]) {
+  if (thread.readOnly || thread.role === "coordinator" || thread.projectId === CHAT_SCOPE)
+    return [];
+  return repos.filter(
+    (repo) =>
+      repo.projectId === thread.projectId &&
+      repo.kind === "folder" &&
+      (repo.id === thread.repoId ||
+        repo.sharedWrite ||
+        thread.additionalWriteRepoIds?.includes(repo.id)) &&
+      isCurrentLocalFolder(repo),
+  );
+}
+
+export function describeWriteScope(thread: Thread, repos: readonly ProjectRepository[]) {
+  const writable = new Set(writableFolders(thread, repos));
+  return repos.map((repo) =>
+    repo.kind === "folder" ? { ...repo, writable: writable.has(repo) } : repo,
+  );
+}
+
+export class FolderTurnLocks {
+  private readonly owners = new Map<
+    string,
+    { turnId: string; done: Promise<void>; release: () => void }
+  >();
+  // ターン途中に追加された対象は待ち合わせず、競合時は自動許可しない。
+  tryAcquire(turnId: string, key: string) {
+    const owner = this.owners.get(key);
+    if (owner) return owner.turnId === turnId;
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.owners.set(key, { turnId, done: promise, release });
+    return true;
+  }
+  async acquire(turnId: string, keys: readonly string[], signal?: AbortSignal) {
+    let abort!: () => void;
+    const cancelled = new Promise<void>((resolve) => {
+      abort = resolve;
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      for (const key of [...new Set(keys)].sort()) {
+        while (!signal?.aborted && !this.tryAcquire(turnId, key)) {
+          await Promise.race([this.owners.get(key)?.done, cancelled]);
+        }
+        if (signal?.aborted) return;
+      }
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) this.release(turnId);
+    }
+  }
+  // 承認の確定前に全対象を確認し、競合時には待機も部分取得もしない。
+  claimForApproval(turnId: string, keys: readonly string[]) {
+    const pending = [...new Set(keys)]
+      .sort()
+      .filter((key) => this.owners.get(key)?.turnId !== turnId);
+    if (pending.some((key) => this.owners.has(key)))
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Another turn is writing to this folder. Retry approval after it finishes.",
+      );
+    for (const key of pending) this.tryAcquire(turnId, key);
+    return () => {
+      for (const key of pending) this.releaseKey(turnId, key);
+    };
+  }
+  private releaseKey(turnId: string, key: string) {
+    const owner = this.owners.get(key);
+    if (owner?.turnId === turnId) {
+      this.owners.delete(key);
+      owner.release();
+    }
+  }
+  release(turnId: string) {
+    for (const key of this.owners.keys()) this.releaseKey(turnId, key);
+  }
+}
+
+function insideWritableRoots(target: string, roots: readonly string[]) {
+  return roots.some(
+    (root) =>
+      areAllPathsInsideDirectory([target], root) &&
+      !relative(root, canonicalizeForBoundaryCheck(target))
+        .split(/[\\/]/)
+        .some((part) => part.toLowerCase() === ".git"),
+  );
+}
+
+function isLocalWorktreeCommand(
+  rawInput: unknown,
+  worktree: string,
+  additional: readonly string[] = [],
+): boolean {
   const inspection = inspectCommandForAutoWorktree(rawInput);
   if (!inspection.safe) return false;
   try {
     const root = realpathSync(worktree);
+    const roots = [root, ...additional];
     const cwd = resolve(root, inspection.cwd ?? ".");
     // 作業領域の外にあるリンク自体の削除・移動も禁止する。
     const inside = (target: string) =>
-      [root, resolve(worktree)].some((base) => {
+      [...roots, resolve(worktree)].some((base) => {
         const rel = relative(base, target);
         return !isAbsolute(rel) && !rel.startsWith("..");
       });
     if (!inside(cwd)) return false;
-    if (!statSync(cwd).isDirectory() || !areAllPathsInsideDirectory([cwd], root)) return false;
+    if (!statSync(cwd).isDirectory() || !insideWritableRoots(cwd, roots)) return false;
     const paths = [...inspection.candidatePaths, ...extractCandidatePathsFromRawInput(rawInput)];
     const targets: string[] = [];
     for (const path of paths) {
@@ -787,7 +886,7 @@ function isLocalWorktreeCommand(rawInput: unknown, worktree: string): boolean {
       realpathSync(ancestor);
       targets.push(target);
     }
-    return areAllPathsInsideDirectory(targets, root);
+    return targets.every((target) => insideWritableRoots(target, roots));
   } catch {
     return false;
   }
@@ -1103,6 +1202,8 @@ export interface PermissionPolicyParams {
   readonly hasExplicitToolName?: boolean;
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
+  readonly additionalWritableRoots?: readonly string[];
+  readonly matchedFolders?: readonly ProjectRepository[];
   readonly protectedFolderRoots?: readonly string[];
   /** 承認理由に付ける、`protectedFolderRoots` の各フォルダの ID。 */
   readonly protectedFolderRepoIds?: ReadonlyMap<string, string>;
@@ -1130,22 +1231,49 @@ function escalate(code: PermissionEscalationCode): PermissionPolicyResult {
   return { outcome: "escalate", escalationReason: { code } };
 }
 
+function matchingFolderRoots(
+  input: unknown,
+  kind: string,
+  cwd: string | null,
+  roots: readonly string[],
+) {
+  if (!roots.length || (!WORKER_FILE_WRITE_TOOL_KINDS.has(kind) && kind !== "execute")) return [];
+  const touches = (paths: readonly string[]) =>
+    targetsProtectedFolder(input, kind === "execute", cwd, paths);
+  // 空集合でも一致する場合は解決不能。自動許可は止めるが、特定のフォルダには帰属させない。
+  return touches([]) ? [] : roots.filter((root) => touches([root]));
+}
+
+export function resolveFolderTargets(
+  input: unknown,
+  kind: string,
+  cwd: string,
+  folders: readonly ProjectRepository[],
+) {
+  const protectedFolderRoots = folders.map((folder) => folder.rootPath);
+  const roots = new Set(matchingFolderRoots(input, kind, cwd, protectedFolderRoots));
+  const matchedFolders = folders.filter(
+    (folder) => roots.has(folder.rootPath) && isCurrentLocalFolder(folder),
+  );
+  return { protectedFolderRoots, matchedFolders };
+}
+
 /** 保護フォルダに触れた要求について、どのフォルダかを特定する。 */
 function describeProtectedFolderEscalation(
   params: PermissionPolicyParams,
   roots: readonly string[],
 ): PermissionPolicyResult {
-  const touches = (candidates: readonly string[]) =>
-    targetsProtectedFolder(
-      params.rawInput,
-      params.toolKind === "execute",
-      params.worktreePath,
-      candidates,
-    );
-  // 対象のパスを解決できない要求は、保護フォルダがなくても一致する。触れたとは断定しない。
-  const root = touches([]) ? undefined : roots.find((candidate) => touches([candidate]));
+  const matched = params.matchedFolders;
+  const root = matched
+    ? matched[0]?.rootPath
+    : matchingFolderRoots(
+        params.rawInput,
+        params.toolKind,
+        params.toolCwd ?? params.worktreePath,
+        roots,
+      )[0];
   if (root === undefined) return escalate("outside_worktree");
-  const folderRepoId = params.protectedFolderRepoIds?.get(root);
+  const folderRepoId = matched?.[0]?.id ?? params.protectedFolderRepoIds?.get(root);
   const folderName = pathDisplayName(root);
   return {
     outcome: "escalate",
@@ -1244,13 +1372,12 @@ export function evaluatePermissionPolicyDetailed(
   }
 
   if (
-    params.trustLevel === "trusted" &&
     params.protectedFolderRoots?.length &&
     (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind) || params.toolKind === "execute") &&
     targetsProtectedFolder(
       params.rawInput,
       params.toolKind === "execute",
-      params.worktreePath,
+      params.toolCwd ?? params.worktreePath,
       params.protectedFolderRoots,
     )
   )
@@ -1271,7 +1398,7 @@ export function evaluatePermissionPolicyDetailed(
       params.permissionMode === "auto_worktree" &&
       params.toolKind === "execute" &&
       params.worktreePath &&
-      isLocalWorktreeCommand(params.rawInput, params.worktreePath)
+      isLocalWorktreeCommand(params.rawInput, params.worktreePath, params.additionalWritableRoots)
     )
       return AUTO_ALLOW;
   }
@@ -1284,7 +1411,12 @@ export function evaluatePermissionPolicyDetailed(
     if (params.trustLevel !== "trusted") return escalate("untrusted_turn");
     if (!params.worktreePath) return escalate("outside_worktree");
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
-    if (paths.length > 0 && areAllPathsInsideDirectory(paths, params.worktreePath)) {
+    const base = params.worktreePath;
+    const roots = [base, ...(params.additionalWritableRoots ?? [])];
+    if (
+      paths.length > 0 &&
+      paths.every((path) => insideWritableRoots(resolve(base, path), roots))
+    ) {
       return AUTO_ALLOW;
     }
     return escalate("outside_worktree");
@@ -1584,7 +1716,7 @@ export class SessionManager {
   private readonly nextId: () => string;
 
   private readonly sessions = new Map<string, SessionHandle>();
-  private readonly folderWriters = new Map<string, Promise<void>>();
+  private readonly folderWriters = new FolderTurnLocks();
   private readonly authChanges = new Map<EngineId, Promise<void>>();
   private readonly sessionUsers = new Map<string, EngineId>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
@@ -3324,6 +3456,7 @@ export class SessionManager {
 
     for (const turnCtx of [...this.activeTurns.values()]) {
       turnCtx.cancelled = true;
+      turnCtx.folderWait.abort();
       turnCtx.abortReadiness?.("user_cancel");
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
@@ -3451,6 +3584,7 @@ export class SessionManager {
     this.commandQueue.setBeforeCommitValidator(undefined);
     for (const turnCtx of this.activeTurns.values()) {
       turnCtx.cancelled = true;
+      turnCtx.folderWait.abort();
       turnCtx.abortReadiness?.("user_cancel");
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
@@ -3815,6 +3949,7 @@ export class SessionManager {
         const session = this.sessions.get(tid);
         if (active) {
           active.cancelled = true;
+          active.folderWait.abort();
           active.abortReadiness?.("user_cancel");
           this.clearPendingPermissionsForTurn(active.turnId, true);
           void (active.sessionHandle ?? session)?.client.cancel().catch(() => undefined);
@@ -3832,6 +3967,7 @@ export class SessionManager {
         const turnCtx = this.activeTurns.get(event.payload.threadId);
         if (turnCtx && turnCtx.turnId === event.payload.turnId) {
           turnCtx.cancelled = true;
+          turnCtx.folderWait.abort();
           turnCtx.abortReadiness?.("user_cancel");
           turnCtx.budgetTimer?.dispose();
           turnCtx.budgetTimer = null;
@@ -4861,6 +4997,7 @@ export class SessionManager {
         const activeTurn = this.activeTurns.get(threadId);
         if (activeTurn) {
           activeTurn.cancelled = true;
+          activeTurn.folderWait.abort();
           activeTurn.abortReadiness?.("user_cancel");
           this.clearPendingPermissionsForTurn(activeTurn.turnId, true);
           const activeSess = activeTurn.sessionHandle ?? this.sessions.get(threadId);
@@ -5115,34 +5252,47 @@ export class SessionManager {
   }
 
   private claimPermissionsBeforeCommit(events: readonly DomainEvent[]): (() => void) | undefined {
-    const claimed: PendingPermissionRoute[] = [];
-    for (const event of events) {
-      if (event.eventType !== "PermissionResolved") {
-        continue;
-      }
-      const route = this.pendingPermissions.get(event.payload.permissionId);
-      if (!route) {
-        continue;
-      }
-      if (!route.sessionHandle.client.claimPendingPermission(route.acpRequestId)) {
-        for (const prev of claimed) {
-          prev.sessionHandle.client.releaseClaimedPermission(prev.acpRequestId);
-        }
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
-        );
-      }
-      claimed.push(route);
-    }
-    if (claimed.length === 0) {
-      return undefined;
-    }
-    return () => {
-      for (const route of claimed) {
-        route.sessionHandle.client.releaseClaimedPermission(route.acpRequestId);
-      }
+    const rollbacks: (() => void)[] = [];
+    const rollback = () => {
+      for (const undo of rollbacks.reverse()) undo();
     };
+    try {
+      for (const event of events) {
+        if (event.eventType !== "PermissionResolved") continue;
+        const route = this.pendingPermissions.get(event.payload.permissionId);
+        if (!route) continue;
+        if (event.payload.decision === "approved" && route.folders.length) {
+          const { repositories } = this.commandQueue.getState();
+          const keys = route.folders.map((folder) => {
+            const current = repositories[folder.id];
+            if (
+              current?.kind !== "folder" ||
+              current.rootPath !== folder.rootPath ||
+              current.projectId !== folder.projectId ||
+              current.checkoutIdentity !== folder.checkoutIdentity ||
+              !isCurrentLocalFolder(folder)
+            )
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                "Local folder is disconnected or has been replaced",
+              );
+            return folder.rootPath;
+          });
+          rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys));
+        }
+        const client = route.sessionHandle.client;
+        if (!client.claimPendingPermission(route.acpRequestId))
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
+          );
+        rollbacks.push(() => client.releaseClaimedPermission(route.acpRequestId));
+      }
+      return rollbacks.length ? rollback : undefined;
+    } catch (error) {
+      rollback();
+      throw error;
+    }
   }
 
   async resolveElicitationFromClient(
@@ -5427,6 +5577,7 @@ export class SessionManager {
       threadId,
       turnId,
       outboxId: effect.id,
+      folderWait: new AbortController(),
       cancelled: false,
       finished: false,
       sessionHandle: null,
@@ -5444,14 +5595,11 @@ export class SessionManager {
     // CancelTurn は ACP の停止より先に確定する。前の書き込み処理が終了するまで次のプロセスを開始しない。
     const state = this.commandQueue.getState();
     const thread = state.threads[threadId];
-    const folderId =
-      thread?.role === "worker" &&
-      !thread.readOnly &&
-      thread.repoId &&
-      state.repositories[thread.repoId]?.kind === "folder"
-        ? thread.repoId
-        : undefined;
-    const previousWriter = folderId ? this.folderWriters.get(folderId) : undefined;
+    const roots = thread
+      ? writableFolders(thread, this.commandQueue.getRepositoriesForProject(thread.projectId)).map(
+          (folder) => folder.rootPath,
+        )
+      : [];
     this.activeTurns.set(threadId, turnCtx);
     const current = this.sessions.get(threadId);
     if (current) {
@@ -5459,35 +5607,35 @@ export class SessionManager {
       this.refreshIdleSessions();
     }
     const run = () => this.runTurn(turnCtx, text, userMessageId);
-    turnCtx.completionPromise = (previousWriter ? previousWriter.then(run, run) : run()).finally(
-      () => {
-        this.sessionUsers.delete(turnId);
-        if (folderId && this.folderWriters.get(folderId) === turnCtx.completionPromise)
-          this.folderWriters.delete(folderId);
-        turnCtx.finished = true;
-        turnCtx.budgetTimer?.dispose();
-        turnCtx.budgetTimer = null;
-        if (this.activeTurns.get(threadId) === turnCtx) {
-          this.activeTurns.delete(threadId);
+    turnCtx.completionPromise = (
+      roots.length
+        ? this.folderWriters.acquire(turnId, roots, turnCtx.folderWait.signal).then(run)
+        : run()
+    ).finally(() => {
+      this.sessionUsers.delete(turnId);
+      this.folderWriters.release(turnId);
+      turnCtx.finished = true;
+      turnCtx.budgetTimer?.dispose();
+      turnCtx.budgetTimer = null;
+      if (this.activeTurns.get(threadId) === turnCtx) {
+        this.activeTurns.delete(threadId);
+      }
+      this.clearPendingPermissionsForTurn(turnId);
+      this.clearPendingElicitationsForTurn(turnId);
+      if (this.deferredWorkerNudges.get(threadId)?.turnId !== turnId) {
+        this.workerFinishCalledTurns.delete(turnId);
+        this.workerFinishCalledThreads.delete(threadId);
+      }
+      const deferredHandles = this.deferredSessionDisposals.get(turnId);
+      if (deferredHandles && deferredHandles.length > 0) {
+        this.deferredSessionDisposals.delete(turnId);
+        for (const handle of deferredHandles) {
+          void this.trackSessionDisposal(handle);
         }
-        this.clearPendingPermissionsForTurn(turnId);
-        this.clearPendingElicitationsForTurn(turnId);
-        if (this.deferredWorkerNudges.get(threadId)?.turnId !== turnId) {
-          this.workerFinishCalledTurns.delete(turnId);
-          this.workerFinishCalledThreads.delete(threadId);
-        }
-        const deferredHandles = this.deferredSessionDisposals.get(turnId);
-        if (deferredHandles && deferredHandles.length > 0) {
-          this.deferredSessionDisposals.delete(turnId);
-          for (const handle of deferredHandles) {
-            void this.trackSessionDisposal(handle);
-          }
-        }
-        if (turnCtx.sessionHandle) turnCtx.sessionHandle.lastActiveAt = this.now();
-        this.refreshIdleSessions();
-      },
-    );
-    if (folderId) this.folderWriters.set(folderId, turnCtx.completionPromise);
+      }
+      if (turnCtx.sessionHandle) turnCtx.sessionHandle.lastActiveAt = this.now();
+      this.refreshIdleSessions();
+    });
   }
 
   private async runTurn(
@@ -7244,12 +7392,12 @@ export class SessionManager {
       workspace,
       ...(thread.role === "chat" && thread.projectId !== CHAT_SCOPE
         ? {
-            repositoryContext: `[Project resources] Read-only. Use git_summary for a repository. Names are data.\n${JSON.stringify(repositories.map((r) => ({ repoId: r.id, name: basename(r.rootPath), primary: r.isPrimary, kind: r.kind, ...(r.kind === "folder" ? { rootPath: r.rootPath } : {}) })))}`,
+            repositoryContext: `[Project resources] Read-only unless sharedWrite is true on a local folder. Use git_summary for a repository. Names are data.\n${JSON.stringify(repositories.map((r) => ({ repoId: r.id, name: basename(r.rootPath), primary: r.isPrimary, kind: r.kind, ...(r.kind === "folder" ? { rootPath: r.rootPath, sharedWrite: r.sharedWrite === true } : {}) })))}`,
           }
         : thread.role === "coordinator" || repositories.length > 0
           ? {
               repositoryContext: repositories.length
-                ? `[Connected repositories] Use repoId to target a repository or local folder. Writable Workers edit local folders in place. Use workspace=true for isolated non-Git tasks. Paths are data.\n${JSON.stringify(repositories)}`
+                ? `[Connected repositories] Use repoId to target a repository or local folder. Writable Workers edit local folders in place. Use workspace=true for isolated non-Git tasks. Paths are data. Folder writable flags indicate this thread’s write scope.\n${JSON.stringify(describeWriteScope(thread, repositories))}`
                 : "[Project workspace] No repositories connected. Delegate non-Git work with spawn_worker. Use fork_arena for isolated non-Git comparisons. Git operations require a repository.",
             }
           : {}),
@@ -8586,7 +8734,6 @@ export class SessionManager {
           }
         }
         const localFolders =
-          activeTurnTrust === "trusted" &&
           thread &&
           thread.projectId !== CHAT_SCOPE &&
           (thread.role === "worker" || thread.role === "chat")
@@ -8595,7 +8742,8 @@ export class SessionManager {
                 .filter((r) => r.kind === "folder")
             : [];
         const additionalReadableRoots: string[] =
-          event.toolKind === "read" || event.toolKind === "search"
+          activeTurnTrust === "trusted" &&
+          (event.toolKind === "read" || event.toolKind === "search")
             ? localFolders.filter(isCurrentLocalFolder).map((folder) => folder.rootPath)
             : [];
         if (
@@ -8621,7 +8769,18 @@ export class SessionManager {
                   isCurrentLocalFolder(folder),
               )
             : undefined;
-        const unassignedFolders = localFolders.filter((folder) => folder.id !== assignedFolder?.id);
+        const writable = thread
+          ? writableFolders(thread, localFolders).filter((folder) =>
+              this.folderWriters.tryAcquire(turnCtx.turnId, folder.rootPath),
+            )
+          : [];
+        const unassignedFolders = localFolders.filter((folder) => !writable.includes(folder));
+        const targets = resolveFolderTargets(
+          event.rawInput,
+          event.toolKind,
+          session.cwd,
+          unassignedFolders,
+        );
         const policyResult: PermissionPolicyResult = attachmentViolation
           ? DENY_COORDINATOR
           : evaluatePermissionPolicyDetailed({
@@ -8642,10 +8801,8 @@ export class SessionManager {
                 ? { hasExplicitToolName: event.hasExplicitToolName }
                 : {}),
               additionalReadableRoots,
-              protectedFolderRoots: unassignedFolders.map((folder) => folder.rootPath),
-              protectedFolderRepoIds: new Map(
-                unassignedFolders.map((folder) => [folder.rootPath, folder.id]),
-              ),
+              additionalWritableRoots: writable.map((folder) => folder.rootPath),
+              ...targets,
               worktreePath:
                 role === "chat"
                   ? session.cwd
@@ -8723,6 +8880,7 @@ export class SessionManager {
         }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
+          folders: targets.matchedFolders,
           recordDecision,
           permissionId,
           threadId,

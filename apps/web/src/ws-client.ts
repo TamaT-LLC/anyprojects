@@ -3301,7 +3301,13 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function changeRepository(
     payload: Extract<
       ClientCommandPayload,
-      { type: "AttachRepository" | "SetPrimaryRepository" | "DetachRepository" }
+      {
+        type:
+          | "SetFolderSharedWrite"
+          | "AttachRepository"
+          | "SetPrimaryRepository"
+          | "DetachRepository";
+      }
     >,
   ) {
     const commandId = ulid();

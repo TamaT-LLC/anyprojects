@@ -80,6 +80,7 @@ export interface InspectorInboxPanelProps {
   readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
   readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
   readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
+  readonly permissionRepositories?: readonly ProjectRepository[] | undefined;
   readonly repositories?: readonly ProjectRepository[] | undefined;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
@@ -103,6 +104,7 @@ export interface InspectorInboxPanelProps {
   readonly onOpenTasksTab: () => void;
   readonly onToggleProposals: () => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onGrantFolder?: ((permissionId: string, repoId: string) => void) | undefined;
   readonly onApproveAndEnableAutoTrusted?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -291,6 +293,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
   const renderPermissionCard = (perm: Permission) => (
     <PermissionCard
+      repositories={props.permissionRepositories ?? props.repositories}
+      onGrantFolder={props.onGrantFolder}
       permission={perm}
       thread={props.threads[perm.threadId]}
       project={props.project}
@@ -657,6 +661,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
           <div class="space-y-2.5">
             <For each={pendingDecisions()}>
               {(decision) => {
+                const permissionReason = () =>
+                  decision.kind === "permission"
+                    ? (props.permissions.find((p) => p.id === decision.sourceRefId)
+                        ?.escalationReason ?? decision.evidence?.escalationReason)
+                    : decision.evidence?.escalationReason;
                 const privileged = () => decision.reason === "privileged_command";
                 const routingPatch = () =>
                   decision.reason === ROUTING_UPDATE_PROPOSAL_DECISION_REASON
@@ -862,7 +871,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       </Show>
                     </div>
 
-                    <EscalationReasonLine reason={decision.evidence?.escalationReason} />
+                    <EscalationReasonLine reason={permissionReason()} />
 
                     <Show when={decision.evidence}>
                       {(ev) => (
@@ -1008,6 +1017,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             !props.isConnected ||
                             !props.onResolveDecision ||
                             !authResult().allowed ||
+                            (isSupervisor() &&
+                              decision.kind === "permission" &&
+                              permissionReason()?.code === "unassigned_local_folder" &&
+                              option.id !== "deny" &&
+                              option.action !== "deny") ||
                             isAdoptOptionBlocked(option) ||
                             ((isSteerActionOption(option) || isReplyActionOption(option)) &&
                               noteText().trim().length === 0);

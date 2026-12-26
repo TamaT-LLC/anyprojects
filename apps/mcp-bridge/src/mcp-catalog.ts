@@ -349,6 +349,11 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
           description:
             "Required 1-line justification whenever workClass is 'high_repair_cost' or 'visual'.",
         },
+        additionalWriteRepoIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Additional attached local folder IDs for this writable Worker.",
+        },
         reviewOf: {
           type: "string",
           description:

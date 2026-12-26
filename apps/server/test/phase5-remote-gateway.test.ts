@@ -20,6 +20,7 @@ import {
   toPairedDeviceRecord,
 } from "../src/remote/pairing.js";
 import { CommandQueue, normalizeClientCommand } from "../src/runtime/command-queue.js";
+import { evaluatePermissionPolicyDetailed } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
 import {
   type RemoteAuthenticator,
@@ -675,6 +676,70 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     expect(h.commandQueue.getState().projects[projectId]?.permissionMode).toBe("auto_worktree");
     expect(h.commandQueue.getState().threads["mode-worker"]?.permissionMode).toBe("auto_trusted");
 
+    const folderId = "folder-perm";
+    const root = mkdtempSync(join(tmpdir(), "ap-folder-"));
+    tempDirs.push(root);
+    const docs = join(root, "docs");
+    mkdirSync(docs);
+    const result = evaluatePermissionPolicyDetailed({
+      role: "worker",
+      toolKind: "edit",
+      toolName: "edit",
+      rawInput: { path: join(docs, "file") },
+      worktreePath: root,
+      trustLevel: "untrusted",
+      permissionMode: "auto_trusted",
+      protectedFolderRoots: [docs],
+      protectedFolderRepoIds: new Map([[docs, "docs"]]),
+    });
+    if (result.outcome !== "escalate") throw new Error("Expected approval");
+    expect(result.escalationReason).toEqual({
+      code: "unassigned_local_folder",
+      folderRepoId: "docs",
+      folderName: "docs",
+    });
+    await h.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RequestPermission",
+        projectId,
+        threadId: coordThreadId,
+        turnId: "turn-1",
+        permissionId: folderId,
+        engineGeneration: 1,
+        acpRequestId: folderId,
+        toolName: "edit",
+        toolKind: "edit",
+        inputSummary: "edit docs",
+        trustLevel: "untrusted",
+        escalationReason: result.escalationReason,
+      },
+    });
+    const decisionId = `decision:perm:${folderId}`;
+    for (const payload of [
+      { type: "ResolvePermission", projectId, permissionId: folderId, decision: "approved" },
+      {
+        type: "BatchResolvePermissions",
+        projectId,
+        permissionIds: [folderId],
+        decision: "approved",
+      },
+      { type: "ResolveDecision", projectId, decisionId, optionId: "approve" },
+    ] as const) {
+      const commandId = payload.type;
+      supClient.send({ t: "command", commandId, payload });
+      expect(
+        await supClient.waitFor((f) => f.t === "command.error" && f.commandId === commandId),
+      ).toMatchObject({ code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
+      expect(h.commandQueue.getState().permissions[folderId]?.status).toBe("pending");
+    }
+    supClient.send({
+      t: "command",
+      commandId: "deny-folder",
+      payload: { type: "ResolveDecision", projectId, decisionId, optionId: "deny" },
+    });
+    await supClient.waitFor((f) => f.t === "command.ack" && f.commandId === "deny-folder");
+    expect(h.commandQueue.getState().permissions[folderId]?.status).toBe("denied");
     supClient.send({
       t: "command",
       commandId: "cmd-sup-perm",

@@ -362,6 +362,7 @@ export interface RightInspectorProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onGrantFolder?: ((permissionId: string, repoId: string) => void) | undefined;
   readonly onApproveAndEnableAutoTrusted?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -1201,6 +1202,8 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "inspector"}>
               <LazyPanelBoundary label={tr("Loading inbox…")}>
                 <InspectorInboxPanel
+                  permissionRepositories={props.repositories}
+                  onGrantFolder={props.onGrantFolder}
                   onLocateSurface={props.onLocateSurface}
                   activity={props.activity}
                   selectedThread={selectedThread()}

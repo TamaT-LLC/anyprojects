@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -16,7 +16,9 @@ import {
   allowsStagedAttachmentAccess,
   evaluatePermissionPolicy,
   evaluatePermissionPolicyDetailed,
+  FolderTurnLocks,
   privilegedInputSummary,
+  resolveFolderTargets,
 } from "../src/runtime/session-manager.js";
 
 function fixture() {
@@ -143,6 +145,85 @@ describe("Permission Mode", () => {
     );
   });
 
+  it("初回承認でフォルダを確保し、競合・確定失敗時は既存ロックのみを維持する", () => {
+    const locks = new FolderTurnLocks();
+    locks.tryAcquire("chat", "a");
+    locks.tryAcquire("worker", "c");
+    expect(() => locks.claimForApproval("chat", ["a", "b", "c"])).toThrow(/Another turn/);
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.release("worker");
+    const undo = locks.claimForApproval("chat", ["a", "b"]);
+    expect(locks.tryAcquire("worker", "b")).toBe(false);
+    undo();
+    expect(locks.tryAcquire("worker", "a")).toBe(false);
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.release("worker");
+    locks.claimForApproval("chat", ["b"]);
+    expect(locks.tryAcquire("worker", "b")).toBe(false);
+    locks.release("chat");
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+  });
+  it("待機中の中断で先に取得したロックを解放し、後から取得しない", async () => {
+    const locks = new FolderTurnLocks();
+    const controller = new AbortController();
+    await locks.acquire("owner", ["b"]);
+    const pending = locks.acquire("waiting", ["b", "a"], controller.signal);
+    expect(locks.tryAcquire("other", "a")).toBe(false);
+    controller.abort();
+    await pending;
+    expect(locks.tryAcquire("other", "a")).toBe(true);
+    locks.release("owner");
+    await Promise.resolve();
+    expect(locks.tryAcquire("other", "b")).toBe(true);
+    locks.release("other");
+  });
+  it("逆順の重複フォルダを直列化し、独立したターンは並行できる", async () => {
+    const locks = new FolderTurnLocks();
+    const log: string[] = [];
+    const run = async (id: string, keys: string[]) => {
+      await locks.acquire(id, keys);
+      try {
+        log.push(id);
+        await Promise.resolve();
+        log.push(id);
+      } finally {
+        locks.release(id);
+      }
+    };
+    await Promise.all([
+      run("first", ["b", "a", "b"]),
+      run("second", ["a", "b", "c"]),
+      run("other", ["d"]),
+    ]);
+    expect(log).toEqual(["first", "other", "first", "other", "second", "second"]);
+  });
+  it("追加フォルダの実行と編集でも信頼境界を維持する", () => {
+    const worktreePath = fixture(),
+      folder = fixture();
+    const input = {
+      role: "worker",
+      trustLevel: "trusted",
+      permissionMode: "auto_worktree",
+      toolKind: "execute",
+      toolName: "bash",
+      worktreePath,
+      additionalWritableRoots: [folder],
+      rawInput: { command: "pnpm test", cwd: folder },
+    } as const;
+    expect(evaluatePermissionPolicy(input)).toBe("auto_allow");
+    expect(evaluatePermissionPolicy({ ...input, trustLevel: "untrusted" })).toBe("escalate");
+    const edit = {
+      ...input,
+      toolKind: "edit",
+      toolName: "edit",
+      rawInput: { path: join(folder, "file") },
+    };
+    expect(evaluatePermissionPolicy(edit)).toBe("auto_allow");
+    for (const target of [".git/config", "sub/escape/file"])
+      expect(evaluatePermissionPolicy({ ...edit, rawInput: { path: join(folder, target) } })).toBe(
+        "escalate",
+      );
+  });
   const policy = (rawInput: unknown, worktreePath = fixture(), toolName = "bash") =>
     evaluatePermissionPolicy({
       role: "worker",
@@ -587,7 +668,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
       expect(
         db.writer
           .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
@@ -645,7 +726,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");
@@ -805,6 +886,90 @@ describe("承認を求めた理由", () => {
     });
   });
 
+  it("解決不能な要求は自動許可せず、使用中や切断済みの無関係なフォルダは承認を妨げない", () => {
+    const worktreePath = realpathSync(fixture());
+    const busy = {
+      id: "busy",
+      projectId: "p",
+      kind: "folder" as const,
+      rootPath: realpathSync(fixture()),
+      isPrimary: false,
+      defaultBaseBranch: "",
+    };
+    const missing = { ...busy, id: "missing", rootPath: join(fixture(), "missing") };
+    const locks = new FolderTurnLocks();
+    locks.tryAcquire("other", busy.rootPath);
+    for (const command of ["echo file://remote-host/share/a.md", "pnpm test"]) {
+      const rawInput = { command };
+      const targets = resolveFolderTargets(rawInput, "execute", worktreePath, [busy, missing]);
+      expect(targets.matchedFolders).toEqual([]);
+      expect(
+        reasonOf({
+          ...base,
+          ...targets,
+          rawInput,
+          worktreePath,
+          permissionMode: command === "pnpm test" ? "standard" : "auto_trusted",
+        }),
+      ).toEqual({ code: command === "pnpm test" ? "standard_mode" : "outside_worktree" });
+      expect(() =>
+        locks.claimForApproval(
+          "chat",
+          targets.matchedFolders.map((f) => f.rootPath),
+        ),
+      ).not.toThrow();
+    }
+    const stale = { path: join(missing.rootPath, "a") };
+    const targets = resolveFolderTargets(stale, "edit", worktreePath, [missing]);
+    expect(targets.matchedFolders).toEqual([]);
+    expect(
+      reasonOf({
+        ...base,
+        ...targets,
+        rawInput: stale,
+        toolKind: "edit",
+        worktreePath,
+        permissionMode: "auto_trusted",
+      }),
+    ).toEqual({ code: "outside_worktree" });
+  });
+  it("実在する対象だけを承認理由とロックに使い、他ターンとの競合を拒否する", () => {
+    const cwd = realpathSync(fixture());
+    const docs = {
+      id: "docs",
+      projectId: "p",
+      kind: "folder" as const,
+      rootPath: realpathSync(fixture()),
+      isPrimary: false,
+      defaultBaseBranch: "",
+    };
+    const other = { ...docs, id: "other", rootPath: realpathSync(fixture()) };
+    const rawInput = { path: join(docs.rootPath, "new.md") };
+    const targets = resolveFolderTargets(rawInput, "edit", cwd, [other, docs]);
+    expect(targets.matchedFolders).toEqual([docs]);
+    expect(
+      reasonOf({
+        ...base,
+        ...targets,
+        rawInput,
+        toolKind: "edit",
+        worktreePath: cwd,
+        permissionMode: "auto_trusted",
+      }),
+    ).toMatchObject({ code: "unassigned_local_folder", folderRepoId: "docs" });
+    const locks = new FolderTurnLocks();
+    const approve = () =>
+      locks.claimForApproval(
+        "chat",
+        targets.matchedFolders.map((f) => f.rootPath),
+      );
+    locks.tryAcquire("worker", docs.rootPath);
+    expect(approve).toThrow(expect.objectContaining({ code: "THREAD_BUSY" }));
+    locks.release("worker");
+    approve();
+    expect(locks.tryAcquire("worker", docs.rootPath)).toBe(false);
+    expect(locks.tryAcquire("worker", other.rootPath)).toBe(true);
+  });
   it("対象のパスを解決できない場合は、特定のフォルダに触れたとは示さない", () => {
     expect(
       reasonOf({
@@ -874,7 +1039,7 @@ describe("承認を求めた理由", () => {
       db.close();
       for (let i = 0; i < 2; i++) {
         db = new MainDb(path);
-        expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+        expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
         expect(columns()).toEqual([{ name: "escalation_reason_json" }]);
         expect(db.readOrchestratorState().permissions["old"]).toMatchObject({ status: "pending" });
         if (i === 0) db.close();

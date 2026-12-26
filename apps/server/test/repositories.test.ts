@@ -27,7 +27,7 @@ import {
   createEmptyOrchestratorState,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
-import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { describeWriteScope, ensureWorkspace } from "../src/runtime/session-manager.js";
 
 import { buildInlineArenaPreviews, previewCandidates } from "../src/ws/arena-preview.js";
 
@@ -76,6 +76,98 @@ const worker = {
 } as const;
 
 describe("プロジェクトのリポジトリと Worker の対象", () => {
+  it("フォルダ共通設定と Worker ごとの追加先を永続化する", async () => {
+    const { send, attach, queue, db, dir } = open();
+    await send(project);
+    await attach("git");
+    for (const repoId of ["z", "a", "b"])
+      await send(
+        {
+          type: "AttachRepository",
+          projectId: "p",
+          repoId,
+          kind: "folder",
+          rootPath: `/${repoId}`,
+        },
+        `checkout-${repoId}`,
+      );
+    const update = {
+      type: "SetFolderSharedWrite",
+      projectId: "p",
+      repoId: "a",
+      sharedWrite: true,
+    } as const;
+    expect(isCommandAllowedForRemoteScope(update.type, "supervisor")).toBe(false);
+    await expect(send({ ...update, repoId: "git" })).rejects.toThrow();
+    await send(update);
+    expect(db.readOrchestratorState().repositories.a?.sharedWrite).toBe(true);
+    const spawn = (additionalWriteRepoIds: string[], readOnly = false) =>
+      queue.enqueue({
+        source: "external",
+        command: {
+          type: "SpawnWorkerFromMcp",
+          projectId: "p",
+          repoId: "b",
+          coordinatorThreadId: "main",
+          coordinatorTurnId: "t",
+          callerRole: "coordinator",
+          trustLevel: "trusted",
+          workerThreadId: readOnly ? "ro" : "w",
+          taskId: readOnly ? "ro-task" : "task",
+          initialTurnId: readOnly ? "ro-turn" : "turn",
+          initialUserMessageId: readOnly ? "ro-msg" : "msg",
+          taskTitle: readOnly ? "review" : "task",
+          prompt: "edit",
+          promptHash: "hash",
+          additionalWriteRepoIds,
+          readOnly,
+        },
+      });
+    await expect(spawn(["git"])).rejects.toThrow();
+    await expect(spawn(["unknown"])).rejects.toThrow();
+    await send({ ...project, projectId: "other", primaryThreadId: "other-main" });
+    await send(
+      {
+        type: "AttachRepository",
+        projectId: "other",
+        repoId: "foreign",
+        kind: "folder",
+        rootPath: "/other",
+      },
+      "checkout-other",
+    );
+    await expect(spawn(["foreign"])).rejects.toThrow();
+    await send({ type: "DetachRepository", projectId: "p", repoId: "z" });
+    await expect(spawn(["z"])).rejects.toThrow();
+    await send(
+      { type: "AttachRepository", projectId: "p", repoId: "z", kind: "folder", rootPath: "/z" },
+      "checkout-z",
+    );
+    await expect(spawn(["a"], true)).rejects.toThrow();
+    await spawn([], true);
+    expect(queue.getState().threads.ro?.readOnly).toBe(true);
+    await spawn(["z", "a", "z", "b"]);
+    await expect(send({ type: "DetachRepository", projectId: "p", repoId: "z" })).rejects.toThrow(
+      /Finish pending/,
+    );
+    const thread = queue.getState().threads.w;
+    if (!thread) throw new Error("Worker missing");
+    const folders = ["b", "z", "shared", "other"].map((id) => ({
+      id,
+      projectId: "p",
+      rootPath: realpathSync(dir),
+      kind: "folder" as const,
+      isPrimary: false,
+      defaultBaseBranch: "",
+      sharedWrite: id === "shared",
+    }));
+    const flags = (owner: typeof thread) =>
+      describeWriteScope(owner, folders).map((repo) => "writable" in repo && repo.writable);
+    expect(flags(thread)).toEqual([true, true, true, false]);
+    expect(flags({ ...thread, readOnly: true })).toEqual([false, false, false, false]);
+    expect(flags({ ...thread, role: "coordinator" })).toEqual([false, false, false, false]);
+    expect(db.readOrchestratorState().threads.w?.additionalWriteRepoIds).toEqual(["a", "z"]);
+  });
   it("リモートのフォルダ一覧は full 権限に限る", () => {
     const request = { t: "requestRepositoryDirectory", requestId: "1", path: "" } as const;
     const device = { mode: "remote", deviceName: "phone", deviceId: "1" } as const;
@@ -652,6 +744,31 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect((await call({ ...review, repoId: "a" })).isError).toBe(true);
     const retry = await call({ ...review, retryOf: second.structuredContent?.workerThreadId });
     expect(retry.structuredContent?.repoId).toBe("b");
+    for (const repoId of ["docs", "images", "notes"])
+      await send(
+        {
+          type: "AttachRepository",
+          projectId: "p",
+          repoId,
+          kind: "folder",
+          rootPath: join(dir, repoId),
+        },
+        repoId,
+      );
+    const spawn = async (additionalWriteRepoIds?: string[]) =>
+      (await call({ repoId: "docs", additionalWriteRepoIds })).structuredContent?.workerThreadId;
+    const original = await spawn();
+    expect(original).toBeDefined();
+    expect(await spawn([])).toBe(original);
+    expect(await spawn(["docs"])).toBe(original);
+    const expanded = await spawn(["notes", "images"]);
+    expect(expanded).toBeDefined();
+    expect(expanded).not.toBe(original);
+    expect(await spawn(["images", "docs", "notes", "notes"])).toBe(expanded);
+    expect((await call({ repoId: "a", additionalWriteRepoIds: ["a"] })).isError).toBe(true);
+    expect(
+      (await call({ repoId: "docs", role: "explore", additionalWriteRepoIds: ["docs"] })).isError,
+    ).toBe(true);
   });
 
   it("ワークスペースを分離し、パスの逸脱と Git 以外の接続を拒否する", async () => {

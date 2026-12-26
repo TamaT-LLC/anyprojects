@@ -100,6 +100,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateProject: "full",
   AttachRepository: "full",
   DetachRepository: "full",
+  SetFolderSharedWrite: "full",
   SetPrimaryRepository: "full",
   CreateThread: "full",
   SendPrompt: "full",

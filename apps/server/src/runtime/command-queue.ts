@@ -291,6 +291,13 @@ export function normalizeClientCommand(
         defaultBaseBranch:
           payload.kind === "folder" ? "" : payload.defaultBaseBranch?.trim() || "main",
       };
+    case "SetFolderSharedWrite":
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        repoId: payload.repoId,
+        sharedWrite: payload.sharedWrite,
+      };
     case "DetachRepository":
     case "SetPrimaryRepository":
       return { type: payload.type, projectId: payload.projectId, repoId: payload.repoId };
@@ -1334,6 +1341,7 @@ export class CommandQueue {
         }
         case "RepositoryAttached":
         case "RepositoryDetached":
+        case "FolderSharedWriteChanged":
         case "PrimaryRepositoryChanged": {
           for (const id of event.payload.resetCoordinatorIds) {
             this.syncThreadIndex(nextState.threads[id], id);
@@ -1806,6 +1814,7 @@ export class CommandQueue {
       if (command.projectId !== item.projectId) continue;
       const { threadId } = item;
       if (
+        command.type === "SetFolderSharedWrite" ||
         command.type === "SetPrimaryRepository" ||
         command.type === "AttachRepository" ||
         command.type === "DetachRepository" ||

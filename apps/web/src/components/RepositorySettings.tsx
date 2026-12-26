@@ -182,6 +182,22 @@ export function RepositorySettings(props: {
               {repo.kind === "folder" ? tr("Local folder") : repo.defaultBaseBranch}
             </p>
             <div class="flex flex-wrap gap-3 text-xs">
+              <Show when={repo.kind === "folder"}>
+                <label class="flex w-full items-center gap-2 text-zinc-300">
+                  <input
+                    type="checkbox"
+                    data-folder-shared-write={repo.id}
+                    checked={repo.sharedWrite === true}
+                    disabled={disabled()}
+                    onChange={(e) => {
+                      const sharedWrite = e.currentTarget.checked;
+                      e.currentTarget.checked = repo.sharedWrite === true;
+                      change({ type: "SetFolderSharedWrite", repoId: repo.id, sharedWrite });
+                    }}
+                  />
+                  {tr("Allow Workers and Chats in this project to write to this folder")}
+                </label>
+              </Show>
               <Show when={!repo.isPrimary}>
                 <button
                   type="button"
