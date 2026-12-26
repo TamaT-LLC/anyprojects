@@ -106,6 +106,38 @@ async function initFakeSession(options?: {
 }
 
 describe("AcpSessionClient session/request_permission", () => {
+  it("同じ RPC ID を再利用しても権限要求ごとに応答・取消・切断で個別に失効する", async () => {
+    const { sub, client, events } = await initFakeSession();
+    const request = () => {
+      sub.sendFromAgent({
+        jsonrpc: "2.0",
+        id: "perm",
+        method: "session/request_permission",
+        params: { sessionId: "sess-1", toolCall: { name: "Bash", kind: "execute" }, options: [] },
+      });
+      const event = events.at(-1);
+      if (event?.type !== "PermissionRequested") throw new Error("権限要求がありません");
+      expect(event.requestId).toBe("perm");
+      expect(event.requestSignal.aborted).toBe(false);
+      return event.requestSignal;
+    };
+    const first = request();
+    expect(client.claimPendingPermission("perm")).toBe(true);
+    sub.sendFromAgent({
+      jsonrpc: "2.0",
+      method: "$/cancel_request",
+      params: { requestId: "perm" },
+    });
+    client.releaseClaimedPermission("perm");
+    expect(first.aborted).toBe(true);
+    const second = request();
+    expect(client.resolvePermission("perm", { decision: "denied" })).toBe(true);
+    expect(second.aborted).toBe(true);
+    const third = request();
+    sub.closeProcess();
+    expect(third.aborted).toBe(true);
+  });
+
   it("セッションと toolCallId が一致する場合だけ先行入力を補い、要求の非空入力を優先する", async () => {
     const { sub, client, events } = await initFakeSession();
     const notify = (sessionId: string, sessionUpdate: string, rawInput: unknown) =>

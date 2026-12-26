@@ -62,6 +62,10 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (!msg.method && (msg.id === 904 || msg.id === 905)) {
+    if (msg.error) {
+      writeFileSync("error-" + msg.id + ".txt", String(msg.error.code));
+      return;
+    }
     const result = msg.result.outcome;
     writeFileSync("outcome-" + msg.id + ".txt", result.optionId ?? result.outcome);
     return;
@@ -110,8 +114,11 @@ rl.on("line", (line) => {
       const interval = setInterval(() => {
         const path = "request-" + id + ".txt";
         if (!existsSync(path)) return;
-        const {kind, rawInput} = JSON.parse(readFileSync(path, "utf8"));
-        send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
+        const {kind, rawInput, cancelPrevious} = JSON.parse(readFileSync(path, "utf8"));
+        if (cancelPrevious) {
+          send({jsonrpc:"2.0",method:"$/cancel_request",params:{requestId:904}});
+        }
+        send({jsonrpc:"2.0",id:cancelPrevious ? 904 : id,method:"session/request_permission",params:{
           sessionId:msg.params.sessionId,
           toolCall:{toolCallId:"folder-" + id,title:kind,kind,rawInput},
           options:[{optionId:"allow_once",name:"Allow",kind:"allow_once"},
@@ -618,14 +625,16 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       id = 904,
       kind = "execute",
       command = `touch "${rootPath}/edit.md"`,
+      cancelPrevious = false,
     }: {
       id?: number;
       kind?: "execute" | "read" | "search";
       command?: string;
+      cancelPrevious?: boolean;
     } = {}) => {
       const path = join(workspace, `request-${id}.txt`);
       const rawInput = kind === "execute" ? { command } : { file_path: join(rootPath, "edit.md") };
-      writeFileSync(`${path}.tmp`, JSON.stringify({ kind, rawInput }));
+      writeFileSync(`${path}.tmp`, JSON.stringify({ kind, rawInput, cancelPrevious }));
       renameSync(`${path}.tmp`, path);
     };
     const outcome = (id = 904) =>
@@ -665,6 +674,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       startWriter,
       request,
       outcome,
+      cancellationCode: () => readFileSync(join(workspace, "error-904.txt"), "utf8"),
       permissions,
       pending,
       waiting,
@@ -856,6 +866,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const resolve = vi.spyOn(session.client, "resolvePermission");
     const request = ctx.sessionManager["handleAcpEvent"](turn, session, {
       type: "PermissionRequested",
+      requestSignal: new AbortController().signal,
       sessionId: session.acpSessionId,
       requestId: "checkpoint-request",
       toolCallId: "checkpoint-call",
@@ -887,6 +898,147 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     expect(ctx.waiting()).toBe(0);
     release();
+  });
+
+  it.each(["read", "search"] as const)(
+    "自動許可の書き込みがロック待ちでも同じターンの後続の %s を許可する",
+    async (kind) => {
+      const ctx = await setupFolderPermission("auto_trusted", true);
+      const release = await ctx.startWriter();
+      await ctx.share(true);
+      ctx.request();
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      ctx.request({ id: 905, kind });
+      await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+      expect(ctx.outcome()).toBeNull();
+      expect(ctx.waiting()).toBe(1);
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+    },
+  );
+
+  it.each(["auto_trusted", "standard"] as const)(
+    "ロック待ちを個別に取り消し、同じ RPC ID の次の要求に旧許可を渡さない (%s)",
+    async (mode) => {
+      const ctx = await setupFolderPermission(mode, true);
+      const release = await ctx.startWriter();
+      const other = await ctx.attach("other");
+      await ctx.share(true);
+      ctx.request();
+      if (mode === "standard") await ctx.approve((await ctx.pending()).id);
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      ctx.request({ id: 905, command: `touch "${other}/other.md"`, cancelPrevious: true });
+      await vi.waitFor(() => expect(ctx.cancellationCode()).toBe("-32800"));
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(0));
+      const next = await ctx.pending();
+      expect(next.acpRequestId).toBe("904");
+      expect(next.inputSummary).toContain("other.md");
+      release();
+      await vi.waitFor(() => expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true), {
+        timeout: 5000,
+      });
+      ctx.locks.release("probe");
+      expect(ctx.outcome()).toBeNull();
+      await ctx.queue.enqueueClientCommand("deny", {
+        type: "ResolvePermission",
+        projectId: ctx.projectId,
+        permissionId: next.id,
+        decision: "denied",
+      });
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"));
+    },
+  );
+
+  it("自動許可のロック待ち中も別の承認カードを登録し、ターン取消で両方を終了する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    const other = await ctx.attach("other");
+    await ctx.share(true);
+    ctx.request();
+    await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+    ctx.request({ id: 905, command: `touch "${other}/other.md"` });
+    const { id } = await ctx.pending();
+    expect(ctx.outcome()).toBeNull();
+    const turn = ctx.sessionManager["activeTurns"].get(ctx.threadId);
+    expect(turn?.folderPermissionTasks.size).toBe(1);
+    await ctx.queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId: ctx.projectId,
+      threadId: ctx.threadId,
+    });
+    await turn?.completionPromise;
+    expect(turn?.folderPermissionTasks.size).toBe(0);
+    expect(ctx.queue.getState().permissions[id]?.status).toBe("cancelled");
+    expect([ctx.outcome(), ctx.outcome(905)]).toEqual(["cancelled", "cancelled"]);
+    release();
+  });
+
+  it("自動許可のロック取得で例外が起きても要求を取り消し後続の許可を処理する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    const acquire = vi.spyOn(ctx.locks, "acquire").mockRejectedValueOnce(new Error("取得失敗"));
+    try {
+      ctx.request();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("cancelled"));
+      expect(ctx.waiting()).toBe(0);
+      ctx.request({ id: 905, kind: "read" });
+      await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+    } finally {
+      acquire.mockRestore();
+      release();
+    }
+  });
+
+  it.each(["initial", "after_wait"])(
+    "承認カードの登録が失敗したら ACP の要求を取り消し、保留状態を残さない (%s)",
+    async (phase) => {
+      const ctx = await setupFolderPermission();
+      const enqueue = ctx.queue.enqueue.bind(ctx.queue);
+      const dispatch = vi.spyOn(ctx.queue, "enqueue").mockImplementation(async (input) => {
+        if (input.command.type === "RequestPermission") throw new Error("登録失敗");
+        return enqueue(input);
+      });
+      try {
+        if (phase === "after_wait") {
+          await ctx.share(true);
+          ctx.locks.tryAcquire("writer", ctx.rootPath);
+        }
+        ctx.request();
+        if (phase === "after_wait") {
+          await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+          await ctx.share(false);
+          ctx.locks.release("writer");
+        }
+        await vi.waitFor(() => expect(ctx.outcome()).toBe("cancelled"));
+        expect(ctx.waiting()).toBe(0);
+        expect(ctx.sessionManager["pendingPermissions"].size).toBe(0);
+        expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+        ctx.locks.release("probe");
+      } finally {
+        dispatch.mockRestore();
+        ctx.locks.release("writer");
+      }
+    },
+  );
+
+  it("承認後のロック待ちにリンク先が別の接続フォルダへ変わったら拒否する", async () => {
+    const ctx = await setupFolderPermission("standard");
+    const release = await ctx.startWriter();
+    const other = await ctx.attach("other");
+    const link = join(ctx.rootPath, "link");
+    mkdirSync(link);
+    ctx.request({ command: `touch "${link}/edit.md"` });
+    await ctx.approve((await ctx.pending()).id);
+    expect(ctx.waiting()).toBe(1);
+    renameSync(link, join(ctx.rootPath, "old"));
+    symlinkSync(other, link, "junction");
+    expect(ctx.locks.tryAcquire("other-writer", other)).toBe(true);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
+    expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+    ctx.locks.release("probe");
+    ctx.locks.release("other-writer");
   });
 
   it("起動待ちの Chat は、先行ターンが追加で承認を受けるフォルダを占有しない", async () => {

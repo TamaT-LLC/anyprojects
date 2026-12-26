@@ -384,6 +384,7 @@ interface ActiveTurnContext {
   readonly turnId: string;
   readonly outboxId: string;
   readonly folderWait: AbortController;
+  readonly folderPermissionTasks: Set<Promise<void>>;
   cancelled: boolean;
   finished: boolean;
   sessionHandle: SessionHandle | null;
@@ -400,6 +401,8 @@ interface ActiveTurnContext {
 
 interface PendingPermissionRoute {
   readonly folders: readonly ProjectRepository[];
+  readonly resolveFolders: () => readonly ProjectRepository[];
+  readonly requestSignal: AbortSignal;
   readonly recordDecision: (decision: "approved" | "denied", reason?: ToolAutoDenyReason) => void;
   readonly permissionId: string;
   readonly threadId: string;
@@ -4093,7 +4096,7 @@ export class SessionManager {
         const route = this.pendingPermissions.get(event.payload.permissionId);
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
-          void this.deliverPermission(route, event.payload.decision);
+          this.deliverPermission(route, event.payload.decision);
         }
         const targetThreadId = perm?.threadId ?? route?.threadId;
         const targetTurnId = perm?.turnId ?? route?.turnId;
@@ -4120,9 +4123,10 @@ export class SessionManager {
         if (route) {
           this.pendingPermissions.delete(event.payload.permissionId);
           route.sessionHandle.lastActiveAt = this.now();
-          route.sessionHandle.client.resolvePermission(route.acpRequestId, {
-            outcome: "cancelled",
-          });
+          if (!route.requestSignal.aborted)
+            route.sessionHandle.client.resolvePermission(route.acpRequestId, {
+              outcome: "cancelled",
+            });
         }
         const targetThreadId = perm?.threadId ?? route?.threadId;
         const targetTurnId = perm?.turnId ?? route?.turnId;
@@ -5242,7 +5246,7 @@ export class SessionManager {
   private clearPendingPermissionsForTurn(turnId: string, cancelPending = false): void {
     for (const [permId, route] of this.pendingPermissions.entries()) {
       if (route.turnId === turnId) {
-        if (cancelPending) {
+        if (cancelPending && !route.requestSignal.aborted) {
           route.sessionHandle.lastActiveAt = this.now();
           route.sessionHandle.client.resolvePermission(route.acpRequestId, {
             outcome: "cancelled",
@@ -5327,15 +5331,65 @@ export class SessionManager {
     });
   }
 
-  private async waitForFolderLocks(turnCtx: ActiveTurnContext, keys: readonly string[]) {
+  private folderTargetsUnchanged(
+    previous: readonly ProjectRepository[],
+    current: readonly ProjectRepository[],
+  ): boolean {
+    return (
+      previous.length === current.length &&
+      previous.every((folder) => current.some((f) => f.id === folder.id)) &&
+      this.foldersStillConnected(previous)
+    );
+  }
+
+  // ロック待ちだけをイベント列から外す。取得後の再判定と承認カードの登録は、
+  // 同じ要求の取消通知などと順序が逆転しないよう再びイベント列に戻す。
+  private deferFolderPermission(
+    turnCtx: ActiveTurnContext,
+    session: SessionHandle,
+    requestId: string,
+    requestSignal: AbortSignal,
+    keys: readonly string[],
+    deliver: () => void | Promise<void>,
+  ): void {
+    const { turnId } = turnCtx;
+    const signal = AbortSignal.any([turnCtx.folderWait.signal, requestSignal]);
+    const cancel = () => {
+      this.folderWriters.releaseUnusedKeys(turnId, keys);
+      // 取消済みの RPC ID は既に別の要求に再利用されていることがある。
+      if (!requestSignal.aborted)
+        session.client.resolvePermission(requestId, { outcome: "cancelled" });
+    };
+    const run = async () => {
+      while (await this.folderWriters.acquire(turnId, keys, signal)) {
+        if (signal.aborted) break;
+        let retry = false;
+        turnCtx.eventChain = turnCtx.eventChain
+          .then(() => {
+            if (signal.aborted || this.folderWaitCancelled(turnCtx, session)) return cancel();
+            // 先行する同一ターンの別要求が仮取得を撤回したら、イベント列の外で再度待つ。
+            if (!this.folderWriters.tryAcquireAll(turnId, keys)) {
+              retry = true;
+              return;
+            }
+            return deliver();
+          })
+          .catch(cancel);
+        await turnCtx.eventChain;
+        if (!retry) return;
+      }
+      cancel();
+    };
     turnCtx.waitingFolderLockCount += 1;
     this.syncTurnBudgetTimer(turnCtx);
-    try {
-      return await this.folderWriters.acquire(turnCtx.turnId, keys, turnCtx.folderWait.signal);
-    } finally {
-      turnCtx.waitingFolderLockCount -= 1;
-      this.syncTurnBudgetTimer(turnCtx);
-    }
+    const task = run()
+      .catch(cancel)
+      .finally(() => {
+        turnCtx.folderPermissionTasks.delete(task);
+        turnCtx.waitingFolderLockCount -= 1;
+        this.syncTurnBudgetTimer(turnCtx);
+      });
+    turnCtx.folderPermissionTasks.add(task);
   }
 
   private folderWaitCancelled(turnCtx: ActiveTurnContext, session: SessionHandle): boolean {
@@ -5348,48 +5402,50 @@ export class SessionManager {
     );
   }
 
-  private async deliverPermission(route: PendingPermissionRoute, decision: "approved" | "denied") {
-    const { sessionHandle, turnId, acpRequestId, folders } = route;
+  private deliverPermission(route: PendingPermissionRoute, decision: "approved" | "denied") {
+    const { sessionHandle, turnId, acpRequestId, requestSignal, folders } = route;
+    const { client } = sessionHandle;
     const keys = folders.map((folder) => folder.rootPath);
     const turnCtx = this.activeTurns.get(route.threadId);
     const releaseUnused = () => {
       if (turnCtx?.turnId === turnId && turnCtx.finished) this.folderWriters.release(turnId);
       else this.folderWriters.releaseUnusedKeys(turnId, keys);
     };
+    if (requestSignal.aborted) return releaseUnused();
     if (decision === "denied") {
       releaseUnused();
-    } else if (keys.length) {
-      const cancel = () => {
-        releaseUnused();
-        sessionHandle.client.resolvePermission(acpRequestId, { outcome: "cancelled" });
-      };
-      if (!turnCtx || turnCtx.turnId !== turnId || this.folderWaitCancelled(turnCtx, sessionHandle))
-        return cancel();
-      if (!this.folderWriters.ownsAll(turnId, keys)) {
-        // PermissionResolved の同期通知時点を基準にする。要求後に共通許可を有効にしてから
-        // 承認する場合も、共有を有効にしない今回限りの承認もある。
-        const approvedWithSharedWriteIds = this.sharedWriteIdsAtApproval(route);
-        do {
-          const acquired = await this.waitForFolderLocks(turnCtx, keys);
-          if (!acquired || this.folderWaitCancelled(turnCtx, sessionHandle)) return cancel();
-          // 再開までに同じターンの別要求が仮取得を撤回した場合は取り直す。
-        } while (!this.folderWriters.tryAcquireAll(turnId, keys));
-        const { repositories } = this.commandQueue.getState();
-        if (
-          !this.foldersStillConnected(folders) ||
-          approvedWithSharedWriteIds.some((id) => repositories[id]?.sharedWrite !== true)
-        ) {
-          releaseUnused();
-          route.recordDecision("denied", "policy_denied");
-          sessionHandle.client.resolvePermission(acpRequestId, { decision: "denied" });
-          return;
-        }
-      }
-      this.folderWriters.markInUse(turnId, keys);
+      sessionHandle.lastActiveAt = this.now();
+      if (client.resolvePermission(acpRequestId, { decision })) route.recordDecision(decision);
+      return;
     }
-    sessionHandle.lastActiveAt = this.now();
-    route.recordDecision(decision);
-    sessionHandle.client.resolvePermission(acpRequestId, { decision });
+    if (!turnCtx || turnCtx.turnId !== turnId || this.folderWaitCancelled(turnCtx, sessionHandle)) {
+      releaseUnused();
+      client.resolvePermission(acpRequestId, { outcome: "cancelled" });
+      return;
+    }
+    // PermissionResolved の同期通知時点を基準にし、今回限りの承認と共通許可の取消を区別する。
+    const sharedAtApproval = this.sharedWriteIdsAtApproval(route);
+    const deliver = () => {
+      const { repositories } = this.commandQueue.getState();
+      if (
+        !this.folderTargetsUnchanged(folders, route.resolveFolders()) ||
+        sharedAtApproval.some((id) => repositories[id]?.sharedWrite !== true)
+      ) {
+        releaseUnused();
+        if (client.resolvePermission(acpRequestId, { decision: "denied" }))
+          route.recordDecision("denied", "policy_denied");
+        return;
+      }
+      sessionHandle.lastActiveAt = this.now();
+      if (!client.resolvePermission(acpRequestId, { decision })) return releaseUnused();
+      this.folderWriters.markInUse(turnId, keys);
+      route.recordDecision(decision);
+    };
+    if (this.folderWriters.ownsAll(turnId, keys)) return deliver();
+
+    // DB 確定用の予約は待機前に戻し、エージェントの個別取消にすぐ応答できるようにする。
+    client.releaseClaimedPermission(acpRequestId);
+    this.deferFolderPermission(turnCtx, sessionHandle, acpRequestId, requestSignal, keys, deliver);
   }
 
   private sharedWriteIdsAtApproval(route: PendingPermissionRoute): string[] {
@@ -5421,7 +5477,7 @@ export class SessionManager {
           rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys));
         }
         const client = route.sessionHandle.client;
-        if (!client.claimPendingPermission(route.acpRequestId))
+        if (route.requestSignal.aborted || !client.claimPendingPermission(route.acpRequestId))
           throw new OrchestratorError(
             "INVALID_STATE",
             `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
@@ -5719,6 +5775,7 @@ export class SessionManager {
       turnId,
       outboxId: effect.id,
       folderWait: new AbortController(),
+      folderPermissionTasks: new Set(),
       cancelled: false,
       finished: false,
       sessionHandle: null,
@@ -5753,8 +5810,9 @@ export class SessionManager {
       roots.length
         ? this.folderWriters.acquire(turnId, roots, turnCtx.folderWait.signal, "start").then(run)
         : run()
-    ).finally(() => {
+    ).finally(async () => {
       turnCtx.folderWait.abort();
+      await Promise.all(turnCtx.folderPermissionTasks);
       this.sessionUsers.delete(turnId);
       this.folderWriters.release(turnId);
       turnCtx.finished = true;
@@ -6303,7 +6361,7 @@ export class SessionManager {
             resolveDefaultPromptTimeoutMs(session.effort ?? thread.preferredEffort),
         });
       } finally {
-        // prompt 終了後は eventChain 自身がロック待ちでも終了処理に進めるようにする。
+        // ターン終了後に遅れて権限を配信しないよう、残ったロック待ちを中断する。
         turnCtx.folderWait.abort();
         turnCtx.budgetTimer?.dispose();
         turnCtx.budgetTimer = null;
@@ -6311,6 +6369,7 @@ export class SessionManager {
 
       // Wait for all queued stream / tool / permission event commits to settle
       await turnCtx.eventChain;
+      await Promise.all(turnCtx.folderPermissionTasks);
 
       if (this.abortedForCrashTest) {
         return;
@@ -6581,7 +6640,9 @@ export class SessionManager {
           ? this.discardTurnSession(turnCtx, turnCtx.sessionHandle)
           : undefined;
       // Drain already-queued events before settling the turn.
+      turnCtx.folderWait.abort();
       await turnCtx.eventChain.catch(() => undefined);
+      await Promise.all(turnCtx.folderPermissionTasks);
       if (disposal) {
         turnCtx.finished = true;
         this.clearPendingPermissionsForTurn(turnId, true);
@@ -8779,6 +8840,7 @@ export class SessionManager {
       }
 
       case "PermissionRequested": {
+        if (event.requestSignal.aborted) break;
         const state = this.commandQueue.getState();
         const thread = state.threads[threadId];
         const role: ThreadRole = thread?.role ?? "worker";
@@ -8994,129 +9056,148 @@ export class SessionManager {
           };
         };
 
-        let { policyResult, folders, neededFolders } = evaluate();
-        if (policyResult.outcome === "auto_allow" && neededFolders.length) {
-          const keys = neededFolders.map((folder) => folder.rootPath);
-          if (!this.folderWriters.tryAcquireAll(turnId, keys)) {
-            do {
-              const acquired = await this.waitForFolderLocks(turnCtx, keys);
-              if (!acquired || this.folderWaitCancelled(turnCtx, session)) {
-                this.folderWriters.releaseUnusedKeys(turnId, keys);
-                session.client.resolvePermission(event.requestId, { outcome: "cancelled" });
-                return;
-              }
-            } while (!this.folderWriters.tryAcquireAll(turnId, keys));
+        const initial = evaluate();
+        const keys = initial.neededFolders.map((folder) => folder.rootPath);
+        const respond = async (
+          policyResult: PermissionPolicyResult,
+          folders: readonly ProjectRepository[],
+        ) => {
+          const policy = policyResult.outcome;
+          if (policy === "auto_allow") {
+            if (session.client.resolvePermission(event.requestId, { decision: "approved" })) {
+              this.folderWriters.markInUse(turnId, keys);
+              recordDecision("approved");
+            } else {
+              this.folderWriters.releaseUnusedKeys(turnId, keys);
+            }
+            return;
+          }
+
+          // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
+          // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
+          const html = htmlToolDisplay(event.toolName, event.title, event.rawInput, {
+            hasExplicitToolName,
+            mcpServer: resolvedMcpServer,
+          });
+          const recordedToolName = html?.toolName ?? event.toolName;
+          if (policy === "deny_coordinator" || policy === "deny_secret") {
+            recordDecision(
+              "denied",
+              attachmentViolation
+                ? "deny_attachment_boundary"
+                : policy === "deny_coordinator" && thread?.readOnly
+                  ? "read_only"
+                  : policy,
+            );
+            session.client.resolvePermission(event.requestId, { decision: "denied" });
+            const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "RecordCoordinatorViolation",
+                projectId,
+                violationId: this.nextId(),
+                threadId,
+                turnId,
+                kind: "disallowed_tool",
+                detail:
+                  policy === "deny_secret"
+                    ? SECRET_PATH_DENIAL
+                    : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput, html)}`,
+              },
+            });
+            return;
+          }
+
+          const inputSummary = privileged
+            ? privilegedInputSummary(event.title, event.rawInput, resolvedMcpServer)
+            : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer, html);
+          if (
+            inputSummary === null ||
+            (privileged &&
+              (event.invalidPermissionOptions ||
+                (event.options.length > 0 &&
+                  !event.options.some((option) => option.kind === "allow_once"))))
+          ) {
+            session.client.resolvePermission(event.requestId, { decision: "denied" });
+            recordDecision("denied", "policy_denied");
+            console.warn(
+              "特権コマンドを拒否しました",
+              inputSummary === null
+                ? "確認できない長さです（上限 4,000 文字）"
+                : "今回だけの承認（allow_once）を確認できません",
+            );
+            return;
+          }
+          const permissionId = this.nextId();
+          this.pendingPermissions.set(permissionId, {
+            folders,
+            resolveFolders: () => evaluate().folders,
+            requestSignal: event.requestSignal,
+            recordDecision,
+            permissionId,
+            threadId,
+            turnId,
+            acpRequestId: event.requestId,
+            sessionHandle: session,
+          });
+          try {
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "RequestPermission",
+                projectId,
+                threadId,
+                turnId,
+                permissionId,
+                engineGeneration: session.generation,
+                acpRequestId: event.requestId,
+                toolName: recordedToolName,
+                toolKind: event.toolKind,
+                inputSummary,
+                ...(privileged ? { privileged: true } : {}),
+                trustLevel: activeTurnTrust,
+                origin: "acp",
+                ...(policyResult.outcome === "escalate"
+                  ? { escalationReason: policyResult.escalationReason }
+                  : {}),
+              },
+            });
+          } catch {
+            this.pendingPermissions.delete(permissionId);
+            if (!event.requestSignal.aborted)
+              session.client.resolvePermission(event.requestId, { outcome: "cancelled" });
+          }
+        };
+
+        if (
+          initial.policyResult.outcome !== "auto_allow" ||
+          this.folderWriters.tryAcquireAll(turnId, keys)
+        ) {
+          await respond(initial.policyResult, initial.folders);
+          break;
+        }
+        this.deferFolderPermission(
+          turnCtx,
+          session,
+          event.requestId,
+          event.requestSignal,
+          keys,
+          () => {
             const latest = evaluate();
-            policyResult = latest.policyResult;
-            folders = latest.folders;
+            let { policyResult } = latest;
             if (
               policyResult.outcome !== "auto_allow" ||
-              !this.foldersStillConnected(neededFolders) ||
-              neededFolders.length !== latest.neededFolders.length ||
-              !neededFolders.every((folder) => latest.neededFolders.some((f) => f.id === folder.id))
+              !this.folderTargetsUnchanged(initial.neededFolders, latest.neededFolders)
             ) {
               this.folderWriters.releaseUnusedKeys(turnId, keys);
               // 切断後は保護対象の一覧からも消える。auto_trusted でも既存の許可は引き継がない。
               if (policyResult.outcome === "auto_allow")
                 policyResult = escalate("outside_worktree");
             }
-          }
-          if (policyResult.outcome === "auto_allow") this.folderWriters.markInUse(turnId, keys);
-        }
-        const policy = policyResult.outcome;
-        if (policy === "auto_allow") {
-          recordDecision("approved");
-          session.client.resolvePermission(event.requestId, { decision: "approved" });
-          break;
-        }
-
-        // ACP は名前がない場合に、引数を含み得る表示タイトルを toolName に補う。
-        // 永続化する表示だけを整形し、上のポリシー判定には元の入力を使う。
-        const html = htmlToolDisplay(event.toolName, event.title, event.rawInput, {
-          hasExplicitToolName,
-          mcpServer: resolvedMcpServer,
-        });
-        const recordedToolName = html?.toolName ?? event.toolName;
-        if (policy === "deny_coordinator" || policy === "deny_secret") {
-          recordDecision(
-            "denied",
-            attachmentViolation
-              ? "deny_attachment_boundary"
-              : policy === "deny_coordinator" && thread?.readOnly
-                ? "read_only"
-                : policy,
-          );
-          session.client.resolvePermission(event.requestId, { decision: "denied" });
-          const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
-          await this.commandQueue.enqueue({
-            source: "runtime",
-            command: {
-              type: "RecordCoordinatorViolation",
-              projectId,
-              violationId: this.nextId(),
-              threadId,
-              turnId,
-              kind: "disallowed_tool",
-              detail:
-                policy === "deny_secret"
-                  ? SECRET_PATH_DENIAL
-                  : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput, html)}`,
-            },
-          });
-          break;
-        }
-
-        const inputSummary = privileged
-          ? privilegedInputSummary(event.title, event.rawInput, resolvedMcpServer)
-          : formatPermissionInputSummary(event.title, event.rawInput, resolvedMcpServer, html);
-        if (
-          inputSummary === null ||
-          (privileged &&
-            (event.invalidPermissionOptions ||
-              (event.options.length > 0 &&
-                !event.options.some((option) => option.kind === "allow_once"))))
-        ) {
-          session.client.resolvePermission(event.requestId, { decision: "denied" });
-          recordDecision("denied", "policy_denied");
-          console.warn(
-            "特権コマンドを拒否しました",
-            inputSummary === null
-              ? "確認できない長さです（上限 4,000 文字）"
-              : "今回だけの承認（allow_once）を確認できません",
-          );
-          break;
-        }
-        const permissionId = this.nextId();
-        this.pendingPermissions.set(permissionId, {
-          folders,
-          recordDecision,
-          permissionId,
-          threadId,
-          turnId,
-          acpRequestId: event.requestId,
-          sessionHandle: session,
-        });
-        await this.commandQueue.enqueue({
-          source: "runtime",
-          command: {
-            type: "RequestPermission",
-            projectId,
-            threadId,
-            turnId,
-            permissionId,
-            engineGeneration: session.generation,
-            acpRequestId: event.requestId,
-            toolName: recordedToolName,
-            toolKind: event.toolKind,
-            inputSummary,
-            ...(privileged ? { privileged: true } : {}),
-            trustLevel: activeTurnTrust,
-            origin: "acp",
-            ...(policyResult.outcome === "escalate"
-              ? { escalationReason: policyResult.escalationReason }
-              : {}),
+            return respond(policyResult, latest.folders);
           },
-        });
+        );
         break;
       }
 
