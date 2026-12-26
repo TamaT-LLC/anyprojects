@@ -539,12 +539,12 @@ describe("One-shot PR watch end to end", () => {
     expect(h.calls).toHaveLength(1);
     h.github.onCall = async () => {
       h.github.onCall = undefined;
-      await h.update({ config: watchConfig({ prNumber: 8 }) });
+      await h.update({ config: watchConfig({ watchStateChange: false }) });
       h.github.pr = openPr({ rollup: running });
     };
     await h.update({ enabled: true });
     await h.tick(MINUTE);
-    expect(h.calls.map((args) => args.at(-1))).toEqual(["number=7", "number=7", "number=8"]);
+    expect(h.calls).toHaveLength(3);
     expect(h.triggers).toEqual([]);
     expect(h.subscription()?.enabled).toBe(true);
   });
@@ -574,6 +574,51 @@ describe("One-shot PR watch end to end", () => {
       await h.tick(30_000);
       expect(h.triggers[0]?.summary).toContain("reason=activity_increased");
     }
+  });
+
+  it("starts a new run for every replacement, even with an identical config", async () => {
+    const h = await setup();
+    await h.create();
+    h.github.pr = openPr({ reviews: 1, rollup: running });
+    await h.tick();
+    const firstRun = h.runId();
+    await h.run({
+      type: "UpdateSubscription",
+      projectId: "p",
+      subscriptionId: "watch",
+      name: "Renamed",
+    });
+    await h.update({ enabled: true });
+    expect(h.runId()).toBe(firstRun);
+    expect(h.subscription()?.cursorStateJson).toContain("baseline");
+
+    await h.update({ config: watchConfig() });
+    expect(h.runId()).not.toBe(firstRun);
+    expect(JSON.parse(h.subscription()?.cursorStateJson ?? "")).toEqual({ runId: h.runId() });
+    // The new run polls without waiting and takes the current counts as its baseline.
+    h.github.pr = openPr({ reviews: 2, rollup: running });
+    await h.tick();
+    expect(h.calls).toHaveLength(2);
+    expect(h.triggers).toEqual([]);
+  });
+
+  it("stays bound to the pull request it was created for", async () => {
+    const h = await setup();
+    await h.create();
+    const before = h.subscription();
+    for (const config of [
+      watchConfig({ prNumber: 8 }),
+      { ...watchConfig(), repo: "acme/other" } as SubscriptionConfig,
+    ]) {
+      for (const enabled of [true, false]) {
+        await expect(h.update({ config, enabled })).rejects.toThrow(
+          "cannot be moved to another pull request",
+        );
+      }
+    }
+    expect(h.subscription()).toEqual(before);
+    await h.update({ config: { ...watchConfig(), repo: "Acme/App" } as SubscriptionConfig });
+    expect(h.subscription()?.config).toMatchObject({ repo: "Acme/App" });
   });
 
   it("rejects a trigger or poll state that was queued behind a restart", async () => {
@@ -778,6 +823,58 @@ describe("watch_github_pr", () => {
     );
     expect(results.every(({ isError }) => !isError)).toBe(true);
     expect(h.db.listSubscriptions()).toHaveLength(1);
+  });
+
+  it("takes a new baseline when repeated with the same arguments in the same millisecond", async () => {
+    const h = await setup();
+    const args = { prNumber: 7, repo: "acme/app" };
+    const id = String((await h.callTool(args)).payload["subscriptionId"]);
+    await h.tick();
+    const before = h.subscription(id);
+    expect(before?.cursorStateJson).toContain("baseline");
+    expect((await h.callTool(args)).payload).toMatchObject({ subscriptionId: id, replaced: true });
+    const after = h.subscription(id);
+    expect(after?.config).toEqual(before?.config);
+    expect(after?.cursorStateJson).not.toContain("baseline");
+    expect(parseGithubPrWatchRun(after?.cursorStateJson ?? null)?.runId).not.toBe(
+      parseGithubPrWatchRun(before?.cursorStateJson ?? null)?.runId,
+    );
+    await h.tick();
+    expect(h.calls).toHaveLength(2);
+  });
+
+  it("does not overwrite another subscription that holds the generated ID", async () => {
+    const holders: SubscriptionConfig[] = [
+      watchConfig({ prNumber: 8 }),
+      { source: "github_pr", repo: "acme/app", events: ["opened"] },
+    ];
+    for (const config of holders) {
+      const h = await setup();
+      const args = { prNumber: 7, repo: "acme/app" };
+      const id = String((await h.callTool(args)).payload["subscriptionId"]);
+      await h.run({ type: "DeleteSubscription", projectId: "p", subscriptionId: id });
+      await h.run({
+        type: "CreateSubscription",
+        projectId: "p",
+        subscriptionId: id,
+        name: "Holder",
+        config,
+        enabled: true,
+      });
+      const holder = h.subscription(id);
+      const { isError, payload } = await h.callTool(args);
+      expect(isError).toBe(false);
+      const newId = String(payload["subscriptionId"]);
+      expect(newId).not.toBe(id);
+      expect(payload).toMatchObject({ status: "watching", prNumber: 7, replaced: false });
+      expect(h.subscription(id)).toEqual(holder);
+      expect(h.subscription(newId)?.config).toMatchObject({ oneShot: { prNumber: 7 } });
+      expect((await h.callTool(args)).payload).toMatchObject({
+        subscriptionId: newId,
+        replaced: true,
+      });
+      expect(h.db.listSubscriptions()).toHaveLength(2);
+    }
   });
 
   it("is limited to trusted Coordinator turns", async () => {

@@ -1457,6 +1457,14 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
   }
 }
 
+/** The PR a one-shot watch belongs to, or `null` for every other subscription. */
+function oneShotWatchTarget(config: SubscriptionConfig): string | null {
+  const watch = getGithubPrOneShotWatch(config);
+  return watch !== null && config.source === "github_pr"
+    ? `${config.repo.toLowerCase()}#${watch.prNumber}`
+    : null;
+}
+
 function assertOneShotWatchWindow(config: SubscriptionConfig, now: number): void {
   const watch = getGithubPrOneShotWatch(config);
   if (watch && (watch.expiresAt <= now || watch.expiresAt > now + GITHUB_PR_WATCH_MAX_TTL_MS)) {
@@ -13750,19 +13758,25 @@ export function decide(
         validateSubscriptionConfig(command.config);
       }
       const nextConfig = command.config ?? existing.config;
-      const isOneShot = getGithubPrOneShotWatch(nextConfig) !== null;
-      if (isOneShot !== (getGithubPrOneShotWatch(existing.config) !== null)) {
+      const nextTarget = oneShotWatchTarget(nextConfig);
+      const existingTarget = oneShotWatchTarget(existing.config);
+      const isOneShot = nextTarget !== null;
+      if (isOneShot !== (existingTarget !== null)) {
         throw new OrchestratorError(
           "INVALID_STATE",
           "A one-shot PR watch cannot be converted to or from a recurring subscription",
         );
       }
+      if (nextTarget !== existingTarget) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "A one-shot PR watch cannot be moved to another pull request",
+        );
+      }
       const enabled = command.enabled ?? existing.enabled;
-      // Restarting a watch must not compare against the previous run's baseline.
-      const rearmed =
-        isOneShot &&
-        enabled &&
-        (!existing.enabled || !subscriptionConfigsEqual(existing.config, nextConfig));
+      // Restarting a watch must not compare against the previous run's baseline. Sending a config
+      // replaces the watch, even if every value happens to be the same.
+      const rearmed = isOneShot && enabled && (!existing.enabled || command.config !== undefined);
       if (rearmed) {
         assertOneShotWatchWindow(nextConfig, ctx.now);
       }

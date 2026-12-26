@@ -133,7 +133,8 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 * 必須チェックの報告待ちなど、GitHub がチェック全体を未完了としている間は、件数が0でも完了と判定しない。
 * チェックが1件もない間は、先頭コミットを確認してから90秒間は完了と判定しない。その後もチェックがなければ、チェックだけを監視している場合に限り `no_checks` として発火する。`headSha` を渡すと、同じ90秒間は別のコミットのチェックを無視する。
 * 発火と `enabled: false` への変更は、同じ `RecordSubscriptionTrigger` で確定する。以後は確認も起動も行わない。
-* 作成、置き換え、再開のたびに新しい `runId` を `cursor_state_json` に保存し、すぐに初回の確認を行う。以前の `runId` で始めた確認の結果は破棄する。発火した理由は同じ列の `firedReason` に残し、画面の「完了」と「期限切れ」はこの値で決める。
+* 監視の対象は作成時の `owner/name` と PR 番号に固定する。別の PR に変える `UpdateSubscription` は拒否する。
+* 作成、置き換え、再開のたびに（置き換え後の設定が同じでも）新しい `runId` を `cursor_state_json` に保存し、すぐに初回の確認を行う。以前の `runId` で始めた確認の結果は破棄する。発火した理由は同じ列の `firedReason` に残し、画面の「完了」と「期限切れ」はこの値で決める。
 * 信頼境界: `isValidGithubPrOneShotWatch` を満たす設定だけを `trusted` とし、通常の `github_pr` は `untrusted` のままにする。GitHub には件数と状態だけを問い合わせる。通知には検証済みの `owner/repo`、PR 番号、組み立てた URL、固定の列挙値、件数だけを入れる。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。

@@ -54,6 +54,7 @@ import {
   type SharedContextDocName,
   type SharedContextEntryDocName,
   type SharedContextProposalTargetDoc,
+  type SubscriptionRecord,
   type ThreadRole,
   type ThreadStatus,
   type TrustLevel,
@@ -4100,13 +4101,12 @@ export class UdsMcpServer {
     const { projectId } = grant;
     const repo = await this.resolveWatchedRepoSlug(grant, args);
     const repoKey = repo.toLowerCase();
-    const matches = Object.values(this.commandQueue.getState().subscriptions).filter(
-      ({ projectId: owner, config }) =>
-        owner === projectId &&
-        config.source === "github_pr" &&
-        config.repo.toLowerCase() === repoKey &&
-        getGithubPrOneShotWatch(config)?.prNumber === prNumber,
-    );
+    const watchesThisPr = ({ projectId: owner, config }: SubscriptionRecord) =>
+      owner === projectId &&
+      config.source === "github_pr" &&
+      config.repo.toLowerCase() === repoKey &&
+      getGithubPrOneShotWatch(config)?.prNumber === prNumber;
+    const matches = Object.values(this.commandQueue.getState().subscriptions).filter(watchesThisPr);
     const active = matches.filter(({ enabled }) => enabled);
     const existing = active[0] ?? matches[0];
     for (const { id } of cancel ? active : active.slice(1)) {
@@ -4134,28 +4134,37 @@ export class UdsMcpServer {
       },
     };
     // One ID per PR: concurrent calls collide on create instead of leaving two pollers.
-    const subscriptionId =
+    let subscriptionId =
       existing?.id ??
       `pr-watch-${sha256Hex(JSON.stringify([projectId, repoKey, prNumber])).slice(0, 32)}`;
-    const shared = { projectId, subscriptionId, name: `PR watch ${repo}#${prNumber}`, config };
+    const shared = { projectId, name: `PR watch ${repo}#${prNumber}`, config, enabled: true };
+    const create = () =>
+      this.commandQueue.enqueue({
+        source: "external",
+        command: { type: "CreateSubscription", ...shared, subscriptionId },
+      });
     const update = () =>
       this.commandQueue.enqueue({
         source: "external",
-        command: { type: "UpdateSubscription", ...shared, enabled: true },
+        command: { type: "UpdateSubscription", ...shared, subscriptionId },
       });
     if (existing) {
       await update();
     } else {
       try {
-        await this.commandQueue.enqueue({
-          source: "external",
-          command: { type: "CreateSubscription", ...shared, enabled: true },
-        });
+        await create();
       } catch (err) {
         if (!(err instanceof OrchestratorError) || err.code !== "ALREADY_EXISTS") {
           throw err;
         }
-        await update();
+        const holder = this.commandQueue.getState().subscriptions[subscriptionId];
+        if (holder && watchesThisPr(holder)) {
+          await update();
+        } else {
+          // Another subscription holds the ID; leave it alone.
+          subscriptionId = `pr-watch-${this.nextId().toLowerCase()}`;
+          await create();
+        }
       }
     }
     return {
