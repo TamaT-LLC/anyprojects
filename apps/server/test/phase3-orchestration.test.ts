@@ -63,6 +63,15 @@ function createTempGitRepo(baseDir: string): string {
   return repoPath;
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 function makeCtx(commandId: string, now: number) {
   let n = 0;
   return {
@@ -303,6 +312,11 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (msg.method === "session/set_mode") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "refused" } });
+    return;
+  }
+
   if (msg.method === "session/cancel") {
     log({ event: "session_cancel" });
     if (activePromptRpcId !== null) {
@@ -320,6 +334,16 @@ rl.on("line", async (line) => {
     log({ event: "session_prompt", promptText });
 
     if (promptText.includes("SCENARIO:SILENT_COORDINATOR")) return;
+
+    // 危険なモードへ移り、session/cancel にも応答しない。
+    if (promptText.includes("SCENARIO:UNSAFE_MODE")) {
+      activePromptRpcId = null;
+      sendUpdate(sessionId, {
+        sessionUpdate: "current_mode_update",
+        currentModeId: "bypassPermissions",
+      });
+      return;
+    }
 
     if (
       promptText.includes("SCENARIO:HANG_UNTIL_KILLED_WITH_PERM") &&
@@ -2469,18 +2493,8 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       expect(Number.isInteger(firstPid) && firstPid > 0).toBe(true);
 
       await expect
-        .poll(
-          () => {
-            try {
-              process.kill(firstPid, 0);
-              return false;
-            } catch (err) {
-              return (err as NodeJS.ErrnoException).code === "ESRCH";
-            }
-          },
-          { timeout: 5_000, interval: 25 },
-        )
-        .toBe(true);
+        .poll(() => isProcessAlive(firstPid), { timeout: 5_000, interval: 25 })
+        .toBe(false);
 
       const logsAfterTimeout = readJsonlLog(logPath);
       // 明示的な再試行前に送られたのは Coordinator と Worker で各1回。
@@ -2534,6 +2548,71 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     }
   }, 20_000);
 });
+
+it("ターン中に Claude の権限モードを戻せなければ、ターンを失敗させてプロセスを止める", async () => {
+  const dir = makeTempDir("ap-unsafe-mode-");
+  const logPath = join(dir, "acp.log");
+  const mockScript = writePhase3MockAcp(dir, logPath);
+  const server = await startAnyProjectsServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    scanThreadMarkersOnStartup: false,
+    engineSpecs: {
+      claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+    },
+  });
+  activeServers.push(server);
+  const client = await TestWsClient.connect(server.wsUrl);
+  try {
+    client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    await client.waitFor((f) => f.t === "snapshot");
+    client.send({
+      t: "command",
+      commandId: "c-project",
+      payload: {
+        type: "CreateProject",
+        projectId: "p",
+        repoId: "r",
+        primaryThreadId: "coord",
+        name: "UnsafeMode",
+        rootPath: createTempGitRepo(dir),
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "claude",
+      },
+    });
+    await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-project");
+    client.send({
+      t: "command",
+      commandId: "c-unsafe",
+      payload: {
+        type: "SendPrompt",
+        projectId: "p",
+        threadId: "coord",
+        turnId: "t-unsafe",
+        userMessageId: "u-unsafe",
+        text: "SCENARIO:UNSAFE_MODE",
+      },
+    });
+    await client.waitFor(
+      (f) =>
+        f.t === "delta" &&
+        f.ops.some(
+          (op) =>
+            op.op === "turn.upserted" && op.turn.id === "t-unsafe" && op.turn.status === "failed",
+        ),
+    );
+    expect(server.commandQueue.getState().turns["t-unsafe"]?.errorDetail).toContain(
+      "could not return to permission mode",
+    );
+    expect(server.mainDb.getLatestEngineSession("coord")?.status).toBe("crashed");
+    const pid = Number(readJsonlLog(logPath).find((e) => e["event"] === "session_prompt")?.["pid"]);
+    expect(pid).toBeGreaterThan(0);
+    await expect.poll(() => isProcessAlive(pid), { timeout: 5_000, interval: 25 }).toBe(false);
+  } finally {
+    await client.close();
+  }
+}, 20_000);
 
 it("稼働中の Coordinator で整理ヒント、WS 採用・Undo と三種類の Context 同期を確認する", async () => {
   const dir = makeTempDir("ap-curation-");

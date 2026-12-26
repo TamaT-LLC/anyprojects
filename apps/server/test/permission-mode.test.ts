@@ -901,6 +901,21 @@ describe("承認を求めた理由", () => {
           permission: expect.objectContaining({ status: "denied", escalationReason: reason }),
         }),
       );
+      const unsafe = JSON.stringify({ ...reason, folderName: "C:\\Users\\a\\docs" });
+      db.writer.prepare("UPDATE permissions SET escalation_reason_json = ?").run(unsafe);
+      db.writer
+        .prepare("UPDATE decisions SET evidence_json = ? WHERE id = 'decision:perm:new'")
+        .run(`{"summary":"ls","escalationReason":${unsafe}}`);
+      const sanitized = { code: reason.code, folderRepoId: reason.folderRepoId };
+      const reread = db.readOrchestratorState();
+      expect(reread.permissions["new"]?.escalationReason).toEqual(sanitized);
+      expect(reread.decisions["decision:perm:new"]?.evidence).toEqual({
+        summary: "ls",
+        escalationReason: sanitized,
+      });
+      request("unsafe", { ...reason, folderName: "/Users/a/docs" });
+      expect(state.permissions["unsafe"]?.escalationReason).toEqual(sanitized);
+
       const store = db.writer.prepare("UPDATE permissions SET escalation_reason_json = ?");
       for (const broken of ["{", "null", '{"code":"future_code"}']) {
         store.run(broken);

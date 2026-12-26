@@ -64,6 +64,7 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  parsePermissionEscalationReason,
   parseRoutingUpdatePatch,
   parseSlotRouteOverrideInput,
   projectContextCuration,
@@ -8823,6 +8824,7 @@ export function decide(
       const permissionSubscriptionId =
         command.subscriptionId ??
         (permissionTrustLevel === "untrusted" ? findTurnSubscriptionId(state, turn.id) : null);
+      const escalationReason = parsePermissionEscalationReason(command.escalationReason);
       const permission: Permission = {
         id: command.permissionId,
         threadId: command.threadId,
@@ -8841,7 +8843,7 @@ export function decide(
           : {}),
         ...(command.origin !== undefined ? { origin: command.origin } : {}),
         ...(permissionSubscriptionId ? { subscriptionId: permissionSubscriptionId } : {}),
-        ...(command.escalationReason ? { escalationReason: command.escalationReason } : {}),
+        ...(escalationReason ? { escalationReason } : {}),
       };
       events.push(
         {

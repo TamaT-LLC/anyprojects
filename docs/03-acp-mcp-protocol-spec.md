@@ -178,8 +178,10 @@ Claude の ACP セッションは常に `default`（Manual）で動かし、許�
 
 * `initialize` が `sessionCapabilities.options` を広告した場合は、`session/new` と `session/load`（fast fork を含む）の `configOptions` に `mode = "default"` を指定する。
 * 応答、`current_mode_update`、`config_option_update` で別のモードが報告されたら `session/set_mode` で戻す。`-32601` の場合は、広告された `mode` 設定を `session/set_config_option` で変更する。
+* 通知はセッション ID ごとに受信順で記録する。要求の応答を待つ間に届いた通知を、応答に含まれる `default` で打ち消さない。`session/new` と `session/load` の応答前に届いた通知も対象とする。
 * ターンの途中でも戻す。ただし `plan` は計画の承認を壊さないよう維持し、次のターンの前に戻す。
-* 戻せない場合はセッションの開始または `session/prompt` の送信を中止する。モードを報告しないアダプタには何も送らない。
+* 戻せない場合はセッションの開始または `session/prompt` の送信を中止する。ターンの途中なら `session/cancel` を送り、応答を待たずにターンを失敗させてエージェントのプロセスを破棄する。
+* モードを報告しないアダプタには何も送らない。
 
 #### 承認を求めた理由（`escalationReason`）
 ポリシーが承認に回した要求には、判定した分岐を `Permission.escalationReason` と Decision の `evidence.escalationReason` に記録する。判定結果は変えない。記録のない旧データや未知のコードでは理由を表示しない。
@@ -194,7 +196,7 @@ Claude の ACP セッションは常に `default`（Manual）で動かし、許�
 | `standard_mode` | 現在のモードがこの種類の操作を自動許可しない。`auto_worktree` での `fetch` なども含む |
 | `mcp_validation_required` | MCP の接続先が矛盾している、または引数を解釈できない |
 
-supervisor にも配信されるため、`folderName` はパスの末尾だけとし、絶対パスを含めない。
+supervisor にも配信されるため、`folderName` はパスの末尾だけとし、絶対パスを含めない。OS によらず `/` と `\` の両方を区切りとして扱う。区切り、`..`、ドライブ文字、制御文字を含む値は、記録時と DB からの読み込み時に捨てる。
 
 #### standard のファイル操作と承認要求
 * 自動許可（`trusted` ターン）: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。

@@ -19,3 +19,20 @@ export function isUnsafeWindowsPath(
 export function isAbsolutePreviewPath(path: string): boolean {
   return (path.startsWith("/") || /^[a-z]:[\\/]/i.test(path)) && !isUnsafeWindowsPath(path);
 }
+
+/** 表示用の名前として安全な、単一のパス区切り要素か。 */
+export function isPathSegmentName(name: string): boolean {
+  return (
+    name.trim().length > 0 &&
+    !/[\\/\p{Cc}\p{Zl}\p{Zp}\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(name) &&
+    !/^[a-z]:/i.test(name) &&
+    name !== "." &&
+    !name.includes("..")
+  );
+}
+
+/** 実行環境の OS によらず、POSIX と Windows のパスから末尾の名前だけを取り出す。 */
+export function pathDisplayName(path: string): string | undefined {
+  const name = path.split(/[\\/]/).filter(Boolean).at(-1);
+  return name !== undefined && isPathSegmentName(name) ? name : undefined;
+}

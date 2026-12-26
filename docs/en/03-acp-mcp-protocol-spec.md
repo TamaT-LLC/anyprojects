@@ -178,8 +178,10 @@ Always run Claude ACP sessions in `default` (Manual) so the `PermissionMode` abo
 
 * When `initialize` advertises `sessionCapabilities.options`, send `mode = "default"` in `configOptions` on `session/new` and `session/load`, including fast fork.
 * When a response, `current_mode_update` or `config_option_update` reports another mode, restore it with `session/set_mode`. On `-32601`, change the advertised `mode` option with `session/set_config_option`.
+* Record notifications per session ID in arrival order. A `default` in a response must not cancel out a notification that arrived while waiting for it. This includes notifications that arrive before the `session/new` or `session/load` response.
 * Restore the mode during a turn as well. Keep `plan` until the next turn so plan approval still works.
-* If the mode cannot be restored, stop before starting the session or sending `session/prompt`. Send nothing to adapters that report no mode.
+* If the mode cannot be restored, stop before starting the session or sending `session/prompt`. During a turn, send `session/cancel`, fail the turn without waiting for a reply and discard the agent process.
+* Send nothing to adapters that report no mode.
 
 #### Why approval was requested (`escalationReason`)
 When the policy escalates a request, record the branch that decided it in `Permission.escalationReason` and in the Decision's `evidence.escalationReason`. This does not change the outcome. Show no reason for older data without one or for unknown codes.
@@ -194,7 +196,7 @@ When the policy escalates a request, record the branch that decided it in `Permi
 | `standard_mode` | The current mode does not auto-allow this kind of action, such as `fetch` in `auto_worktree` |
 | `mcp_validation_required` | The MCP server is contradictory, or its arguments could not be parsed |
 
-Supervisors receive this data too, so `folderName` holds only the last path segment and never an absolute path.
+Supervisors receive this data too, so `folderName` holds only the last path segment and never an absolute path. Both `/` and `\` count as separators on every OS. Values containing a separator, `..`, a drive letter or control characters are dropped when recorded and when read from the DB.
 
 #### Standard file operations and approval requests
 * **Auto-allow (`trusted` turns)** reads and writes under the assigned `worktree_path` or private Workspace and `"anyprojects"` MCP tools.

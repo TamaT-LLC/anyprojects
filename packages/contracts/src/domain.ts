@@ -9,6 +9,7 @@ import type {
   WorkerRoutingMetadata,
 } from "./routing.js";
 import type { ToolFailureAttribution } from "./tool-diagnostics.js";
+import { isPathSegmentName } from "./windows-path.js";
 
 /** 未所属チャットの購読・イベント用の名前。projects の行は持たない。 */
 export const CHAT_SCOPE = "@chats";
@@ -547,7 +548,10 @@ export interface PermissionEscalationReason {
   readonly folderName?: string;
 }
 
-/** 保存済みの値を読む。未知のコードや壊れた値は、理由の記録がないものとして扱う。 */
+/**
+ * 保存済みの値や外部の値を読む。未知のコードや壊れた値は、理由の記録がないものとして扱う。
+ * パスになりうる `folderName` は捨て、絶対パスを配信しない。
+ */
 export function parsePermissionEscalationReason(value: unknown): PermissionEscalationReason | null {
   if (typeof value !== "object" || value === null) return null;
   const { code, folderRepoId, folderName } = value as Record<string, unknown>;
@@ -556,7 +560,7 @@ export function parsePermissionEscalationReason(value: unknown): PermissionEscal
   return {
     code: known,
     ...(typeof folderRepoId === "string" ? { folderRepoId } : {}),
-    ...(typeof folderName === "string" ? { folderName } : {}),
+    ...(typeof folderName === "string" && isPathSegmentName(folderName) ? { folderName } : {}),
   };
 }
 

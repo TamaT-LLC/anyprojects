@@ -2,7 +2,11 @@ import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { AcpSessionClient, type AcpSessionEvent } from "../src/index.js";
+import {
+  AcpSessionClient,
+  type AcpSessionEvent,
+  PermissionModeRecoveryError,
+} from "../src/index.js";
 
 type Json = Record<string, unknown>;
 interface Request {
@@ -105,6 +109,18 @@ const newIn =
   (mode: string): Handler =>
   (request, server) =>
     server.reply(request, { sessionId: "s1", modes: modes(mode) });
+const modeUpdate = (mode: string) => ({
+  sessionUpdate: "current_mode_update",
+  currentModeId: mode,
+});
+const optionUpdate = (mode: string) => ({
+  sessionUpdate: "config_option_update",
+  configOptions: [modeOption(mode)],
+});
+const notice = (update: Json, sessionId = "s1") => ({
+  method: "session/update",
+  params: { sessionId, update },
+});
 const setDefault = { sessionId: "s1", modeId: "default" };
 
 describe("Claude permission mode", () => {
@@ -355,4 +371,189 @@ describe("Claude permission mode", () => {
     expect(server.calls("session/prompt")).toEqual([]);
     expect(server.events.filter((e) => e.type === "TurnEnded")).toHaveLength(1);
   });
+
+  describe.each(["session/new", "session/load"])("%s の応答と前後する通知", (method) => {
+    const setModeCalls = async (
+      order: readonly ("notice" | "response")[],
+      update: Json,
+      responseMode: string,
+      sessionId = "s1",
+    ) => {
+      const server = serve({
+        [method]: (request, s) =>
+          s.send(
+            ...order.map((item) =>
+              item === "notice"
+                ? notice(update, sessionId)
+                : { id: request.id, result: { sessionId: "s1", modes: modes(responseMode) } },
+            ),
+          ),
+      });
+      await server.client.initialize();
+      if (method === "session/new") await server.client.newSession();
+      else await server.client.loadSession({ sessionId: "s1" });
+      return server.calls("session/set_mode");
+    };
+    const before = ["notice", "response"] as const;
+    const after = ["response", "notice"] as const;
+
+    it.each([
+      ["current_mode_update", modeUpdate],
+      ["config_option_update", optionUpdate],
+    ] as const)("%s を取りこぼさず、応答の default で巻き戻さない", async (_kind, update) => {
+      for (const order of [before, after]) {
+        expect(await setModeCalls(order, update("auto"), "default"), order.join()).toEqual([
+          setDefault,
+        ]);
+      }
+    });
+
+    it("通知が default でも、応答が別モードなら戻す", async () => {
+      expect(await setModeCalls(before, modeUpdate("default"), "auto")).toEqual([setDefault]);
+    });
+
+    it("別セッションの通知は、開始するセッションに影響しない", async () => {
+      expect(await setModeCalls(before, modeUpdate("auto"), "default", "other")).toEqual([]);
+    });
+  });
+
+  it("fork の応答前に届いた子セッションの通知も戻す", async () => {
+    const server = serve({
+      "session/load": (request, s) =>
+        s.send(notice(modeUpdate("auto"), "child"), {
+          id: request.id,
+          result: { sessionId: "child", modes: modes("default") },
+        }),
+    });
+    await server.client.initialize();
+    await server.client.loadSession({ sessionId: "s1", _meta: { fork: true } });
+    expect(server.calls("session/set_mode")).toEqual([{ sessionId: "child", modeId: "default" }]);
+  });
+
+  it("set_config_option を待つ間に別モードが届いたら、応答の default で見逃さない", async () => {
+    let calls = 0;
+    const server = serve({
+      "session/new": (request, s) =>
+        s.reply(request, { sessionId: "s1", configOptions: [modeOption("auto")] }),
+      "session/set_mode": (request, s) => s.fail(request, -32601),
+      "session/set_config_option": (request, s) => {
+        calls += 1;
+        s.send(...(calls === 1 ? [notice(modeUpdate("auto"))] : []), {
+          id: request.id,
+          result: { configOptions: [modeOption("default")] },
+        });
+      },
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    expect(calls).toBe(2);
+  });
+
+  it("モデル切替中に届いた別モードを、切替の古い応答で打ち消さない", async () => {
+    const server = serve({
+      "session/new": newIn("default"),
+      "session/set_config_option": (request, s) =>
+        s.send(notice(modeUpdate("auto")), {
+          id: request.id,
+          result: { configOptions: [modeOption("default")] },
+        }),
+      "session/set_mode": (request, s) => s.fail(request, -32603, "refused"),
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    await server.client.setModel("haiku");
+    // 通知をきっかけにした同期が失敗し終わってから、次のプロンプトを送る。
+    await expect.poll(() => server.calls("session/set_mode").length).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await expect(server.client.prompt({ prompt: "go" })).rejects.toThrow("refused");
+    expect(server.calls("session/prompt")).toEqual([]);
+  });
+
+  describe("ターン中に戻せない場合", () => {
+    const refuse: Handler = (request, s) => s.fail(request, -32603, "refused");
+    const ignore: Handler = (request, s) => {
+      s.update(modeUpdate("bypassPermissions"));
+      s.reply(request, {});
+    };
+
+    it.each([
+      ["拒否された", refuse],
+      ["成功を返しても変わらない", ignore],
+    ])("%s ときは、cancel に従わないエージェントでもターンを失敗させる", async (_name, setMode) => {
+      const server = serve({
+        "session/new": newIn("default"),
+        "session/prompt": (_request, s) => {
+          s.send({
+            id: "perm",
+            method: "session/request_permission",
+            params: {
+              sessionId: "s1",
+              toolCall: { toolCallId: "t" },
+              options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }],
+            },
+          });
+          s.update(modeUpdate("bypassPermissions"));
+        },
+        "session/set_mode": setMode,
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      await expect(server.client.prompt({ prompt: "go" })).rejects.toBeInstanceOf(
+        PermissionModeRecoveryError,
+      );
+      await expect.poll(() => server.calls("session/cancel")).toEqual([{ sessionId: "s1" }]);
+      expect(server.requests).toContainEqual(
+        expect.objectContaining({ id: "perm", result: { outcome: { outcome: "cancelled" } } }),
+      );
+      await expect(server.client.prompt({ prompt: "again" })).rejects.toThrow();
+      expect(server.calls("session/prompt")).toHaveLength(1);
+    });
+
+    it("待機中の失敗では cancel せず、次のプロンプトを送らない", async () => {
+      const server = serve({ "session/new": newIn("default"), "session/set_mode": refuse });
+      await server.client.initialize();
+      await server.client.newSession();
+      server.update(modeUpdate("auto"));
+      await expect.poll(() => server.calls("session/set_mode").length).toBe(1);
+      await expect(server.client.prompt({ prompt: "go" })).rejects.toThrow("refused");
+      expect(server.calls("session/cancel")).toEqual([]);
+      expect(server.calls("session/prompt")).toEqual([]);
+    });
+  });
+
+  it.each(["成功", "失敗"])(
+    "auto から戻す途中で plan に入ったら、要求が%sしても次のターンまで plan を保つ",
+    async (outcome) => {
+      const prompts: Request[] = [];
+      const held: Request[] = [];
+      const server = serve({
+        "session/new": newIn("default"),
+        "session/prompt": (request) => prompts.push(request),
+        "session/set_mode": (request) => held.push(request),
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      const first = server.client.prompt({ prompt: "plan it" });
+      await expect.poll(() => prompts.length).toBe(1);
+      server.update(modeUpdate("auto"));
+      await expect.poll(() => held.length).toBe(1);
+      server.update(modeUpdate("plan"));
+      const [prompt, setMode] = [prompts[0] as Request, held[0] as Request];
+      if (outcome === "成功") server.reply(setMode, {});
+      else server.fail(setMode, -32603);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(held).toHaveLength(1);
+      expect(server.calls("session/cancel")).toEqual([]);
+      server.reply(prompt, { stopReason: "end_turn" });
+      await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+
+      const second = server.client.prompt({ prompt: "do it" });
+      await expect.poll(() => held.length).toBe(2);
+      expect(prompts).toHaveLength(1);
+      server.reply(held[1] as Request, {});
+      await expect.poll(() => prompts.length).toBe(2);
+      server.reply(prompts[1] as Request, { stopReason: "end_turn" });
+      await second;
+    },
+  );
 });

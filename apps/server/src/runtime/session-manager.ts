@@ -17,6 +17,7 @@ import {
   isStructuredMcpTool,
   type McpServerStdioConfig,
   matchesMcpServerToolPrefix,
+  PermissionModeRecoveryError,
   ProcessCrashedError,
   QuotaExceededError,
 } from "@anyprojects/acp-adapters";
@@ -67,6 +68,7 @@ import {
   type PermissionEscalationCode,
   type PermissionEscalationReason,
   type PermissionMode,
+  pathDisplayName,
   redactSecretElicitationContent,
   requestsPrivilegeEscalation,
   resolveEffectivePermissionMode,
@@ -1142,12 +1144,13 @@ function describeProtectedFolderEscalation(
   const root = touches([]) ? undefined : roots.find((candidate) => touches([candidate]));
   if (root === undefined) return escalate("outside_worktree");
   const folderRepoId = params.protectedFolderRepoIds?.get(root);
+  const folderName = pathDisplayName(root);
   return {
     outcome: "escalate",
     escalationReason: {
       code: "unassigned_local_folder",
       ...(folderRepoId !== undefined ? { folderRepoId } : {}),
-      folderName: basename(root),
+      ...(folderName !== undefined ? { folderName } : {}),
     },
   };
 }
@@ -6211,14 +6214,17 @@ export class SessionManager {
         );
       }
     } catch (err) {
-      const timedOut = err instanceof AcpEngineError && err.timedOut;
-      if (timedOut && !this.abortedForCrashTest && turnCtx.sessionHandle?.unsubscribeEvents) {
+      // 応答しない、または危険な権限モードのまま動きうるプロセスは再利用せずに止める。
+      const discardSession =
+        err instanceof PermissionModeRecoveryError ||
+        (err instanceof AcpEngineError && err.timedOut);
+      if (discardSession && !this.abortedForCrashTest && turnCtx.sessionHandle?.unsubscribeEvents) {
         // Stop queueing new ACP notifications while draining already-queued events in eventChain.
         turnCtx.sessionHandle.unsubscribeEvents();
         turnCtx.sessionHandle.unsubscribeEvents = null;
       }
       await turnCtx.eventChain.catch(() => undefined);
-      if (timedOut && turnCtx.sessionHandle) {
+      if (discardSession && turnCtx.sessionHandle) {
         turnCtx.finished = true;
       }
 
@@ -6226,7 +6232,7 @@ export class SessionManager {
         return;
       }
 
-      if (timedOut && turnCtx.sessionHandle) {
+      if (discardSession && turnCtx.sessionHandle) {
         const staleSession = turnCtx.sessionHandle;
         this.clearPendingPermissionsForTurn(turnId, true);
         this.clearPendingElicitationsForTurn(turnId, true);
@@ -6245,7 +6251,7 @@ export class SessionManager {
         }
         if (!this.shuttingDown) {
           try {
-            // Mark the timed-out session crashed so the next turn starts a fresh session/new
+            // Mark the discarded session crashed so the next turn starts a fresh session/new
             // with deterministic crash_recovery rehydration instead of reloading a wedged session.
             this.mainDb.markEngineSessionCrashedIfActive(staleSession.engineSessionId);
           } catch {

@@ -33,6 +33,7 @@ import {
   type PermissionEnvelope,
   type PlanNodeStage,
   type ProofMode,
+  parsePermissionEscalationReason,
   type RedGreenProof,
   type RepositoryVerificationSpec,
   type ReviewFinding,
@@ -412,12 +413,18 @@ export function mapReviewVerdictRow(row: RawReviewVerdictRow): ReviewVerdict {
   };
 }
 
+function parseDecisionEvidence(raw: string | null): DecisionEvidenceRef | null {
+  const evidence = parseJsonSafe<DecisionEvidenceRef | null>(raw, null);
+  if (!evidence?.escalationReason) return evidence;
+  const { escalationReason: stored, ...rest } = evidence;
+  const escalationReason = parsePermissionEscalationReason(stored);
+  return escalationReason ? { ...rest, escalationReason } : rest;
+}
+
 export function mapDecisionRow(row: RawDecisionRow): Decision {
   const optionsRaw = parseJsonSafe<unknown>(row.options_json, []);
   const options = Array.isArray(optionsRaw) ? (optionsRaw as DecisionOption[]) : [];
-  const evidence = row.evidence_json
-    ? parseJsonSafe<DecisionEvidenceRef | null>(row.evidence_json, null)
-    : null;
+  const evidence = parseDecisionEvidence(row.evidence_json);
   const blockingScope = parseJsonSafe<DecisionBlockingScope>(row.blocking_scope_json, {
     blockedThreadIds: [],
     blockedNodeIds: [],
