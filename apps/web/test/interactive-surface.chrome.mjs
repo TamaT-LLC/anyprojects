@@ -56,7 +56,7 @@ function fixture() {
     ordinal: 2,
     sha256: "0".repeat(64),
     byteLength: new TextEncoder().encode(html).length,
-    untrusted: false,
+    untrusted: recipes,
     createdAt: Date.now(),
     surfaceId: "plan",
     revision: 1,
@@ -405,7 +405,20 @@ try {
   assert.equal(await evaluate("commands.length"), 1);
   await call("Page.navigate", { url: `${harness.origin}/?mode=recipes#recipes` });
   await wait("!!document.querySelector('[data-project-node=operations] button[title=Operations]')");
-  await click("[data-project-node=operations] button[title=Operations]");
+  await click("[data-project-node=operations] .ap-permission-button");
+  await wait(
+    "!!document.querySelector('main[data-thread-id=example] [data-html-artifact-id=demo]')",
+  );
+  await click("[data-project-node=operations] .ap-project-menu");
+  await wait("!!document.querySelector('[role=menu] .ap-library-delete')");
+  assert.deepEqual(
+    await evaluate(
+      "Array.from(document.querySelectorAll('[role=menu] [role=menuitem]'),button=>button.disabled)",
+    ),
+    [false, false, false],
+  );
+  await evaluate("document.querySelector('dialog.ap-library-menu').requestClose()");
+  await wait("!document.querySelector('[role=menu] .ap-library-delete')");
   await wait("!!document.querySelector('.ap-subscriptions button')");
   await click(".ap-subscriptions button");
   await wait("document.querySelectorAll('[data-cron-recipe]').length===4");

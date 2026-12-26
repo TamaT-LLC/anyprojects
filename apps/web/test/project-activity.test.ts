@@ -571,3 +571,24 @@ it("Global Home はプロジェクトを横断して表示中のスレッドの�
   });
   expect(activity.attention).toBe(3);
 });
+
+it.each(["failed", "blocked", "idle"] as const)(
+  "操作画面があっても %s の Worker の再開行を残す",
+  (status) => {
+    const t = worker("paused", status);
+    const summary = {
+      ...t,
+      conflictCount: 0,
+      pendingPermissionCount: 0,
+      pendingInteractiveCount: 1,
+      interruptedByRestart: status === "idle",
+    };
+    const activity = projectActivity({
+      ...empty,
+      threads: [t],
+      threadSummaries: { paused: summary },
+    });
+    expect(activity.waiting).toEqual([t]);
+    expect(activity.attention).toBe(2);
+  },
+);

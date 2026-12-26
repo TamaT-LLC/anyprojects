@@ -138,7 +138,10 @@ export function projectActivity(input: ActivityInput) {
     (sum, t) => sum + (t.pendingInteractiveCount ?? 0),
     0,
   );
-  for (const t of surfaceThreads) actionThreads.add(t.id);
+  // 操作画面が代替するのは入力待ちだけ。失敗・停止・再開の導線は残す。
+  for (const t of surfaceThreads) {
+    if (byId.get(t.id)?.status === "needs_input") actionThreads.add(t.id);
+  }
   const privilegedCommands = (input.privilegedCommands ?? []).filter(
     (command) => command.projectId === projectId && byId.has(command.threadId),
   );

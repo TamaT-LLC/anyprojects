@@ -370,7 +370,7 @@ export function groupProjectTreeThreads(params: {
       effectiveLoadedProjectId !== null &&
       effectiveLoadedProjectId !== "" &&
       summary.projectId === effectiveLoadedProjectId;
-    if (seenIds.has(summary.id) || (isLoadedProject && !summary.pendingInteractiveCount)) {
+    if (seenIds.has(summary.id) || isLoadedProject) {
       continue;
     }
     seenIds.add(summary.id);
@@ -1353,8 +1353,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 const isActive = () => isActiveProject(projectId);
                 const expanded = () => isProjectExpanded(projectId);
                 const projectItems = () => treeByProject()[projectId] ?? [];
-                const hasSurfaces = createMemo(() =>
-                  projectItems().some((t) => props.threadSummaries[t.id]?.pendingInteractiveCount),
+                const surfaceCount = createMemo(() =>
+                  projectItems().reduce(
+                    (sum, t) => sum + (props.threadSummaries[t.id]?.pendingInteractiveCount ?? 0),
+                    0,
+                  ),
                 );
                 const stats = createMemo(
                   () => computeProjectAggregateStatus(projectItems()),
@@ -1801,14 +1804,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <button
                             type="button"
                             title={
-                              hasSurfaces()
+                              surfaceCount()
                                 ? tr("{p0} pending", { p0: stats().pendingPermissionCount })
                                 : tr("{p0} awaiting permission — click to review", {
                                     p0: stats().pendingPermissionCount,
                                   })
                             }
                             aria-label={
-                              hasSurfaces()
+                              surfaceCount()
                                 ? `${project()?.name ?? projectId} · ${tr("{p0} pending", { p0: stats().pendingPermissionCount })}`
                                 : tr("Review {p0} pending permissions in {p1}", {
                                     p0: stats().pendingPermissionCount,
@@ -1867,7 +1870,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                   version: p.library?.version ?? 0,
                                 },
                                 blocked: () =>
-                                  stats().runningCount > 0 || stats().pendingPermissionCount > 0,
+                                  stats().runningCount > 0 ||
+                                  stats().pendingPermissionCount > surfaceCount(),
                               });
                             }}
                           >

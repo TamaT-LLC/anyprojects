@@ -420,6 +420,7 @@ describe("Multi-project sidebar tree & cross-project summaries", () => {
         preferredEngine: "codex",
         status: "reminded",
         remindAt: 999999,
+        pendingInteractiveCount: 1,
         pendingPermissionCount: 0,
         conflictCount: 0,
         updatedAt: 200,

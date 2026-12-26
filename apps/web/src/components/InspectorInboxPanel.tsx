@@ -1074,38 +1074,6 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
 
       {/* Keep approvals first, with external requests outside batch approval. */}
-      <Show when={props.activity.pendingInteractive.length}>
-        <section class="space-y-2" data-interactive-inbox>
-          <h3 class="text-xs font-semibold text-zinc-300">{tr("Interactive Surfaces")}</h3>
-          <For each={props.activity.pendingInteractive}>
-            {(surface) => (
-              <article class="space-y-1 rounded-lg border border-zinc-700 p-3 text-xs">
-                <strong class="break-words">{surface.title}</strong>
-                <div class="text-zinc-400">
-                  {props.activity.threadSummaries?.[surface.threadId]?.title}
-                </div>
-                <Show when={surface.untrusted}>
-                  <span class="mr-2 rounded bg-amber-500/10 px-1 text-amber-300">
-                    {tr("Untrusted external source")}
-                  </span>
-                </Show>
-                <button
-                  type="button"
-                  class="text-sky-300 hover:underline"
-                  data-locate-surface={surface.id}
-                  onClick={() =>
-                    props.onLocateSurface
-                      ? props.onLocateSurface(surface.threadId, surface.id)
-                      : props.onSelectThread(surface.threadId)
-                  }
-                >
-                  {tr("Open in conversation")}
-                </button>
-              </article>
-            )}
-          </For>
-        </section>
-      </Show>
       <Show when={props.activity.privilegedCommands.length}>
         <section
           data-privileged-command-tray="true"
@@ -1180,6 +1148,39 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               </fieldset>
             </details>
           </Show>
+        </section>
+      </Show>
+
+      <Show when={props.activity.pendingInteractive.length}>
+        <section class="space-y-2" data-interactive-inbox>
+          <h3 class="text-xs font-semibold text-zinc-300">{tr("Interactive Surfaces")}</h3>
+          <For each={props.activity.pendingInteractive}>
+            {(surface) => (
+              <article class="space-y-1 rounded-lg border border-zinc-700 p-3 text-xs">
+                <strong class="break-words">{surface.title}</strong>
+                <div class="text-zinc-400">
+                  {props.activity.threadSummaries?.[surface.threadId]?.title}
+                </div>
+                <Show when={surface.untrusted}>
+                  <span class="mr-2 rounded bg-amber-500/10 px-1 text-amber-300">
+                    {tr("Untrusted external source")}
+                  </span>
+                </Show>
+                <button
+                  type="button"
+                  class="text-sky-300 hover:underline"
+                  data-locate-surface={surface.id}
+                  onClick={() =>
+                    props.onLocateSurface
+                      ? props.onLocateSurface(surface.threadId, surface.id)
+                      : props.onSelectThread(surface.threadId)
+                  }
+                >
+                  {tr("Open in conversation")}
+                </button>
+              </article>
+            )}
+          </For>
         </section>
       </Show>
 
