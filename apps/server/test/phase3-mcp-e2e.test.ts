@@ -110,10 +110,10 @@ rl.on("line", (line) => {
       const interval = setInterval(() => {
         const path = "request-" + id + ".txt";
         if (!existsSync(path)) return;
-        const command = readFileSync(path, "utf8");
+        const {kind, rawInput} = JSON.parse(readFileSync(path, "utf8"));
         send({jsonrpc:"2.0",id,method:"session/request_permission",params:{
           sessionId:msg.params.sessionId,
-          toolCall:{toolCallId:"folder-write-" + id,title:"Shell",kind:"execute",rawInput:{command}},
+          toolCall:{toolCallId:"folder-" + id,title:kind,kind,rawInput},
           options:[{optionId:"allow_once",name:"Allow",kind:"allow_once"},
                    {optionId:"reject_once",name:"Reject",kind:"reject_once"}],
         }});
@@ -567,23 +567,27 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const projectId = "proj-mcp";
     const threadId = "folder-chat";
     const repoId = "local";
-    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("ap-write-"));
-    await queue.enqueueClientCommand(
-      "attach",
-      { type: "AttachRepository", projectId, repoId, rootPath, kind: "folder" },
-      undefined,
-      checkoutIdentity,
-    );
+    const attach = async (id: string) => {
+      const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir(`ap-${id}-`));
+      await queue.enqueueClientCommand(
+        randomUUID(),
+        { type: "AttachRepository", projectId, repoId: id, rootPath, kind: "folder" },
+        undefined,
+        checkoutIdentity,
+      );
+      return rootPath;
+    };
+    const rootPath = await attach(repoId);
     await queue.enqueueClientCommand("mode", {
       type: "UpdateProjectSettings",
       projectId,
       permissionMode: mode,
     });
-    const share = (sharedWrite: boolean) =>
+    const share = (sharedWrite: boolean, id = repoId) =>
       queue.enqueueClientCommand(randomUUID(), {
         type: "SetFolderSharedWrite",
         projectId,
-        repoId,
+        repoId: id,
         sharedWrite,
       });
     const startWriter = async () => {
@@ -610,9 +614,18 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await vi.waitFor(() => expect(existsSync(join(workspace, "ready.txt"))).toBe(true), {
       timeout: 8000,
     });
-    const request = (id = 904) => {
+    const request = ({
+      id = 904,
+      kind = "execute",
+      command = `touch "${rootPath}/edit.md"`,
+    }: {
+      id?: number;
+      kind?: "execute" | "read" | "search";
+      command?: string;
+    } = {}) => {
       const path = join(workspace, `request-${id}.txt`);
-      writeFileSync(`${path}.tmp`, `touch "${rootPath}/edit.md"`);
+      const rawInput = kind === "execute" ? { command } : { file_path: join(rootPath, "edit.md") };
+      writeFileSync(`${path}.tmp`, JSON.stringify({ kind, rawInput }));
       renameSync(`${path}.tmp`, path);
     };
     const outcome = (id = 904) =>
@@ -632,12 +645,21 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       );
     const waiting = () => sessionManager["activeTurns"].get(threadId)?.waitingFolderLockCount;
     const locks = sessionManager["folderWriters"];
+    const approve = (permissionId: string) =>
+      queue.enqueueClientCommand(randomUUID(), {
+        type: "ResolvePermission",
+        projectId,
+        permissionId,
+        decision: "approved",
+      });
     return {
       queue,
       projectId,
       threadId,
       repoId,
       rootPath,
+      attach,
+      approve,
       share,
       startWriter,
       request,
@@ -686,7 +708,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     },
   );
 
-  it("承認後のロック待ちで接続を解除した場合、ACP に拒否を返してロックを解放する", async () => {
+  it("複数フォルダの承認後に接続を解除した場合、ACP に拒否を返し全対象のロックを解放する", async () => {
     const ctx = await setupFolderPermission();
     const { queue, projectId, repoId, rootPath, locks } = ctx;
     // 担当 Worker がいると切断自体が禁止されるので、別の Chat で共有ロックを保持する。
@@ -703,14 +725,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       { timeout: 5000 },
     );
     await ctx.share(false);
-    ctx.request();
-    const { id } = await ctx.pending();
-    await queue.enqueueClientCommand("approve", {
-      type: "ResolvePermission",
-      projectId,
-      permissionId: id,
-      decision: "approved",
-    });
+    const free = await ctx.attach("extra");
+    ctx.request({ command: `cp "${free}/x" "${rootPath}/y"` });
+    await ctx.approve((await ctx.pending()).id);
     expect(ctx.waiting()).toBe(1);
     await queue.enqueueClientCommand("detach", { type: "DetachRepository", projectId, repoId });
     await queue.enqueueClientCommand("cancel", {
@@ -720,8 +737,142 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
     expect(ctx.waiting()).toBe(0);
-    expect(locks.tryAcquire("probe", rootPath)).toBe(true);
+    expect(locks.tryAcquireAll("probe", [free, rootPath])).toBe(true);
     locks.release("probe");
+  });
+
+  it("循環を閉じる複数フォルダの承認を取り消しても、先に許可した操作のロックは維持する", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const { locks, rootPath } = ctx;
+    ctx.request();
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"));
+    const free = await ctx.attach("extra");
+    const busy = await ctx.attach("other");
+    locks.tryAcquire("writer", busy);
+    const waiting = locks.acquire("writer", [rootPath]);
+    ctx.request({ id: 905, command: `cp "${free}/x" "${busy}/y"` });
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome(905)).toBe("cancelled"));
+    expect(locks.tryAcquire("probe", free)).toBe(true);
+    expect(locks.tryAcquire("probe", rootPath)).toBe(false);
+    locks.release("probe");
+    await ctx.queue.enqueueClientCommand("cancel", {
+      type: "CancelTurn",
+      projectId: ctx.projectId,
+      threadId: ctx.threadId,
+    });
+    expect(await waiting).toBe(true);
+    locks.release("writer");
+  });
+
+  it.each(["standard", "unassigned"] as const)(
+    "人手承認時に有効だった共通許可が待機中に取り消された場合は拒否する (%s)",
+    async (scenario) => {
+      const ctx = await setupFolderPermission(
+        scenario === "standard" ? "standard" : "auto_trusted",
+      );
+      const release = await ctx.startWriter();
+      if (scenario === "standard") await ctx.share(true);
+      ctx.request();
+      const { id, escalationReason } = await ctx.pending();
+      expect(escalationReason?.code).toBe(
+        scenario === "standard" ? "standard_mode" : "unassigned_local_folder",
+      );
+      if (scenario === "unassigned") await ctx.share(true);
+      await ctx.approve(id);
+      expect(ctx.waiting()).toBe(1);
+      await ctx.share(false);
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("reject_once"), { timeout: 5000 });
+      expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(true);
+      ctx.locks.release("probe");
+    },
+  );
+
+  it("今回限りの承認は共有を有効にしなくてもロック解放後に配信する", async () => {
+    const ctx = await setupFolderPermission();
+    const release = await ctx.startWriter();
+    ctx.request();
+    const { id, escalationReason } = await ctx.pending();
+    expect(escalationReason?.code).toBe("unassigned_local_folder");
+    await ctx.approve(id);
+    expect(ctx.waiting()).toBe(1);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+  });
+
+  it.each(["sh script.sh", "python3 -c 'run()'"])(
+    "auto_trusted でも対象を特定できないコマンドは共通許可先の全ロックを待つ (%s)",
+    async (command) => {
+      const ctx = await setupFolderPermission();
+      const release = await ctx.startWriter();
+      const free = await ctx.attach("extra");
+      await ctx.share(true);
+      await ctx.share(true, "extra");
+      ctx.request({ command });
+      await vi.waitFor(() => expect(ctx.waiting()).toBe(1));
+      expect(ctx.outcome()).toBeNull();
+      expect(ctx.permissions()).toEqual([]);
+      expect(ctx.locks.tryAcquire("probe", free)).toBe(true);
+      ctx.locks.release("probe");
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+      expect(ctx.locks.tryAcquire("probe", free)).toBe(false);
+      expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+    },
+  );
+
+  it("対象を特定できないコマンドの人手承認は共通許可先と未割り当ての両方を直列化する", async () => {
+    const ctx = await setupFolderPermission("standard");
+    const release = await ctx.startWriter();
+    const shared = await ctx.attach("extra");
+    await ctx.share(true, "extra");
+    ctx.request({ command: "sh script.sh" });
+    await ctx.approve((await ctx.pending()).id);
+    expect(ctx.waiting()).toBe(1);
+    release();
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+    expect(ctx.locks.tryAcquire("probe", shared)).toBe(false);
+    expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+  });
+
+  it("共通許可先が使用中でも読み取りや検索を待たせない", async () => {
+    const ctx = await setupFolderPermission("auto_trusted", true);
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    ctx.request({ kind: "read" });
+    ctx.request({ id: 905, kind: "search" });
+    await vi.waitFor(() =>
+      expect([ctx.outcome(), ctx.outcome(905)]).toEqual(["allow_once", "allow_once"]),
+    );
+    expect(ctx.waiting()).toBe(0);
+    release();
+  });
+
+  it("起動待ちの Chat は、先行ターンが追加で承認を受けるフォルダを占有しない", async () => {
+    const ctx = await setupFolderPermission("standard", true);
+    const { queue, projectId, threadId, rootPath, locks } = ctx;
+    const extra = await ctx.attach("extra");
+    ctx.request();
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"));
+    await ctx.share(true);
+    await ctx.share(true, "extra");
+    await queue.enqueueClientCommand("start", {
+      type: "StartChat",
+      projectId,
+      threadId: "starting",
+      turnId: "start-turn",
+      userMessageId: randomUUID(),
+      text: "STAY_RUNNING",
+    });
+    expect(queue.getActiveTurnForThread("starting")?.status).toBe("requested");
+    ctx.request({ id: 905, command: `touch "${extra}/edit.md"` });
+    await ctx.approve((await ctx.pending()).id);
+    await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
+    await queue.enqueueClientCommand("cancel", { type: "CancelTurn", projectId, threadId });
+    await vi.waitFor(() => expect(locks.ownsAll("start-turn", [rootPath, extra])).toBe(true));
   });
 
   it.each([true, false])(
@@ -756,14 +907,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const release = await ctx.startWriter();
     ctx.request();
     const { id } = await ctx.pending();
+    await ctx.approve(id);
     await ctx.share(true);
-    await ctx.queue.enqueueClientCommand("approve", {
-      type: "ResolvePermission",
-      projectId: ctx.projectId,
-      permissionId: id,
-      decision: "approved",
-    });
-    ctx.request(905);
+    ctx.request({ id: 905 });
     await vi.waitFor(() => expect(ctx.waiting()).toBe(2));
     await ctx.share(false);
     release();

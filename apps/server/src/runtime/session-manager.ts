@@ -843,56 +843,42 @@ export class FolderTurnLocks {
     phase: "permission" | "start" = "permission",
   ): Promise<boolean> {
     const ordered = [...new Set(keys)].sort();
-    const acquired: string[] = [];
     let abort!: () => void;
     const cancelled = new Promise<void>((resolve) => {
       abort = resolve;
     });
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      let index = 0;
       while (!signal?.aborted) {
-        const key = ordered[index];
-        if (key === undefined) return true;
-        const owner = this.owners.get(key);
-        if (!owner || owner.turnId === turnId) {
-          if (!owner) {
-            this.tryAcquire(turnId, key);
-            acquired.push(key);
-          }
-          index += 1;
-          continue;
+        // 部分取得すると、起動待ちのターンまで先行ターンの書き込みを妨げてしまう。
+        const missing = ordered.filter((key) => this.owners.get(key)?.turnId !== turnId);
+        if (!missing.length || this.tryAcquireAll(turnId, missing)) {
+          if (phase === "start") this.markInUse(turnId, ordered);
+          return true;
         }
-        if (this.waitsFor(owner.turnId, turnId)) {
-          this.releaseUnusedKeys(turnId, acquired);
-          // 実行中のターンでは循環を閉じるツール要求だけを取り消す。
-          if (phase === "permission") return false;
-          // 起動前なら全キーを手放せるため、先行ターンの終了後に先頭から取り直す。
-          acquired.length = 0;
-          index = 0;
-          await Promise.race([owner.done, cancelled]);
-          continue;
-        }
-        const wait = { turnId, key, done: owner.done };
-        this.waits.add(wait);
+        const contended = missing.flatMap((key) => {
+          const owner = this.owners.get(key);
+          return owner ? [{ key, owner }] : [];
+        });
+        if (contended.some(({ owner }) => this.waitsFor(owner.turnId, turnId))) return false;
+        const waits = contended.map(({ key, owner }) => ({ turnId, key, done: owner.done }));
+        for (const wait of waits) this.waits.add(wait);
         try {
-          await Promise.race([owner.done, cancelled]);
+          await Promise.race([Promise.all(waits.map((wait) => wait.done)), cancelled]);
         } finally {
-          this.waits.delete(wait);
+          for (const wait of waits) this.waits.delete(wait);
         }
       }
       return false;
     } finally {
       signal?.removeEventListener("abort", abort);
-      // ターン途中の待機を中断しても、進行中の書き込みのロックは終了まで維持する。
-      if (signal?.aborted) this.releaseUnusedKeys(turnId, acquired);
     }
   }
-  // DB トランザクション内では空きだけを確保する。競合分は確定後に待つ。
+  // DB 確定前の仮取得も全件一括。競合時は確定後に待つ。
   claimForApproval(turnId: string, keys: readonly string[]) {
-    const available = [...new Set(keys)].sort().filter((key) => !this.owners.has(key));
-    for (const key of available) this.tryAcquire(turnId, key);
-    return () => this.releaseKeys(turnId, available);
+    const missing = [...new Set(keys)].sort().filter((key) => !this.ownsAll(turnId, [key]));
+    if (!this.tryAcquireAll(turnId, missing)) return () => undefined;
+    return () => this.releaseUnusedKeys(turnId, missing);
   }
   releaseKeys(turnId: string, keys: readonly string[]): void {
     for (const key of keys) this.releaseKey(turnId, key);
@@ -1309,7 +1295,7 @@ function matchingFolderRoots(
   const touches = (paths: readonly string[]) =>
     targetsProtectedFolder(input, kind === "execute", cwd, paths);
   // 空集合でも一致する場合は解決不能。自動許可は止めるが、特定のフォルダには帰属させない。
-  return touches([]) ? [] : roots.filter((root) => touches([root]));
+  return touches([]) ? null : roots.filter((root) => touches([root]));
 }
 
 export function resolveFolderTargets(
@@ -1319,11 +1305,19 @@ export function resolveFolderTargets(
   folders: readonly ProjectRepository[],
 ) {
   const protectedFolderRoots = folders.map((folder) => folder.rootPath);
-  const roots = new Set(matchingFolderRoots(input, kind, cwd, protectedFolderRoots));
+  const matches = matchingFolderRoots(input, kind, cwd, protectedFolderRoots);
+  const roots = new Set(matches);
   const matchedFolders = folders.filter(
     (folder) => roots.has(folder.rootPath) && isCurrentLocalFolder(folder),
   );
-  return { protectedFolderRoots, matchedFolders };
+  // 明示された対象は承認理由に使う。スクリプト等、入力から全対象を特定できない
+  // 操作はロック範囲だけを広げ、特定のフォルダを指したとは扱わない。
+  const hasUnresolvableTarget =
+    matches === null ||
+    (kind === "execute" && !inspectCommandForAutoWorktree(input).safe) ||
+    (WORKER_FILE_WRITE_TOOL_KINDS.has(kind) &&
+      !extractCandidatePathsFromRawInput(input, PROTECTED_PATH_KEYS).length);
+  return { protectedFolderRoots, matchedFolders, hasUnresolvableTarget };
 }
 
 /** 保護フォルダに触れた要求について、どのフォルダかを特定する。 */
@@ -1339,7 +1333,7 @@ function describeProtectedFolderEscalation(
         params.toolKind,
         params.toolCwd ?? params.worktreePath,
         roots,
-      )[0];
+      )?.[0];
   if (root === undefined) return escalate("outside_worktree");
   const folderRepoId = matched?.[0]?.id ?? params.protectedFolderRepoIds?.get(root);
   const folderName = pathDisplayName(root);
@@ -5357,38 +5351,54 @@ export class SessionManager {
   private async deliverPermission(route: PendingPermissionRoute, decision: "approved" | "denied") {
     const { sessionHandle, turnId, acpRequestId, folders } = route;
     const keys = folders.map((folder) => folder.rootPath);
-    if (decision === "approved" && !this.folderWriters.ownsAll(turnId, keys)) {
-      const turnCtx = this.activeTurns.get(route.threadId);
-      if (
-        !turnCtx ||
-        turnCtx.turnId !== turnId ||
-        this.folderWaitCancelled(turnCtx, sessionHandle)
-      ) {
+    const turnCtx = this.activeTurns.get(route.threadId);
+    const releaseUnused = () => {
+      if (turnCtx?.turnId === turnId && turnCtx.finished) this.folderWriters.release(turnId);
+      else this.folderWriters.releaseUnusedKeys(turnId, keys);
+    };
+    if (decision === "denied") {
+      releaseUnused();
+    } else if (keys.length) {
+      const cancel = () => {
+        releaseUnused();
         sessionHandle.client.resolvePermission(acpRequestId, { outcome: "cancelled" });
-        return;
-      }
-      const newlyNeededKeys = keys.filter((key) => !this.folderWriters.ownsAll(turnId, [key]));
-      do {
-        const acquired = await this.waitForFolderLocks(turnCtx, keys);
-        if (!acquired || this.folderWaitCancelled(turnCtx, sessionHandle)) {
-          if (turnCtx.finished) this.folderWriters.release(turnId);
-          else this.folderWriters.releaseUnusedKeys(turnId, newlyNeededKeys);
-          sessionHandle.client.resolvePermission(acpRequestId, { outcome: "cancelled" });
+      };
+      if (!turnCtx || turnCtx.turnId !== turnId || this.folderWaitCancelled(turnCtx, sessionHandle))
+        return cancel();
+      if (!this.folderWriters.ownsAll(turnId, keys)) {
+        // PermissionResolved の同期通知時点を基準にする。要求後に共通許可を有効にしてから
+        // 承認する場合も、共有を有効にしない今回限りの承認もある。
+        const approvedWithSharedWriteIds = this.sharedWriteIdsAtApproval(route);
+        do {
+          const acquired = await this.waitForFolderLocks(turnCtx, keys);
+          if (!acquired || this.folderWaitCancelled(turnCtx, sessionHandle)) return cancel();
+          // 再開までに同じターンの別要求が仮取得を撤回した場合は取り直す。
+        } while (!this.folderWriters.tryAcquireAll(turnId, keys));
+        const { repositories } = this.commandQueue.getState();
+        if (
+          !this.foldersStillConnected(folders) ||
+          approvedWithSharedWriteIds.some((id) => repositories[id]?.sharedWrite !== true)
+        ) {
+          releaseUnused();
+          route.recordDecision("denied", "policy_denied");
+          sessionHandle.client.resolvePermission(acpRequestId, { decision: "denied" });
           return;
         }
-        // 再開までに同じターンの別要求が仮取得を撤回した場合は取り直す。
-      } while (!this.folderWriters.tryAcquireAll(turnId, keys));
-      if (!this.foldersStillConnected(folders)) {
-        this.folderWriters.releaseUnusedKeys(turnId, newlyNeededKeys);
-        route.recordDecision("denied", "policy_denied");
-        sessionHandle.client.resolvePermission(acpRequestId, { decision: "denied" });
-        return;
       }
+      this.folderWriters.markInUse(turnId, keys);
     }
     sessionHandle.lastActiveAt = this.now();
-    if (decision === "approved") this.folderWriters.markInUse(turnId, keys);
     route.recordDecision(decision);
     sessionHandle.client.resolvePermission(acpRequestId, { decision });
+  }
+
+  private sharedWriteIdsAtApproval(route: PendingPermissionRoute): string[] {
+    const { threads, repositories } = this.commandQueue.getState();
+    const thread = threads[route.threadId];
+    const assignedId = thread?.role === "worker" ? thread.repoId : null;
+    return route.folders
+      .filter((folder) => folder.id !== assignedId && repositories[folder.id]?.sharedWrite === true)
+      .map((folder) => folder.id);
   }
 
   private claimPermissionsBeforeCommit(events: readonly DomainEvent[]): (() => void) | undefined {
@@ -8961,35 +8971,37 @@ export class SessionManager {
                 ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
               });
 
-          const needed = new Set(assignedTargets.matchedFolders);
+          const needed = new Set(
+            assignedTargets.hasUnresolvableTarget
+              ? assignedWritable
+              : assignedTargets.matchedFolders,
+          );
           if (
             assignedFolder &&
             (WORKER_FILE_WRITE_TOOL_KINDS.has(event.toolKind) || event.toolKind === "execute")
           )
             needed.add(assignedFolder);
+          const protectedTargets = unassignedTargets.hasUnresolvableTarget
+            ? unassignedFolders
+            : unassignedTargets.matchedFolders;
           return {
             policyResult,
             neededFolders: [...needed],
-            folders: [
-              ...new Set([...assignedTargets.matchedFolders, ...unassignedTargets.matchedFolders]),
-            ],
+            folders: [...new Set([...needed, ...protectedTargets])],
           };
         };
 
         let { policyResult, folders, neededFolders } = evaluate();
         if (policyResult.outcome === "auto_allow" && neededFolders.length) {
           const keys = neededFolders.map((folder) => folder.rootPath);
-          const missingKeys = keys.filter((key) => !this.folderWriters.ownsAll(turnId, [key]));
-          if (missingKeys.length && !this.folderWriters.tryAcquireAll(turnId, missingKeys)) {
-            let waitKeys = missingKeys;
+          if (!this.folderWriters.tryAcquireAll(turnId, keys)) {
             do {
-              const acquired = await this.waitForFolderLocks(turnCtx, waitKeys);
+              const acquired = await this.waitForFolderLocks(turnCtx, keys);
               if (!acquired || this.folderWaitCancelled(turnCtx, session)) {
-                this.folderWriters.releaseUnusedKeys(turnId, missingKeys);
+                this.folderWriters.releaseUnusedKeys(turnId, keys);
                 session.client.resolvePermission(event.requestId, { outcome: "cancelled" });
                 return;
               }
-              waitKeys = keys;
             } while (!this.folderWriters.tryAcquireAll(turnId, keys));
             const latest = evaluate();
             policyResult = latest.policyResult;
@@ -9000,7 +9012,7 @@ export class SessionManager {
               neededFolders.length !== latest.neededFolders.length ||
               !neededFolders.every((folder) => latest.neededFolders.some((f) => f.id === folder.id))
             ) {
-              this.folderWriters.releaseUnusedKeys(turnId, missingKeys);
+              this.folderWriters.releaseUnusedKeys(turnId, keys);
               // 切断後は保護対象の一覧からも消える。auto_trusted でも既存の許可は引き継がない。
               if (policyResult.outcome === "auto_allow")
                 policyResult = escalate("outside_worktree");
