@@ -250,14 +250,16 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const rightAside = asides[1]?.hasAttribute("hidden") ? null : (asides[1] ?? null);
   const canCloseDetails = Boolean(rightAside);
   const hasProjectDialog = Boolean(doc.querySelector("dialog[open]"));
+  const leftOpen = !!leftAside && !leftAside.hasAttribute("hidden");
+  const overlay = state.window.matchMedia("(width < 1060px)").matches && (leftOpen || !!rightAside);
+  const leftToggle = doc.querySelector('.ap-header [aria-controls="ap-left"]');
   const accessiblePanels = Boolean(
-    (rightAside || doc.querySelector('button[data-open-details][aria-expanded="false"]')) &&
-      (!leftAside?.hasAttribute("hidden") ||
-        doc.querySelector(
-          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"]):not([hidden])',
-        )) &&
-      (!mainEl?.hasAttribute("inert") || rightAside || !leftAside?.hasAttribute("hidden")) &&
-      (!doc.querySelector(".ap-backdrop") || doc.querySelector(".ap-header")?.closest("[inert]")),
+    leftToggle?.getAttribute("aria-expanded") === String(leftOpen) &&
+      leftToggle.hasAttribute("hidden") === leftOpen &&
+      doc.querySelector("[data-open-details]")?.getAttribute("aria-expanded") ===
+        String(!!rightAside) &&
+      mainEl?.hasAttribute("inert") === overlay &&
+      !!doc.querySelector(".ap-backdrop") === overlay,
   );
 
   const threadButtons = leftAside
@@ -966,11 +968,7 @@ const selectThreadByIndex = registerCustomAction(
         )
         ?.click();
     if (doc.querySelector("#ap-left[hidden]")) {
-      doc
-        .querySelector<HTMLButtonElement>(
-          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
-        )
-        ?.click();
+      doc.querySelector<HTMLButtonElement>('button[aria-controls="ap-left"]')?.click();
     }
     const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
@@ -997,11 +995,7 @@ const createWorkerThread = registerCustomAction(
         )
         ?.click();
     if (doc.querySelector("#ap-left[hidden]")) {
-      doc
-        .querySelector<HTMLButtonElement>(
-          'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
-        )
-        ?.click();
+      doc.querySelector<HTMLButtonElement>('button[aria-controls="ap-left"]')?.click();
     }
     const leftAside = doc.querySelector("#ap-left:not([hidden])");
     if (!leftAside) {
@@ -1290,11 +1284,7 @@ const openFirstArena = registerCustomAction("openFirstArena", async (doc) => {
       )
       ?.click();
   if (doc.querySelector("#ap-left[hidden]"))
-    doc
-      .querySelector<HTMLButtonElement>(
-        'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
-      )
-      ?.click();
+    doc.querySelector<HTMLButtonElement>('button[aria-controls="ap-left"]')?.click();
   const btn =
     doc.querySelector<HTMLButtonElement>(
       'aside button[data-arena-item="arena-seed-01"][data-arena-status="ready"]',
@@ -1368,11 +1358,7 @@ const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) 
       )
       ?.click();
   if (doc.querySelector("#ap-left[hidden]"))
-    doc
-      .querySelector<HTMLButtonElement>(
-        'button:is([aria-label="Toggle projects"],[aria-label="プロジェクト一覧を切り替え"])',
-      )
-      ?.click();
+    doc.querySelector<HTMLButtonElement>('button[aria-controls="ap-left"]')?.click();
   const btn = doc.querySelector("aside button[data-reminder-wake]") as HTMLButtonElement | null;
   if (btn && !btn.disabled) {
     btn.click();

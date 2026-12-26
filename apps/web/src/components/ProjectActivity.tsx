@@ -254,10 +254,7 @@ export function WorkSummary(
         <Show when={rowIds().length}>
           <details
             open={
-              !(
-                typeof window !== "undefined" &&
-                window.matchMedia?.("(max-width: 540px), (pointer: coarse)")?.matches
-              )
+              !(typeof window !== "undefined" && window.matchMedia?.("(width < 640px)")?.matches)
             }
           >
             <summary

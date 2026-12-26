@@ -124,7 +124,7 @@ async function runDoctorChecks(origin, distDir) {
   }
 }
 
-function buildBombadilArgs(origin, rawArgs) {
+function buildBombadilArgs(origin, rawArgs, spec = specPath) {
   let headed = false;
   let hasTimeLimit = false;
   let hasReproduce = false;
@@ -179,7 +179,7 @@ function buildBombadilArgs(origin, rawArgs) {
     args.push("--time-limit", "30s");
   }
 
-  args.push(...forwarded, origin, specPath);
+  args.push(...forwarded, origin, spec);
   return args;
 }
 
@@ -267,7 +267,35 @@ async function main() {
   console.log("[bombadil-harness] doctor health checks passed");
 
   const bombadilCmd = resolveBombadilCommand();
-  const bombadilArgs = buildBombadilArgs(harness.origin, process.argv.slice(2));
+  const raw = process.argv.slice(2);
+  const single = raw.some((arg) => /^--(width|height|reproduce|headed)(=|$)/.test(arg));
+  const responsive = path.join(__dirname, "shell-responsive.spec.ts");
+  const full = buildBombadilArgs(
+    `${harness.origin}/?lang=en`,
+    raw,
+    raw.some((arg) => /^--(width|height)(=|$)/.test(arg)) ? responsive : specPath,
+  );
+  const result = await runPass(bombadilCmd, full);
+  if (result || single) return result;
+
+  const output = raw.indexOf("--output-path");
+  for (const [width, height, lang] of [
+    [1280, 800, "ja"],
+    [800, 800, "en"],
+    [800, 800, "ja"],
+    [390, 844, "en"],
+    [390, 844, "ja"],
+  ]) {
+    const args = ["--width", String(width), "--height", String(height), "--time-limit", "6s"];
+    if (output >= 0) args.push("--output-path", `${raw[output + 1]}-${width}-${lang}`);
+    const pass = buildBombadilArgs(`${harness.origin}/?lang=${lang}`, args, responsive);
+    const code = await runPass(bombadilCmd, pass);
+    if (code) return code;
+  }
+  return 0;
+}
+
+async function runPass(bombadilCmd, bombadilArgs) {
   console.log(
     `[bombadil-harness] running: ${path.basename(bombadilCmd)} ${bombadilArgs.join(" ")}`,
   );
