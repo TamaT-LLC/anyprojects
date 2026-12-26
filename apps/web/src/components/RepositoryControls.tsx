@@ -41,10 +41,10 @@ export function RepositorySelect(props: {
   const selected = () =>
     props.value === undefined ? props.repositories.find((r) => r.isPrimary)?.id : props.value;
   return (
-    <label class="flex min-w-0 flex-col gap-1 text-xs text-zinc-400">
+    <label class="flex min-w-0 flex-col gap-1 text-xs ap-ink-muted">
       {props.label}
       <select
-        class="w-full min-w-0 rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
+        class="w-full min-w-0 rounded-md border ap-line-strong ap-fill-well px-2 py-1.5 text-xs ap-ink-default"
         aria-label={props.label}
         disabled={props.disabled}
         onChange={(ev) => props.onChange(ev.currentTarget.value || null)}

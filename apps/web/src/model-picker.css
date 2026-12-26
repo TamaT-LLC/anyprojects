@@ -224,7 +224,7 @@
 .ap-sidebar .ap-model-detail {
   display: none;
 }
-@container workspace (max-width: 680px) {
+@container workspace (width < 800px) {
   .ap-model-detail {
     display: none;
   }
@@ -232,7 +232,7 @@
     max-width: 48cqi;
   }
 }
-@container workspace (max-width: 495px) {
+@container workspace (width < 600px) {
   .ap-model-trigger,
   .ap-effort-trigger {
     padding-inline: 6px;
@@ -246,7 +246,7 @@
     max-width: none;
   }
 }
-@container workspace (max-width: 360px) {
+@container workspace (width < 400px) {
   .ap-controls:has(.ap-command-toggle) .ap-effort-trigger span {
     display: none;
   }
@@ -254,7 +254,7 @@
     display: block;
   }
 }
-@media (max-width: 540px), (max-height: 425px) {
+@media (width < 640px), (max-height: 425px) {
   .ap-model-dialog {
     inset: auto 0 var(--picker-inset, 0) 0;
     margin-inline: auto;
@@ -304,7 +304,7 @@
     font-size: var(--text-lg);
   }
 }
-@media (max-width: 370px) {
+@media (width < 640px) {
   .ap-model-engines button {
     gap: 4px;
     font-size: var(--text-xs);
@@ -312,7 +312,7 @@
   }
 }
 
-@media (max-width: 540px), (pointer: coarse) {
+@media (width < 640px), (pointer: coarse) {
   .ap-model-dialog:has(.ap-model-list) {
     height: 86dvh;
     max-height: calc(var(--picker-viewport, 100dvh) - 8px);
@@ -334,7 +334,7 @@
     display: inline;
   }
 }
-@media (min-width: 390px) and (max-width: 540px) {
+@container workspace (400px <= width < 600px) {
   .ap-controls .ap-model-trigger .ap-model-detail:last-of-type {
     display: inline;
   }

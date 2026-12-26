@@ -229,7 +229,7 @@ export function WorkspaceHeader(props: {
       </Show>
       <div class="min-w-0 flex-1">
         <Show when={worker() || (chat() && props.projectName) || props.arenaTitle}>
-          <div class="truncate text-xs text-zinc-400">{props.projectName}</div>
+          <div class="truncate text-xs ap-ink-muted">{props.projectName}</div>
         </Show>
         <h1 class="truncate text-sm font-semibold" title={label()}>
           {label() ?? tr("Workspace")}
@@ -247,7 +247,7 @@ export function WorkspaceHeader(props: {
         </Show>
       </div>
       <Show when={!props.connected}>
-        <span role="status" class="text-xs text-amber-300">
+        <span role="status" class="text-xs ap-ink-privileged">
           {tr("Offline")}
         </span>
       </Show>
@@ -310,7 +310,7 @@ export function WorkspaceHeader(props: {
                   <span class="ap-unsaved" title={tr("Unsaved draft")} />
                 </Show>
                 <Show when={tool.id === "diff" && props.conflicts}>
-                  <span class="ap-unsaved bg-rose-400" title={tr("Worktree conflicts")} />
+                  <span class="ap-unsaved ap-fill-danger" title={tr("Worktree conflicts")} />
                 </Show>
               </button>
             )}

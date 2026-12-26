@@ -10,18 +10,18 @@ export function decodeLabel(value: string) {
 }
 const colors = new Map(
   Object.entries({
-    blue: "#84bfff",
-    purple: "#c4a1ff",
-    orange: "#ffbd77",
-    teal: "#59dac9",
-    goalRoot: "#80bfff",
-    target: "#80bfff",
-    closed: "#65e1ac",
-    sorry: "#ffad69",
-    error: "#ff8697",
-    open: "#ffd47a",
-    folded: "#c0a8ff",
-    note: "#bbc6d6",
+    blue: "var(--accent-fg)",
+    purple: "color-mix(in srgb, var(--accent-fg), var(--danger-fg) 40%)",
+    orange: "var(--privileged-fg)",
+    teal: "var(--success-fg)",
+    goalRoot: "var(--accent-fg)",
+    target: "var(--accent-fg)",
+    closed: "var(--success-fg)",
+    sorry: "var(--untrusted-fg)",
+    error: "var(--danger-fg)",
+    open: "var(--privileged-fg)",
+    folded: "color-mix(in srgb, var(--accent-fg), var(--danger-fg) 40%)",
+    note: "var(--fg-muted)",
   }),
 );
 function wrap(label: string) {
@@ -129,7 +129,7 @@ export function parseDiagram(source: string) {
     else nodes.set(id, box);
   }
   for (const n of [...nodes.values(), ...legend])
-    n.color = colors.get(classes.get(n.id) ?? "") ?? "#aec4df";
+    n.color = colors.get(classes.get(n.id) ?? "") ?? "var(--accent-fg)";
   const incoming = new Map<string, NodeBox[]>(),
     outgoing = new Map<string, NodeBox[]>();
   const roots = new Set<NodeBox>();

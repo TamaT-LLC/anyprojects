@@ -192,20 +192,20 @@ function CandidateCode(props: {
   return (
     <div class="flex flex-1 flex-col gap-2.5 p-3.5">
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 font-mono text-[11px]">
-          <span class="text-zinc-400">
+        <div class="flex items-center gap-2 font-mono text-xs">
+          <span class="ap-ink-muted">
             {tr(totals().fileCount === 1 ? "{count} file" : "{count} files", {
               count: totals().fileCount,
             })}
           </span>
-          <span class="text-emerald-400">+{totals().additions}</span>
-          <span class="text-rose-400">-{totals().deletions}</span>
+          <span class="ap-ink-success">+{totals().additions}</span>
+          <span class="ap-ink-danger">-{totals().deletions}</span>
         </div>
         <button
           type="button"
           disabled={!props.isConnected || props.entry.diffLoading}
           onClick={() => props.onRequestDiff(props.entry.threadId)}
-          class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          class="rounded border ap-line-strong ap-fill-raised px-2 py-0.5 text-xs font-medium ap-ink-default ap-hover-fill-raised disabled:opacity-50"
         >
           {props.entry.diffLoading ? tr("Loading…") : tr("Refresh Diff")}
         </button>
@@ -215,14 +215,14 @@ function CandidateCode(props: {
         {(errMsg) => (
           <div
             role="alert"
-            class="flex items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
+            class="flex items-center justify-between gap-2 rounded border ap-line-danger ap-fill-danger-surface px-2.5 py-1.5 text-xs ap-ink-danger"
           >
             <span class="min-w-0 truncate">{errMsg()}</span>
             <button
               type="button"
               disabled={!props.isConnected || props.entry.diffLoading}
               onClick={() => props.onRequestDiff(props.entry.threadId)}
-              class="shrink-0 rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+              class="shrink-0 rounded border ap-line-danger ap-fill-danger-surface px-2 py-0.5 text-xs font-medium ap-ink-danger ap-hover-fill-danger-surface disabled:opacity-50"
             >
               {tr("Retry Diff")}
             </button>
@@ -234,7 +234,7 @@ function CandidateCode(props: {
         <div
           role="status"
           data-arena-diff-stale={props.entry.threadId}
-          class="rounded border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200"
+          class="rounded border ap-line-privileged ap-fill-privileged-surface px-2.5 py-1.5 text-xs ap-ink-privileged"
         >
           {tr(
             "Diff is from an earlier turn/checkpoint — refresh or wait for the latest turn diff before adopting.",
@@ -243,7 +243,7 @@ function CandidateCode(props: {
       </Show>
 
       <Show when={props.entry.diff?.truncated}>
-        <div class="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[11px] text-amber-200">
+        <div class="rounded border ap-line-privileged ap-fill-privileged-surface px-2 py-1 text-xs ap-ink-privileged">
           {tr("Diff output truncated for size safety. Inspect full diff locally before adopting.")}
         </div>
       </Show>
@@ -251,7 +251,7 @@ function CandidateCode(props: {
       <Show
         when={files().length > 0}
         fallback={
-          <div class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11.5px] text-zinc-400">
+          <div class="rounded-lg border border-dashed ap-line-subtle ap-fill-well px-3 py-4 text-center text-xs ap-ink-muted">
             {props.entry.diffLoading
               ? tr("Loading checkpoint diff…")
               : props.entry.diff
@@ -270,14 +270,14 @@ function CandidateCode(props: {
                   type="button"
                   aria-pressed={selected()}
                   onClick={() => setSelectedFilePath(file.path)}
-                  class={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                  class={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-xs transition-colors ${
                     selected()
-                      ? "border-sky-500/50 bg-zinc-800 text-zinc-100"
-                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                      ? "ap-line-accent ap-fill-raised ap-ink-default"
+                      : "ap-line-subtle ap-fill-well ap-ink-muted ap-hover-ink-default"
                   }`}
                 >
                   <span
-                    class={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-[9px] font-bold ${badge().cls}`}
+                    class={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-xs font-bold ${badge().cls}`}
                   >
                     {badge().label}
                   </span>
@@ -290,10 +290,10 @@ function CandidateCode(props: {
 
         <Show when={activeFile()}>
           {(file) => (
-            <div class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
-              <div class="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1">
-                <span class="truncate font-mono text-[10.5px] text-zinc-200">{file().path}</span>
-                <span class="shrink-0 font-mono text-[11px] uppercase text-zinc-400">
+            <div class="overflow-hidden rounded-lg border ap-line-subtle ap-fill-well">
+              <div class="flex items-center justify-between border-b ap-line-subtle ap-fill-panel px-2.5 py-1">
+                <span class="truncate font-mono text-xs ap-ink-default">{file().path}</span>
+                <span class="shrink-0 font-mono text-xs uppercase ap-ink-muted">
                   {detectShikiLang(file().path)}
                 </span>
               </div>
@@ -875,9 +875,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     <div class="ap-arena flex min-h-0 min-w-0 flex-1 flex-col" data-mode={view()}>
       {/* Safe Mode Alert Banner */}
       <Show when={props.safeMode.active}>
-        <div class="flex items-center justify-between border-b border-amber-500/30 bg-amber-950/50 px-4 py-2 text-[12px] text-amber-200">
+        <div class="flex items-center justify-between border-b ap-line-privileged ap-fill-privileged-surface px-4 py-2 text-xs ap-ink-privileged">
           <div class="flex items-center gap-2">
-            <span class="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+            <span class="rounded ap-fill-privileged-surface px-1.5 py-0.5 font-mono text-xs font-bold uppercase ap-ink-privileged">
               {tr("Safe Mode")}
             </span>
             <span>
@@ -893,10 +893,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           <div
             role="alert"
             data-command-error="true"
-            class="flex items-center justify-between border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-[12px] text-rose-200"
+            class="flex items-center justify-between border-b ap-line-danger ap-fill-danger-surface px-4 py-2 text-xs ap-ink-danger"
           >
             <div class="flex min-w-0 items-center gap-2">
-              <span class="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-300">
+              <span class="rounded ap-fill-danger-surface px-1.5 py-0.5 font-mono text-xs uppercase ap-ink-danger">
                 {err().code}
               </span>
               <span class="break-words">{err().message}</span>
@@ -904,7 +904,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
             <button
               type="button"
               onClick={props.onDismissError}
-              class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50"
+              class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-xs ap-ink-danger ap-hover-fill-danger-surface"
             >
               {tr("Dismiss")}
             </button>
@@ -997,7 +997,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         </Show>
       </header>
       <Show when={pending().length}>
-        <div class="mx-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+        <div class="mx-3 flex flex-wrap items-center gap-2 rounded-lg border ap-line-privileged ap-fill-privileged-surface px-3 py-2 text-xs">
           <span class="mr-auto">
             {tr(
               pending().length === 1
@@ -1032,7 +1032,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
             <Show when={canUpgrade()}>
               <button
                 type="button"
-                class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5"
+                class="rounded-lg border ap-line-success ap-fill-success-surface px-3 py-1.5"
                 onClick={singleClick(() =>
                   props.onApproveArenaAndEnableAutoTrusted?.(
                     eligibleWorkers().map((t) => t.id),
@@ -1068,7 +1068,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         </p>
       </details>
       <Show when={reviewable() && isAnswerOnlyComparison()}>
-        <div class="flex flex-wrap items-center justify-between gap-2 bg-sky-950/30 px-4 py-2 text-sm text-zinc-300">
+        <div class="flex flex-wrap items-center justify-between gap-2 ap-fill-accent-surface px-4 py-2 text-sm ap-ink-default">
           {tr("No file changes in this comparison — review the answers and close when done")}
           <Button type="button" variant="primary" onClick={() => setDecision("close")}>
             {tr("Done · Close comparison")}
@@ -1127,7 +1127,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           {(entry) => (
             <>
               <div class="flex-1 min-w-0">
-                <strong class="block truncate text-[13px]">{label(entry())}</strong>
+                <strong class="block truncate text-sm">{label(entry())}</strong>
                 <span class="ap-version-state block truncate">{stateLabel(entry())}</span>
               </div>
               <button
@@ -1254,7 +1254,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                         props.onResolvePermission && pending().some((p) => p.threadId === workerId)
                       }
                     >
-                      <div class="ap-scroll max-h-[45%] shrink-0 overflow-y-auto">
+                      <div class="ap-scroll ap-arena-file-limit shrink-0 overflow-y-auto">
                         <For each={pending().filter((p) => p.threadId === workerId)}>
                           {(permission) => (
                             <PermissionCard

@@ -103,7 +103,7 @@
   background: transparent;
 }
 
-@media (max-width: 767px) {
+@media (width < 640px) {
   .ap-usage-dialog {
     left: 0;
     right: 0;
@@ -391,7 +391,7 @@
   font-size: var(--text-xs);
   color: var(--danger-fg);
 }
-@media (max-width: 767px) {
+@media (width < 640px) {
   .ap-login-actions :is(a, button) {
     padding: 10px 12px;
     font-size: var(--text-sm);

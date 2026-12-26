@@ -391,14 +391,14 @@ export function createAttachmentView(state: AttachmentState, enabled: () => bool
   const Tray = () => (
     <>
       <Show when={error()}>
-        <div role="alert" class="text-sm text-rose-400">
+        <div role="alert" class="text-sm ap-ink-danger">
           {error()}
         </div>
       </Show>
       <div class="flex flex-wrap gap-2 max-h-40 overflow-auto">
         <For each={entries()}>
           {(e) => (
-            <div class="flex items-center gap-2 max-w-full rounded-lg border border-zinc-600 p-1 text-xs">
+            <div class="flex items-center gap-2 max-w-full rounded-lg border ap-line-strong p-1 text-xs">
               <Show when={e.preview} fallback={<span>▤</span>}>
                 {(url) => <img alt="" src={url()} class="size-10 rounded object-cover" />}
               </Show>
@@ -572,7 +572,7 @@ export function SentAttachment(props: {
     <button
       type="button"
       ref={observe}
-      class="my-1 flex max-w-full cursor-pointer items-center gap-2 rounded-lg border border-zinc-600 p-2 text-xs"
+      class="my-1 flex max-w-full cursor-pointer items-center gap-2 rounded-lg border ap-line-strong p-2 text-xs"
       aria-label={tr("Download {p0}", { p0: props.item.name })}
       onClick={() => void load(true)}
     >

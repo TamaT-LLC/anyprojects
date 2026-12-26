@@ -33,7 +33,7 @@ export function McpReadinessBanner(props: {
   return (
     <section
       data-mcp-readiness={props.frame.phase}
-      class="mb-2 min-w-0 rounded-xl border border-white/15 bg-white/5 p-3 text-xs"
+      class="mb-2 min-w-0 rounded-xl border ap-line-strong ap-fill-raised p-3 text-xs"
     >
       <strong aria-live="polite">
         {props.frame.phase === "preparing"
@@ -48,10 +48,10 @@ export function McpReadinessBanner(props: {
               <span
                 class="rounded-full px-2 py-0.5"
                 classList={{
-                  "bg-amber-400/15 text-amber-200":
+                  "ap-fill-privileged-surface ap-ink-privileged":
                     server.state === "startup_error" || server.detailCode === "timeout",
-                  "bg-emerald-400/15 text-emerald-200": server.state === "ready",
-                  "bg-white/10":
+                  "ap-fill-success-surface ap-ink-success": server.state === "ready",
+                  "ap-fill-raised":
                     server.state !== "startup_error" &&
                     server.state !== "ready" &&
                     server.detailCode !== "timeout",
@@ -67,7 +67,7 @@ export function McpReadinessBanner(props: {
         <div class="mt-2 flex flex-wrap gap-2">
           <button
             type="button"
-            class="rounded-lg bg-white/15 px-3 py-2"
+            class="rounded-lg ap-fill-raised px-3 py-2"
             disabled={!props.frame.canRetry}
             onClick={() => props.resolve(props.frame.attempt, "retry")}
           >
@@ -75,7 +75,7 @@ export function McpReadinessBanner(props: {
           </button>
           <button
             type="button"
-            class="rounded-lg bg-sky-400/20 px-3 py-2"
+            class="rounded-lg ap-fill-accent-surface px-3 py-2"
             onClick={() => props.resolve(props.frame.attempt, "continue")}
           >
             {tr("Continue with available tools")}
