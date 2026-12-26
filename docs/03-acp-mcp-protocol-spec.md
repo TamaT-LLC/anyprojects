@@ -121,10 +121,18 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | 設計の節の追加・更新、有効な項目の退役、またはその両方を提案する。`untrusted` ターンでは実行できない。新しい案の検証が通ると旧保留案を却下する。人が採用する際に対象の節と項目の有効性を照合し、無関係な編集を残して一括反映する。直近の整理は競合を確認してワンクリックで取り消せる。 |
 | `get_routing_config` | `{}` | 現在のプリセット、固定スロット、全6スロットの解決結果、エンジンごとの導入状況と取得済みモデル一覧（`modelsFetched`、`routingAuthoritative` 付き）、スロット別に直近50件までの実績件数と合格率を返す。実績には、実際に動いたエンジン、モデル、effort の組ごとの内訳（`generations`、新しい順に最大8件。省いた件数は `omittedGenerations`）が付き、`sampleSize`、`passRate`、`adoptRate`、`avgRepairs`、`avgReviewRejects` を比較できる。設定の変更もモデル一覧の取得も行わない |
 | `propose_routing_update` | `{ source: "user_request" \| "research", summary, updates: [{ slot, target }] }` | 1〜6スロットの変更を1枚の Decision（`reason: "routing_update_proposal"`）にまとめ、`{ decisionId, status: "pending", updatesCount, summary }` を返す。設定は承認まで変わらない。`target` を省略するか `null` にすると固定を外す |
+| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
 
 `propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。根拠にしたモデルが変わった推薦の扱いは 02 章「モデルごとの Routing 実績」を参照。
+
+`watch_github_pr` は `subscriptions` に `source: "github_pr"` と `config.oneShot` を保存する。テーブル定義は変えない。`repo` を省略すると、`repoId`（省略時は既定のリポジトリ）の `origin` から github.com の `owner/name` を求める。同じ PR への再実行は既存の監視を置き換え、基準値を取り直す。確認間隔は15〜300秒（既定30秒）、期限は5〜1440分（既定120分）。
+
+* 発火条件: PR が `OPEN` でなくなる（`state_changed`）、未完了のチェックがなくなる（`checks_settled`）、レビュー数またはコメント数が初回の値を上回る（`activity_increased`）、期限を過ぎる（`expired`）。同時に成立した場合はこの順で1つを選ぶ。
+* チェックが1件もない間は、先頭コミットを確認してから90秒間は完了と判定しない。その後もチェックがなければ、チェックだけを監視している場合に限り `no_checks` として発火する。`headSha` を渡すと、同じ90秒間は別のコミットのチェックを無視する。
+* 発火と `enabled: false` への変更は、同じ `RecordSubscriptionTrigger` で確定する。以後は確認も起動も行わない。
+* 信頼境界: `isValidGithubPrOneShotWatch` を満たす設定だけを `trusted` とし、通常の `github_pr` は `untrusted` のままにする。GitHub には件数と状態だけを問い合わせる。通知には検証済みの `owner/repo`、PR 番号、組み立てた URL、固定の列挙値、件数だけを入れる。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
 

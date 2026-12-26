@@ -498,7 +498,11 @@ function cloneFailoverSuggestions(
 function cloneSubscriptionConfig(config: SubscriptionConfig): SubscriptionConfig {
   switch (config.source) {
     case "github_pr":
-      return { ...config, events: [...config.events] };
+      return {
+        ...config,
+        events: [...config.events],
+        ...(config.oneShot ? { oneShot: { ...config.oneShot } } : {}),
+      };
     case "github_ci":
       return config.workflowNames !== undefined
         ? { ...config, workflowNames: [...config.workflowNames] }

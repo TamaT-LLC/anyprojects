@@ -1,6 +1,7 @@
 import {
   ALL_SUBSCRIPTION_SOURCES,
   type GithubPrSubscriptionEvent,
+  getGithubPrOneShotWatch,
   isValidCronExpression,
   type ProjectRepository,
   type SubscriptionConfig,
@@ -15,8 +16,10 @@ import {
   type CreateSubscriptionInput,
   countEnabledSubscriptions,
   formatSubscriptionSourceLabel,
+  getPrWatchStatus,
   isExternalSubscriptionSource,
   isUntrustedSubscription,
+  PrWatchBadge,
   SubscriptionSourceBadge,
   UntrustedBadge,
 } from "./subscription-meta.js";
@@ -267,8 +270,18 @@ export function buildSubscriptionConfigFromDraft(
 
 export function summarizeSubscriptionConfig(config: SubscriptionConfig): string {
   switch (config.source) {
-    case "github_pr":
+    case "github_pr": {
+      const watch = getGithubPrOneShotWatch(config);
+      if (watch) {
+        const signals = [
+          ...(watch.watchChecks !== false ? [tr("Checks finished")] : []),
+          ...(watch.watchReviewsAndComments !== false ? [tr("New reviews or comments")] : []),
+          ...(watch.watchStateChange !== false ? [tr("Merged or closed")] : []),
+        ];
+        return `${config.repo}#${watch.prNumber} · ${signals.join(", ")}`;
+      }
       return `${config.repo} · ${config.events.map((event) => tr(event)).join(", ")}`;
+    }
     case "github_ci":
       return `${config.repo}${config.branch ? ` @ ${config.branch}` : ""}`;
     case "slack":
@@ -412,7 +425,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
 
       <p class="ap-help">
         {tParts(
-          "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
+          "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
           { coordinator: <strong>Coordinator</strong> },
         )}
       </p>
@@ -657,6 +670,12 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           <For each={props.subscriptions}>
             {(sub) => {
               const label = () => (sub.source === "cron" ? tr("Run now") : tr("Check now"));
+              const watch = () => getGithubPrOneShotWatch(sub.config);
+              // The server rejects restarting a watch whose deadline has passed.
+              const cannotRestart = () => {
+                const current = watch();
+                return !sub.enabled && current !== null && current.expiresAt <= Date.now();
+              };
               const [pending, setPending] =
                 createSignal<Pick<SubscriptionRecord, "lastTriggeredAt" | "lastError">>();
               const requested = () =>
@@ -688,7 +707,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                         type="checkbox"
                         aria-label={tr("Enable subscription {p0}", { p0: sub.name })}
                         checked={sub.enabled}
-                        disabled={!canEdit()}
+                        disabled={!canEdit() || cannotRestart()}
                         onChange={(ev) => {
                           const next = ev.currentTarget.checked;
                           ev.currentTarget.checked = sub.enabled;
@@ -701,6 +720,14 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   </div>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <SubscriptionSourceBadge source={sub.source} />
+                    <Show when={watch()}>
+                      {(current) => (
+                        <PrWatchBadge
+                          prNumber={current().prNumber}
+                          status={getPrWatchStatus(sub) ?? "stopped"}
+                        />
+                      )}
+                    </Show>
                     <Show when={isUntrustedSubscription(sub)}>
                       <UntrustedBadge />
                     </Show>

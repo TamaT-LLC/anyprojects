@@ -3801,6 +3801,19 @@ export class GitWorktreeService {
     });
   }
 
+  /** URL of the `origin` remote, or `null` when the repository has none. */
+  async getOriginUrl(repoPath: string): Promise<string | null> {
+    const result = await this.runGit(
+      resolve(repoPath),
+      ["remote", "get-url", "origin"],
+      true,
+      true,
+      undefined,
+      { timeoutMs: 1_500 },
+    );
+    return result.exitCode === 0 && result.stdout.length > 0 ? result.stdout : null;
+  }
+
   /**
    * Read-only git summary for Coordinator's `git_summary` MCP tool (safe Bash alternative).
    */

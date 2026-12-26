@@ -74,12 +74,13 @@ Compare actual outputs and results from different approaches or engines under id
 Review a starter recipe before creating a subscription. Cron offers presets and immediate execution (`Run now`). Local Cron is trusted by default.
 
 * **Sources**
-  1. `github_pr` polls a selected repository with `gh` for new PRs and review comments.
+  1. `github_pr` polls a selected repository with `gh` for new PRs and review comments. The Coordinator can also watch a single PR once with `watch_github_pr`. It wakes once when checks finish, reviews or comments increase, the PR is merged or closed, or the watch expires, and the watch ends at the same time. Waiting consumes no LLM tokens.
   2. `github_ci` detects CI failures on PRs or a target branch.
   3. `slack` watches selected channels for mentions and bug reports via Slack Socket Mode.
   4. `cron` schedules maintenance such as gardening or regression audits using standard five-field expressions.
 * **Untrusted input gate**
   * Mark all turns triggered by external input such as PR comments or Slack messages with `trust_level = "untrusted"`.
+  * Only a one-shot PR watch wakes a `trusted` turn. Its wakeup contains the validated `owner/repo`, the PR number, fixed state names and counts. It never contains text from GitHub such as PR titles, bodies, comments, branch names, user names or check names.
   * Require **explicit human approval** for Coordinator `spawn_worker` and permissions involving file changes or external communication on `untrusted` turns to prevent remote code execution via prompt injection.
 
 ### 2.8 Mobile Companion for iOS and Android

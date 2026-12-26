@@ -5,7 +5,8 @@ import type { TrustLevel } from "./domain.js";
  *
  * External event sources that wake the Coordinator autonomously. Every source that carries
  * text authored outside this machine (PR comments, CI logs, Slack messages) is ALWAYS
- * `untrusted`; only `cron` (whose prompt is authored locally by the user) may be `trusted`.
+ * `untrusted`. Only `cron` (whose prompt is authored locally by the user) and one-shot PR watches
+ * (which carry no external text at all) may be `trusted`.
  */
 export type SubscriptionSource = "github_pr" | "github_ci" | "slack" | "cron";
 
@@ -20,14 +21,40 @@ export const DEFAULT_SUBSCRIPTION_POLL_INTERVAL_SECONDS = 60;
 
 export type GithubPrSubscriptionEvent = "opened" | "review_comment" | "issue_comment";
 
+export const GITHUB_PR_WATCH_MIN_TTL_MS = 5 * 60_000;
+export const GITHUB_PR_WATCH_DEFAULT_TTL_MS = 2 * 60 * 60_000;
+export const GITHUB_PR_WATCH_MAX_TTL_MS = 24 * 60 * 60_000;
+/** GraphQL `Int` upper bound: larger PR numbers cannot be queried. */
+export const GITHUB_PR_NUMBER_MAX = 2_147_483_647;
+
+/**
+ * Single-PR watch that fires once and then disables itself. Its trigger carries only counts and
+ * fixed enum values, which is why it is the one `github_pr` form that may wake a trusted turn.
+ */
+export interface GithubPrOneShotWatchConfig {
+  readonly prNumber: number;
+  /** Fire when every check on the PR head has finished. Default `true`. */
+  readonly watchChecks?: boolean;
+  /** Fire when the review or comment count rises above the baseline. Default `true`. */
+  readonly watchReviewsAndComments?: boolean;
+  /** Fire when the PR is merged or closed. Default `true`. */
+  readonly watchStateChange?: boolean;
+  /** Head commit just pushed; checks of an older head are ignored during the startup grace. */
+  readonly expectedHeadOid?: string;
+  /** Epoch ms. The watch fires with reason `expired` once this passes. */
+  readonly expiresAt: number;
+}
+
 export interface GithubPrSubscriptionConfig {
   readonly source: "github_pr";
   /** `owner/name` passed to `gh --repo`. */
   readonly repo: string;
+  /** Empty for a one-shot watch, which does not read event streams. */
   readonly events: readonly GithubPrSubscriptionEvent[];
   /** Only PRs targeting this base branch; `null` = any base. */
   readonly baseBranch?: string | null;
   readonly pollIntervalSeconds?: number;
+  readonly oneShot?: GithubPrOneShotWatchConfig;
 }
 
 export interface GithubCiSubscriptionConfig {
@@ -100,7 +127,8 @@ export interface SubscriptionTriggerPayload {
 }
 
 /**
- * Single source of truth for subscription trust.
+ * Single source of truth for the trust of a subscription source. Use
+ * {@link resolveSubscriptionConfigTrustLevel} when the config is available.
  *
  * - `github_pr` / `github_ci` / `slack` ALWAYS resolve to `"untrusted"`; `requested` is ignored
  *   so a config can never downgrade the gate.
@@ -120,10 +148,60 @@ export function resolveSubscriptionTrustLevel(
   }
 }
 
-/** Resolves the trust level for a full config (reads `CronSubscriptionConfig.trustLevel`). */
+const GITHUB_REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** `owner/name` that is safe to place in a github.com URL and in a trusted prompt. */
+export function isValidGithubRepoSlug(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    GITHUB_REPO_SLUG_PATTERN.test(value) &&
+    value.split("/").every((segment) => segment !== "." && segment !== "..")
+  );
+}
+
+export function isGitOid(value: unknown): value is string {
+  return typeof value === "string" && GIT_OID_PATTERN.test(value);
+}
+
+/** Validates a persisted or client-supplied one-shot watch, including at least one active signal. */
+export function isValidGithubPrOneShotWatch(value: unknown): value is GithubPrOneShotWatchConfig {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const watch = value as Partial<Record<keyof GithubPrOneShotWatchConfig, unknown>>;
+  const signals = [watch.watchChecks, watch.watchReviewsAndComments, watch.watchStateChange];
+  return (
+    Number.isInteger(watch.prNumber) &&
+    (watch.prNumber as number) >= 1 &&
+    (watch.prNumber as number) <= GITHUB_PR_NUMBER_MAX &&
+    Number.isSafeInteger(watch.expiresAt) &&
+    (watch.expiresAt as number) > 0 &&
+    signals.every((signal) => signal === undefined || typeof signal === "boolean") &&
+    signals.some((signal) => signal !== false) &&
+    (watch.expectedHeadOid === undefined || isGitOid(watch.expectedHeadOid))
+  );
+}
+
+/** The one-shot watch of `config`, or `null` for every other subscription. */
+export function getGithubPrOneShotWatch(
+  config: SubscriptionConfig,
+): GithubPrOneShotWatchConfig | null {
+  return config.source === "github_pr" && isValidGithubPrOneShotWatch(config.oneShot)
+    ? config.oneShot
+    : null;
+}
+
+/**
+ * Resolves the trust level for a full config. A valid one-shot PR watch is `trusted` because its
+ * trigger never contains text from GitHub; every other external config stays `untrusted`.
+ */
 export function resolveSubscriptionConfigTrustLevel(config: SubscriptionConfig): TrustLevel {
-  return config.source === "cron"
-    ? resolveSubscriptionTrustLevel(config.source, config.trustLevel)
+  if (config.source === "cron") {
+    return resolveSubscriptionTrustLevel(config.source, config.trustLevel);
+  }
+  return getGithubPrOneShotWatch(config) !== null
+    ? "trusted"
     : resolveSubscriptionTrustLevel(config.source);
 }
 

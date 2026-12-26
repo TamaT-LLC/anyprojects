@@ -201,7 +201,21 @@ function isCommandAllowedForHarnessAuth(type, authContext) {
   return false;
 }
 
+function isOneShotPrWatch(config) {
+  const watch = config.source === "github_pr" ? config.oneShot : undefined;
+  return (
+    typeof watch === "object" &&
+    watch !== null &&
+    Number.isInteger(watch.prNumber) &&
+    watch.prNumber >= 1 &&
+    Number.isSafeInteger(watch.expiresAt)
+  );
+}
+
 function resolveSubscriptionTrustLevel(config) {
+  if (isOneShotPrWatch(config)) {
+    return "trusted";
+  }
   if (config.source === "cron") {
     return config.trustLevel === "untrusted" ? "untrusted" : "trusted";
   }
@@ -224,7 +238,9 @@ function validateSubscriptionConfig(config) {
       return typeof config.repo === "string" &&
         config.repo.includes("/") &&
         Array.isArray(config.events) &&
-        config.events.length > 0
+        (config.oneShot === undefined
+          ? config.events.length > 0
+          : isOneShotPrWatch(config) && config.events.length === 0)
         ? null
         : "github_pr requires repo and events";
     case "github_ci":

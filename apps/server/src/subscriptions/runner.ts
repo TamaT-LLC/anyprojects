@@ -1,6 +1,7 @@
 import {
   type DaemonPhase,
   DEFAULT_SUBSCRIPTION_POLL_INTERVAL_SECONDS,
+  getGithubPrOneShotWatch,
   resolveSubscriptionConfigTrustLevel,
   type SubscriptionConfig,
   type SubscriptionRecord,
@@ -29,6 +30,14 @@ import {
   type StreamFetchResult,
   selectNewEvents,
 } from "./github.js";
+import {
+  buildPrWatchEvent,
+  evaluatePrWatch,
+  fetchPrWatchSnapshot,
+  type PrWatchReason,
+  type PrWatchSnapshot,
+  parsePrWatchCursor,
+} from "./github-pr-watch.js";
 import {
   createSlackConnector,
   matchesSlackSubscription,
@@ -198,7 +207,8 @@ interface SlackConnectionState {
 /**
  * Evaluates `github_pr` / `github_ci` (polling via `gh`), `slack` (one shared Socket Mode
  * connection) and `cron` subscriptions, and reports each new external event through
- * `recordTrigger` exactly once (stable `dedupeKey`, cursor persisted per event).
+ * `recordTrigger` exactly once (stable `dedupeKey`, cursor persisted per event). A one-shot PR
+ * watch reports a single event and is disabled with it.
  *
  * Safe mode: never polls, connects or fires. Daemon phase other than `running`: never fires
  * (polls are skipped; Slack envelopes are still ACKed but dropped).
@@ -402,7 +412,7 @@ export class SubscriptionRunner {
         outcome = await this.launch(subscriptionId, () =>
           freshSubscription.config.source === "cron"
             ? this.runCronNow(freshSubscription, pollNow)
-            : this.pollGithub(freshSubscription),
+            : this.pollGithub(freshSubscription, pollNow),
         );
       }
     }
@@ -430,11 +440,14 @@ export class SubscriptionRunner {
       case "github_pr":
       case "github_ci": {
         const last = this.lastPolledAt.get(subscription.id);
-        if (last !== undefined && now - last < pollIntervalMs(subscription)) {
+        const expiresAt = getGithubPrOneShotWatch(subscription.config)?.expiresAt;
+        const justExpired =
+          expiresAt !== undefined && last !== undefined && last < expiresAt && now >= expiresAt;
+        if (last !== undefined && now - last < pollIntervalMs(subscription) && !justExpired) {
           return null;
         }
         this.lastPolledAt.set(subscription.id, now);
-        return () => this.pollGithub(subscription);
+        return () => this.pollGithub(subscription, now);
       }
       case "slack":
         return null;
@@ -507,7 +520,58 @@ export class SubscriptionRunner {
     }
   }
 
-  private async pollGithub(initial: SubscriptionRecord): Promise<PollOutcome> {
+  /** Polls a one-shot PR watch; recording its trigger also disables the subscription. */
+  private async pollPrWatch(initial: SubscriptionRecord, now: number): Promise<PollOutcome> {
+    const { config } = initial;
+    const watch = getGithubPrOneShotWatch(config);
+    if (config.source !== "github_pr" || watch === null) {
+      const error = "invalid one-shot PR watch";
+      await this.reportState(initial, error);
+      return { triggered: 0, error };
+    }
+    let snapshot: PrWatchSnapshot | null = null;
+    let error: string | null = null;
+    try {
+      snapshot = await fetchPrWatchSnapshot(this.ghContext(), config.repo, watch.prNumber);
+    } catch (err) {
+      error = errorMessage(err);
+    }
+    const subscription = this.deps.getSubscription(initial.id);
+    if (!subscription?.enabled || hasSubscriptionConfigChanged(initial, subscription)) {
+      return EMPTY_OUTCOME;
+    }
+    let cursor = parsePrWatchCursor(subscription.cursorStateJson);
+    let reason: PrWatchReason | null = now >= watch.expiresAt ? "expired" : null;
+    if (snapshot) {
+      ({ cursor, reason } = evaluatePrWatch(watch, cursor, snapshot, now));
+    }
+    const cursorStateJson = cursor ? JSON.stringify(cursor) : null;
+    if (reason === null) {
+      await this.reportState(subscription, error, cursorStateJson);
+      return { triggered: 0, error };
+    }
+    if (!this.canFire()) {
+      return EMPTY_OUTCOME;
+    }
+    const event = buildPrWatchEvent({
+      repo: config.repo,
+      prNumber: watch.prNumber,
+      reason,
+      armedAt: cursor?.armedAt ?? now,
+      snapshot,
+      baseline: cursor?.baseline ?? null,
+    });
+    return this.recordSingleTrigger(
+      subscription,
+      buildTrigger(subscription, event),
+      cursorStateJson,
+    );
+  }
+
+  private async pollGithub(initial: SubscriptionRecord, now: number): Promise<PollOutcome> {
+    if (initial.config.source === "github_pr" && initial.config.oneShot !== undefined) {
+      return this.pollPrWatch(initial, now);
+    }
     const initialStreams = readStreams(initial);
     if (initial.config.source === "github_pr") {
       for (const kind of initial.config.events) {
@@ -609,7 +673,7 @@ export class SubscriptionRunner {
       return { triggered: 0, error };
     }
     if (!this.canFire()) return EMPTY_OUTCOME;
-    return this.recordCronTrigger(
+    return this.recordSingleTrigger(
       subscription,
       buildTrigger(subscription, {
         dedupeKey: `cron:${subscription.id}:manual:${now}`,
@@ -654,7 +718,7 @@ export class SubscriptionRunner {
       }
       return EMPTY_OUTCOME;
     }
-    return this.recordCronTrigger(
+    return this.recordSingleTrigger(
       subscription,
       buildTrigger(subscription, {
         dedupeKey: `cron:${subscription.id}:${slot}`,
@@ -665,7 +729,7 @@ export class SubscriptionRunner {
     );
   }
 
-  private async recordCronTrigger(
+  private async recordSingleTrigger(
     initial: SubscriptionRecord,
     trigger: SubscriptionTriggerPayload,
     cursorStateJson: string | null,

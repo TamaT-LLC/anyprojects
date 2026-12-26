@@ -121,7 +121,7 @@ export function truncateBody(text: string): string {
   return text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}\n…(truncated)` : text;
 }
 
-async function runGhJson(ctx: GhContext, args: readonly string[]): Promise<unknown> {
+export async function runGhJson(ctx: GhContext, args: readonly string[]): Promise<unknown> {
   const result = await ctx.runner("gh", args, {
     cwd: ctx.cwd,
     env: ctx.env,

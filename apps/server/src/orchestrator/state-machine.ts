@@ -29,6 +29,8 @@ import {
   type ExtraAllowedCommandRule,
   type FailoverSuggestion,
   formatSurfaceSubmissionPrompt,
+  GITHUB_PR_WATCH_MAX_TTL_MS,
+  getGithubPrOneShotWatch,
   type InboxItemKind,
   type IntegrationTrain,
   type IntegrationTrainMember,
@@ -43,6 +45,8 @@ import {
   isTrashExpired,
   isValidAutonomousTurnLimit,
   isValidCronExpression,
+  isValidGithubPrOneShotWatch,
+  isValidGithubRepoSlug,
   isValidPrivilegedArgv,
   isValidPrivilegedReason,
   LIBRARY_NAME_MAX_LENGTH,
@@ -80,7 +84,6 @@ import {
   resolveProjectRepairSettings,
   resolveSlotPin,
   resolveSubscriptionConfigTrustLevel,
-  resolveSubscriptionTrustLevel,
   resolveThreadEvidenceFields,
   resolveWorkerRoute,
   responseContainsFreeformInput,
@@ -1411,6 +1414,18 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
       if (!GITHUB_REPO_PATTERN.test(config.repo)) {
         fail(`repo must be "owner/name" (got "${config.repo}")`);
       }
+      if (config.oneShot !== undefined) {
+        if (!isValidGithubPrOneShotWatch(config.oneShot) || !isValidGithubRepoSlug(config.repo)) {
+          fail(
+            "oneShot requires a valid repo, prNumber, expiresAt and at least one watched signal",
+          );
+        }
+        if (!Array.isArray(config.events) || config.events.length > 0) {
+          fail("oneShot cannot be combined with events");
+        }
+        checkInterval(config.pollIntervalSeconds);
+        return;
+      }
       if (!Array.isArray(config.events) || config.events.length === 0) {
         fail("github_pr requires at least one event");
       }
@@ -1443,6 +1458,16 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
       const unknownSource: never = config;
       fail(`unknown source ${String((unknownSource as { source?: unknown }).source)}`);
     }
+  }
+}
+
+function assertOneShotWatchWindow(config: SubscriptionConfig, now: number): void {
+  const watch = getGithubPrOneShotWatch(config);
+  if (watch && (watch.expiresAt <= now || watch.expiresAt > now + GITHUB_PR_WATCH_MAX_TTL_MS)) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "One-shot PR watch must expire in the future and within 24 hours",
+    );
   }
 }
 
@@ -13684,6 +13709,7 @@ export function decide(
         );
       }
       validateSubscriptionConfig(command.config);
+      assertOneShotWatchWindow(command.config, ctx.now);
       const subscription: SubscriptionRecord = {
         id: command.subscriptionId,
         projectId: command.projectId,
@@ -13725,11 +13751,28 @@ export function decide(
         validateSubscriptionConfig(command.config);
       }
       const nextConfig = command.config ?? existing.config;
+      const isOneShot = getGithubPrOneShotWatch(nextConfig) !== null;
+      if (isOneShot !== (getGithubPrOneShotWatch(existing.config) !== null)) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "A one-shot PR watch cannot be converted to or from a recurring subscription",
+        );
+      }
+      const enabled = command.enabled ?? existing.enabled;
+      // Restarting a watch must not compare against the previous run's baseline.
+      const rearmed =
+        isOneShot &&
+        enabled &&
+        (!existing.enabled || !subscriptionConfigsEqual(existing.config, nextConfig));
+      if (rearmed) {
+        assertOneShotWatchWindow(nextConfig, ctx.now);
+      }
       const subscription: SubscriptionRecord = {
         ...existing,
+        ...(rearmed ? { cursorStateJson: null, lastTriggeredAt: null } : {}),
         name: command.name !== undefined ? normalizeSubscriptionName(command.name) : existing.name,
         config: nextConfig,
-        enabled: command.enabled ?? existing.enabled,
+        enabled,
         trustLevel: resolveSubscriptionConfigTrustLevel(nextConfig),
         lastError:
           command.config !== undefined || command.enabled !== undefined ? null : existing.lastError,
@@ -13805,12 +13848,9 @@ export function decide(
           `Coordinator thread ${command.coordinatorThreadId} not found in project ${command.projectId}`,
         );
       }
-      // Trust is resolved from the subscription source, never from the watcher payload:
+      // Trust is resolved from the stored config, never from the watcher payload: recurring
       // github_pr / github_ci / slack are ALWAYS untrusted; a trigger may only downgrade.
-      const sourceTrust =
-        existing.config.source === "cron"
-          ? resolveSubscriptionConfigTrustLevel(existing.config)
-          : resolveSubscriptionTrustLevel(existing.source);
+      const sourceTrust = resolveSubscriptionConfigTrustLevel(existing.config);
       const trustLevel: TrustLevel =
         sourceTrust === "untrusted" || trigger.trustLevel === "untrusted" ? "untrusted" : "trusted";
       const normalizedTrigger = { ...trigger, trustLevel };
@@ -13819,6 +13859,8 @@ export function decide(
         getSubscriptionDedupeInboxItemId(state, existing.id, trigger.dedupeKey) !== undefined;
       const subscription: SubscriptionRecord = {
         ...existing,
+        // A one-shot watch ends with its trigger, so it can neither fire nor poll again.
+        enabled: getGithubPrOneShotWatch(existing.config) === null,
         cursorStateJson: command.cursorStateJson,
         lastError: null,
         lastTriggeredAt: isDuplicate ? existing.lastTriggeredAt : triggeredAt,
