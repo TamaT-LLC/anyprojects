@@ -8,8 +8,11 @@ import {
   MAX_SLOT_OVERRIDE_EFFORT_LENGTH,
   MAX_SLOT_OVERRIDE_MODEL_LENGTH,
   type ModelFamily,
+  type RecentRoutingOutcomesSummary,
   ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
+  type RoutingGenerationSummary,
   type RoutingOutcome,
+  type RoutingOutcomeMetrics,
   type RoutingPolicy,
   type RoutingRecommendation,
   type RoutingSlot,
@@ -678,65 +681,61 @@ export function parseRoutingRecommendationMetadata(
 
 export const RECENT_ROUTING_OUTCOMES_PER_SLOT = 50;
 export const MAX_ROUTING_GENERATIONS_PER_SLOT = 8;
+/** `custom:<engine>:<model>:<effort>` の最大長が収まる値。 */
+const MAX_SUMMARY_PROFILE_ID_LENGTH = 200;
 
-/** 実際に動いたエンジン、モデル、effort の組ごとの実績。 */
-export interface RoutingGenerationSummary {
-  readonly engine: EngineId;
-  /** 記録がなければ `null`。 */
-  readonly actualModel: string | null;
-  readonly actualEffort: string | null;
-  readonly sampleSize: number;
-  /** 確定した結果がなければ `null`。 */
-  readonly passRate: number | null;
-  readonly adoptRate: number;
-  readonly avgRepairs: number;
-  readonly avgReviewRejects: number;
-}
-
-export interface SlotRoutingOutcomeSummary {
-  readonly slot: RoutingSlot;
-  readonly sampleSize: number;
-  /** 検証結果が確定した件数。 */
-  readonly verdictCount: number;
-  readonly verifiedCount: number;
-  /** 確定した結果がなければ `null`。 */
-  readonly passRate: number | null;
-  /** 直近に記録された順。`MAX_ROUTING_GENERATIONS_PER_SLOT` 件まで。 */
-  readonly generations: readonly RoutingGenerationSummary[];
-  /** 上限を超えて省いた組の数。 */
-  readonly omittedGenerations: number;
-}
-
-function countVerdicts(outcomes: readonly RoutingOutcome[]): {
-  readonly verdictCount: number;
-  readonly verifiedCount: number;
-  readonly passRate: number | null;
-} {
-  const verdictCount = outcomes.filter(({ finalVerified }) => finalVerified !== null).length;
-  const verifiedCount = outcomes.filter(({ finalVerified }) => finalVerified === true).length;
+function summarizeMetrics(outcomes: readonly RoutingOutcome[]): RoutingOutcomeMetrics {
+  const judged = outcomes.filter(({ finalVerified }) => finalVerified !== null);
+  const count = (list: readonly RoutingOutcome[], match: (outcome: RoutingOutcome) => boolean) =>
+    list.filter(match).length;
+  const rate = (value: number) => (judged.length > 0 ? value / judged.length : null);
+  const verifiedCount = count(judged, ({ finalVerified }) => finalVerified === true);
+  const firstPassVerifiedCount = count(
+    judged,
+    ({ firstPassVerified }) => firstPassVerified === true,
+  );
+  const cleanReviewCount = count(
+    judged,
+    ({ reviewRejectCount }) => safeCount(reviewRejectCount) === 0,
+  );
   return {
-    verdictCount,
+    sampleSize: outcomes.length,
+    verdictCount: judged.length,
     verifiedCount,
-    passRate: verdictCount > 0 ? verifiedCount / verdictCount : null,
+    passRate: rate(verifiedCount),
+    firstPassVerifiedCount,
+    firstPassRate: rate(firstPassVerifiedCount),
+    adoptedCount: count(outcomes, ({ adopted }) => adopted),
+    cleanReviewCount,
+    cleanReviewRate: rate(cleanReviewCount),
+    avgRepairAttempts:
+      Math.round(average(outcomes, ({ repairAttempts }) => safeCount(repairAttempts)) * 100) / 100,
   };
+}
+
+function average(
+  outcomes: readonly RoutingOutcome[],
+  value: (outcome: RoutingOutcome) => number,
+): number {
+  if (outcomes.length === 0) return 0;
+  return outcomes.reduce((sum, outcome) => sum + value(outcome), 0) / outcomes.length;
 }
 
 function summarizeGeneration(
   first: RoutingOutcome,
   outcomes: readonly RoutingOutcome[],
+  isCurrentGeneration: boolean,
 ): RoutingGenerationSummary {
-  const sampleSize = outcomes.length;
-  const average = (value: (outcome: RoutingOutcome) => number) =>
-    outcomes.reduce((sum, outcome) => sum + value(outcome), 0) / sampleSize;
   return {
+    ...summarizeMetrics(outcomes),
+    profileId: first.profileId.slice(0, MAX_SUMMARY_PROFILE_ID_LENGTH),
     engine: first.engine,
     actualModel: first.actualModel?.slice(0, MAX_SLOT_OVERRIDE_MODEL_LENGTH) ?? null,
     actualEffort: first.actualEffort?.slice(0, MAX_SLOT_OVERRIDE_EFFORT_LENGTH) ?? null,
-    sampleSize,
-    passRate: countVerdicts(outcomes).passRate,
-    adoptRate: average(({ adopted }) => (adopted ? 1 : 0)),
-    avgRepairs: average(({ repairAttempts }) => safeCount(repairAttempts)),
-    avgReviewRejects: average(({ reviewRejectCount }) => safeCount(reviewRejectCount)),
+    isCurrentGeneration,
+    adoptRate: average(outcomes, ({ adopted }) => (adopted ? 1 : 0)),
+    avgRepairs: average(outcomes, ({ repairAttempts }) => safeCount(repairAttempts)),
+    avgReviewRejects: average(outcomes, ({ reviewRejectCount }) => safeCount(reviewRejectCount)),
   };
 }
 
@@ -744,7 +743,7 @@ function summarizeGeneration(
 export function summarizeRecentRoutingOutcomes(
   outcomes: readonly RoutingOutcome[],
   projectId: string,
-): readonly SlotRoutingOutcomeSummary[] {
+): RecentRoutingOutcomesSummary {
   const bySlot = new Map<string, RoutingOutcome[]>();
   for (const outcome of outcomes) {
     if (outcome.projectId !== projectId) continue;
@@ -752,29 +751,32 @@ export function summarizeRecentRoutingOutcomes(
     if (list) list.push(outcome);
     else bySlot.set(outcome.slot, [outcome]);
   }
-  return ALL_ROUTING_SLOTS.map((slot) => {
-    const recent = (bySlot.get(slot) ?? [])
-      .sort(compareNewestFirst)
-      .slice(0, RECENT_ROUTING_OUTCOMES_PER_SLOT);
+  const slots = ALL_ROUTING_SLOTS.map((slot) => {
+    const all = (bySlot.get(slot) ?? []).sort(compareNewestFirst);
+    const recent = all.slice(0, RECENT_ROUTING_OUTCOMES_PER_SLOT);
+    // 推薦と同じく全件から判定し、集計の上限で世代の判定が変わらないようにする。
+    const current = new Set(
+      selectCurrentGenerationOutcomes(all, BUILTIN_EXECUTION_PROFILES).outcomes,
+    );
     const byGeneration = new Map<string, [RoutingOutcome, ...RoutingOutcome[]]>();
     for (const outcome of recent) {
-      const { engine, actualModel, actualEffort } = outcome;
-      const key = JSON.stringify([engine, actualModel ?? null, actualEffort ?? null]);
+      const { profileId, engine, actualModel, actualEffort } = outcome;
+      const key = JSON.stringify([profileId, engine, actualModel ?? null, actualEffort ?? null]);
       const list = byGeneration.get(key);
       if (list) list.push(outcome);
       else byGeneration.set(key, [outcome]);
     }
     const generations = [...byGeneration.values()]
       .slice(0, MAX_ROUTING_GENERATIONS_PER_SLOT)
-      .map((list) => summarizeGeneration(list[0], list));
+      .map((list) => summarizeGeneration(list[0], list, current.has(list[0])));
     return {
       slot,
-      sampleSize: recent.length,
-      ...countVerdicts(recent),
+      ...summarizeMetrics(recent),
       generations,
       omittedGenerations: byGeneration.size - generations.length,
     };
   });
+  return { maxSamplesPerSlot: RECENT_ROUTING_OUTCOMES_PER_SLOT, slots };
 }
 
 /** 検証済みの変更案から、全スロットをまとめて承認する Decision を作る。 */

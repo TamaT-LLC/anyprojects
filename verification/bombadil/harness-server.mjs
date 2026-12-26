@@ -104,6 +104,49 @@ const MIME_TYPES = {
   ".woff2": "font/woff2",
 };
 
+/** 既定のプロジェクトだけに、現行世代と旧世代の実績を用意する。 */
+function routingOutcomes(projectId) {
+  const summarize = (sampleSize, verifiedCount, firstPassVerifiedCount, cleanReviewCount) => ({
+    sampleSize,
+    verdictCount: sampleSize,
+    verifiedCount,
+    passRate: sampleSize ? verifiedCount / sampleSize : null,
+    firstPassVerifiedCount,
+    firstPassRate: sampleSize ? firstPassVerifiedCount / sampleSize : null,
+    adoptedCount: 0,
+    cleanReviewCount,
+    cleanReviewRate: sampleSize ? cleanReviewCount / sampleSize : null,
+    avgRepairAttempts: sampleSize ? 0.5 : 0,
+  });
+  const generation = (actualModel, isCurrentGeneration, metrics) => ({
+    ...metrics,
+    profileId: "impl-claude-high",
+    engine: "claude",
+    actualModel,
+    actualEffort: "high",
+    isCurrentGeneration,
+    adoptRate: 0,
+    avgRepairs: 0.5,
+    avgReviewRejects: 0.25,
+  });
+  return {
+    maxSamplesPerSlot: 50,
+    slots: ["implement", "implement_hard", "visual", "review", "explore", "chore"].map((slot) =>
+      slot === "implement" && projectId === DEFAULT_FIXTURE.projectId
+        ? {
+            slot,
+            ...summarize(12, 9, 7, 10),
+            generations: [
+              generation("claude-opus-5-6", true, summarize(8, 7, 6, 7)),
+              generation("claude-opus-5-5", false, summarize(4, 2, 1, 3)),
+            ],
+            omittedGenerations: 0,
+          }
+        : { slot, ...summarize(0, 0, 0, 0), generations: [], omittedGenerations: 0 },
+    ),
+  };
+}
+
 export const DEFAULT_FIXTURE = {
   epoch: "01JHARNESS0000000000000001",
   projectId: "proj-harness-01",
@@ -6426,6 +6469,19 @@ export async function startHarnessServer(options = {}) {
             t: "engineUsage",
             requestId: typeof frame.requestId === "string" ? frame.requestId : "usage",
             usage: state.engineUsage,
+          });
+          return;
+        }
+        if (frame.t === "requestRoutingOutcomes") {
+          const { requestId, projectId } = frame;
+          const subscribed = subscriptionsBySocket.get(ws) === projectId;
+          const project = state.projects[projectId];
+          safeSend(ws, {
+            t: "routingOutcomes",
+            requestId,
+            projectId,
+            summary:
+              subscribed && project && !isHidden(project) ? routingOutcomes(projectId) : null,
           });
           return;
         }

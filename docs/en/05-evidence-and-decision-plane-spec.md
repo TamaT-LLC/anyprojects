@@ -635,6 +635,8 @@ Use the shallow JSON object convention shared by all four engines ([03-acp-mcp-p
 * **`AC-801`**. In an ephemeral Integration Train, combine multiple Worker checkpoints from one repository through successive `git merge-tree` operations. Each must already have passed `full_adoptable`. Enable a combined PR, bulk merge or multi-parent `audit` only after the combined tree also passes `full_adoptable`.
 * **`AC-802`**. Allow different `repoId` values across `ExecutionPlan` nodes. Wait for the API repository’s `contract` to pass, run Web and API `implement` nodes in parallel and produce linked PRs.
 * **`AC-803`**. Only for slots with enough samples, adjust `routing_outcomes` scores for confounders and recommend a preset subject to human approval.
+  * Project Settings shows up to 50 recent outcomes per slot, grouped by profile and by the model generation that actually ran. Each verification run counts once, including reruns after a repair. `firstPassRate`, `passRate` and `cleanReviewRate` divide by the outcomes with a settled `finalVerified`, and are `null` when there are none. Later runs have a `null` `firstPassVerified`, so they never count as first-pass successes. `cleanReviewRate` is the share with no recorded `request_changes`; it does not show that a review took place.
+  * `isCurrentGeneration` marks the generation used for recommendations, shown as "Current" or "Previous gen". Outcomes older than the latest 50 also count when deciding it.
 * **`AC-804`**. Add Red→Green evidence showing the same reproducer fails on `baseSha` and passes on `mergedTreeHash`. Give non-Git workspaces a distinct verification label bound to a SHA-256 manifest.
 
 #### Phase 9 — generated media, Playwright failure recordings and remote viewing

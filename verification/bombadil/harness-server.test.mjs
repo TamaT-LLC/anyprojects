@@ -802,3 +802,23 @@ test("整理案を一括採用・却下し、二重送信と Undo で版を余�
   await other.command({ ...review, decision: "reject" });
   assert.equal((await other.snapshot()).sharedContext.curationProposals[0].status, "rejected");
 });
+
+test("Routing の実績は購読中のプロジェクトだけに返す", { timeout: 5000 }, async (t) => {
+  const { exchange, snapshot } = await connect(t);
+  const { projectId } = DEFAULT_FIXTURE;
+  await snapshot(projectId);
+  const request = async (target) =>
+    (
+      await exchange(
+        { t: "requestRoutingOutcomes", requestId: target, projectId: target },
+        (frame) => frame.t === "routingOutcomes" && frame.requestId === target,
+      )
+    ).summary;
+  const [implement, ...rest] = (await request(projectId)).slots;
+  assert.deepEqual(
+    implement.generations.map((entry) => entry.isCurrentGeneration),
+    [true, false],
+  );
+  assert.ok(rest.every((slot) => slot.sampleSize === 0));
+  assert.equal(await request("@chats"), null);
+});

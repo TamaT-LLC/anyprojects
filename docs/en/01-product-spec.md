@@ -155,7 +155,7 @@ An authorized command has root privileges and cannot be forcibly stopped once ex
 * **Tasks** switches between list and Kanban. Count active and selection-pending Arenas once each. Open **Individual tasks** for candidate status. Requesting a task prepares a Coordinator draft and preserves any existing draft. Manually created Workers do not automatically become tasks.
 * **Changes** shows Workspace Worker summaries and next steps without Git diffs or PR operations. Local UI shows the storage path created on first use. Connected Workers use their own repository and base branch.
 * Review summary, next steps, conflicts and scope in **Changes** before opening individual file diffs. A progress row's **Changes** opens another Worker's changes without switching conversation subscriptions. Keep selection, conflicts, diff, PR destination and draft aligned to one thread.
-* In **Settings & status**, **General** manages engines and environment, **Subscriptions** external events and schedules, and **Remote access** LAN Direct, Tailscale, Cloudflare Tunnel, Mac sleep policy, QR mobile pairing and paired device and host updates. Remote Supervisor follows `@anyprojects/contracts`.
+* In **Settings & status**, **General** manages engines and environment and shows recent Worker results by model, **Subscriptions** external events and schedules, and **Remote access** LAN Direct, Tailscale, Cloudflare Tunnel, Mac sleep policy, QR mobile pairing and paired device and host updates. Remote Supervisor follows `@anyprojects/contracts`.
 * In **Verify** on the right, switch between repository and Worker Worktree to inspect Depgraph, TLA+, Lean 4, Bombadil and UI Map. Zoom and pan SVG state diagrams and proof trees.
 
 ### 3.4 Layout and input retention

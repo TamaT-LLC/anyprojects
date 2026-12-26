@@ -40,7 +40,7 @@ import { getUpdateBridge } from "../desktop-bridge.js";
 import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
 import { t as tr } from "../i18n/index.js";
 import type { ModelHistory } from "../model-options.js";
-import type { ConnectionStatus } from "../ws-client.js";
+import type { ConnectionStatus, WorkspaceWsClient } from "../ws-client.js";
 import { AntigravityMcpPanel } from "./AntigravityMcpPanel.js";
 import { EngineAuthBadge } from "./EngineAuth.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
@@ -60,6 +60,7 @@ import {
 } from "./inspector-helpers.js";
 import { type ChangeRepository, repositoryName } from "./RepositoryControls.js";
 import { RepositorySettings } from "./RepositorySettings.js";
+import { RoutingScoreboard } from "./RoutingScoreboard.js";
 import { createSlotModelCatalog, formatSlotRoute, SlotRouteEditor } from "./SlotRouteEditor.js";
 
 export { RepositorySettings };
@@ -562,6 +563,8 @@ export function ProjectSettingsExtraFields(props: {
   readonly circuitNowMs?: number | undefined;
   readonly canEditProjectSettings: boolean;
   readonly modelHistory?: ModelHistory | undefined;
+  readonly connected?: boolean | undefined;
+  readonly requestRoutingOutcomes?: WorkspaceWsClient["requestRoutingOutcomes"] | undefined;
   readonly canEditVerificationSpec?: boolean | undefined;
   readonly effectiveSetupScriptDraft: string;
   readonly serverSetupScript: string;
@@ -856,6 +859,15 @@ export function ProjectSettingsExtraFields(props: {
             </For>
           </div>
         </section>
+      </Show>
+      <Show when={props.requestRoutingOutcomes}>
+        {(request) => (
+          <RoutingScoreboard
+            projectId={props.project.id}
+            connected={props.connected === true}
+            request={request()}
+          />
+        )}
       </Show>
       <details
         class="group rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2"

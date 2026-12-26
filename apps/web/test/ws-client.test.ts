@@ -114,6 +114,43 @@ describe("WorkspaceWsClient", () => {
     vi.useRealTimers();
   });
 
+  it("Routing の実績を要求ごとに受け取り、別プロジェクトへの応答、拒否、切断では null を返す", async () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: "p",
+      createSocket: () => socket,
+    });
+    const request = () => {
+      const result = client.requestRoutingOutcomes("p");
+      const frame = socket.sent.at(-1);
+      if (frame?.t !== "requestRoutingOutcomes") throw new Error("要求なし");
+      expect(frame.projectId).toBe("p");
+      const reply = { t: "routingOutcomes", requestId: frame.requestId, projectId: "p" } as const;
+      return { result, reply };
+    };
+    const summary = { maxSamplesPerSlot: 50, slots: [] };
+    try {
+      expect(await client.requestRoutingOutcomes("p")).toBeNull();
+      socket.simulateOpen();
+      const first = request();
+      const second = request();
+      socket.simulateMessage({ ...second.reply, summary: null });
+      socket.simulateMessage({ ...first.reply, summary });
+      expect(await second.result).toBeNull();
+      expect(await first.result).toEqual(summary);
+      const other = request();
+      socket.simulateMessage({ ...other.reply, projectId: "other", summary });
+      expect(await other.result).toBeNull();
+      const dropped = request();
+      socket.simulateClose();
+      expect(await dropped.result).toBeNull();
+    } finally {
+      client.disconnect();
+    }
+  });
+
   it("初回・再接続・復帰時は購読と直接プレビューに表示状態の通知が先行する", async () => {
     const doc = Object.assign(new EventTarget(), { hidden: false });
     vi.stubGlobal("document", doc);

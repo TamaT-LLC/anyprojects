@@ -261,7 +261,7 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
         same(makeClaudeOutcome({ actualModel: `claude-${index % 12}` }), `d-${index}`),
       );
       const summary = summarizeRecentRoutingOutcomes(many, "proj-1");
-      expect(summary[0]).toMatchObject({ sampleSize: 50, omittedGenerations: 4 });
+      expect(summary.slots[0]).toMatchObject({ sampleSize: 50, omittedGenerations: 4 });
       expect(summarizeRecentRoutingOutcomes([...many].reverse(), "proj-1")).toEqual(summary);
     });
 
@@ -347,40 +347,76 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
       make({ engine: "claude" }),
     ];
     const visual = (list: readonly RoutingOutcome[]) =>
-      summarizeRecentRoutingOutcomes(list, "proj-1").find(({ slot }) => slot === "visual");
+      summarizeRecentRoutingOutcomes(list, "proj-1").slots.find(({ slot }) => slot === "visual");
     expect(visual(outcomes)).toEqual({
       slot: "visual",
       sampleSize: 5,
       verdictCount: 4,
       verifiedCount: 3,
       passRate: 0.75,
+      firstPassVerifiedCount: 4,
+      firstPassRate: 1,
+      adoptedCount: 2,
+      cleanReviewCount: 2,
+      cleanReviewRate: 0.5,
+      avgRepairAttempts: 0.6,
       generations: [
         {
+          profileId: "impl-codex-high",
           engine: "claude",
           actualModel: null,
           actualEffort: null,
+          isCurrentGeneration: true,
           sampleSize: 1,
+          verdictCount: 1,
+          verifiedCount: 1,
           passRate: 1,
+          firstPassVerifiedCount: 1,
+          firstPassRate: 1,
+          adoptedCount: 0,
+          cleanReviewCount: 1,
+          cleanReviewRate: 1,
+          avgRepairAttempts: 0,
           adoptRate: 0,
           avgRepairs: 0,
           avgReviewRejects: 0,
         },
         {
+          profileId: "visual-claude-high",
           engine: "claude",
           actualModel: "claude-opus-5-6",
           actualEffort: "high",
+          isCurrentGeneration: true,
           sampleSize: 2,
+          verdictCount: 1,
+          verifiedCount: 1,
           passRate: 1,
+          firstPassVerifiedCount: 1,
+          firstPassRate: 1,
+          adoptedCount: 1,
+          cleanReviewCount: 0,
+          cleanReviewRate: 0,
+          avgRepairAttempts: 0,
           adoptRate: 0.5,
           avgRepairs: 0,
           avgReviewRejects: 0.5,
         },
         {
+          profileId: "visual-agy",
           engine: "antigravity",
           actualModel: "gemini-3-pro",
           actualEffort: "high",
+          isCurrentGeneration: true,
           sampleSize: 2,
+          verdictCount: 2,
+          verifiedCount: 1,
           passRate: 0.5,
+          firstPassVerifiedCount: 2,
+          firstPassRate: 1,
+          adoptedCount: 1,
+          cleanReviewCount: 1,
+          cleanReviewRate: 0.5,
+          avgRepairAttempts: 1.5,
           adoptRate: 0.5,
           avgRepairs: 1.5,
           avgReviewRejects: 0.5,
@@ -395,6 +431,82 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
     expect(bounded).toMatchObject({ sampleSize: 50, omittedGenerations: 42 });
     expect(bounded?.generations).toHaveLength(8);
     expect(bounded?.generations[0]?.actualModel).toMatch(/^59-m{125}$/);
+  });
+
+  it("プロファイルと世代を分け、推薦に使う世代だけを現行とする", () => {
+    const old = { actualModel: "claude-sonnet-4-5" };
+    const current = { actualModel: "claude-opus-5-6" };
+    const implement = (list: readonly RoutingOutcome[]) => {
+      const slot = summarizeRecentRoutingOutcomes(list, "proj-1").slots[0];
+      if (!slot) throw new Error("スロットがない");
+      return slot;
+    };
+    const generations = implement([
+      makeClaudeOutcome({ actualModel: null }),
+      makeClaudeOutcome(old),
+      makeClaudeOutcome(current),
+      // 同じモデルでも、別のプロファイルや別のエンジンで動いた実績は分ける。
+      makeClaudeOutcome({ ...current, profileId: "impl-claude-max" }),
+      makeClaudeOutcome({ ...current, engine: "antigravity" }),
+      makeOutcome({ projectId: "other" }),
+    ]).generations;
+    expect(
+      generations.map((g) => [g.profileId, g.engine, g.actualModel, g.isCurrentGeneration]),
+    ).toEqual([
+      ["impl-claude-high", "antigravity", "claude-opus-5-6", false],
+      ["impl-claude-max", "claude", "claude-opus-5-6", true],
+      ["impl-claude-high", "claude", "claude-opus-5-6", true],
+      ["impl-claude-high", "claude", "claude-sonnet-4-5", false],
+      ["impl-claude-high", "claude", null, false],
+    ]);
+
+    // 直近 50 件の外にある実績も、推薦と同じく世代の判定に使う。
+    const beyondWindow = implement([
+      makeClaudeOutcome(current),
+      ...Array.from({ length: 50 }, () => makeClaudeOutcome({ ...old, engine: "antigravity" })),
+      makeClaudeOutcome({ ...old, recordedAt: 1 }),
+    ]);
+    expect(beyondWindow.sampleSize).toBe(50);
+    expect(beyondWindow.generations).toMatchObject([
+      { engine: "antigravity", isCurrentGeneration: false },
+    ]);
+  });
+
+  it("率の分母を結果が確定した検証に限り、未確定だけなら null にする", () => {
+    const summary = (list: readonly RoutingOutcome[]) =>
+      summarizeRecentRoutingOutcomes(list, "proj-1").slots[0];
+    expect(
+      summary([
+        makeOutcome({ firstPassVerified: false, finalVerified: false, reviewRejectCount: 1 }),
+        // 修復後の再検証には初回の合否がない。
+        makeOutcome({ firstPassVerified: null, repairAttempts: 1, reviewRejectCount: 2 }),
+        makeOutcome(),
+        makeOutcome({ firstPassVerified: true, finalVerified: null }),
+      ]),
+    ).toMatchObject({
+      sampleSize: 4,
+      verdictCount: 3,
+      verifiedCount: 2,
+      passRate: 2 / 3,
+      firstPassVerifiedCount: 1,
+      firstPassRate: 1 / 3,
+      cleanReviewCount: 1,
+      cleanReviewRate: 1 / 3,
+      avgRepairAttempts: 0.25,
+    });
+    expect(summary([makeOutcome({ firstPassVerified: null, finalVerified: null })])).toMatchObject({
+      sampleSize: 1,
+      verdictCount: 0,
+      passRate: null,
+      firstPassRate: null,
+      cleanReviewRate: null,
+    });
+    expect(summary([])).toMatchObject({
+      sampleSize: 0,
+      passRate: null,
+      avgRepairAttempts: 0,
+      generations: [],
+    });
   });
 
   it("computes bounded utility scores and zeroes out failed verifications", () => {

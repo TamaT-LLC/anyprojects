@@ -63,6 +63,7 @@ import type {
   RemoteAuthContext,
   TailscaleStatus,
 } from "./remote.js";
+import type { RecentRoutingOutcomesSummary } from "./routing.js";
 import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
@@ -432,6 +433,13 @@ export type ServerFrame =
   | { readonly t: "commandCatalog"; readonly requestId: string; readonly catalog: CommandCatalog }
   | { readonly t: "engineUsage"; readonly requestId: string; readonly usage: EngineUsageSnapshot }
   | {
+      readonly t: "routingOutcomes";
+      readonly requestId: string;
+      readonly projectId: string;
+      /** 購読中の表示可能なプロジェクトでなければ `null`。 */
+      readonly summary: RecentRoutingOutcomesSummary | null;
+    }
+  | {
       readonly t: "arenaPreview";
       readonly requestId: string;
       readonly arenaId: string;
@@ -631,6 +639,11 @@ export type ClientFrame =
       readonly refresh?: boolean;
       readonly force?: boolean;
       readonly engine?: EngineId;
+    }
+  | {
+      readonly t: "requestRoutingOutcomes";
+      readonly requestId: string;
+      readonly projectId: string;
     }
   | {
       readonly t: "requestArenaPreview";

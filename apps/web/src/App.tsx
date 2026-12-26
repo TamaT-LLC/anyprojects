@@ -2709,6 +2709,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               desktopUpdate={desktopUpdate()}
               reviewGuides={wsClient.reviewGuides}
               requestVerification={wsClient.requestVerification}
+              requestRoutingOutcomes={wsClient.requestRoutingOutcomes}
               onStartVerificationOnboarding={onStartVerificationOnboarding}
               verificationOnboardingDisabledReason={verificationOnboardingDisabledReason()}
               onHarnessDetected={() => {

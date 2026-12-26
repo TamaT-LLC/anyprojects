@@ -32,3 +32,4 @@
 - Codex は開始時に既存の認証情報が消え、取り消しても戻らない。要ログイン以外では開始前に確認する。終了まで新しい Codex ターンは待機する。取消は `[data-login-cancel]`、各エンジンのログアウト（`[data-engine-logout]`）は確認後に実行する。旧デーモンが未対応の操作は表示しない。
 - ModelPicker はエンジンタブの下に選択中の使用量の要約（`.ap-model-usage-strip`）を1行で表示する。モデル専用の利用枠か横断検索の行には `.ap-model-quota` を付ける（`<span>` を使い、`<small>` は使わない）。
 - 「設定と状態 → 一般」には `[aria-label="Auto-failover"]`、折りたたんだ Worktree セットアップスクリプト、稼働状況（`[data-circuit-engine]` と `[data-circuit-state]`）、同じダイアログを開く `Open usage & quotas` ボタンがある。保存した振り分け設定は今後の割り当てに適用される。
+- 「設定と状態 → 一般 → Routing の実績」（`[data-routing-scoreboard]`）は、直近の Worker の実績をスロット（`[data-routing-slot]`）とモデルの世代（`[data-routing-generation="current"]` または `"previous"`）ごとに表示する。率は `[data-routing-metric]` に出る。`[data-routing-empty]` は記録がまだないことを示し、`[data-refresh-routing-outcomes]` で再取得する。

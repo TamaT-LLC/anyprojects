@@ -301,6 +301,7 @@ export function isClientFrameAllowedForAuthContext(
     case "requestCommandCatalog":
       return isCommandAllowedForAuthContext("SendPrompt", context);
     case "requestEngineUsage":
+    case "requestRoutingOutcomes":
     case "subscribe":
     case "requestBody":
     case "requestSurfaceDraft":

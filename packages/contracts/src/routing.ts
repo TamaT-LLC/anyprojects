@@ -224,6 +224,53 @@ export interface RoutingRecommendation {
   readonly computedAt: number;
 }
 
+/** 実績の集計値。検証 1 回を 1 件と数えるため、修復後の再検証も別の 1 件になる。 */
+export interface RoutingOutcomeMetrics {
+  readonly sampleSize: number;
+  /** 検証結果が確定した件数。率の分母に使う。 */
+  readonly verdictCount: number;
+  readonly verifiedCount: number;
+  /** 確定した結果がなければ `null`。ほかの率も同じ。 */
+  readonly passRate: number | null;
+  /** その Worker の初回の検証で合格した件数。 */
+  readonly firstPassVerifiedCount: number;
+  readonly firstPassRate: number | null;
+  readonly adoptedCount: number;
+  /** 結果が確定し、レビューの差し戻しが記録されていない件数。レビューを受けたとは限らない。 */
+  readonly cleanReviewCount: number;
+  readonly cleanReviewRate: number | null;
+  /** 小数第 2 位まで。実績がなければ 0。 */
+  readonly avgRepairAttempts: number;
+}
+
+/** プロファイルと、実際に動いたエンジン、モデル、effort の組ごとの実績。 */
+export interface RoutingGenerationSummary extends RoutingOutcomeMetrics {
+  readonly profileId: string;
+  readonly engine: EngineId;
+  /** 記録がなければ `null`。 */
+  readonly actualModel: string | null;
+  readonly actualEffort: string | null;
+  /** Routing の推薦で比較に使う、現行世代の実績か。 */
+  readonly isCurrentGeneration: boolean;
+  readonly adoptRate: number;
+  readonly avgRepairs: number;
+  readonly avgReviewRejects: number;
+}
+
+export interface SlotRoutingOutcomeSummary extends RoutingOutcomeMetrics {
+  readonly slot: RoutingSlot;
+  /** 直近に記録された順。件数には上限がある。 */
+  readonly generations: readonly RoutingGenerationSummary[];
+  /** 上限を超えて省いた組の数。 */
+  readonly omittedGenerations: number;
+}
+
+export interface RecentRoutingOutcomesSummary {
+  /** スロットごとに集計する直近の件数の上限。 */
+  readonly maxSamplesPerSlot: number;
+  readonly slots: readonly SlotRoutingOutcomeSummary[];
+}
+
 export const ALL_ROUTING_PRESETS: readonly RoutingPreset[] = [
   "balanced",
   "speed",

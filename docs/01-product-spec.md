@@ -153,7 +153,7 @@ v1 の対象は macOS のみ。会話の案内から受信トレイを開く。�
 * Tasks はリストとカンバンを切り替えられる。進行中・選択待ちの Arena は比較単位で1件と数える。各案の状態を調べるときは「Individual tasks」を開く。タスクの依頼は Coordinator の下書きを用意し、既存の下書きがあれば保持する。手動で作成した Worker は自動でタスクにはならない。
 * Changes で Workspace の Worker を選ぶと作業要約と次の作業を表示し、Git 差分と PR 操作は表示しない。ローカル画面では初回利用時に作成される保存先のパスを案内する。接続済みの Worker は自身のリポジトリとベースブランチを使う。
 * Changes では要約、次の作業、競合と変更範囲を先に確認し、必要なファイルを選んで差分を開く。進捗行の「Changes」から、会話の購読先を変えずに別の Worker の変更を確認できる。対象の選択、競合、差分、PR の作成先と下書きを同じスレッドに揃える。
-* 「Settings & status」を開くと、「General」でエンジンや作業環境、「Subscriptions」で外部イベントと定期実行、「Remote access」で3経路（LAN Direct / Tailscale / Cloudflare Tunnel）・Mac スリープポリシー・QR モバイルペアリング・ペアリング済み端末やホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
+* 「Settings & status」を開くと、「General」でエンジンや作業環境、直近の Worker のモデル別実績、「Subscriptions」で外部イベントと定期実行、「Remote access」で3経路（LAN Direct / Tailscale / Cloudflare Tunnel）・Mac スリープポリシー・QR モバイルペアリング・ペアリング済み端末やホストの更新操作を管理できる。Remote Supervisor の操作範囲は `@anyprojects/contracts` に従う。
 * 右ペインの「Verify」でリポジトリと Worker の Worktree を切り替え、Depgraph、TLA+、Lean 4、Bombadil と UI Map を確認できる。SVG の状態遷移図や証明木は拡大・移動できる。
 
 ### 3.4 レイアウトと入力の保持

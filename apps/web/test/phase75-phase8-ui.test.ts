@@ -17,6 +17,7 @@ import {
   type Project,
   type ProjectRepository,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type RecentRoutingOutcomesSummary,
   type RepositoryVerificationSpec,
   type ServerFrame,
   type SlotRouteOverride,
@@ -427,7 +428,7 @@ async function buildUiHarness() {
   `;
 
   const entrySource = `
-    import { createSignal } from "solid-js";
+    import { createSignal, mergeProps } from "solid-js";
     import { createComponent, createElement } from ${JSON.stringify(universalModuleId)};
     import { TaskBoard } from ${JSON.stringify(taskBoardPath)};
     import { InspectorInboxPanel } from ${JSON.stringify(inboxPanelPath)};
@@ -459,7 +460,10 @@ async function buildUiHarness() {
     export function mountSettingsFields(props) {
       const root = createElement("div");
       const [state, setState] = createSignal(props);
-      const dispose = renderProxy(() => createComponent(ProjectSettingsExtraFields, state()), root);
+      const dispose = renderProxy(
+        () => createComponent(ProjectSettingsExtraFields, mergeProps(state)),
+        root,
+      );
       return { root, setState, dispose };
     }
   `;
@@ -1320,6 +1324,146 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
         });
       return { ...mounted, onUpdate, load, find, click, choose };
     }
+
+    it("実績を世代ごとに表示し、空、失敗、再接続、プロジェクトの切り替えを区別する", async () => {
+      const metrics = {
+        sampleSize: 4,
+        verdictCount: 4,
+        verifiedCount: 3,
+        passRate: 0.75,
+        firstPassVerifiedCount: 2,
+        firstPassRate: 0.5,
+        adoptedCount: 1,
+        cleanReviewCount: 3,
+        cleanReviewRate: 0.75,
+        avgRepairAttempts: 0.33,
+        adoptRate: 0.25,
+        avgRepairs: 1 / 3,
+        avgReviewRejects: 0.25,
+      };
+      const generation = {
+        ...metrics,
+        profileId: "impl-claude-high",
+        engine: "claude",
+        actualModel: "claude-opus-5-6",
+        actualEffort: "high",
+        isCurrentGeneration: true,
+      } as const;
+      const undecided = {
+        ...generation,
+        actualModel: null,
+        actualEffort: null,
+        isCurrentGeneration: false,
+        sampleSize: 1,
+        verdictCount: 0,
+        passRate: null,
+        firstPassRate: null,
+        cleanReviewRate: null,
+      };
+      const empty = {
+        ...metrics,
+        sampleSize: 0,
+        slot: "visual",
+        generations: [],
+        omittedGenerations: 0,
+      } as const;
+      const recorded: RecentRoutingOutcomesSummary = {
+        maxSamplesPerSlot: 50,
+        slots: [
+          {
+            ...metrics,
+            slot: "implement",
+            sampleSize: 5,
+            generations: [generation, undecided],
+            omittedGenerations: 2,
+          },
+          empty,
+        ],
+      };
+      const replies: ((value: RecentRoutingOutcomesSummary | null) => void)[] = [];
+      const request = vi.fn(
+        (_projectId: string) =>
+          new Promise<RecentRoutingOutcomesSummary | null>((done) => replies.push(done)),
+      );
+      const base = {
+        project: makeProject(),
+        engineCircuits: {},
+        canEditProjectSettings: false,
+        effectiveSetupScriptDraft: "",
+        serverSetupScript: "",
+        hasUnsavedSetupScript: false,
+        onUpdateProjectSettings: vi.fn(),
+        onSetupScriptInput: vi.fn(),
+        onSaveProjectSettings: vi.fn(),
+        requestRoutingOutcomes: request,
+        connected: false,
+      };
+      const ui = harness.mountSettingsFields(base);
+      const all = (attribute: string) =>
+        collectNodes(ui.root, (n) => n.kind === "element" && attribute in n.props);
+      const board = () => getText(findOne(ui.root, (n) => hasProp(n, "data-routing-scoreboard")));
+      const refresh = () =>
+        (
+          findOne(ui.root, (n) => hasProp(n, "data-refresh-routing-outcomes")).props[
+            "onClick"
+          ] as () => void
+        )();
+      const settle = async (value: RecentRoutingOutcomesSummary | null) => {
+        replies.shift()?.(value);
+        await Promise.resolve();
+        await Promise.resolve();
+      };
+      try {
+        expect(request).not.toHaveBeenCalled();
+        expect(board()).toContain("Reconnect to load Worker outcomes.");
+        ui.setState({ ...base, connected: true });
+        expect(request).toHaveBeenCalledExactlyOnceWith("proj-1");
+        expect(board()).toContain("Loading Worker outcomes…");
+        await settle(recorded);
+
+        expect(all("data-routing-slot").map((n) => n.props["data-routing-slot"])).toEqual([
+          "implement",
+        ]);
+        expect(board()).toContain("Latest 50 per slot");
+        expect(board()).toContain("2 older groups not shown");
+        const [first, second] = all("data-routing-generation");
+        expect(first?.props["data-routing-generation"]).toBe("current");
+        expect(getText(first as TestNode)).toContain("claude · claude-opus-5-6 · high");
+        const values = (node: TestNode | undefined) =>
+          collectNodes(node as TestNode, (n) => hasProp(n, "data-routing-metric")).map(getText);
+        expect(values(first)).toEqual([
+          "1st-pass verify50%2/4",
+          "Final verify75%3/4",
+          "No review rejections75%3/4",
+          "Avg repairs0.33",
+          "Adopted1",
+        ]);
+        expect(second?.props["data-routing-generation"]).toBe("previous");
+        expect(getText(second as TestNode)).toContain("Model not recorded");
+        expect(values(second).slice(0, 3)).toEqual([
+          "1st-pass verify—",
+          "Final verify—",
+          "No review rejections—",
+        ]);
+
+        // 更新に失敗しても、取得済みの実績は残す。
+        refresh();
+        await settle(null);
+        expect(board()).toContain("Could not load Worker outcomes.");
+        expect(all("data-routing-generation")).toHaveLength(2);
+
+        // 切り替え前のプロジェクトへの応答は使わない。
+        refresh();
+        ui.setState({ ...base, connected: true, project: makeProject({ id: "proj-2" }) });
+        expect(request).toHaveBeenLastCalledWith("proj-2");
+        await settle(recorded);
+        expect(all("data-routing-generation")).toHaveLength(0);
+        await settle({ maxSamplesPerSlot: 50, slots: [empty] });
+        expect(board()).toContain("No Worker outcomes recorded in this project yet");
+      } finally {
+        ui.dispose();
+      }
+    });
 
     it("visual を Claude Opus 5.6 / high に固定して保存する", async () => {
       const ui = mount();
