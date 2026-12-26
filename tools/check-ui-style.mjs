@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const raw = /(?<![\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b|\b(?:rgba?|hsla?|oklch)\s*\(/gi;
-const palette = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|-(?:white|black)(?=[/!]|$)/;
+const palette = /(?<!--color)-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|(?<!--color)-(?:white|black)(?=[/!]|$)/;
 const breakpoint = /(?:^|:)@?(?:min|max)-\[[^\]]+\]:/;
 const arbitrary = /(?:^|:)!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\](?![\w/-]*:)/;
 const reason = /(?:\/\/|\/\*)\s*ap-ui-ignore:\s*([^*]*)(?:\*\/|$)/;
@@ -17,8 +17,10 @@ export function violations(file, source) {
     if (ignored[i] || (ignored[i-1] && /^\s*(?:\/\/|\/\*|\{\/\*)/.test(lines[i-1]))) return;
     results.push(file + ":" + (i+1) + ": " + value);
   }
+  for (const match of source.matchAll(/(?:\bvar)?\(\s*--color-[\w-]+\s*(?=[,)])/gi)) {
+    report(source.slice(0, match.index).split("\n").length - 1, match[0].trim());
+  }
   for (const [i,line] of lines.entries()) {
-    for (const match of line.matchAll(/\bvar\(\s*--color-[\w-]+\s*(?=[,)])/gi)) report(i, match[0]);
     if (file !== "tokens.css") for (const match of line.matchAll(raw)) report(i, match[0]);
     if (!css) for (const token of line.split(/[\s"'\x60]+/)) {
       if (palette.test(token) || breakpoint.test(token) || arbitrary.test(token)) report(i, token);

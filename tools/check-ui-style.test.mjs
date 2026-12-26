@@ -103,3 +103,14 @@ test("標準パレットの変数参照だけを拒否し、テーマの無効�
   assert.equal(violations("tokens.css", "color: var( --color-sky-500, transparent);").length, 1);
   assert.deepEqual(violations("styles.css", "@theme { --color-*: initial; }"), []);
 });
+
+test("複数行の色変数と省略記法を参照開始行で一度ずつ報告する", () => {
+  const source = [
+    "@theme { --color-*: initial; }",
+    "var(--color-zinc-800)",
+    "var(\n --color-zinc-800\n)",
+    "var(\n --foo,\n var(\n --color-zinc-800\n )\n)",
+    "bg-(--color-zinc-800)",
+  ].join("\n");
+  assert.deepEqual(violations("a.tsx", source).map(item => item.split(":")[1]), ["2","3","8","12"]);
+});

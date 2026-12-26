@@ -1425,16 +1425,6 @@
   .ap-queue button {
     min-height: 58px;
   }
-  .ap-inspector .ap-panel-tabs button {
-    min-height: 36px;
-  }
-  .ap-inspector
-    [role="tabpanel"]
-    :is(
-      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
-      select,
-      input:not([type="checkbox"], [type="radio"])
-    ),
   .ap-header .ap-icon,
   .ap-header .ap-inbox,
   .ap-controls :is(button, select),
@@ -1452,6 +1442,19 @@
   }
   .ap-review-target select {
     flex-basis: 100%;
+  }
+}
+
+@media (width < 640px), (pointer: coarse) {
+  .ap-inspector .ap-panel-tabs button,
+  .ap-inspector
+    [role="tabpanel"]
+    :is(
+      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
+      select,
+      input:not([type="checkbox"], [type="radio"])
+    ) {
+    min-height: 44px;
   }
 }
 

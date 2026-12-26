@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startHarnessServer } from "./harness-server.mjs";
+import { responsiveArgs } from "./responsive-args.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
@@ -278,7 +279,6 @@ async function main() {
   const result = await runPass(bombadilCmd, full);
   if (result || single) return result;
 
-  const output = raw.indexOf("--output-path");
   for (const [width, height, lang] of [
     [1280, 800, "ja"],
     [800, 800, "en"],
@@ -286,8 +286,7 @@ async function main() {
     [390, 844, "en"],
     [390, 844, "ja"],
   ]) {
-    const args = ["--width", String(width), "--height", String(height), "--time-limit", "6s"];
-    if (output >= 0) args.push("--output-path", `${raw[output + 1]}-${width}-${lang}`);
+    const args = responsiveArgs(raw, width, height, lang);
     const pass = buildBombadilArgs(`${harness.origin}/?lang=${lang}`, args, responsive);
     const code = await runPass(bombadilCmd, pass);
     if (code) return code;
