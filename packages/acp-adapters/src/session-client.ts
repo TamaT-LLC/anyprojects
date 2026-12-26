@@ -60,7 +60,7 @@ const MODEL_CONFIG_CANDIDATE_IDS: readonly string[] = ["model"];
 const CLAUDE_PERMISSION_MODE = "default";
 const PERMISSION_MODE_CONFIG_ID = "mode";
 const MAX_PERMISSION_MODE_SYNC_ATTEMPTS = 3;
-const MAX_TRACKED_SESSION_SETTINGS = 64;
+const MAX_PROVISIONAL_SESSION_SETTINGS = 64;
 const EFFORT_CONFIG_CANDIDATE_IDS: readonly string[] = [
   "effort",
   "thought_level",
@@ -1347,6 +1347,8 @@ interface SessionSettingsState {
   mode: string | undefined;
   modeNotifiedAt: number;
   modeSync: Promise<void> | undefined;
+  /** `session/new` または `session/load` の応答で、このクライアントが開いたと確定した。 */
+  opened: boolean;
 }
 
 interface ActivePrompt {
@@ -1421,6 +1423,9 @@ export class AcpSessionClient {
   /** `session/new` の応答前に届く通知も失わないよう、セッション ID ごとに持つ。 */
   private readonly sessionSettings = new Map<string, SessionSettingsState>();
   private settingsSequence = 0;
+  /** 応答を待っている `session/new` と `session/load` の数。 */
+  private startingSessions = 0;
+  private lostUnsafeModeWhileStarting = false;
 
   public constructor(options: AcpSessionClientOptions) {
     this.engine = options.engine;
@@ -1687,20 +1692,23 @@ export class AcpSessionClient {
     this.sessionAvailableCommands = [];
     this.applyConfigOptions([]);
 
-    const requestedAt = this.settingsSequence;
-    const raw = await this.sendRequest("session/new", payload, {
-      timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
-    });
-    const rawResult = asRecord(raw);
-    const sessionId = typeof rawResult["sessionId"] === "string" ? rawResult["sessionId"] : "";
-    if (!sessionId) {
-      throw new UnknownEngineError({
-        engine: this.engine,
-        message: "ACP session/new response did not include a valid sessionId",
-        stderr: this.getStderr(),
+    const { sessionId, rawResult } = await this.whileStartingSession(async () => {
+      const requestedAt = this.settingsSequence;
+      const raw = await this.sendRequest("session/new", payload, {
+        timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
       });
-    }
-    this.adoptSession(sessionId, rawResult, requestedAt);
+      const rawResult = asRecord(raw);
+      const sessionId = typeof rawResult["sessionId"] === "string" ? rawResult["sessionId"] : "";
+      if (!sessionId) {
+        throw new UnknownEngineError({
+          engine: this.engine,
+          message: "ACP session/new response did not include a valid sessionId",
+          stderr: this.getStderr(),
+        });
+      }
+      this.adoptSession(sessionId, rawResult, requestedAt);
+      return { sessionId, rawResult };
+    });
     const tierLabel = extractAntigravityTierLabel(rawResult);
     if (tierLabel) {
       this.emitEvent({ type: "PlanTierDetected", engine: this.engine, planLabel: tierLabel });
@@ -1740,24 +1748,29 @@ export class AcpSessionClient {
     this.sessionAvailableCommands = [];
     this.applyConfigOptions([]);
 
-    const requestedAt = this.settingsSequence;
     try {
-      const raw = await this.sendRequest("session/load", payload, {
-        timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
-        // Disable replay suppression synchronously the moment the session/load response
-        // line is processed so any live session/update lines in the same stdout chunk are
-        // never accidentally suppressed.
-        onSettled: () => {
-          this.suppressingReplay = false;
+      const { effectiveSessionId, returnedSessionId, rawResult } = await this.whileStartingSession(
+        async () => {
+          const requestedAt = this.settingsSequence;
+          const raw = await this.sendRequest("session/load", payload, {
+            timeoutMs: params.timeoutMs ?? this.defaultRequestTimeoutMs,
+            // Disable replay suppression synchronously the moment the session/load response
+            // line is processed so any live session/update lines in the same stdout chunk are
+            // never accidentally suppressed.
+            onSettled: () => {
+              this.suppressingReplay = false;
+            },
+          });
+          const rawResult = asRecord(raw);
+          const returnedSessionId =
+            typeof rawResult["sessionId"] === "string" && rawResult["sessionId"].trim().length > 0
+              ? rawResult["sessionId"].trim()
+              : null;
+          const effectiveSessionId = returnedSessionId ?? params.sessionId;
+          this.adoptSession(effectiveSessionId, rawResult, requestedAt);
+          return { effectiveSessionId, returnedSessionId, rawResult };
         },
-      });
-      const rawResult = asRecord(raw);
-      const returnedSessionId =
-        typeof rawResult["sessionId"] === "string" && rawResult["sessionId"].trim().length > 0
-          ? rawResult["sessionId"].trim()
-          : null;
-      const effectiveSessionId = returnedSessionId ?? params.sessionId;
-      this.adoptSession(effectiveSessionId, rawResult, requestedAt);
+      );
       await this.ensurePermissionMode(effectiveSessionId, params.timeoutMs);
       return {
         sessionId: effectiveSessionId,
@@ -1878,18 +1891,24 @@ export class AcpSessionClient {
     const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
     const modelConfigId =
       this.resolveConfigOptionId("model", MODEL_CONFIG_CANDIDATE_IDS) ?? "model";
-    const recordModel = (updateConfigOptions: boolean) => {
-      if (targetSessionId !== this.sessionId) return;
-      this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
-      if (updateConfigOptions) {
-        this.sessionConfigOptions = this.sessionConfigOptions.map((option) =>
+    const recordModel = (raw: unknown, requestedAt: number) => {
+      const state = this.settingsFor(targetSessionId);
+      const isCurrent = targetSessionId === this.sessionId;
+      const isStale = state.configNotifiedAt > requestedAt;
+      if (!isStale && !Array.isArray(asRecord(raw)["configOptions"])) {
+        state.configOptions = state.configOptions.map((option) =>
           option["id"] === modelConfigId ? { ...option, currentValue: trimmedModel } : option,
         );
-        this.syncCachedConfigOptions();
+        if (isCurrent) this.applyConfigOptions(state.configOptions);
       }
+      // 新しい通知がモデルを含まなければ、この応答がモデルの最新の値になる。
+      if (isCurrent && !(isStale && this.cachedModelConfigOption)) {
+        this.sessionModels = { ...asRecord(this.sessionModels), currentModelId: trimmedModel };
+      }
+      this.captureSettingResponse(targetSessionId, raw, requestedAt);
     };
 
-    const requestedAt = this.settingsSequence;
+    let requestedAt = this.settingsSequence;
     try {
       const raw = await this.sendRequest(
         "session/set_config_option",
@@ -1900,13 +1919,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      const rawResult = asRecord(raw);
-      const hasReturnedConfigOptions =
-        targetSessionId === this.sessionId && Array.isArray(rawResult["configOptions"]);
-      recordModel(!hasReturnedConfigOptions);
-      if (hasReturnedConfigOptions) {
-        this.captureSettingResponse(targetSessionId, raw, requestedAt);
-      }
+      recordModel(raw, requestedAt);
       return {
         applied: true,
         requiresRespawn: false,
@@ -1923,8 +1936,9 @@ export class AcpSessionClient {
     }
 
     // Fallback to ACP `session/set_model` for adapters that expose the dedicated method.
+    requestedAt = this.settingsSequence;
     try {
-      await this.sendRequest(
+      const raw = await this.sendRequest(
         "session/set_model",
         {
           sessionId: targetSessionId,
@@ -1932,7 +1946,7 @@ export class AcpSessionClient {
         },
         { timeoutMs },
       );
-      recordModel(true);
+      recordModel(raw, requestedAt);
       return {
         applied: true,
         requiresRespawn: false,
@@ -2098,6 +2112,10 @@ export class AcpSessionClient {
           this.closePendingElicitationsForPrompt(promptGeneration);
         },
         ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+      }).catch(async (error: unknown) => {
+        // 停止するプロセスには危険なモードが残らないため、元のエラーをそのまま伝える。
+        if (!this.isClosed()) await this.assertPromptEndedInSafeMode(activePrompt);
+        throw error;
       });
       await this.assertPromptEndedInSafeMode(activePrompt);
       const rawResult = asRecord(raw);
@@ -3715,7 +3733,6 @@ export class AcpSessionClient {
     this.syncCachedConfigOptions();
   }
 
-  /** 最近使った順に保持する。使用中のセッションは上限を超えても残す。 */
   private settingsFor(sessionId: string): SessionSettingsState {
     const state = this.sessionSettings.get(sessionId) ?? {
       configOptions: [],
@@ -3723,21 +3740,61 @@ export class AcpSessionClient {
       mode: undefined,
       modeNotifiedAt: 0,
       modeSync: undefined,
+      opened: false,
     };
+    // 最近使った順に並べる。
     this.sessionSettings.delete(sessionId);
     this.sessionSettings.set(sessionId, state);
-    for (const [id, entry] of this.sessionSettings) {
-      if (this.sessionSettings.size <= MAX_TRACKED_SESSION_SETTINGS) break;
-      if (id === sessionId || id === this.sessionId || entry.modeSync || this.hasActivePrompt(id))
-        continue;
-      this.sessionSettings.delete(id);
-    }
     return state;
+  }
+
+  /** 開始の応答より先に届く通知を失わないよう、応答を待つ間だけ未知のセッションも記録する。 */
+  private async whileStartingSession<T>(start: () => Promise<T>): Promise<T> {
+    this.startingSessions += 1;
+    try {
+      return await start();
+    } finally {
+      this.startingSessions -= 1;
+      if (this.startingSessions === 0) {
+        this.lostUnsafeModeWhileStarting = false;
+        for (const [id] of this.provisionalSettings()) this.sessionSettings.delete(id);
+      }
+    }
+  }
+
+  /** 開いたと確定しておらず、使用中でもないセッションの設定。古い順。 */
+  private provisionalSettings(): [string, SessionSettingsState][] {
+    return [...this.sessionSettings].filter(
+      ([id, state]) => !state.opened && !state.modeSync && !this.hasActivePrompt(id),
+    );
+  }
+
+  /** 別モードの記録は捨てない。捨てなければ収まらないときは、開始そのものを失敗させる。 */
+  private trimProvisionalSettings(latestSessionId: string): void {
+    const provisional = this.provisionalSettings();
+    let excess = provisional.length - MAX_PROVISIONAL_SESSION_SETTINGS;
+    for (const [id, { mode }] of provisional) {
+      if (excess <= 0) return;
+      if (mode !== undefined && mode !== CLAUDE_PERMISSION_MODE) continue;
+      this.sessionSettings.delete(id);
+      excess -= 1;
+    }
+    if (excess > 0) {
+      this.sessionSettings.delete(latestSessionId);
+      this.lostUnsafeModeWhileStarting = true;
+    }
   }
 
   private captureSettingNotification(sessionId: string, update: Record<string, unknown>): void {
     const kind = update["sessionUpdate"];
     if (kind !== "current_mode_update" && kind !== "config_option_update") return;
+    if (
+      this.startingSessions === 0 &&
+      !this.sessionSettings.has(sessionId) &&
+      !this.hasActivePrompt(sessionId)
+    ) {
+      return;
+    }
     this.settingsSequence += 1;
     const state = this.settingsFor(sessionId);
     const configOptions = update["configOptions"];
@@ -3754,6 +3811,7 @@ export class AcpSessionClient {
       state.mode = mode;
       state.modeNotifiedAt = this.settingsSequence;
     }
+    this.trimProvisionalSettings(sessionId);
   }
 
   /** 設定変更の応答を取り込む。要求中に届いた通知の方が新しいため、該当する値は上書きしない。 */
@@ -3776,9 +3834,18 @@ export class AcpSessionClient {
     rawResult: Record<string, unknown>,
     requestedAt: number,
   ): void {
+    if (this.lostUnsafeModeWhileStarting) {
+      throw new UnknownEngineError({
+        engine: this.engine,
+        message:
+          "Cannot confirm the Claude permission mode: too many sessions reported other modes while starting",
+        stderr: this.getStderr(),
+      });
+    }
     this.sessionId = sessionId;
     this.sessionModels = rawResult["models"];
     const state = this.settingsFor(sessionId);
+    state.opened = true;
     const configOptions = rawResult["configOptions"];
     if (state.configNotifiedAt <= requestedAt) {
       state.configOptions = Array.isArray(configOptions) ? configOptions.filter(isRecord) : [];

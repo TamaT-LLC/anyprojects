@@ -344,6 +344,9 @@ rl.on("line", async (line) => {
         sessionUpdate: "current_mode_update",
         currentModeId: "bypassPermissions",
       });
+      if (promptText.includes("SCENARIO:UNSAFE_MODE_PROMPT_ERROR")) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "prompt failed" } });
+      }
       return;
     }
 
@@ -2551,71 +2554,80 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
   }, 20_000);
 });
 
-it("ターン中に Claude の権限モードを戻せなければ、ターンを失敗させてプロセスを止める", async () => {
-  const dir = makeTempDir("ap-unsafe-mode-");
-  const logPath = join(dir, "acp.log");
-  const mockScript = writePhase3MockAcp(dir, logPath);
-  const server = await startAnyProjectsServer({
-    dataDir: join(dir, "data"),
-    port: 0,
-    scanThreadMarkersOnStartup: false,
-    engineSpecs: {
-      claude: { engine: "claude", command: process.execPath, args: [mockScript] },
-    },
-  });
-  activeServers.push(server);
-  const client = await TestWsClient.connect(server.wsUrl);
-  try {
-    client.send({ t: "subscribe", projectId: "", liveThreads: [] });
-    await client.waitFor((f) => f.t === "snapshot");
-    client.send({
-      t: "command",
-      commandId: "c-project",
-      payload: {
-        type: "CreateProject",
-        projectId: "p",
-        repoId: "r",
-        primaryThreadId: "coord",
-        name: "UnsafeMode",
-        rootPath: createTempGitRepo(dir),
-        defaultBaseBranch: "main",
-        defaultCoordinatorEngine: "claude",
-        defaultWorkerEngine: "claude",
+it.each([
+  ["プロンプトが応答しない", "SCENARIO:UNSAFE_MODE"],
+  ["プロンプトが先にエラーで終わる", "SCENARIO:UNSAFE_MODE_PROMPT_ERROR"],
+])(
+  "%s ターンで Claude の権限モードを戻せなければ、ターンを失敗させてプロセスを止める",
+  async (_name, scenario) => {
+    const dir = makeTempDir("ap-unsafe-mode-");
+    const logPath = join(dir, "acp.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
       },
     });
-    await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-project");
-    client.send({
-      t: "command",
-      commandId: "c-unsafe",
-      payload: {
-        type: "SendPrompt",
-        projectId: "p",
-        threadId: "coord",
-        turnId: "t-unsafe",
-        userMessageId: "u-unsafe",
-        text: "SCENARIO:UNSAFE_MODE",
-      },
-    });
-    await client.waitFor(
-      (f) =>
-        f.t === "delta" &&
-        f.ops.some(
-          (op) =>
-            op.op === "turn.upserted" && op.turn.id === "t-unsafe" && op.turn.status === "failed",
-        ),
-    );
-    expect(server.commandQueue.getState().turns["t-unsafe"]?.errorDetail).toContain(
-      "could not return to permission mode",
-    );
-    expect(server.mainDb.getLatestEngineSession("coord")?.status).toBe("crashed");
-    // 同じ作業領域の次のターンと並行しないよう、停止を確認してからターンを失敗にする。
-    const pid = Number(readJsonlLog(logPath).find((e) => e["event"] === "session_prompt")?.["pid"]);
-    expect(pid).toBeGreaterThan(0);
-    expect(isProcessAlive(pid)).toBe(false);
-  } finally {
-    await client.close();
-  }
-}, 20_000);
+    activeServers.push(server);
+    const client = await TestWsClient.connect(server.wsUrl);
+    try {
+      client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot");
+      client.send({
+        t: "command",
+        commandId: "c-project",
+        payload: {
+          type: "CreateProject",
+          projectId: "p",
+          repoId: "r",
+          primaryThreadId: "coord",
+          name: "UnsafeMode",
+          rootPath: createTempGitRepo(dir),
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "claude",
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-project");
+      client.send({
+        t: "command",
+        commandId: "c-unsafe",
+        payload: {
+          type: "SendPrompt",
+          projectId: "p",
+          threadId: "coord",
+          turnId: "t-unsafe",
+          userMessageId: "u-unsafe",
+          text: scenario,
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "delta" &&
+          f.ops.some(
+            (op) =>
+              op.op === "turn.upserted" && op.turn.id === "t-unsafe" && op.turn.status === "failed",
+          ),
+      );
+      expect(server.commandQueue.getState().turns["t-unsafe"]?.errorDetail).toContain(
+        "could not return to permission mode",
+      );
+      expect(server.mainDb.getLatestEngineSession("coord")?.status).toBe("crashed");
+      // 同じ作業領域の次のターンと並行しないよう、停止を確認してからターンを失敗にする。
+      const pid = Number(
+        readJsonlLog(logPath).find((e) => e["event"] === "session_prompt")?.["pid"],
+      );
+      expect(pid).toBeGreaterThan(0);
+      expect(isProcessAlive(pid)).toBe(false);
+    } finally {
+      await client.close();
+    }
+  },
+  20_000,
+);
 
 it("稼働中の Coordinator で整理ヒント、WS 採用・Undo と三種類の Context 同期を確認する", async () => {
   const dir = makeTempDir("ap-curation-");

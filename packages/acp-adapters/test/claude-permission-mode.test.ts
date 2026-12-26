@@ -6,6 +6,7 @@ import {
   AcpSessionClient,
   type AcpSessionEvent,
   PermissionModeRecoveryError,
+  ProcessCrashedError,
 } from "../src/index.js";
 
 type Json = Record<string, unknown>;
@@ -581,6 +582,7 @@ describe("Claude permission mode", () => {
       refused: { id: modeRequests[0]?.id, error: { code: -32603, message: "refused" } },
       restored: { id: modeRequests[0]?.id, result: {} },
       ended: { id: prompts[0]?.id, result: { stopReason: "end_turn" } },
+      failed: { id: prompts[0]?.id, error: { code: -32000, message: "prompt failed" } },
     };
   };
   const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -613,6 +615,62 @@ describe("Claude permission mode", () => {
     });
   });
 
+  describe("プロンプト自体がエラーで終わる場合", () => {
+    it.each(["拒否、エラー", "エラー、拒否", "エラーの後に拒否"])(
+      "%s の順に届いても、復旧の失敗として伝える",
+      async (order) => {
+        const { server, turn, refused, failed } = await driftDuringTurn();
+        const rejected = expect(turn).rejects.toBeInstanceOf(PermissionModeRecoveryError);
+        if (order === "拒否、エラー") server.send(refused, failed);
+        else if (order === "エラー、拒否") server.send(failed, refused);
+        else {
+          server.send(failed);
+          await pause();
+          server.send(refused);
+        }
+        await rejected;
+      },
+    );
+
+    it("プロンプトのタイムアウトでも、復旧の失敗を優先する", async () => {
+      const modeRequests: Request[] = [];
+      const server = serve({
+        "session/new": newIn("default"),
+        "session/prompt": (_request, s) => s.update(modeUpdate("auto")),
+        "session/set_mode": (request) => modeRequests.push(request),
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      let settled = false;
+      const turn = server.client.prompt({ prompt: "go", timeoutMs: 50 }).finally(() => {
+        settled = true;
+      });
+      const rejected = expect(turn).rejects.toBeInstanceOf(PermissionModeRecoveryError);
+      await expect.poll(() => modeRequests.length).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(settled).toBe(false);
+      server.fail(modeRequests[0] as Request, -32603, "refused");
+      await rejected;
+    });
+
+    it("復旧できたとき、または plan のときは、元のエラーを伝える", async () => {
+      const recovered = await driftDuringTurn();
+      recovered.server.send(recovered.failed, recovered.restored);
+      await expect(recovered.turn).rejects.toMatchObject({ rpcCode: -32000 });
+
+      const planning = await driftDuringTurn();
+      planning.server.send(notice(modeUpdate("plan")), planning.failed, planning.restored);
+      await expect(planning.turn).rejects.toMatchObject({ rpcCode: -32000 });
+    });
+
+    it("プロセスを閉じたときは、元の終了エラーを伝える", async () => {
+      const { server, turn } = await driftDuringTurn();
+      const rejected = expect(turn).rejects.toBeInstanceOf(ProcessCrashedError);
+      await server.client.close();
+      await rejected;
+    });
+  });
+
   describe("設定変更を待つ間に届いた通知", () => {
     const modelOption = (currentValue: string) => ({
       id: "model",
@@ -620,6 +678,51 @@ describe("Claude permission mode", () => {
       type: "select",
       currentValue,
     });
+
+    /** 設定一覧を返さない応答でモデルを切り替える。`update` は応答の直前に届く通知。 */
+    const switchModel = async (method: string, update?: Json) => {
+      const respond: Handler = (request, s) =>
+        s.send(...(update ? [notice(update)] : []), { id: request.id, result: {} });
+      const server = serve({
+        "session/new": (request, s) =>
+          s.reply(request, { sessionId: "s1", configOptions: [modelOption("initial")] }),
+        "session/set_config_option": (request, s) => s.fail(request, -32601),
+        [method]: respond,
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      await expect(server.client.setModel("requested")).resolves.toMatchObject({
+        methodUsed: method,
+      });
+      const { sessionSettings, sessionConfigOptions } = server.client as unknown as {
+        sessionSettings: Map<string, { configOptions: unknown }>;
+        sessionConfigOptions: unknown;
+      };
+      expect(sessionSettings.get("s1")?.configOptions).toEqual(sessionConfigOptions);
+      return { currentModel: server.client.getModelOptions().currentModel, sessionConfigOptions };
+    };
+
+    it.each(["session/set_config_option", "session/set_model"])(
+      "%s の応答に設定一覧がなくても、新しい通知のモデルを巻き戻さない",
+      async (method) => {
+        const newer = [modelOption("newer")];
+        expect(
+          await switchModel(method, {
+            sessionUpdate: "config_option_update",
+            configOptions: newer,
+          }),
+        ).toEqual({ currentModel: "newer", sessionConfigOptions: newer });
+        expect(await switchModel(method)).toEqual({
+          currentModel: "requested",
+          sessionConfigOptions: [modelOption("requested")],
+        });
+        // モデルを含まない通知とは競合しないため、切り替えたモデルを記録する。
+        expect(await switchModel(method, optionUpdate("default"))).toEqual({
+          currentModel: "requested",
+          sessionConfigOptions: [modeOption("default")],
+        });
+      },
+    );
 
     it("古い応答で、モードも設定の一覧も巻き戻さない", async () => {
       const server = serve({
@@ -705,7 +808,13 @@ describe("Claude permission mode", () => {
     });
   });
 
-  it("別セッションの通知が大量に届いても、保持数を抑えて使用中の状態を残す", async () => {
+  const trackedSessions = (server: FakeAcpServer) => [
+    ...(
+      server.client as unknown as { sessionSettings: Map<string, unknown> }
+    ).sessionSettings.keys(),
+  ];
+
+  it("開始していないときに届いた未知のセッションの通知は記録しない", async () => {
     const prompts: Request[] = [];
     const server = serve({
       "session/new": newIn("default"),
@@ -719,13 +828,51 @@ describe("Claude permission mode", () => {
     for (let i = 0; i < 200; i += 1) server.update(modeUpdate("auto"), `other-${i}`);
     server.reply(prompts[0] as Request, { stopReason: "end_turn" });
     await turn;
-    const { sessionSettings } = server.client as unknown as {
-      sessionSettings: Map<string, unknown>;
-    };
-    expect(sessionSettings.size).toBe(64);
-    expect(sessionSettings.has("s1")).toBe(true);
-    expect(sessionSettings.has("other-199")).toBe(true);
+    expect(trackedSessions(server)).toEqual(["s1"]);
     void server.client.prompt({ prompt: "next" }).catch(() => undefined);
     await expect.poll(() => server.calls("session/set_mode")).toEqual([setDefault]);
+  });
+
+  describe.each(["session/new", "session/load"])("%s の応答前に大量の通知が届く場合", (method) => {
+    /** 開始するセッションの auto の後に、別の 200 セッションの通知を挟んでから応答する。 */
+    const startWithNoise = async (noiseMode: string) => {
+      let noisy = true;
+      let peak = 0;
+      const server = serve({
+        [method]: (request, s) => {
+          if (noisy) {
+            s.update(modeUpdate("auto"));
+            for (let i = 0; i < 200; i += 1) s.update(modeUpdate(noiseMode), `other-${i}`);
+          }
+          noisy = false;
+          peak = trackedSessions(s).length;
+          s.reply(request, { sessionId: "s1", modes: modes("default") });
+        },
+      });
+      await server.client.initialize();
+      const start = () =>
+        method === "session/new"
+          ? server.client.newSession()
+          : server.client.loadSession({ sessionId: "s1" });
+      return { server, start, peak: () => peak };
+    };
+
+    it("開始するセッションの別モードを失わず、終わったら他の記録を消す", async () => {
+      const { server, start, peak } = await startWithNoise("default");
+      await start();
+      expect(server.calls("session/set_mode")).toEqual([setDefault]);
+      expect(peak()).toBe(64);
+      expect(trackedSessions(server)).toEqual(["s1"]);
+    });
+
+    it("別モードの記録だけで上限を超えたら開始を拒否し、次の開始には影響しない", async () => {
+      const { server, start, peak } = await startWithNoise("auto");
+      await expect(start()).rejects.toThrow("Cannot confirm the Claude permission mode");
+      expect(peak()).toBe(64);
+      expect(trackedSessions(server)).toEqual([]);
+      await expect(server.client.prompt({ prompt: "go" })).rejects.toThrow();
+      expect(server.calls("session/prompt")).toEqual([]);
+      await expect(start()).resolves.toMatchObject({ sessionId: "s1" });
+    });
   });
 });
