@@ -195,6 +195,8 @@ const pendingReplies = new Map();
 let activePromptRpcId = null;
 let capturedMcpServer = null;
 let workerMode = "default";
+let holdSetMode = false;
+let heldSetModeRpcId = null;
 
 function sendUpdate(sessionId, update) {
   send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
@@ -313,12 +315,22 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/set_mode") {
+    if (holdSetMode) {
+      heldSetModeRpcId = msg.id;
+      log({ event: "set_mode_held" });
+      return;
+    }
     send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "refused" } });
     return;
   }
 
   if (msg.method === "session/cancel") {
     log({ event: "session_cancel" });
+    if (heldSetModeRpcId !== null) {
+      send({ jsonrpc: "2.0", id: heldSetModeRpcId, result: {} });
+      heldSetModeRpcId = null;
+      holdSetMode = false;
+    }
     if (activePromptRpcId !== null) {
       const rpcId = activePromptRpcId;
       activePromptRpcId = null;
@@ -335,11 +347,30 @@ rl.on("line", async (line) => {
 
     if (promptText.includes("SCENARIO:SILENT_COORDINATOR")) return;
 
+    // plan のままターンを終え、次の set_mode には session/cancel が届くまで応答しない。
+    if (promptText.includes("SCENARIO:STAY_IN_PLAN")) {
+      holdSetMode = true;
+      activePromptRpcId = null;
+      sendUpdate(sessionId, { sessionUpdate: "current_mode_update", currentModeId: "plan" });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     // 危険なモードへ移り、session/cancel に応答せず、停止にも時間がかかる。
     if (promptText.includes("SCENARIO:UNSAFE_MODE")) {
       activePromptRpcId = null;
       setInterval(() => undefined, 1_000);
-      process.on("SIGTERM", () => setTimeout(() => process.exit(0), 400));
+      const dirty = promptText.includes("SCENARIO:UNSAFE_MODE_DIRTY");
+      process.on("SIGTERM", () =>
+        setTimeout(() => {
+          // 停止を待たずに復元すると、この変更が残る。
+          if (dirty) writeFileSync(join(process.cwd(), "late.txt"), "late edit\\n", "utf8");
+          process.exit(0);
+        }, 400),
+      );
+      if (dirty) {
+        writeFileSync(join(process.cwd(), "README.md"), "illegal coordinator edit\\n", "utf8");
+      }
       sendUpdate(sessionId, {
         sessionUpdate: "current_mode_update",
         currentModeId: "bypassPermissions",
@@ -347,6 +378,7 @@ rl.on("line", async (line) => {
       if (promptText.includes("SCENARIO:UNSAFE_MODE_PROMPT_ERROR")) {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "prompt failed" } });
       }
+      if (dirty) send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
     }
 
@@ -2557,6 +2589,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
 it.each([
   ["プロンプトが応答しない", "SCENARIO:UNSAFE_MODE"],
   ["プロンプトが先にエラーで終わる", "SCENARIO:UNSAFE_MODE_PROMPT_ERROR"],
+  ["作業ツリーを変更して正常応答する", "SCENARIO:UNSAFE_MODE_DIRTY"],
 ])(
   "%s ターンで Claude の権限モードを戻せなければ、ターンを失敗させてプロセスを止める",
   async (_name, scenario) => {
@@ -2622,12 +2655,129 @@ it.each([
       );
       expect(pid).toBeGreaterThan(0);
       expect(isProcessAlive(pid)).toBe(false);
+      // Coordinator 専用の作業ツリーは、停止後に検査して元に戻す。
+      const worktreePath = server.mainDb.getThreadWorktree("coord")?.worktreePath ?? "";
+      expect(worktreePath).toContain("coordinator-ro");
+      expect(
+        execFileSync("git", ["-C", worktreePath, "status", "--porcelain"], { encoding: "utf8" }),
+      ).toBe("");
+      const violations = server.commandQueue.getState().violations["p"] ?? [];
+      expect(
+        violations.map(({ turnId, kind, revertedFiles }) => ({
+          turnId,
+          kind,
+          revertedFiles: [...(revertedFiles ?? [])].sort(),
+        })),
+      ).toEqual(
+        scenario === "SCENARIO:UNSAFE_MODE_DIRTY"
+          ? [
+              {
+                turnId: "t-unsafe",
+                kind: "dirty_worktree",
+                revertedFiles: ["README.md", "late.txt"],
+              },
+            ]
+          : [],
+      );
     } finally {
       await client.close();
     }
   },
   20_000,
 );
+
+it("モードの同期中に中断したターンの文脈を、次のターンで送り直す", async () => {
+  const dir = makeTempDir("ap-unsent-");
+  const logPath = join(dir, "acp.log");
+  const mockScript = writePhase3MockAcp(dir, logPath);
+  const server = await startAnyProjectsServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    scanThreadMarkersOnStartup: false,
+    engineSpecs: { claude: { engine: "claude", command: process.execPath, args: [mockScript] } },
+  });
+  activeServers.push(server);
+  const enqueue = (command: Parameters<typeof decide>[1]) =>
+    server.commandQueue.enqueue({ source: "external", command });
+  await enqueue({
+    type: "CreateProject",
+    projectId: "p",
+    repoId: "r",
+    primaryThreadId: "coord",
+    name: "Unsent",
+    rootPath: createTempGitRepo(dir),
+    defaultBaseBranch: "main",
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "claude",
+  });
+  const events = (name: string) => readJsonlLog(logPath).filter((e) => e["event"] === name);
+  const start = (turnId: string, text: string) =>
+    enqueue({
+      type: "SendPrompt",
+      projectId: "p",
+      threadId: "coord",
+      turnId,
+      userMessageId: `u-${turnId}`,
+      text,
+    });
+  const settled = (turnId: string, status: string) =>
+    expect
+      .poll(() => server.commandQueue.getState().turns[turnId]?.status, { timeout: 8000 })
+      .toBe(status);
+  const { sessions } = server.sessionManager as unknown as {
+    sessions: Map<string, { needsRehydration: boolean }>;
+  };
+  const synced = () => {
+    const row = server.mainDb.getLatestEngineSession("coord");
+    return {
+      syncedThroughSeq: row?.syncedThroughSeq,
+      contract: row?.contractVersionInjected,
+      context: row?.contextVersionInjected,
+      needsRehydration: sessions.get("coord")?.needsRehydration,
+    };
+  };
+
+  for (const [round, needsRehydration] of [false, true].entries()) {
+    await start(`plan-${round}`, "SCENARIO:STAY_IN_PLAN");
+    await settled(`plan-${round}`, "completed");
+    await expect.poll(() => server.sessionManager.hasActiveTurnForEngine("claude")).toBe(false);
+    await enqueue({
+      type: "AppendContextEntry",
+      projectId: "p",
+      entryId: `entry-${round}`,
+      docName: "decisions",
+      authorRole: "user",
+      title: `Unsent ${round}`,
+      body: `UNSENT_CONTEXT_${round}`,
+    });
+    const session = sessions.get("coord");
+    if (!session) throw new Error("Expected a live session");
+    session.needsRehydration = needsRehydration;
+    const before = synced();
+
+    await start(`cancelled-${round}`, `cancelled ${round}`);
+    await expect.poll(() => events("set_mode_held").length, { timeout: 8000 }).toBe(round + 1);
+    await enqueue({
+      type: "CancelTurn",
+      projectId: "p",
+      threadId: "coord",
+      turnId: `cancelled-${round}`,
+      reason: "user_cancelled",
+    });
+    await settled(`cancelled-${round}`, "interrupted");
+    await expect.poll(() => server.sessionManager.hasActiveTurnForEngine("claude")).toBe(false);
+    expect(synced()).toEqual(before);
+
+    await start(`next-${round}`, `next ${round}`);
+    await settled(`next-${round}`, "completed");
+    const prompts = events("session_prompt").map((e) => String(e["promptText"]));
+    expect(prompts).toHaveLength((round + 1) * 2);
+    expect(prompts.at(-1)).toContain(`UNSENT_CONTEXT_${round}`);
+    if (needsRehydration) expect(prompts.at(-1)).toContain("[Rehydration Handoff Packet");
+    expect(synced().context).toBeGreaterThan(before.context ?? 0);
+    expect(synced().needsRehydration).toBe(false);
+  }
+}, 30_000);
 
 it("稼働中の Coordinator で整理ヒント、WS 採用・Undo と三種類の Context 同期を確認する", async () => {
   const dir = makeTempDir("ap-curation-");

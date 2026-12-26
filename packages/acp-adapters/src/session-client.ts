@@ -836,6 +836,8 @@ export interface PromptResult {
   readonly stopReason: AcpStopReason;
   readonly cancelSemantics: CancelSemantics;
   readonly rewound: boolean;
+  /** `session/prompt` を送る前に中断されたときだけ false。エージェントは内容を受け取っていない。 */
+  readonly promptSent: boolean;
   readonly rawResult: Record<string, unknown>;
 }
 
@@ -1349,6 +1351,8 @@ interface SessionSettingsState {
   modeSync: Promise<void> | undefined;
   /** `session/new` または `session/load` の応答で、このクライアントが開いたと確定した。 */
   opened: boolean;
+  /** `cancel` のたびに増やし、モードの同期を待つプロンプトに中断を伝える。 */
+  cancelGeneration: number;
 }
 
 interface ActivePrompt {
@@ -1418,7 +1422,6 @@ export class AcpSessionClient {
   private suppressedReplayCount = 0;
   /** `session/prompt` の送信から、完了後の権限モードの確認が終わるまでのターン。 */
   private readonly activePrompts = new Set<ActivePrompt>();
-  private cancelGeneration = 0;
   private supportsInitialConfigOptions = false;
   /** `session/new` の応答前に届く通知も失わないよう、セッション ID ごとに持つ。 */
   private readonly sessionSettings = new Map<string, SessionSettingsState>();
@@ -2056,7 +2059,8 @@ export class AcpSessionClient {
       });
     }
 
-    const cancelGeneration = this.cancelGeneration;
+    const settings = this.sessionSettings.get(targetSessionId);
+    const cancelGeneration = settings?.cancelGeneration;
     for (
       let modeSync = this.ensurePermissionMode(targetSessionId);
       modeSync;
@@ -2064,7 +2068,7 @@ export class AcpSessionClient {
     ) {
       await modeSync;
       // モードの同期中に中断された場合は、プロンプトを送らずに終える。
-      if (cancelGeneration !== this.cancelGeneration) {
+      if (cancelGeneration !== settings?.cancelGeneration) {
         const cancelSemantics = this.getCancelSemantics();
         const rewound = cancelSemantics === "rewind";
         this.emitEvent({
@@ -2079,6 +2083,7 @@ export class AcpSessionClient {
           stopReason: "cancelled",
           cancelSemantics,
           rewound,
+          promptSent: false,
           rawResult: {},
         };
       }
@@ -2148,6 +2153,7 @@ export class AcpSessionClient {
         stopReason,
         cancelSemantics,
         rewound,
+        promptSent: true,
         rawResult,
       };
     } finally {
@@ -2177,7 +2183,8 @@ export class AcpSessionClient {
   public async cancel(sessionId?: string): Promise<CancelSessionResult> {
     const targetSessionId = sessionId ?? this.sessionId;
     const cancelSemantics = this.getCancelSemantics();
-    this.cancelGeneration += 1;
+    const settings = targetSessionId ? this.sessionSettings.get(targetSessionId) : undefined;
+    if (settings) settings.cancelGeneration += 1;
     // Always reply cancelled to pending permission & elicitation requests first so
     // the agent never deadlocks waiting for user input while handling cancel.
     const cancelledPermissionCount = this.cancelPendingPermissions(targetSessionId);
@@ -3741,6 +3748,7 @@ export class AcpSessionClient {
       modeNotifiedAt: 0,
       modeSync: undefined,
       opened: false,
+      cancelGeneration: 0,
     };
     // 最近使った順に並べる。
     this.sessionSettings.delete(sessionId);

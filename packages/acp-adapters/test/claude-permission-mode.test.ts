@@ -368,9 +368,55 @@ describe("Claude permission mode", () => {
     const prompt = server.client.prompt({ prompt: "go" });
     await server.client.cancel();
     if (held[0]) server.reply(held[0], {});
-    await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled", rewound: false });
+    await expect(prompt).resolves.toMatchObject({
+      stopReason: "cancelled",
+      rewound: false,
+      promptSent: false,
+    });
     expect(server.calls("session/prompt")).toEqual([]);
     expect(server.events.filter((e) => e.type === "TurnEnded")).toHaveLength(1);
+  });
+
+  it("送信した後の中断は、送信済みとして返す", async () => {
+    const prompts: Request[] = [];
+    const server = serve({
+      "session/new": newIn("default"),
+      "session/prompt": (request) => prompts.push(request),
+      "session/cancel": (_request, s) =>
+        s.reply(prompts[0] as Request, { stopReason: "cancelled" }),
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    const prompt = server.client.prompt({ prompt: "go" });
+    await expect.poll(() => prompts.length).toBe(1);
+    await server.client.cancel();
+    await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled", promptSent: true });
+  });
+
+  it("同期待ちのプロンプトは、同じセッションの cancel だけで中断する", async () => {
+    let created = 0;
+    const held: Request[] = [];
+    const server = serve({
+      "session/new": (request, s) => {
+        created += 1;
+        s.reply(request, { sessionId: `s${created}`, modes: modes("default") });
+      },
+      "session/prompt": (request, s) => s.reply(request, { stopReason: "end_turn" }),
+      "session/set_mode": (request) => held.push(request),
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    await server.client.newSession();
+    for (const sessionId of ["s1", "s2"]) server.update(modeUpdate("auto"), sessionId);
+    const first = server.client.prompt({ sessionId: "s1", prompt: "one" });
+    const second = server.client.prompt({ sessionId: "s2", prompt: "two" });
+    await expect.poll(() => held.length).toBe(2);
+    // 引数なしの cancel は、現在のセッション（s2）だけを対象とする。
+    await server.client.cancel();
+    for (const request of held) server.reply(request, {});
+    await expect(first).resolves.toMatchObject({ stopReason: "end_turn", promptSent: true });
+    await expect(second).resolves.toMatchObject({ stopReason: "cancelled", promptSent: false });
+    expect(server.calls("session/prompt")).toMatchObject([{ sessionId: "s1" }]);
   });
 
   describe.each(["session/new", "session/load"])("%s の応答と前後する通知", (method) => {

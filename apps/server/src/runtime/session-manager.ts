@@ -5477,6 +5477,7 @@ export class SessionManager {
   ): Promise<void> {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
     let dispatchedEngine: EngineId | null = null;
+    let coordinatorWorktreePath: string | null = null;
 
     const requeueDeferredInbox = async (): Promise<boolean> => {
       // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
@@ -5709,6 +5710,9 @@ export class SessionManager {
         repo?.rootPath ??
         folder?.rootPath ??
         (await ensureWorkspace(this.dataDir, thread));
+      if (thread.role === "coordinator" && repo && worktree && cwd === worktree.worktreePath) {
+        coordinatorWorktreePath = cwd;
+      }
 
       // Clear any previous finish marker on this worker thread at start of a new turn
       if (thread.role === "worker") {
@@ -6014,14 +6018,13 @@ export class SessionManager {
       }
 
       // Coordinator Layer 2 post-turn defense: inspect & auto-revert any dirty edits in coordinator-ro only (never main checkout)
-      if (
-        thread.role === "coordinator" &&
-        repo &&
-        worktree &&
-        cwd === worktree.worktreePath &&
-        existsSync(cwd)
-      ) {
-        await this.enforceCoordinatorCleanWorktree(projectId, threadId, turnId, cwd);
+      if (coordinatorWorktreePath && existsSync(coordinatorWorktreePath)) {
+        await this.enforceCoordinatorCleanWorktree(
+          projectId,
+          threadId,
+          turnId,
+          coordinatorWorktreePath,
+        );
       }
 
       const wasCancelled =
@@ -6034,7 +6037,13 @@ export class SessionManager {
         const cancelSemantics = promptRes.cancelSemantics ?? session.client.getCancelSemantics();
         // Respect Grok `cancelSemantics === "rewind"`: do NOT advance `synced_through_seq`
         // or contract/context injection markers because the engine rewound its history.
-        if (!composed.preambleDeferred && !promptRes.rewound && cancelSemantics !== "rewind") {
+        // 送信前に中断したプロンプトも、エンジンが受け取っていないため同じ扱いにする。
+        if (
+          promptRes.promptSent &&
+          !composed.preambleDeferred &&
+          !promptRes.rewound &&
+          cancelSemantics !== "rewind"
+        ) {
           const latestSeq = this.mainDb.readLatestSeq(projectId);
           session.syncedThroughSeq = latestSeq;
           session.contractVersionInjected = composed.injectedContractVersion;
@@ -6264,6 +6273,21 @@ export class SessionManager {
 
       if (this.abortedForCrashTest) {
         return;
+      }
+
+      // 別の権限モードで変更した可能性があるため、停止後に成功時と同じ検査と復元を行う。
+      if (
+        err instanceof PermissionModeRecoveryError &&
+        disposal &&
+        coordinatorWorktreePath &&
+        existsSync(coordinatorWorktreePath)
+      ) {
+        await this.enforceCoordinatorCleanWorktree(
+          projectId,
+          threadId,
+          turnId,
+          coordinatorWorktreePath,
+        );
       }
 
       if (
