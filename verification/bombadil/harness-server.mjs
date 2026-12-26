@@ -2030,7 +2030,9 @@ function serveStaticFile(res, method, filePath, injectedLocalWsToken = null) {
   let content = fs.readFileSync(filePath);
   if (ext === ".html" && injectedLocalWsToken) {
     const html = content.toString("utf8");
-    const scriptTag = `<script>window.__ANYPROJECTS_DEV_LOCAL_TOKEN__=${JSON.stringify(injectedLocalWsToken)};</script>`;
+    const scriptTag = `<script>const lang = new URLSearchParams(location.search).get("lang");
+      if (lang === "en" || lang === "ja") localStorage.setItem("anyprojects.ui.locale", lang);
+      window.__ANYPROJECTS_DEV_LOCAL_TOKEN__=${JSON.stringify(injectedLocalWsToken)};</script>`;
     const injected = html.includes("</head>")
       ? html.replace("</head>", `${scriptTag}</head>`)
       : `${scriptTag}${html}`;

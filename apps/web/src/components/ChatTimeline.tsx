@@ -3720,9 +3720,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 disabled={!props.isConnected || isComposerBlocked()}
                 onClick={() => {
                   const nextOpen = !showCommandPopover();
-                  const mobile = window.matchMedia?.(
-                    "(max-width: 540px), (pointer: coarse)",
-                  )?.matches;
+                  const mobile = window.matchMedia?.("(width < 640px)")?.matches;
                   if (nextOpen && mobile) {
                     composerTextarea?.blur();
                     setCommandSheet(true);

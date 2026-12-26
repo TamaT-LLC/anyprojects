@@ -18,7 +18,7 @@ export function LibraryMenu(props: {
 }) {
   let dialog!: HTMLDialogElement;
   const position = () => {
-    if (window.innerWidth < 640) {
+    if (window.matchMedia("(width < 640px)").matches) {
       dialog.style.removeProperty("left");
       dialog.style.removeProperty("top");
       return;

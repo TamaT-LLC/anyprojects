@@ -30,16 +30,26 @@ English | [日本語](./README.ja.md)
 
 While connected, the weighted explorer can choose `languageActions` (weight 28). It opens Settings if needed. When Settings is active, `switchLocale` reads the document language, selects the opposite language (`ja` or `en`) in `select[data-ui-locale]` and dispatches a bubbling `change` event. Exploration continues in the same session across the shell, inspector and Compare. The temporal properties remain active in either language. A short random run may finish before a switch occurs.
 
+## Viewports and languages
+
+The English 1280×800 run uses `web.spec.ts` for 30 seconds by default. Five 6-second runs of `shell-responsive.spec.ts` follow at 1280×800 in Japanese and at 800×800 and 390×844 in both languages. Before startup the harness writes `?lang=en` or `?lang=ja` to `anyprojects.ui.locale` in `localStorage`. Panel interactions check that `aria-expanded`, the backdrop and `main[inert]` agree.
+
+`--time-limit` applies to the first run. An explicit width or height selects a single English responsive run. Using `--headed` or `--reproduce` alone selects only the full workflow.
+
+Tailwind v4 disables its default palette with `@theme { --color-*: initial; }`. Use color tokens directly or through `color-mix()`. The style ledger has empty `counts`, so every file has a zero allowance.
+
+The shell uses a narrow layout below 640px and drawers for both panels below 1060px. Coarse pointers get touch targets of at least 44px at any viewport width. The main pane and Inspector each define a `workspace` container with breakpoints at 400, 600 and 800px.
+
 ## Commands
 
 ```bash
 # Check repository disconnect guards and /btw targeting over WebSocket
 node --test verification/bombadil/harness-server.test.mjs
 
-# Typecheck web.spec.ts (fast, runs in standard CI)
+# Typecheck both specs (fast, runs in standard CI)
 pnpm verify:ui:typecheck
 
-# Run Bombadil exploration for 20s in headless Chromium
+# Run Bombadil with a 20s first pass in headless Chromium
 pnpm verify:ui -- --time-limit 20s
 
 # Exercise the compact layout and panel navigation

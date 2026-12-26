@@ -112,7 +112,7 @@
   padding-block: 6px;
   border-bottom: 1px solid var(--border-strong);
 }
-@media (max-width: 760px) {
+@media (width < 640px) {
   .fv-dialog {
     width: 100vw;
     height: 100dvh;
@@ -229,13 +229,19 @@
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 760px), (pointer: coarse) {
+@container workspace (width < 600px) {
+  .fv:not(.fv-dialog *) :is(.fv-tools, .fv-zoom) button {
+    min-width: 44px;
+  }
+  .fv:not(.fv-dialog *) :is(button, select) {
+    min-height: 44px;
+  }
+}
+
+@media (pointer: coarse) {
   .fv-tools button,
   .fv-zoom button {
     min-width: 44px;
-  }
-  .fv :is(button, select) {
-    min-height: 44px;
   }
 }
 
@@ -356,7 +362,7 @@
 .um-selected .um-tree {
   display: none;
 }
-@media (min-width: 761px) {
+@media (width >= 640px) {
   .fv-dialog .um {
     display: grid;
     grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);

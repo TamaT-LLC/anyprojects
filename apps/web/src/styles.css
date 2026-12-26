@@ -9,6 +9,11 @@
 @import "./engine-usage.css";
 @import "./motion.css";
 @source "../index.html";
+@source inline("bg-transparent text-current");
+
+@theme {
+  --color-*: initial;
+}
 
 /* 移行前のユーティリティは同名の Lean UI 変数を参照せず、従来の寸法を保つ。 */
 @theme inline {
@@ -40,8 +45,8 @@
     margin: 0;
     padding: 0;
     font-family: var(--font-sans);
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: var(--bg-well);
+    color: var(--fg-default);
   }
 
   code,
@@ -62,12 +67,12 @@
 }
 
 .ap-scroll::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.35);
+  background: color-mix(in srgb, var(--fg-subtle) 35%, transparent);
   border-radius: 9999px;
 }
 
 .ap-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 161, 170, 0.55);
+  background: color-mix(in srgb, var(--fg-muted) 55%, transparent);
 }
 
 /* Zero-layout-shift code block styling (fixed monospace line-height) */
@@ -104,12 +109,12 @@
 
 /* The conversation owns the remaining width. Side panels stay mounted to retain drafts. */
 .ap-root {
-  --canvas: #17181b;
-  --panel: #111215;
-  --raised: #222428;
-  --line: #ffffff16;
-  --muted: #a4a7af;
-  --blue: #a2d5ff;
+  --canvas: var(--bg-canvas);
+  --panel: var(--bg-panel);
+  --raised: var(--bg-raised);
+  --line: var(--border-subtle);
+  --muted: var(--fg-muted);
+  --blue: var(--accent-fg);
   --measure: 752px;
   --gutter: clamp(16px, 4cqi, 44px);
   height: 100dvh;
@@ -120,7 +125,7 @@
   cursor: pointer;
 }
 .ap-root :is(button, summary, a, select, input, textarea):focus-visible {
-  outline: 2px solid #86c6ff;
+  outline: 2px solid var(--accent-fg);
   outline-offset: 2px;
 }
 .ap-root svg {
@@ -157,6 +162,7 @@
   border-right: 1px solid var(--line);
 }
 .ap-inspector {
+  container: workspace / inline-size;
   width: clamp(388px, 32vw, 540px);
   border-left: 1px solid var(--line);
 }
@@ -189,7 +195,7 @@
   padding: 0 9px;
   font-size: 13px;
   font-weight: 500;
-  color: #c5c7cd;
+  color: var(--fg-default);
 }
 .ap-icon {
   width: 32px;
@@ -212,7 +218,7 @@
   border-radius: 50%;
 }
 .ap-unsaved:not([class*="bg-"]) {
-  background: #f9c65d;
+  background: var(--privileged-fg);
 }
 .ap-icon .ap-unsaved,
 .ap-header .ap-unsaved {
@@ -243,8 +249,8 @@
   gap: 3px;
 }
 .ap-inbox {
-  background: #ffffff06;
-  border: 1px solid #ffffff14;
+  background: color-mix(in srgb, var(--fg-default) 2.4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fg-default) 7.8%, transparent);
   margin: 0 4px;
   gap: 7px;
 }
@@ -263,15 +269,15 @@
   font-variant-numeric: tabular-nums;
 }
 .ap-inbox strong {
-  background: #ffcd721c;
-  color: #ffd397;
+  background: color-mix(in srgb, var(--privileged-fg) 11%, transparent);
+  color: var(--privileged-fg);
 }
 .ap-thread-meta {
   display: flex;
   gap: 12px;
   padding: 7px var(--gutter);
   font-size: 12px;
-  color: #bec1c8;
+  color: var(--fg-muted);
   align-items: center;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
@@ -322,8 +328,8 @@
 }
 .ap-heading-action:hover,
 .ap-heading-action[aria-expanded="true"] {
-  background: #ffffff10;
-  color: #f4f4f5;
+  background: color-mix(in srgb, var(--fg-default) 6.3%, transparent);
+  color: var(--fg-default);
 }
 .ap-tree-disclosure-row {
   display: flex;
@@ -350,8 +356,8 @@
     color 120ms ease;
 }
 .ap-tree-toggle:hover {
-  background: #ffffff0c;
-  color: #f4f4f5;
+  background: color-mix(in srgb, var(--fg-default) 4.7%, transparent);
+  color: var(--fg-default);
 }
 .ap-tree-toggle-label {
   overflow: hidden;
@@ -360,7 +366,7 @@
 }
 .ap-tree-chevron {
   flex-shrink: 0;
-  color: #7c808b;
+  color: var(--fg-subtle);
   transition: transform 150ms ease;
 }
 .ap-tree-toggle[aria-expanded="false"] .ap-tree-chevron {
@@ -373,8 +379,8 @@
   height: 18px;
   padding: 0 6px;
   border-radius: 9999px;
-  background: #ffffff0d;
-  color: #a4a7af;
+  background: color-mix(in srgb, var(--fg-default) 5.1%, transparent);
+  color: var(--fg-muted);
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
@@ -389,15 +395,15 @@
   height: 28px;
   flex-shrink: 0;
   border-radius: 7px;
-  color: #7c808b;
+  color: var(--fg-subtle);
   transition:
     background-color 120ms ease,
     color 120ms ease;
 }
 .ap-tree-trash-btn:hover,
 .ap-tree-trash-btn:focus-visible {
-  background: rgba(244, 63, 94, 0.14);
-  color: #fda4af;
+  background: color-mix(in srgb, var(--danger-fg) 14%, transparent);
+  color: var(--danger-fg);
 }
 .ap-folder,
 .ap-thread-row {
@@ -419,7 +425,7 @@
 .ap-threads {
   padding-left: 7px;
   margin-left: 15px;
-  border-left: 1px solid #ffffff13;
+  border-left: 1px solid color-mix(in srgb, var(--fg-default) 7.5%, transparent);
 }
 .ap-thread-row > [data-thread-item],
 .ap-nav-row {
@@ -432,12 +438,12 @@
   padding: 7px 9px;
   border-radius: 8px;
   text-align: left;
-  color: #c6c9d0;
+  color: var(--fg-default);
 }
 .ap-thread-row > [aria-current="page"],
 .ap-nav-row[aria-current="page"] {
-  background: #89baff1a;
-  color: #cbe5ff;
+  background: color-mix(in srgb, var(--accent-fg) 10.2%, transparent);
+  color: var(--accent-fg);
 }
 .ap-thread-row > [data-arena-item],
 .ap-thread-row > [data-thread-item] {
@@ -447,9 +453,9 @@
   margin-bottom: 14px;
 }
 .ap-new-chat {
-  background: #8dc5ff12;
-  color: #d8edff;
-  border: 1px solid #a3d1ff1f;
+  background: color-mix(in srgb, var(--accent-fg) 7.1%, transparent);
+  color: var(--accent-fg);
+  border: 1px solid color-mix(in srgb, var(--accent-fg) 12.2%, transparent);
   margin-bottom: 10px;
   font-weight: 550;
   min-height: 39px;
@@ -464,7 +470,7 @@
 .ap-sidebar [data-drop-target="true"] {
   border-radius: 10px;
   outline: 1px solid var(--blue);
-  background: #89baff12;
+  background: color-mix(in srgb, var(--accent-fg) 7.1%, transparent);
 }
 .ap-library-nav {
   display: grid;
@@ -480,11 +486,11 @@
     opacity: 0;
   }
 }
-@media (max-width: 650px), (pointer: coarse) {
+@media (pointer: coarse) {
   .ap-folder .ap-project-menu,
   .ap-thread-row .ap-chat-menu {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 .ap-subscriptions {
@@ -523,7 +529,7 @@
   align-self: flex-end;
   border-radius: 18px 18px 5px;
   padding: 10px 16px;
-  background: #2a3039;
+  background: var(--bg-raised);
   contain: layout style;
 }
 .ap-reply {
@@ -553,7 +559,7 @@
 }
 .ap-promote-rule:is(:hover, :focus-visible) {
   color: var(--blue);
-  background: #ffffff12;
+  background: color-mix(in srgb, var(--fg-default) 7.1%, transparent);
   opacity: 1;
 }
 /* 吹き出しは範囲外を描画しないので、フォーカス枠を内側に出す。 */
@@ -592,7 +598,7 @@
   margin-bottom: 4px;
   font-size: 13px;
   font-weight: 600;
-  color: #dddfe4;
+  color: var(--fg-default);
 }
 .ap-markdown pre {
   max-width: 100%;
@@ -634,8 +640,8 @@
   border-radius: 50%;
 }
 .ap-work {
-  border: 1px solid #ffffff1e;
-  background: #ffffff03;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 11.8%, transparent);
+  background: color-mix(in srgb, var(--fg-default) 1.2%, transparent);
   border-radius: 14px;
   margin-top: 22px;
   font-size: 13px;
@@ -650,7 +656,7 @@
   gap: 10px;
   align-items: center;
   border-top: 1px solid var(--line);
-  color: #dde0e5;
+  color: var(--fg-default);
 }
 .ap-compare {
   width: 100%;
@@ -658,13 +664,13 @@
 }
 .ap-work-row:hover,
 .ap-compare:hover {
-  background: #ffffff05;
+  background: color-mix(in srgb, var(--fg-default) 2%, transparent);
 }
 .ap-compare:first-child {
   border: 0;
 }
 .ap-compare span {
-  color: #e7e8ed;
+  color: var(--fg-default);
 }
 .ap-privileged-notice-wrap {
   width: 100%;
@@ -719,7 +725,7 @@
 }
 .ap-welcome p,
 .ap-greeting p {
-  color: #b1b3bd;
+  color: var(--fg-muted);
   font-size: 14px;
   max-width: 420px;
   line-height: 1.6;
@@ -732,7 +738,7 @@
   justify-content: center;
 }
 .ap-starters button {
-  border: 1px solid #ffffff20;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 12.5%, transparent);
   border-radius: 20px;
   padding: 0 13px;
   min-height: 34px;
@@ -742,19 +748,19 @@
   display: flex;
   gap: 8px;
   align-items: center;
-  border: 1px solid #f6b95533;
+  border: 1px solid color-mix(in srgb, var(--privileged-fg) 20%, transparent);
   padding: 10px 14px;
   border-radius: 12px;
-  background: #f6b9550a;
-  color: #f1d7a6;
+  background: color-mix(in srgb, var(--privileged-fg) 3.9%, transparent);
+  color: var(--privileged-fg);
   margin-bottom: 10px;
   width: 100%;
   font-size: 13px;
 }
 .ap-approval[data-external="true"] {
-  color: #ffc2b5;
-  background: #fd96710c;
-  border-color: #fd967133;
+  color: var(--untrusted-fg);
+  background: color-mix(in srgb, var(--untrusted-fg) 4.7%, transparent);
+  border-color: color-mix(in srgb, var(--untrusted-fg) 20%, transparent);
 }
 .ap-approval:hover {
   border-color: currentColor;
@@ -762,20 +768,20 @@
 .ap-jump {
   display: flex;
   margin: 0 auto 8px;
-  background: #303237;
+  background: var(--bg-raised);
   border-radius: 20px;
 }
 .ap-composer {
   background: var(--raised);
-  border: 1px solid #ffffff2b;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 16.9%, transparent);
   border-radius: 18px;
-  box-shadow: 0 5px 18px #0002;
+  box-shadow: 0 5px 18px color-mix(in srgb, var(--bg-well) 13.3%, transparent);
 }
 .ap-composer:focus-within {
-  border-color: #8dbfea99;
+  border-color: color-mix(in srgb, var(--accent-fg) 60%, transparent);
   box-shadow:
-    0 0 0 3px #99cfff0c,
-    0 5px 18px #0002;
+    0 0 0 3px color-mix(in srgb, var(--accent-fg) 4.7%, transparent),
+    0 5px 18px color-mix(in srgb, var(--bg-well) 13.3%, transparent);
 }
 .ap-root .ap-composer textarea {
   display: block;
@@ -798,15 +804,15 @@
   gap: 4px;
   align-items: center;
   padding: 8px 10px;
-  border-top: 1px solid #ffffff0d;
+  border-top: 1px solid color-mix(in srgb, var(--fg-default) 5.1%, transparent);
 }
 .ap-controls .ap-model-trigger {
-  background: #ffffff08;
-  box-shadow: inset 0 0 0 1px #ffffff0c;
+  background: color-mix(in srgb, var(--fg-default) 3.1%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg-default) 4.7%, transparent);
 }
 .ap-controls .ap-model-trigger:hover,
 .ap-controls .ap-model-trigger[aria-expanded="true"] {
-  background: #ffffff12;
+  background: color-mix(in srgb, var(--fg-default) 7.1%, transparent);
 }
 .ap-permission-icon {
   display: inline-grid;
@@ -814,22 +820,22 @@
   width: 30px;
   height: 30px;
   border-radius: 9px;
-  color: #91cbff;
+  color: var(--accent-fg);
   background: color-mix(in srgb, currentColor 10%, transparent);
   pointer-events: none;
 }
 .ap-permission-icon[data-mode="auto_worktree"] {
-  color: #ffca75;
+  color: var(--privileged-fg);
 }
 .ap-permission-icon[data-mode="auto_trusted"] {
-  color: #ff939d;
+  color: var(--danger-fg);
 }
 .ap-permission-select {
   display: grid;
   align-items: center;
   justify-items: center;
   position: relative;
-  width: 36px;
+  grid-template-columns: auto minmax(0, 1fr);
   min-height: 36px;
   border-radius: 10px;
 }
@@ -838,6 +844,7 @@
 }
 .ap-permission-field {
   flex: none;
+  width: 12rem;
   min-width: 0;
   max-width: 13rem;
 }
@@ -847,9 +854,6 @@
   display: none;
 }
 .ap-permission-mode {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
   cursor: pointer;
   height: 100%;
   min-width: 0;
@@ -857,7 +861,7 @@
   padding: 5px 4px;
   border: 1px solid transparent;
   border-radius: 6px;
-  color: #c1c4cd;
+  color: var(--fg-muted);
   background: transparent;
   font-size: 12px;
   text-overflow: ellipsis;
@@ -865,10 +869,10 @@
 .ap-permission-mode:is(:hover, :focus-visible) {
   border-color: var(--muted);
 }
-@media (max-width: 540px), (pointer: coarse) {
-  .ap-controls:has(.ap-permission-field) {
-    flex-wrap: wrap;
-  }
+.ap-controls:has(.ap-permission-field) {
+  flex-wrap: wrap;
+}
+@media (width < 640px), (pointer: coarse) {
   .ap-controls:has(.ap-permission-field) .ap-model-picker {
     flex: 1 1 0;
   }
@@ -904,13 +908,11 @@
     left: 7px;
   }
   .ap-permission-mode {
-    position: relative;
-    opacity: 1;
     display: block;
     appearance: none;
     min-height: 44px;
     padding-inline: 43px 32px;
-    border-color: #ffffff2a;
+    border-color: color-mix(in srgb, var(--fg-default) 16.5%, transparent);
   }
   .ap-permission-chevron {
     display: block;
@@ -930,7 +932,7 @@
   opacity: 0.55;
 }
 .ap-controls .ap-icon {
-  color: #c1c4cd;
+  color: var(--fg-muted);
 }
 .ap-config {
   color: var(--muted);
@@ -943,7 +945,7 @@
   display: inline-grid;
   place-items: center;
   background: var(--blue);
-  color: #12233b;
+  color: color-mix(in srgb, var(--accent-fg) 12%, var(--bg-well));
   width: 34px;
   height: 34px;
   border-radius: 50%;
@@ -952,11 +954,11 @@
   stroke-width: 2.3;
 }
 .ap-send:disabled {
-  background: #ffffff17;
-  color: #9497a0;
+  background: color-mix(in srgb, var(--fg-default) 9%, transparent);
+  color: var(--fg-muted);
 }
 .ap-stop {
-  background: #e6e8ec;
+  background: var(--fg-default);
 }
 .ap-primary {
   width: auto;
@@ -982,7 +984,7 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  color: #b7bbc4;
+  color: var(--fg-muted);
   border-radius: 7px;
   min-height: 31px;
   font-size: 12.5px;
@@ -998,7 +1000,7 @@
   overscroll-behavior: contain;
 }
 .ap-inspector .text-zinc-500 {
-  color: #a1a1aa;
+  color: var(--fg-muted);
 }
 .ap-queue {
   border-radius: 12px;
@@ -1027,17 +1029,17 @@
   text-align: left;
   padding: 10px;
   border-radius: 8px;
-  color: #c6c9d0;
+  color: var(--fg-default);
 }
 .ap-queue button + button {
   border-top: 1px solid var(--line);
 }
 .ap-destinations button:hover {
-  background: #ffffff0d;
+  background: color-mix(in srgb, var(--fg-default) 5.1%, transparent);
 }
 .ap-destinations button[aria-pressed="true"] {
-  color: #cbe5ff;
-  background: #89baff1a;
+  color: var(--accent-fg);
+  background: color-mix(in srgb, var(--accent-fg) 10.2%, transparent);
 }
 .ap-move-chat .ap-primary {
   margin: 0;
@@ -1062,17 +1064,17 @@
 .ap-backdrop {
   position: absolute;
   inset: 0;
-  background: #0008;
+  background: color-mix(in srgb, var(--bg-well) 53.3%, transparent);
   z-index: 5;
 }
-@media (max-width: 1059px) {
+@media (width < 1060px) {
   .ap-sidebar,
   .ap-inspector {
     position: absolute;
     top: 0;
     bottom: 0;
     z-index: 6;
-    box-shadow: 0 12px 42px #0005;
+    box-shadow: 0 12px 42px color-mix(in srgb, var(--bg-well) 33.3%, transparent);
   }
   .ap-sidebar {
     left: 0;
@@ -1089,7 +1091,7 @@
     width: min(660px, 100%);
   }
 }
-@container workspace (max-width: 820px) {
+@container workspace (width < 800px) {
   .ap-header .ap-shortcut > span:not(.ap-unsaved) {
     display: none;
   }
@@ -1100,7 +1102,7 @@
     padding: 0 8px;
   }
 }
-@container workspace (max-width: 540px) {
+@container workspace (width < 600px) {
   .ap-header[data-chat="true"] .ap-inbox > span,
   .ap-shortcut,
   .ap-config {
@@ -1156,7 +1158,7 @@
     gap: 6px;
   }
 }
-@media (max-width: 425px) {
+@media (width < 640px) {
   .ap-panel-tabs {
     padding: 6px;
   }
@@ -1193,7 +1195,7 @@
   padding: 7px 10px;
   border: 1px solid var(--line);
   border-radius: 7px;
-  color: white;
+  color: var(--fg-default);
 }
 
 .ap-goal {
@@ -1222,7 +1224,7 @@
   gap: 12px;
   width: 100%;
   padding: 10px 12px;
-  background: #ffffff05;
+  background: color-mix(in srgb, var(--fg-default) 2%, transparent);
   border: 1px solid var(--line);
   border-radius: 10px;
   font-size: 13px;
@@ -1232,7 +1234,7 @@
   color: var(--blue);
 }
 .ap-proposals:hover {
-  background: #ffffff09;
+  background: color-mix(in srgb, var(--fg-default) 3.5%, transparent);
 }
 
 .ap-project-dialog {
@@ -1240,14 +1242,14 @@
   padding: clamp(18px, 4vw, 26px);
   width: min(492px, calc(100% - 24px));
   max-height: calc(100dvh - 36px);
-  color: #f4f4f6;
+  color: var(--fg-default);
   background: var(--canvas);
   border-radius: 20px;
-  border: 1px solid #ffffff26;
-  box-shadow: 0 20px 90px #0006;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 14.9%, transparent);
+  box-shadow: 0 20px 90px color-mix(in srgb, var(--bg-well) 40%, transparent);
 }
 .ap-project-dialog::backdrop {
-  background: #040508ad;
+  background: color-mix(in srgb, var(--bg-well) 67.8%, transparent);
 }
 .ap-project-dialog label {
   margin: 18px 0 6px;
@@ -1257,11 +1259,11 @@
 }
 .ap-project-dialog :is(input, select) {
   background: var(--panel);
-  border: 1px solid #ffffff24;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 14.1%, transparent);
   border-radius: 9px;
   width: 100%;
   padding: 9px 11px;
-  color: #eee;
+  color: var(--fg-default);
 }
 .ap-project-dialog p {
   margin-top: 7px;
@@ -1270,7 +1272,7 @@
   overflow-wrap: anywhere;
 }
 .ap-project-dialog [role="alert"] {
-  color: #ffc0bf;
+  color: var(--danger-fg);
 }
 .ap-project-dialog details {
   border-top: 1px solid var(--line);
@@ -1283,7 +1285,7 @@
   gap: 10px;
   font-size: 13px;
   list-style: none;
-  color: #e5e5e7;
+  color: var(--fg-default);
 }
 .ap-project-dialog details[open] svg {
   transform: rotate(180deg);
@@ -1300,7 +1302,7 @@
 }
 .ap-tool summary:hover,
 .ap-work summary:hover {
-  color: white;
+  color: var(--fg-default);
 }
 .ap-tool:not([open]) summary svg:last-child,
 .ap-work details:not([open]) summary svg:last-child {
@@ -1308,22 +1310,22 @@
 }
 .ap-send:enabled:hover,
 .ap-primary:enabled:hover {
-  background: #c2e5ff;
+  filter: brightness(1.12);
 }
 :is(.ap-icon, .ap-small, .ap-link, .ap-shortcut, .ap-inbox, .ap-nav-row, .ap-folder):hover,
 :is(.ap-thread-row, .ap-starters, .ap-panel-tabs) button:hover {
-  background: #ffffff0c;
-  color: white;
+  background: color-mix(in srgb, var(--fg-default) 4.7%, transparent);
+  color: var(--fg-default);
 }
 .ap-header button[aria-pressed="true"],
 .ap-icon[aria-pressed="true"],
 .ap-icon[aria-expanded="true"] {
-  background: #ffffff10;
-  color: #f2f3f6;
+  background: color-mix(in srgb, var(--fg-default) 6.3%, transparent);
+  color: var(--fg-default);
 }
 .ap-panel-tabs button[aria-selected="true"] {
-  background: #ffffff10;
-  color: #fbfbfc;
+  background: color-mix(in srgb, var(--fg-default) 6.3%, transparent);
+  color: var(--fg-default);
   font-weight: 550;
 }
 [data-active-project="true"] .ap-folder .ap-icon {
@@ -1332,7 +1334,7 @@
 .ap-root button:disabled {
   cursor: not-allowed;
 }
-@media (max-width: 540px) {
+@media (width < 640px) {
   .ap-project-dialog summary {
     flex-wrap: wrap;
   }
@@ -1351,12 +1353,12 @@
   display: none;
   font-size: 12px;
 }
-@container workspace (max-width: 369px) {
+@container workspace (width < 400px) {
   .ap-inbox > span {
     display: none;
   }
 }
-@container workspace (min-width: 370px) and (max-width: 619px) {
+@container workspace (400px <= width < 600px) {
   .ap-icon.ap-open-compare {
     width: auto;
     padding-inline: 6px;
@@ -1365,7 +1367,7 @@
     display: inline;
   }
 }
-@container workspace (max-width: 422px) {
+@container workspace (width < 400px) {
   .ap-controls:has(.ap-stop) .ap-open-compare {
     width: 38px;
     padding: 0;
@@ -1374,7 +1376,7 @@
     display: none;
   }
 }
-@container workspace (min-width: 620px) {
+@container workspace (width >= 600px) {
   .ap-icon.ap-command-toggle {
     width: auto;
     padding-inline: 9px;
@@ -1419,20 +1421,10 @@
 .ap-inspector .ap-queue:empty {
   display: none;
 }
-@media (max-width: 650px) {
+@media (width < 640px) {
   .ap-queue button {
     min-height: 58px;
   }
-  .ap-inspector .ap-panel-tabs button {
-    min-height: 36px;
-  }
-  .ap-inspector
-    [role="tabpanel"]
-    :is(
-      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
-      select,
-      input:not([type="checkbox"], [type="radio"])
-    ),
   .ap-header .ap-icon,
   .ap-header .ap-inbox,
   .ap-controls :is(button, select),
@@ -1453,14 +1445,24 @@
   }
 }
 
-@media (max-width: 650px), (pointer: coarse) {
-  .ap-root :is(input:not([type="checkbox"], [type="radio"]), textarea, select),
-  .ap-sidebar form :is(input:not([type="checkbox"], [type="radio"]), select) {
-    font-size: 16px;
+@media (width < 640px), (pointer: coarse) {
+  .ap-inspector .ap-panel-tabs button,
+  .ap-inspector
+    [role="tabpanel"]
+    :is(
+      button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
+      select,
+      input:not([type="checkbox"], [type="radio"])
+    ) {
+    min-height: 44px;
   }
 }
 
 @media (pointer: coarse) {
+  .ap-root :is(input:not([type="checkbox"], [type="radio"]), textarea, select),
+  .ap-sidebar form :is(input:not([type="checkbox"], [type="radio"]), select) {
+    font-size: 16px;
+  }
   .ap-root
     :is(
       button:not(.ap-md-file-chip, .ap-md-copy-btn, .ap-md-file-path-toggle),
@@ -1512,30 +1514,33 @@
   line-height: 1.1;
 }
 .ap-mobile-nav-tab:hover {
-  background: #ffffff0c;
-  color: #f4f4f5;
+  background: color-mix(in srgb, var(--fg-default) 4.7%, transparent);
+  color: var(--fg-default);
 }
 .ap-mobile-nav-tab[aria-current="page"] {
-  background: #89baff1a;
-  color: #cbe5ff;
+  background: color-mix(in srgb, var(--accent-fg) 10.2%, transparent);
+  color: var(--accent-fg);
 }
 .ap-mobile-nav-badge {
   position: absolute;
   top: 4px;
   left: calc(50% + 9px);
 
-  background: #ffcd722e;
-  border: 1px solid #ffcd7266;
-  color: #ffd397;
+  background: color-mix(in srgb, var(--privileged-fg) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--privileged-fg) 40%, transparent);
+  color: var(--privileged-fg);
   font-size: 10px;
 }
-@media (max-width: 1059px) {
+@media (width < 1060px) {
   /* The bottom bar already carries Inbox and its pending count. */
   html:not([data-keyboard-open]) .ap-header .ap-inbox {
     display: none;
   }
   .ap-mobile-nav {
     display: grid;
+  }
+  html[data-keyboard-open] .ap-mobile-nav {
+    display: none;
   }
 }
 
@@ -1562,7 +1567,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
 .ap-mobile-hosts-backdrop {
   position: absolute;
   inset: 0;
-  background: #0008;
+  background: color-mix(in srgb, var(--bg-well) 53.3%, transparent);
 }
 .ap-mobile-hosts-panel {
   position: relative;
@@ -1573,24 +1578,24 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   overflow-y: auto;
   overscroll-behavior: contain;
   border-radius: 20px 20px 0 0;
-  border: 1px solid #ffffff21;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 12.9%, transparent);
   border-bottom: 0;
   background: var(--panel);
   padding: 16px max(16px, var(--safe-right)) calc(18px + var(--safe-bottom))
     max(16px, var(--safe-left));
-  box-shadow: 0 -12px 44px #0009;
+  box-shadow: 0 -12px 44px color-mix(in srgb, var(--bg-well) 60%, transparent);
 }
 
 .ap-command-popover {
   display: flex;
   flex-direction: column;
-  border: 1px solid #ffffff21;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 12.9%, transparent);
   border-radius: 14px;
-  background: #23252a;
-  color: #eceef3;
+  background: var(--bg-raised);
+  color: var(--fg-default);
   box-shadow:
-    0 14px 42px #0007,
-    0 3px 10px #0003;
+    0 14px 42px color-mix(in srgb, var(--bg-well) 46.7%, transparent),
+    0 3px 10px color-mix(in srgb, var(--bg-well) 20%, transparent);
   overflow: hidden;
 }
 .ap-command-popover-header {
@@ -1600,11 +1605,11 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
   font-size: 11.5px;
-  color: #a4a8b2;
+  color: var(--fg-muted);
 }
 .ap-command-popover-title {
   font-weight: 550;
-  color: #d7dae3;
+  color: var(--fg-default);
   white-space: nowrap;
 }
 .ap-command-search {
@@ -1612,23 +1617,23 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   min-width: 0;
   padding: 4px 8px;
   border-radius: 7px;
-  border: 1px solid #ffffff1c;
-  background: #17181c;
-  color: #f4f5f8;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 11%, transparent);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   font-size: 12.5px;
 }
 .ap-command-search::placeholder {
-  color: #8f94a0;
+  color: var(--fg-muted);
 }
 .ap-command-loading {
-  color: #93c5fd;
+  color: var(--accent-fg);
   font-size: 11px;
   white-space: nowrap;
 }
 .ap-command-keys {
   margin-left: auto;
   font-size: 11px;
-  color: #8f94a0;
+  color: var(--fg-muted);
   white-space: nowrap;
 }
 .ap-command-list {
@@ -1644,7 +1649,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   padding: 16px 12px;
   text-align: center;
   font-size: 12.5px;
-  color: #989faa;
+  color: var(--fg-muted);
 }
 .ap-command-row {
   flex: none;
@@ -1667,7 +1672,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
 }
 .ap-command-row[data-active="true"],
 .ap-command-row:hover:enabled {
-  background: #ffffff12;
+  background: color-mix(in srgb, var(--fg-default) 7.1%, transparent);
 }
 .ap-command-row-top {
   display: flex;
@@ -1679,13 +1684,13 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   font-family: var(--mono);
   font-size: 12.5px;
   font-weight: 550;
-  color: #f3f4f8;
+  color: var(--fg-default);
   white-space: nowrap;
 }
 .ap-command-hint {
   font-family: var(--mono);
   font-size: 11px;
-  color: #9da2af;
+  color: var(--fg-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1700,38 +1705,29 @@ dialog.ap-mobile-hosts-sheet::backdrop {
 }
 .ap-command-badge {
   border-radius: 9999px;
-  border: 1px solid #ffffff1c;
-  background: #ffffff0c;
+  border: 1px solid color-mix(in srgb, var(--fg-default) 11%, transparent);
+  background: color-mix(in srgb, var(--fg-default) 4.7%, transparent);
   padding: 1px 6px;
   font-size: 10px;
   font-weight: 500;
   line-height: 1.4;
-  color: #c3c7d2;
-}
-.ap-command-badge[data-kind="skill"] {
-  border-color: #34d3994d;
-  background: #10b9811c;
-  color: #86efac;
+  color: var(--fg-default);
 }
 .ap-command-badge[data-kind="workspace"] {
-  border-color: #818cf855;
-  background: #6366f124;
-  color: #c7d2fe;
+  border-color: color-mix(in srgb, var(--accent-fg) 33.3%, transparent);
+  background: color-mix(in srgb, var(--accent-fg) 14.1%, transparent);
+  color: var(--accent-fg);
 }
+.ap-command-badge[data-kind="skill"],
 .ap-command-badge[data-kind="command"] {
-  border-color: #60a5fa4d;
-  background: #3b82f61c;
-  color: #bfdbfe;
-}
-.ap-command-badge[data-kind="project"] {
-  border-color: #fbbf244d;
-  background: #f59e0b1c;
-  color: #fde68a;
+  border-color: color-mix(in srgb, var(--accent-fg) 30.2%, transparent);
+  background: color-mix(in srgb, var(--accent-fg) 11%, transparent);
+  color: var(--accent-fg);
 }
 .ap-command-desc {
   font-size: 12px;
   line-height: 1.4;
-  color: #a4a8b4;
+  color: var(--fg-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1761,12 +1757,12 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   padding: 0 0 var(--safe-bottom);
   border: 0;
   border-radius: 20px 20px 0 0;
-  background: #23252a;
-  color: #eceef3;
+  background: var(--bg-raised);
+  color: var(--fg-default);
   overflow: hidden;
 }
 .ap-command-sheet::backdrop {
-  background: #0008;
+  background: color-mix(in srgb, var(--bg-well) 53.3%, transparent);
 }
 .ap-command-sheet .ap-command-popover {
   height: 100%;
@@ -1779,7 +1775,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   top: 5px;
   padding: 0 12px;
   min-height: 44px;
-  color: #aad7ff;
+  color: var(--accent-fg);
 }
 .ap-command-sheet .ap-command-popover-header {
   flex-wrap: wrap;
@@ -1806,7 +1802,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   font-size: 14px;
 }
 .ap-command-tabs [aria-pressed="true"] {
-  background: #ffffff18;
+  background: color-mix(in srgb, var(--fg-default) 9.4%, transparent);
 }
 .ap-command-sheet .ap-command-list {
   flex: 1;
@@ -1824,20 +1820,20 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   white-space: normal;
   overflow-wrap: anywhere;
   font-size: 14px;
-  color: #c3c6cf;
+  color: var(--fg-default);
 }
 .ap-command-sheet .ap-command-keys {
   display: none;
 }
 
-@media (max-width: 540px), (pointer: coarse) {
+@media (width < 640px) {
   .ap-inspector .ap-review-summary h3 {
-    color: #b9dbff;
+    color: var(--accent-fg);
     font-size: 14px;
   }
   .ap-inspector .ap-review-summary h3:nth-of-type(2) + p {
-    border-left: 3px solid #78b7ee;
-    background: #78b7ee10;
+    border-left: 3px solid var(--accent-fg);
+    background: color-mix(in srgb, var(--accent-fg) 6.3%, transparent);
     padding: 8px 12px;
   }
   .ap-inspector [data-evidence-verdict] > div:first-child span {
@@ -1899,12 +1895,10 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     justify-self: start;
     font-size: 13px;
   }
-  @container workspace (max-width: 420px) {
+  @container workspace (width < 400px) {
     .ap-composer .ap-controls .ap-model-trigger .ap-model-detail {
       display: none;
     }
-  }
-  @container workspace (max-width: 360px) {
     .ap-controls:has(.ap-stop) .ap-model-trigger {
       padding-inline: 4px;
       gap: 2px;
@@ -1921,7 +1915,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     min-height: 44px;
   }
   .ap-settings-toggle[aria-expanded="true"] {
-    color: #aad7ff;
+    color: var(--accent-fg);
   }
   .ap-controls .ap-actions {
     grid-area: 1 / 5;
@@ -1964,9 +1958,6 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     clear: both;
   }
 
-  html[data-keyboard-open] .ap-mobile-nav {
-    display: none;
-  }
   html[data-keyboard-open] .ap-composer-wrap {
     padding-bottom: max(6px, var(--safe-bottom));
   }
@@ -1985,7 +1976,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
 .ap-description-toggle {
   min-height: 44px;
   padding-inline: 8px;
-  color: #aad7ff;
+  color: var(--accent-fg);
   font-size: 14px;
   margin-right: 58px;
   margin-left: auto;
@@ -2000,10 +1991,10 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
-@media (max-width: 540px), (pointer: coarse) {
+@media (width < 640px) {
   .ap-worker-conflict {
     display: block;
-    color: #fda4af;
+    color: var(--danger-fg);
     font-size: 13px;
     margin-top: 3px;
   }
@@ -2019,11 +2010,11 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     padding: 0 12px;
     font-size: 14px;
     min-height: 44px;
-    background: #ffffff09;
+    background: color-mix(in srgb, var(--fg-default) 3.5%, transparent);
   }
   .ap-task-filters [aria-pressed="true"] {
-    color: #cbe5ff;
-    background: #89baff26;
+    color: var(--accent-fg);
+    background: color-mix(in srgb, var(--accent-fg) 14.9%, transparent);
   }
   [data-task-column][data-current="false"],
   [data-task-column] > div:first-child {
@@ -2045,15 +2036,15 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     display: block;
     min-height: 44px;
     font-size: 14px;
-    color: #aad7ff;
+    color: var(--accent-fg);
   }
   .ap-task-conflicts > span {
     display: none;
   }
   .ap-task-conflicts details {
     display: block;
-    background: #fb718512;
-    color: #fda4af;
+    background: color-mix(in srgb, var(--danger-fg) 7.1%, transparent);
+    color: var(--danger-fg);
     border-radius: 8px;
     padding: 0 10px;
   }
@@ -2141,7 +2132,7 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   }
   .ap-slash-help {
     display: block;
-    color: #bcdfff;
+    color: var(--accent-fg);
     font-size: 14px;
   }
   .ap-slash-help summary {
@@ -2167,9 +2158,9 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   max-width: min(26vw, 16rem);
   overflow: hidden;
   padding: 2px 7px;
-  border: 1px solid rgb(137 186 255 / 25%);
+  border: 1px solid color-mix(in srgb, var(--accent-fg) 25%, transparent);
   border-radius: 6px;
-  color: #a2d5ff;
+  color: var(--accent-fg);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;

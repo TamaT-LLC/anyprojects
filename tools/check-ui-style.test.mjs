@@ -97,3 +97,20 @@ test("任意幅バリアントとスラッシュ修飾子をクラスごとに�
     tokens.map(token => "view.tsx:1: " + token));
   assert.deepEqual(violations("view.tsx", 'data-[state=open]:flex items[i] [data-foo="bar"]'), []);
 });
+
+test("標準パレットの変数参照だけを拒否し、テーマの無効化を許可する", () => {
+  assert.equal(violations("motion.css", "background: var(--color-zinc-800);").length, 1);
+  assert.equal(violations("tokens.css", "color: var( --color-sky-500, transparent);").length, 1);
+  assert.deepEqual(violations("styles.css", "@theme { --color-*: initial; }"), []);
+});
+
+test("複数行の色変数と省略記法を参照開始行で一度ずつ報告する", () => {
+  const source = [
+    "@theme { --color-*: initial; }",
+    "var(--color-zinc-800)",
+    "var(\n --color-zinc-800\n)",
+    "var(\n --foo,\n var(\n --color-zinc-800\n )\n)",
+    "bg-(--color-zinc-800)",
+  ].join("\n");
+  assert.deepEqual(violations("a.tsx", source).map(item => item.split(":")[1]), ["2","3","8","12"]);
+});

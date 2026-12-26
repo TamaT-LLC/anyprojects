@@ -22,7 +22,7 @@ import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
 
 export function createWorkspacePanels() {
-  const compact = window.matchMedia("(max-width: 1059px)");
+  const compact = window.matchMedia("(width < 1060px)");
   const [isCompact, setCompact] = createSignal(compact.matches);
   const [left, setLeft] = createSignal(!compact.matches);
   const [right, setRight] = createSignal(false);

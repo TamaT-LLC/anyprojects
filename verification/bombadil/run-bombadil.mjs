@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startHarnessServer } from "./harness-server.mjs";
+import { responsiveArgs } from "./responsive-args.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
@@ -124,7 +125,7 @@ async function runDoctorChecks(origin, distDir) {
   }
 }
 
-function buildBombadilArgs(origin, rawArgs) {
+function buildBombadilArgs(origin, rawArgs, spec = specPath) {
   let headed = false;
   let hasTimeLimit = false;
   let hasReproduce = false;
@@ -179,7 +180,7 @@ function buildBombadilArgs(origin, rawArgs) {
     args.push("--time-limit", "30s");
   }
 
-  args.push(...forwarded, origin, specPath);
+  args.push(...forwarded, origin, spec);
   return args;
 }
 
@@ -267,7 +268,33 @@ async function main() {
   console.log("[bombadil-harness] doctor health checks passed");
 
   const bombadilCmd = resolveBombadilCommand();
-  const bombadilArgs = buildBombadilArgs(harness.origin, process.argv.slice(2));
+  const raw = process.argv.slice(2);
+  const single = raw.some((arg) => /^--(width|height|reproduce|headed)(=|$)/.test(arg));
+  const responsive = path.join(__dirname, "shell-responsive.spec.ts");
+  const full = buildBombadilArgs(
+    `${harness.origin}/?lang=en`,
+    raw,
+    raw.some((arg) => /^--(width|height)(=|$)/.test(arg)) ? responsive : specPath,
+  );
+  const result = await runPass(bombadilCmd, full);
+  if (result || single) return result;
+
+  for (const [width, height, lang] of [
+    [1280, 800, "ja"],
+    [800, 800, "en"],
+    [800, 800, "ja"],
+    [390, 844, "en"],
+    [390, 844, "ja"],
+  ]) {
+    const args = responsiveArgs(raw, width, height, lang);
+    const pass = buildBombadilArgs(`${harness.origin}/?lang=${lang}`, args, responsive);
+    const code = await runPass(bombadilCmd, pass);
+    if (code) return code;
+  }
+  return 0;
+}
+
+async function runPass(bombadilCmd, bombadilArgs) {
   console.log(
     `[bombadil-harness] running: ${path.basename(bombadilCmd)} ${bombadilArgs.join(" ")}`,
   );

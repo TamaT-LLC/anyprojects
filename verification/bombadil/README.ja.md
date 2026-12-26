@@ -30,16 +30,26 @@
 
 接続中は重み付き探索で `languageActions`（重み28）が選ばれることがあります。設定が閉じていれば設定を開き、開いていれば `switchLocale` が文書の言語を読み、`select[data-ui-locale]` で反対の言語（`ja` または `en`）を選んでバブリングする `change` イベントを送ります。同じセッションでシェル、右ペイン、Compare の探索を続け、どちらの言語でも時相プロパティを検査します。短時間のランダム探索では切替前に終了することがあります。
 
+## 画面幅と言語の検証
+
+英語の 1280×800 では `web.spec.ts` を既定で30秒実行する。続いて `shell-responsive.spec.ts` を日本語の 1280×800 と日英の 800×800・390×844 で各6秒実行する。ハーネスは起動前に `?lang=en` または `?lang=ja` を `localStorage` の `anyprojects.ui.locale` に設定する。パネル操作中に `aria-expanded`、背景、`main[inert]` の整合性を検査する。
+
+`--time-limit` は最初の実行に適用する。幅または高さを指定すると英語の画面幅検証のみ、`--headed` または `--reproduce` の単独指定では全機能検証のみを実行する。
+
+Tailwind v4 の標準色は `@theme { --color-*: initial; }` で無効化した。色はトークンまたはその `color-mix()` から選ぶ。スタイル台帳の `counts` は空で、全ファイルの許容違反数はゼロ。
+
+Shell は幅 640px 未満で狭幅レイアウト、1060px 未満で左右のパネルをドロワーにする。粗いポインターの操作領域は画面幅にかかわらず 44px 以上とする。メイン領域と Inspector はそれぞれ `workspace` コンテナを持ち、子要素は 400・600・800px を境界に切り替わる。
+
 ## 実行コマンド
 
 ```bash
 # リポジトリ切断の拒否条件と /btw の対象を WebSocket 経由で確認する
 node --test verification/bombadil/harness-server.test.mjs
 
-# web.spec.ts を高速に型検査する（通常の CI で実行）
+# 両方の仕様を高速に型検査する（通常の CI で実行）
 pnpm verify:ui:typecheck
 
-# ヘッドレス Chromium で20秒間探索する
+# ヘッドレス Chromium で初回の探索を20秒にする
 pnpm verify:ui -- --time-limit 20s
 
 # コンパクト表示とパネル移動を試す
