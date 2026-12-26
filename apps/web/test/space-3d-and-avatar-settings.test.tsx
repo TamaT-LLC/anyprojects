@@ -347,6 +347,49 @@ it("停止条件は予約済み rAF も破棄し、Live では描画間隔とピ
   }
 });
 
+import {
+  buildSpaceAttentionQueue,
+  cycleAttention,
+  deriveSpaceAgentState,
+  resolveSpaceProximity,
+} from "../src/components/space/space-meta.js";
+
+it("近接判定は出入りと担当者切替に余裕を持たせ、通路では部屋を保つ", () => {
+  const room = { id: "p", x: 0, z: 0 },
+    target = { projectId: "p", threadId: "a" };
+  const a = { ...target, x: 0, z: 0, scale: 1 };
+  const resolve = (x: number, prev: typeof target | null, people = [a]) =>
+    resolveSpaceProximity(prev, { x, z: 0 }, people, [room]);
+  expect(resolve(2.6, null)).toEqual(target);
+  expect(resolve(2.61, null)?.threadId).toBeNull();
+  expect(resolve(3, target)).toEqual(target);
+  expect(resolve(3.01, target)?.threadId).toBeNull();
+  const pair = [a, { ...a, x: 2, threadId: "b" }];
+  expect(resolve(1.17, target, pair)).toEqual(target);
+  expect(resolve(1.18, target, pair)?.threadId).toBe("b");
+  expect(resolve(14, target)?.projectId).toBe("p");
+  expect(resolve(14.01, target)).toBeNull();
+});
+it("特権、承認、質問、エラーの順に両方向へ循環し、順番待ちは静止する", () => {
+  const { floor, summariesById: s } = snapshot();
+  if (!s.orb0 || !s.code || !s.lead || !s.ask || !s.two)
+    throw new Error("テスト用の担当者が不足しています");
+  Object.assign(s.orb0, { pendingPrivilegedCount: 1 });
+  Object.assign(s.code, { pendingElicitationCount: 1 });
+  Object.assign(s.lead, { interruptedByRestart: true });
+  const queue = buildSpaceAttentionQueue(floor, s, {});
+  expect(queue.map((a) => a.threadId)).toEqual(["orb0", "ask", "code", "lead"]);
+  expect(cycleAttention(queue, "lead")?.threadId).toBe("orb0");
+  expect(cycleAttention(queue, "orb0", -1)?.threadId).toBe("lead");
+  expect(deriveSpaceAgentState(s.ask, {}, 0)).toMatchObject({
+    tone: "privileged",
+    isPrivileged: false,
+  });
+  expect(deriveSpaceAgentState({ ...s.two, status: "queued" }, {}, 0)).toMatchObject({
+    state: "queued",
+    motion: "idle",
+  });
+});
 function snapshot() {
   function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): ProjectThreadSummary {
     return {
@@ -479,10 +522,24 @@ const fixture = `
 import {render} from "solid-js/web";
 import {createSignal} from "solid-js";
 import {SpaceAvatarSettingsDialog} from "./components/space/SpaceAvatarSettingsDialog";
+import {WorkspaceHeader} from "./components/WorkspaceHeader";
+import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
+import {setLocalePreference} from "./i18n/index";
 import {Space3DStage} from "./components/space/Space3DStage";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
+const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
+const [jump,setJump]=createSignal();
+const [opened,setOpened]=createSignal(false);
+if(visual.includes("-")){
+if(visual.startsWith("drawer"))initial.summariesById.lead.pendingInteractiveCount=1;initial.readyArenas=new Set(["ab"]);initial.locale=ja?"ja":"en";setLocalePreference(initial.locale);
+const titles=ja?["リリース計画","検索の高速化","変更のレビュー","索引を更新","入力を検証","配色を確認","カード表示","リスト表示"]:["Release plan","Optimize search","Review patch","Update index","Validate input","Check contrast","Card view","List view"];
+Object.values(initial.summariesById).forEach((t,i)=>{t.title=titles[i]||"API "+i});
+if(visual.startsWith("overview")){
+initial.floor.you=null;initial.focusedProjectId=null;initial.selectedThreadId=null;initial.summariesById.orb0.status="failed";
+}else initial.floor.rooms=initial.floor.rooms.slice(0,1);
+}
 const [projection,setProjection]=createSignal(initial), [avatars,setAvatars]=createSignal(null);
 const [local,setLocal]=createSignal(false), [open,setOpen]=createSignal(false);
 const [saved,setSaved]=createSignal(null), [host,setHost]=createSignal("a");
@@ -516,7 +573,7 @@ for (const key of ["drawElements","deleteBuffer"]) {
   }
 }
 const dispose=render(()=><>
-  <Space3DStage {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+  <Space3DStage jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:step===1?"ask":"lead"})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
     onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>selected=t}/>
   <SpaceAvatarSettingsDialog locale="en" open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
@@ -581,9 +638,9 @@ function checkYouWalk(){
   };
   const room=get('[data-space-project-id="p"]'),lead=get('[data-space-thread-id="lead"]');
   const pos=(el=get('[data-space-you="true"]'))=>{
-    assert(getComputedStyle(el).visibility==="visible","hidden "+el.textContent);
-    const {x,y}=el.getBoundingClientRect();
-    return [x,y];
+    assert(el.dataset.spaceYou||getComputedStyle(el).visibility==="visible","hidden "+el.textContent);
+    const {x,y,width,height}=el.getBoundingClientRect();
+    return [Math.round(x+width/2),Math.round(y+height/2)];
   };
   const send=(type,key,opts={})=>document.activeElement.dispatchEvent(new KeyboardEvent(type,{key,bubbles:true,cancelable:true,...opts}));
   const tap=key=>{send("keydown",key);send("keyup",key);settle()};
@@ -596,7 +653,7 @@ function checkYouWalk(){
       return;
     }
     tap("ArrowRight");
-    const right=pos();
+    assert(document.activeElement===get("canvas"),"stale focus");const right=pos();
     assert(right[0]-start[0]>8 && Math.abs(right[1]-start[1])<4,"right "+start+" "+right);
     tap("ArrowUp");
     const up=pos();
@@ -668,12 +725,33 @@ function checkYouWalk(){
     assert(pos()[0]<outside-8 && Math.abs(pos(lead)[0]-followed)<1,"inward follow");
     lead.click();
     settle();
-    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"refocus");
+    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"refocus "+[start,pos(),desk,pos(lead)]);
     panLeft(12);
     tap("ArrowRight");
     assert(Math.abs(pos()[0]-innerWidth/2)<40,"offscreen recovery");
     lead.click();
     settle();
+    // ジャンプとズームを同じ仮想時計で完走させ、後続の GPU 検証にフレームを残さない。
+    get("canvas").focus();
+    tap("ArrowRight");
+    const walked=pos(),before=pos(lead);
+    tap("Enter");
+    assert(String(walked)===String(pos())&&String(before)===String(pos(lead))&&selected==="lead","inspect moved YOU or camera");
+    tap("n");
+    const dock=()=>get("[data-space-context-dock]")?.innerText;
+    assert(dock()?.includes("ask")&&selected==="lead","jump changed selection");
+    assert(get('[data-space-thread-id="ask"]').style.visibility==="visible","YOU hid target");
+    const atDesk=pos(),camera=pos(lead);
+    tap("Enter");
+    assert(selected==="ask"&&String(atDesk)===String(pos())&&String(camera)===String(pos(lead)),"jump inspect");
+    send("keydown","N",{shiftKey:true});
+    settle();
+    assert(dock()?.includes("lead")&&selected==="ask","previous");
+    setOpened(true);
+    const panel=document.createElement("aside");
+    panel.id="ap-right";panel.tabIndex=-1;panel.innerHTML="<button>Approve</button>";document.body.append(panel);
+    tap("Enter");assert(document.activeElement===panel,"decision focus");panel.remove();setOpened(false);
+    lead.click();settle();setJump(undefined);
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
@@ -753,11 +831,40 @@ async function run(){
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
   assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
+  if(visual.includes("-")){
+    if(visual.startsWith("drawer")){
+      const t=initial.summariesById.lead;
+      const msg={id:"msg",kind:"message",role:"assistant",threadId:"lead",turnId:"turn",status:"complete",text:ja?"### 検証結果\\n**12 件**のテストが通りました。\\n- 検索結果を確認\\n- 配色を確認":"### Verification results\\n**12 tests** passed.\\n- Check search results\\n- Review contrast"};
+      const tools=Array.from({length:16},(_,i)=>({kind:"toolCall",id:"tool"+i,threadId:"lead",status:"completed",toolName:"test"}));
+      const items=[msg,{...msg,id:"note",role:"thought"},...tools];
+      const state={threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}};
+      const panel=document.createElement("aside");panel.id="ap-right";panel.className="p-4";panel.style.cssText="width:380px;background:var(--bg-panel)";
+      document.body.style.display="flex";get("#root").style.flex="1";document.body.append(panel);
+      render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+      assert(get("[data-space-stop-reason]")&&get("[data-space-timeline] .ap-md-heading")&&panel.querySelectorAll("details").length>=2,"drawer groups");
+    }
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    assert(get("[data-space-context-dock]"),"dock");
+    if(visual.startsWith("overview"))for(const id of ["ask","orb0"]){
+      const el=get('[data-space-thread-id="'+id+'"]');
+      const room=get('[data-space-project-id="'+(id==="ask"?"p":"q")+'"]');
+      assert(el.style.visibility==="visible"||room.style.visibility==="visible"&&room.textContent.includes(ja?"要対応":"Attention"),"attention hidden");
+    }
+    return;
+  }
   get('[data-space-thread-id="review"]').click();
   assert(selected==="review","agent");
   get('[data-space-project-id="p"]').click();
   assert(selected==="p","room");
   if(location.hash==="#stage")return;
+  const narrow=document.createElement("main");
+  narrow.style.width="420px";document.body.append(narrow);
+  const closeHeader=render(()=><WorkspaceHeader connected focusedProjectName="Studio" panels={{left:()=>true,right:()=>true}} space={{open:()=>true,queue:()=>[1],effectiveRenderer:()=>"3d",motion:()=>"eco"}}/>,narrow);
+  for(const selector of ["data-space-next-attention","data-space-open-avatars","data-space-renderer-mode","data-space-motion-mode","data-open-details","data-exit-space"]){
+    const button=narrow.querySelector("["+selector+"]");
+    assert(button.offsetWidth>0&&button.getBoundingClientRect().right<=narrow.getBoundingClientRect().right+1,"narrow "+selector);
+  }
+  closeHeader();narrow.remove();
   checkYouWalk();
   if(location.hash==="#walk")return;
   checkCamera(canvas);
@@ -984,7 +1091,14 @@ it.skipIf(!chrome)(
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, url);
     if (process.env.SPACE_SCREENSHOTS)
-      for (const name of ["walk", "stage", "fallback", "dialog"]) {
+      for (const name of [
+        "close-en",
+        "overview-en",
+        "drawer-en",
+        "close-ja",
+        "overview-ja",
+        "drawer-ja",
+      ]) {
         await runChrome(
           chrome ?? "",
           args,

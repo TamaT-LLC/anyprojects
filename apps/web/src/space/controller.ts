@@ -5,6 +5,7 @@ import {
   type ProjectThreadSummary,
 } from "@anyprojects/contracts";
 import { batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { buildSpaceAttentionQueue, cycleAttention } from "../components/space/space-meta.js";
 import type { HostRuntime } from "../host-runtime.js";
 import type { WorkspaceStore } from "../store.js";
 import {
@@ -161,9 +162,28 @@ export function createSpaceController(
     },
   );
   const floor = () => projection().floor;
+  const queue = createMemo(() =>
+    buildSpaceAttentionQueue(floor(), state.threadSummaries, state.spaceFolderLocksByRepoId),
+  );
+  const readyArenas = createMemo(
+    () => new Set(state.spaceArenaSummaries.filter((a) => a.status === "ready").map((a) => a.id)),
+  );
+  const [jump, setJump] = createSignal<{ threadId: string; projectId: string }>();
+  let cursor: string | null = null;
+  function nextAttention(step: 1 | -1 = 1, openThread = false) {
+    const target = cycleAttention(queue(), openThread ? selectedThreadId() : cursor, step);
+    if (!target || (openThread && ws.spaceRequest())) return;
+    cursor = target.threadId;
+    batch(() => {
+      if (openThread) select(target.projectId, target.threadId);
+      setJump({ ...target });
+    });
+  }
   const attention = createMemo(() => floor().rooms.filter((room) => room.beacon).length);
 
   function close() {
+    cursor = null;
+    setJump(undefined);
     setAvatarsOpen(false);
     setOpen(false);
     setSelection(undefined);
@@ -204,6 +224,8 @@ export function createSpaceController(
   onCleanup(close);
 
   function select(projectId: string, threadId: string | null) {
+    cursor = threadId;
+    setJump(undefined);
     const hostId = currentHostId();
     if (!hostId) return;
     const switching = state.projectId !== projectId || state.loadedProjectId !== projectId;
@@ -217,6 +239,8 @@ export function createSpaceController(
     });
   }
   function enter(projectId?: string, threadId: string | null = null) {
+    cursor = threadId;
+    setJump(undefined);
     batch(() => {
       ws.setSpaceActive(true);
       setOpen(true);
@@ -337,6 +361,11 @@ export function createSpaceController(
     close,
     attachView,
     select,
+    queue,
+    jump,
+    nextAttention,
+    readyArenas,
+    syncing: () => !!ws.spaceRequest(),
     motion,
     changeMotion,
     currentHostId,

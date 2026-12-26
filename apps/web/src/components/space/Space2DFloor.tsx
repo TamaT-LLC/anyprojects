@@ -4,6 +4,7 @@ import type {
   UiLocale,
 } from "@anyprojects/contracts";
 import { type Accessor, createMemo, For, type JSX, Show } from "solid-js";
+import { Icon } from "../Icon.js";
 import { Badge, Button, Card } from "../ui/index.js";
 import {
   deriveSpaceAgentState,
@@ -11,6 +12,8 @@ import {
   formatSpaceSlotLabel,
   formatSpaceStateLabel,
   resolveSpaceBaseAvatarSlot,
+  spaceIcon,
+  spaceText,
 } from "./space-meta.js";
 
 type Floor = ReturnType<typeof buildSpaceFloorViewModel>;
@@ -37,8 +40,7 @@ const threadKey = (a: Agent) => a.threadId;
 export interface Space2DFloorProps {
   floor: Floor;
   summariesById: Readonly<Record<string, ProjectThreadSummary>>;
-  repoNamesById?: Readonly<Record<string, string>>;
-  arenaTitlesById?: Readonly<Record<string, string>>;
+  readyArenas?: ReadonlySet<string>;
   recentCompletedUntilByThreadId?: Readonly<Record<string, number>>;
   nowMs?: number;
   live?: boolean;
@@ -65,7 +67,7 @@ function selectionStyle(selected: boolean) {
 }
 const row = "flex flex-wrap items-center gap-2 min-w-0";
 export function Space2DFloor(p: Space2DFloorProps) {
-  const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
+  const tr = (key: Parameters<typeof spaceText>[1]) => spaceText(p.locale, key);
   const locks = createMemo(() =>
     Object.fromEntries(
       p.floor.rooms.flatMap((r) => r.folderStudios.map((s) => [s.repoId, s.lock] as const)),
@@ -117,7 +119,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
                       !!p.live && (state().state === "running" || state().state === "needs_human"),
                   }}
                 >
-                  {a().lod === "orb" ? "●" : "◆"}
+                  <Show
+                    keyed
+                    when={typeof document !== "undefined" && spaceIcon(state())}
+                    fallback="●"
+                  >
+                    {(icon) => <Icon name={icon} size={15} />}
+                  </Show>
                 </span>
                 <strong>{formatSpaceSlotLabel(slot(), p.locale)}</strong>
                 <span>
@@ -181,7 +189,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 </strong>
               </Button>
               <Show when={room().beacon}>
-                <Badge tone="privileged">● {tr("Attention", "要対応")}</Badge>
+                <Badge tone="privileged">● {tr("Attention")}</Badge>
               </Show>
               <Show when={p.floor.you?.projectId === id}>
                 <Badge tone="accent">YOU</Badge>
@@ -198,7 +206,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
               </Show>
             </header>
             <div data-space-zone="command-desk" class="grid min-w-0 gap-2">
-              <strong>{tr("Command Desk", "指揮デスク")}</strong>
+              <strong>{tr("Command Desk")}</strong>
               <ById by={threadKey} each={room().commandDesk}>
                 {pair}
               </ById>
@@ -210,10 +218,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
               >
                 {(desk) => (
                   <Card padding="sm" tone="inset" data-space-desk-slot={desk().index}>
-                    <small>
-                      Worktree ·{" "}
-                      {(desk().repoId && p.repoNamesById?.[desk().repoId ?? ""]) ?? desk().index}
-                    </small>
+                    <small>{p.summariesById[desk().threadId]?.worktreeBranch || "Worktree"}</small>
                     {pair(desk)}
                   </Card>
                 )}
@@ -232,17 +237,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
                     <div class="grid min-w-0 gap-2">
                       <div class={row}>
                         <strong>
-                          {tr("Folder Studio", "フォルダスタジオ")} ·{" "}
-                          {p.repoNamesById?.[studio().repoId] ?? studio().repoId}
+                          {tr("Folder")} {(studio().index ?? 0) + 1}
                         </strong>
                         <Badge
                           data-space-folder-locked={String(studio().lock.held)}
                           tone={studio().lock.held ? "privileged" : "success"}
                         >
-                          ●{" "}
-                          {studio().lock.held
-                            ? tr("LOCKED (1 writer)", "ロック中（書き込み1人）")
-                            : tr("AVAILABLE", "利用可能")}
+                          ● {studio().lock.held ? tr("LOCKED (1 writer)") : tr("Available")}
                         </Badge>
                       </div>
                       <ById by={threadKey} each={studio().agents.filter((a) => !waiting(a))}>
@@ -258,30 +259,32 @@ export function Space2DFloor(p: Space2DFloorProps) {
                       >
                         {(a) => pill(a)}
                       </ById>
-                      <div
-                        data-space-waiting-sofa="true"
-                        class="grid min-w-0 gap-2 p-2"
-                        style={{
-                          background: "var(--bg-well)",
-                          "border-bottom": "3px solid var(--border-strong)",
-                        }}
-                      >
-                        <small>{tr("Waiting Sofa", "待機ソファ")}</small>
-                        <ById
-                          by={threadKey}
-                          each={agents()
-                            .filter(waiting)
-                            .map(
-                              (agent) =>
-                                studio().agents.find((s) => s.threadId === agent.threadId) ?? {
-                                  ...agent,
-                                  reviewers: [],
-                                },
-                            )}
+                      <Show when={studio().lock.waitingThreadIds?.length}>
+                        <div
+                          data-space-waiting-sofa="true"
+                          class="grid min-w-0 gap-2 p-2"
+                          style={{
+                            background: "var(--bg-well)",
+                            "border-bottom": "3px solid var(--border-strong)",
+                          }}
                         >
-                          {pair}
-                        </ById>
-                      </div>
+                          <small>{tr("Waiting Sofa")}</small>
+                          <ById
+                            by={threadKey}
+                            each={agents()
+                              .filter(waiting)
+                              .map(
+                                (agent) =>
+                                  studio().agents.find((s) => s.threadId === agent.threadId) ?? {
+                                    ...agent,
+                                    reviewers: [],
+                                  },
+                              )}
+                          >
+                            {pair}
+                          </ById>
+                        </div>
+                      </Show>
                     </div>
                   </Card>
                 );
@@ -299,8 +302,10 @@ export function Space2DFloor(p: Space2DFloorProps) {
                   }}
                 >
                   <strong>
-                    {tr("Compare Booth", "Compare ブース")} ·{" "}
-                    {p.arenaTitlesById?.[b().id] ?? b().id}
+                    Compare {(b().index ?? 0) + 1}{" "}
+                    <Show when={p.readyArenas?.has(b().id)}>
+                      <Badge tone="privileged">{tr("Ready for selection")}</Badge>
+                    </Show>
                   </strong>
                   <div class={row}>
                     <ById by={threadKey} each={b().candidates}>
@@ -331,9 +336,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
       <ById
         by={(r) => r.projectId}
         each={rooms()}
-        fallback={
-          <Card>{tr("No active projects.", "アクティブなプロジェクトはありません。")}</Card>
-        }
+        fallback={<Card>{tr("No active projects.")}</Card>}
       >
         {project}
       </ById>

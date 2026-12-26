@@ -20,6 +20,9 @@ import type { Space2DFloorProps } from "../components/space/Space2DFloor.js";
 import {
   deriveSpaceAgentState,
   resolveSpaceBaseAvatarSlot,
+  resolveSpaceProximity,
+  type SpaceTarget,
+  spaceText,
 } from "../components/space/space-meta.js";
 import { getBundledVrmaBinary, getBundledVrmBinary } from "./bundled-vrm-assets.js";
 
@@ -42,6 +45,10 @@ export interface SpaceAvatarState {
 }
 export interface StageInput extends Space2DFloorProps {
   selectionToken?: number;
+  selectionOrigin?: "pointer" | "proximity" | "jump";
+  onProximity?: (target: SpaceTarget | null) => void;
+  onInspect?: () => void;
+  onAttention?: (step: 1 | -1) => void;
   motionMode: "live" | "eco";
   visible?: boolean;
   avatarState?: SpaceAvatarState | null;
@@ -402,6 +409,7 @@ interface Desk extends Position {
   kind: "command" | "worktree" | "studio" | "booth";
   label: string;
   locked?: boolean;
+  ready?: boolean;
   scale: number;
 }
 interface Person extends Position {
@@ -444,7 +452,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
   const people: Person[] = [];
   const state = p.avatarState;
   const asset = (id: string | undefined) => state?.assets.find((a) => a.id === id);
-  const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
+  const tr = (key: Parameters<typeof spaceText>[1]) => spaceText(p.locale, key);
   const idle = { state: "idle", tone: "neutral", motion: "idle" } as const;
   const hasYou = floor.rooms.length > 0;
   const youProjectId =
@@ -526,31 +534,23 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
       }
     }
     const pair = (a: Room["commandDesk"][number]) => [a, ...a.reviewers];
-    group(
-      zone("command", undefined, tr("Command Desk", "指揮デスク")),
-      r.commandDesk.flatMap(pair),
-    );
+    group(zone("command", undefined, tr("Command Desk")), r.commandDesk.flatMap(pair));
     for (const d of r.worktreeDesks)
       group(
-        zone("worktree", d.index, (d.repoId && p.repoNamesById?.[d.repoId]) || "Worktree"),
+        zone("worktree", d.index, p.summariesById[d.threadId]?.worktreeBranch || "Worktree"),
         pair(d),
       );
     const studios = r.folderStudios.map((s) => {
-      const desk = zone(
-        "studio",
-        s.index,
-        p.repoNamesById?.[s.repoId] ?? tr("Folder Studio", "フォルダスタジオ"),
-        s.lock.held,
-      );
+      const desk = zone("studio", s.index, `${tr("Folder")} ${(s.index ?? 0) + 1}`, s.lock.held);
       group(desk, s.agents.flatMap(pair));
       return { desk, repoId: s.repoId };
     });
     for (const { desk, repoId } of studios) group(desk, waitingByRepo.get(repoId) ?? [], true);
-    for (const b of r.booths)
-      group(
-        zone("booth", b.index, p.arenaTitlesById?.[b.id] ?? tr("Compare Booth", "Compare ブース")),
-        b.candidates,
-      );
+    for (const b of r.booths) {
+      const desk: Desk = zone("booth", b.index, `Compare ${(b.index ?? 0) + 1}`);
+      desk.ready = !!p.readyArenas?.has(b.id);
+      group(desk, b.candidates);
+    }
     if (youProjectId === r.projectId) {
       const selected = people.find((a) => a.threadId === floor.you?.threadId);
       const destination = selected && desks.find((d) => d.id === selected.deskId);
@@ -871,7 +871,31 @@ export function createSpaceStage(
     initialized = true;
     loop.refresh();
   }
+  let proximate: SpaceTarget | null = null;
+  let destination: SpaceTarget | null = null;
+  let preserve = false;
+  const sizes = new Map<string, { w: number; h: number }>();
+  function jump(target: SpaceTarget) {
+    const a = office.people.find((person) => person.threadId === target.threadId);
+    if (!a) return;
+    clearArrows();
+    manualYou = manualCamera = true;
+    destination = target;
+    from.copy(you);
+    to.set(a.x, a.z + 1.9 * a.scale);
+    goal.set(a.x, a.z, Math.max(view.z, Math.min(width / 12, height / 10)));
+    walking = duration;
+    youHeading = Math.atan2(to.x - from.x, to.y - from.y);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      walking = 0;
+      you.copy(to);
+      view.copy(goal);
+    }
+    labelsDirty = true;
+    loop.refresh();
+  }
   function resize() {
+    sizes.clear();
     width = Math.max(canvas.clientWidth, 1);
     height = Math.max(canvas.clientHeight, 1);
     renderer.setDrawingBufferSize(
@@ -886,40 +910,113 @@ export function createSpaceStage(
     labelsDirty = true;
     if (!input) return;
     // パネル開閉で表示領域が変わっても、手動操作後は中心と倍率を維持する。
+    if (preserve) {
+      camera.updateProjectionMatrix();
+      pixel.set(you.x, 0.7, you.y).project(camera);
+      const dx = ((pixel.x - THREE.MathUtils.clamp(pixel.x, -0.82, 0.82)) * width) / 2;
+      const dy = ((pixel.y - THREE.MathUtils.clamp(pixel.y, -0.82, 0.82)) * height) / 2;
+      if (dx || dy) pan(-dx, dy);
+    }
     if (manualCamera) loop.refresh();
     else focus();
   }
   // 画面上で重なる札を間引く。全席には常設の選択欄からも移動できる。
   function projectLabels() {
     const occupied: { x: number; y: number; w: number; h: number }[] = [];
-    const sizes = new Map(
-      Array.from(labels, ([key, el]) => [key, { w: el.offsetWidth / 2, h: el.offsetHeight / 2 }]),
-    );
-    function label(key: string, x: number, y: number, z: number, minZoom = 0) {
+    function label(
+      key: string,
+      x: number,
+      y: number,
+      z: number,
+      minZoom = 0,
+      compact = false,
+      important = false,
+      short = false,
+    ) {
       const el = labels.get(key);
-      const size = sizes.get(key);
-      if (!el || !size) return;
+      if (!el) return;
+      if (el.dataset.compact !== String(compact) || el.dataset.short !== String(short)) {
+        el.dataset.short = String(short);
+        el.dataset.compact = String(compact);
+        for (const part of el.querySelectorAll<HTMLElement>("[data-plate-detail]"))
+          part.hidden = compact || (short && part.tagName === "SMALL");
+        sizes.delete(key);
+      }
+      let size = sizes.get(key);
+      if (!size) {
+        size = { w: el.offsetWidth / 2, h: el.offsetHeight / 2 };
+        sizes.set(key, size);
+      }
       pixel.set(x, y, z).project(camera);
-      const px = ((pixel.x + 1) * width) / 2,
+      let px = ((pixel.x + 1) * width) / 2,
         py = ((1 - pixel.y) * height) / 2;
       const { w, h } = size;
+      const overlaps = () =>
+        occupied.some((b) => Math.abs(b.x - px) < w + b.w + 3 && Math.abs(b.y - py) < h + b.h + 3);
+      if (important && Math.abs(pixel.x) < 1.15 && Math.abs(pixel.y) < 1.15) {
+        px = THREE.MathUtils.clamp(px, w, width - w);
+        py = THREE.MathUtils.clamp(py, h, height - h - 76);
+        const base = py;
+        for (let i = 1; i <= 30 && overlaps(); i++) {
+          const y = base + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (2 * h + 4);
+          if (y >= h && y <= height - h - 76) py = y;
+        }
+      }
       const hide =
         camera.zoom < minZoom ||
         px < w ||
         py < h ||
         px > width - w ||
-        py > height - h - 48 ||
-        occupied.some((b) => Math.abs(b.x - px) < w + b.w + 3 && Math.abs(b.y - py) < h + b.h + 3);
+        py > height - h - 76 ||
+        overlaps();
       el.style.visibility = hide ? "hidden" : "visible";
-      if (hide) return;
-      occupied.push({ x: px, y: py, w, h });
+      if (!hide) occupied.push({ x: px, y: py, w, h });
       el.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px) translate(-50%,-50%)`;
     }
-    if (marker.visible) label("agent:@you", you.x, 2.42 * marker.scale.x, you.y);
-    for (const r of office.rooms) label(`room:${r.id}`, r.x - 7.35, 2.3, r.z - 5.3);
-    for (const a of office.people) {
-      if (a.threadId) label(`agent:${a.id}`, a.x, 2.1 * a.scale, a.z, 35 / a.scale);
+    const priority = (a: Person) =>
+      a.id === input?.selectedThreadId
+        ? 0
+        : a.id === proximate?.threadId
+          ? 1
+          : a.state.state === "needs_human"
+            ? 2
+            : a.state.state === "error"
+              ? 3
+              : a.state.state === "running"
+                ? 5
+                : 6;
+    const agents = office.people
+      .filter((a) => a.threadId)
+      .sort((a, b) => priority(a) - priority(b));
+    function plate(a: Person) {
+      const rank = priority(a);
+      label(
+        `agent:${a.id}`,
+        a.x,
+        2.1 * a.scale,
+        a.z,
+        rank === 6 && ["idle", "completed", "celebrating"].includes(a.state.state)
+          ? 18 / a.scale
+          : 0,
+        rank > 1 && camera.zoom < 26 / a.scale,
+        rank <= 1,
+        rank > 1 && camera.zoom < 35 / a.scale,
+      );
     }
+    for (const a of agents) if (priority(a) < 4) plate(a);
+    for (const r of office.rooms)
+      label(
+        `room:${r.id}`,
+        r.x - 7.35,
+        2.3,
+        r.z - 5.3,
+        0,
+        false,
+        agents.some(
+          (a) => a.projectId === r.id && ["needs_human", "error"].includes(a.state.state),
+        ),
+      );
+    for (const a of agents) if (priority(a) > 4) plate(a);
     for (const d of office.desks) {
       if (d.kind === "studio") {
         label(
@@ -933,6 +1030,7 @@ export function createSpaceStage(
         label(`desk:${d.id}`, d.x, 0.04, d.z + 1.5 * d.scale, 30 / d.scale);
       }
     }
+    if (marker.visible) label("agent:@you", you.x, 2.42 * marker.scale.x, you.y);
   }
   function draw(ms: number) {
     transition = Math.max(0, transition - ms);
@@ -948,6 +1046,22 @@ export function createSpaceStage(
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
     advanceYou(ms);
+    if (labelsDirty) {
+      const next =
+        walking > 0 && destination
+          ? destination
+          : resolveSpaceProximity(
+              destination ?? proximate,
+              { x: you.x, z: you.y },
+              office.people,
+              office.rooms,
+            );
+      if (!walking) destination = null;
+      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId) {
+        proximate = next;
+        input?.onProximity?.(next);
+      }
+    }
     const live = input?.motionMode === "live";
     for (const o of occupants.values()) {
       const { person: a, rig } = o;
@@ -1028,6 +1142,14 @@ export function createSpaceStage(
       input?.focusedProjectId !== next.focusedProjectId ||
       input?.selectedThreadId !== next.selectedThreadId ||
       explicitSelect;
+    if (selected) {
+      preserve = next.selectionOrigin === "proximity";
+      if (preserve) manualYou = manualCamera = true;
+      else
+        destination = visitor
+          ? { projectId: visitor.projectId, threadId: next.selectedThreadId }
+          : null;
+    }
     if (!visitor || selected || next.visible === false) clearArrows();
     marker.visible = !!visitor;
     if (!visitor) {
@@ -1044,7 +1166,10 @@ export function createSpaceStage(
         you.set(visitor.x, visitor.z);
         from.copy(you);
         to.copy(you);
-      } else if (selected || (!manualYou && (visitor.x !== to.x || visitor.z !== to.y))) {
+      } else if (
+        (selected && !preserve) ||
+        (!manualYou && (visitor.x !== to.x || visitor.z !== to.y))
+      ) {
         manualYou = false;
         from.copy(you);
         to.set(visitor.x, visitor.z);
@@ -1084,6 +1209,7 @@ export function createSpaceStage(
     }
     input = next;
     office = layout;
+    sizes.clear();
     labelsDirty = true;
     const key = JSON.stringify([
       next.focusedProjectId,
@@ -1106,7 +1232,7 @@ export function createSpaceStage(
       furniture = buildFurniture(layout, next.focusedProjectId, next.selectedThreadId);
       scene.add(furniture.group);
     }
-    if (refocus) focus();
+    if (refocus && !preserve && (selected || !manualYou)) focus();
     else loop.refresh();
   }
 
@@ -1252,9 +1378,23 @@ export function createSpaceStage(
         excluded(e.target)
       )
         return;
+      if (document.activeElement === canvas && (e.key === "Enter" || e.key.toLowerCase() === "n")) {
+        e.preventDefault();
+        if (!e.repeat) {
+          if (e.key === "Enter") input.onInspect?.();
+          else input.onAttention?.(e.shiftKey ? -1 : 1);
+        }
+        return;
+      }
       const arrow = arrows.get(e.key);
       if (arrow && e.shiftKey) clearArrows();
       if (arrow && !e.shiftKey) {
+        if (
+          document.activeElement?.closest("[data-space-floor],[data-space-nav]") &&
+          document.activeElement !== canvas
+        )
+          canvas.focus({ preventScroll: true });
+        destination = null;
         pressedArrows.add(arrow);
         if (!e.repeat) tapRemainingMs = 150;
         setDirection();
@@ -1329,5 +1469,5 @@ export function createSpaceStage(
     scene.clear();
     renderer.dispose();
   }
-  return { update, zoom, focus, dispose };
+  return { update, jump, zoom, focus, dispose };
 }
