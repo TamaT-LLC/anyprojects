@@ -785,11 +785,38 @@ export function describeWriteScope(thread: Thread, repos: readonly ProjectReposi
 }
 
 export class FolderTurnLocks {
+  constructor(public onChange?: () => void) {}
+  snapshot() {
+    const queues = new Map<string, Set<string>>();
+    for (const wait of this.waits) {
+      // Promise.all の残りを待つ間、解放済みの所有世代には並ばない。
+      if (this.owners.get(wait.key)?.done !== wait.done) continue;
+      const queue = queues.get(wait.key) ?? new Set<string>();
+      queue.add(wait.threadId);
+      queues.set(wait.key, queue);
+    }
+    return new Map(
+      [...this.owners].map(([key, { threadId }]) => [
+        key,
+        {
+          holderThreadId: threadId,
+          ownerThreadId: threadId,
+          waitingThreadIds: [...(queues.get(key) ?? [])],
+        },
+      ]),
+    );
+  }
+
   private readonly owners = new Map<
     string,
-    { turnId: string; done: Promise<void>; release: () => void; inUse: boolean }
+    { threadId: string; turnId: string; done: Promise<void>; release: () => void; inUse: boolean }
   >();
-  private readonly waits = new Set<{ turnId: string; key: string; done: Promise<void> }>();
+  private readonly waits = new Set<{
+    threadId: string;
+    turnId: string;
+    key: string;
+    done: Promise<void>;
+  }>();
 
   // ターン途中の追加要求では、ソート済みでも互いに取得済みのキーを待ち得る。
   private waitsFor(turnId: string, target: string, seen = new Set<string>()): boolean {
@@ -807,23 +834,25 @@ export class FolderTurnLocks {
   ownsAll(turnId: string, keys: readonly string[]): boolean {
     return keys.every((key) => this.owners.get(key)?.turnId === turnId);
   }
-  tryAcquireAll(turnId: string, keys: readonly string[]): boolean {
+  tryAcquireAll(turnId: string, keys: readonly string[], threadId = turnId): boolean {
     for (const key of keys) {
       const owner = this.owners.get(key);
       if (owner && owner.turnId !== turnId) return false;
     }
-    for (const key of keys) this.tryAcquire(turnId, key);
+    const before = this.owners.size;
+    for (const key of keys) if (!this.owners.has(key)) this.addOwner(turnId, key, threadId);
+    if (this.owners.size !== before) this.onChange?.();
     return true;
   }
-  tryAcquire(turnId: string, key: string) {
-    const owner = this.owners.get(key);
-    if (owner) return owner.turnId === turnId;
+  tryAcquire(turnId: string, key: string, threadId = turnId) {
+    return this.tryAcquireAll(turnId, [key], threadId);
+  }
+  private addOwner(turnId: string, key: string, threadId: string) {
     let release!: () => void;
     const promise = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.owners.set(key, { turnId, done: promise, release, inUse: false });
-    return true;
+    this.owners.set(key, { threadId, turnId, done: promise, release, inUse: false });
   }
   // 同じターンの複数の要求が同じキーを待つことがある。許可を渡した後は
   // 別の要求が再判定で失効しても、実行中の操作のロックをターン終了まで残す。
@@ -844,6 +873,7 @@ export class FolderTurnLocks {
     keys: readonly string[],
     signal?: AbortSignal,
     phase: "permission" | "start" = "permission",
+    threadId = turnId,
   ): Promise<boolean> {
     const ordered = [...new Set(keys)].sort();
     let abort!: () => void;
@@ -855,7 +885,7 @@ export class FolderTurnLocks {
       while (!signal?.aborted) {
         // 部分取得すると、起動待ちのターンまで先行ターンの書き込みを妨げてしまう。
         const missing = ordered.filter((key) => this.owners.get(key)?.turnId !== turnId);
-        if (!missing.length || this.tryAcquireAll(turnId, missing)) {
+        if (!missing.length || this.tryAcquireAll(turnId, missing, threadId)) {
           if (phase === "start") this.markInUse(turnId, ordered);
           return true;
         }
@@ -864,12 +894,19 @@ export class FolderTurnLocks {
           return owner ? [{ key, owner }] : [];
         });
         if (contended.some(({ owner }) => this.waitsFor(owner.turnId, turnId))) return false;
-        const waits = contended.map(({ key, owner }) => ({ turnId, key, done: owner.done }));
+        const waits = contended.map(({ key, owner }) => ({
+          threadId,
+          turnId,
+          key,
+          done: owner.done,
+        }));
         for (const wait of waits) this.waits.add(wait);
+        this.onChange?.();
         try {
           await Promise.race([Promise.all(waits.map((wait) => wait.done)), cancelled]);
         } finally {
           for (const wait of waits) this.waits.delete(wait);
+          this.onChange?.();
         }
       }
       return false;
@@ -878,13 +915,15 @@ export class FolderTurnLocks {
     }
   }
   // DB 確定前の仮取得も全件一括。競合時は確定後に待つ。
-  claimForApproval(turnId: string, keys: readonly string[]) {
+  claimForApproval(turnId: string, keys: readonly string[], threadId = turnId) {
     const missing = [...new Set(keys)].sort().filter((key) => !this.ownsAll(turnId, [key]));
-    if (!this.tryAcquireAll(turnId, missing)) return () => undefined;
+    if (!this.tryAcquireAll(turnId, missing, threadId)) return () => undefined;
     return () => this.releaseUnusedKeys(turnId, missing);
   }
   releaseKeys(turnId: string, keys: readonly string[]): void {
+    const before = this.owners.size;
     for (const key of keys) this.releaseKey(turnId, key);
+    if (before !== this.owners.size) this.onChange?.();
   }
   private releaseKey(turnId: string, key: string) {
     const owner = this.owners.get(key);
@@ -894,7 +933,7 @@ export class FolderTurnLocks {
     }
   }
   release(turnId: string) {
-    for (const key of this.owners.keys()) this.releaseKey(turnId, key);
+    this.releaseKeys(turnId, [...this.owners.keys()]);
   }
 }
 
@@ -1781,7 +1820,7 @@ export class SessionManager {
   private readonly nextId: () => string;
 
   private readonly sessions = new Map<string, SessionHandle>();
-  private readonly folderWriters = new FolderTurnLocks();
+  readonly folderWriters = new FolderTurnLocks();
   private readonly authChanges = new Map<EngineId, Promise<void>>();
   private readonly sessionUsers = new Map<string, EngineId>();
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
@@ -5361,14 +5400,16 @@ export class SessionManager {
         session.client.resolvePermission(requestId, { outcome: "cancelled" });
     };
     const run = async () => {
-      while (await this.folderWriters.acquire(turnId, keys, signal)) {
+      while (
+        await this.folderWriters.acquire(turnId, keys, signal, "permission", turnCtx.threadId)
+      ) {
         if (signal.aborted) break;
         let retry = false;
         turnCtx.eventChain = turnCtx.eventChain
           .then(() => {
             if (signal.aborted || this.folderWaitCancelled(turnCtx, session)) return cancel();
             // 先行する同一ターンの別要求が仮取得を撤回したら、イベント列の外で再度待つ。
-            if (!this.folderWriters.tryAcquireAll(turnId, keys)) {
+            if (!this.folderWriters.tryAcquireAll(turnId, keys, turnCtx.threadId)) {
               retry = true;
               return;
             }
@@ -5474,7 +5515,7 @@ export class SessionManager {
               "Local folder is disconnected or has been replaced",
             );
           const keys = route.folders.map((folder) => folder.rootPath);
-          rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys));
+          rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys, route.threadId));
         }
         const client = route.sessionHandle.client;
         if (route.requestSignal.aborted || !client.claimPendingPermission(route.acpRequestId))
@@ -5808,7 +5849,9 @@ export class SessionManager {
     const run = () => this.runTurn(turnCtx, text, userMessageId);
     turnCtx.completionPromise = (
       roots.length
-        ? this.folderWriters.acquire(turnId, roots, turnCtx.folderWait.signal, "start").then(run)
+        ? this.folderWriters
+            .acquire(turnId, roots, turnCtx.folderWait.signal, "start", threadId)
+            .then(run)
         : run()
     ).finally(async () => {
       turnCtx.folderWait.abort();
@@ -9172,7 +9215,7 @@ export class SessionManager {
 
         if (
           initial.policyResult.outcome !== "auto_allow" ||
-          this.folderWriters.tryAcquireAll(turnId, keys)
+          this.folderWriters.tryAcquireAll(turnId, keys, turnCtx.threadId)
         ) {
           await respond(initial.policyResult, initial.folders);
           break;

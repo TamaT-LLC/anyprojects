@@ -21,6 +21,7 @@ import {
   type ClientFrame,
   type CommandCatalog,
   type CompanionTransportStatus,
+  canAccessLocalSpaceAvatars,
   classifyMediaMimeType,
   type DaemonStatusSnapshot,
   DEFAULT_TIMELINE_PAGE_LIMIT,
@@ -69,6 +70,7 @@ import {
   type Project,
   type ProjectionOp,
   parseSlotRouteOverrideInput,
+  projectFolderLocksForClient,
   projectRootConflict,
   REMOTE_COMMAND_ACCESS,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
@@ -106,6 +108,8 @@ import {
 } from "../runtime/command-queue.js";
 import type { EngineLoginService } from "../runtime/engine-login.js";
 import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
+import type { FolderTurnLocks } from "../runtime/session-manager.js";
+import { AvatarStore } from "../space/avatar-store.js";
 import { readArtifact, scanCatalog, verificationRoot } from "../verification/catalog.js";
 import {
   instructionRepositories,
@@ -836,6 +840,7 @@ interface CachedDbSnapshot {
 }
 
 interface SnapshotBroadcastCache {
+  spaceCatalog?: string;
   liveTextMap?: ReadonlyMap<string, string>;
   extras?: SnapshotExtras;
   readonly dbSnapshots: Map<string, CachedDbSnapshot>;
@@ -1006,6 +1011,7 @@ interface ActiveHttpMediaStream {
 }
 
 interface ClientSubscriptionState {
+  pendingSpaceCatalog?: boolean;
   readonly ws: WebSocket;
   readonly authContext: RemoteAuthContext;
   readonly deliveryTransport: DeliveryTransport;
@@ -1687,6 +1693,7 @@ export class WsGateway {
       options.pickNativeDirectories ?? defaultPickNativeDirectories;
     this.epoch = options.epoch;
     this.mainDb = options.mainDb;
+    if (options.dataDir) this.avatars = new AvatarStore(options.dataDir, this.mainDb);
     if (options.mainDb.dbPath && options.mainDb.dbPath !== ":memory:") {
       const dbDir = dirname(options.mainDb.dbPath);
       this.localProjectsPath = resolve(dbDir, "projects");
@@ -2093,6 +2100,11 @@ export class WsGateway {
       return { host: this.host, port: this.port, wsUrl: this.wsUrl, baseWsUrl: this.baseWsUrl };
     }
 
+    try {
+      await this.avatars?.sweep();
+    } catch (error) {
+      console.warn("アバターの孤立ファイルを整理できませんでした", error);
+    }
     const httpServer = createServer((req, res) => {
       let url: URL;
       try {
@@ -2107,10 +2119,15 @@ export class WsGateway {
         return;
       }
       const isAttachmentsPath = url.pathname === "/api/attachments" && Boolean(this.attachments);
-      if (isAttachmentsPath) {
+      const avatarPath = url.pathname === "/api/space/avatars";
+      if (isAttachmentsPath || avatarPath) {
         const corsHeaders = buildAttachmentCorsHeaders(req.headers.origin);
         if (req.method === "OPTIONS") {
           if (corsHeaders) {
+            if (avatarPath) {
+              corsHeaders["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
+              corsHeaders["Access-Control-Allow-Headers"] += ", X-Avatar-Name";
+            }
             res.writeHead(204, corsHeaders).end();
           } else {
             res.writeHead(403).end();
@@ -2130,6 +2147,18 @@ export class WsGateway {
           "www-authenticate": 'Bearer realm="anyprojects"',
         });
         res.end(JSON.stringify({ ok: false, error: WS_CLOSE_REMOTE_AUTH_REQUIRED_REASON }));
+        return;
+      }
+      if (avatarPath) {
+        if (!canAccessLocalSpaceAvatars(auth.context)) {
+          res.writeHead(403).end();
+          return;
+        }
+        if (!this.avatars) {
+          res.writeHead(404).end();
+          return;
+        }
+        void this.avatars.http(req, res, url);
         return;
       }
       if (isAttachmentsPath && this.attachments) {
@@ -2649,6 +2678,18 @@ export class WsGateway {
       }
     }
     client.backpressureLastFlushedBytes = flushed;
+    if (
+      client.pendingSpaceCatalog &&
+      this.getClientBufferedAmount(client.ws, client) <= this.maxSocketBufferedBytes
+    ) {
+      client.pendingSpaceCatalog = false;
+      this.sendFrame(client.ws, {
+        t: "threadSummaries",
+        summaries: [],
+        ...this.mainDb.readSpaceCatalogSummaries(),
+      });
+      this.broadcastLocks(new Set([client]), false);
+    }
   }
 
   private writeToClientSocket(
@@ -2839,10 +2880,53 @@ export class WsGateway {
     };
   }
 
+  private readonly avatars?: AvatarStore;
+  private folderLocks?: FolderTurnLocks;
+  private folderLocksRevision = 1;
+  bindFolderLocks(locks: FolderTurnLocks) {
+    this.folderLocks = locks;
+    locks.onChange = () => this.broadcastLocks();
+  }
+  private broadcastLocks(clients = this.subscribedClients, advance = true) {
+    if (advance) this.folderLocksRevision++;
+    if (!clients.size || !this.folderLocks) return;
+    try {
+      const locks = this.folderLocks.snapshot();
+      const repositories = locks.size ? this.mainDb.listActiveProjectRepositories() : [];
+      const input = {
+        locks,
+        repositories,
+        activeProjectIds: new Set(repositories.map((r) => r.projectId)),
+        visibleRepoIds: new Set(repositories.map((r) => r.id)),
+        visibleThreadIds: locks.size
+          ? this.mainDb.visibleSpaceThreadIds(
+              [...locks.values()].flatMap((lock) =>
+                lock.ownerThreadId
+                  ? [lock.ownerThreadId, ...lock.waitingThreadIds]
+                  : lock.waitingThreadIds,
+              ),
+            )
+          : new Set<string>(),
+      };
+      for (const client of clients) {
+        if (client.pendingSpaceCatalog) continue;
+        const authScope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
+        this.sendFrame(client.ws, {
+          t: "space.folderLocks",
+          epoch: this.epoch,
+          revision: this.folderLocksRevision,
+          byRepoId: projectFolderLocksForClient({ ...input, authScope }),
+        });
+      }
+    } catch (error) {
+      console.error("Space lock broadcast failed", error);
+    }
+  }
   private sidebarFrame(): Extract<ServerFrame, { t: "threadSummaries" }> {
     const { projects, threadSummaries, libraryItems } = this.mainDb.readSidebar();
     return {
       t: "threadSummaries",
+      ...this.mainDb.readSpaceCatalogSummaries(),
       projects: Object.values(projects),
       summaries: Object.values(threadSummaries),
       libraryItems,
@@ -2914,6 +2998,7 @@ export class WsGateway {
       result.command.type === "ManageLibraryItem" ||
       result.command.type === "MoveChat"
     ) {
+      this.broadcastLocks();
       this.refreshLibrary(result);
       return;
     }
@@ -3215,6 +3300,19 @@ export class WsGateway {
       return;
     }
 
+    if (ops.some((op) => op.op === "repositories.changed" || op.op === "arena.upserted")) {
+      const sidebar = JSON.stringify(this.sidebarFrame());
+      for (const client of this.subscribedClients) this.sendSerializedFrame(client, sidebar);
+    }
+    if (
+      ops.some(
+        (op) =>
+          op.op === "repositories.changed" ||
+          op.op === "thread.upserted" ||
+          op.op === "project.upserted",
+      )
+    )
+      this.broadcastLocks();
     const summaryThreadIdsByProject = new Map<string, Set<string>>();
     const addSummaryThread = (projectId: string, threadId: string) => {
       let set = summaryThreadIdsByProject.get(projectId);
@@ -3228,6 +3326,11 @@ export class WsGateway {
     for (const op of ops) {
       if (op.op === "thread.upserted") {
         addSummaryThread(op.thread.projectId, op.thread.id);
+      } else if (op.op === "turn.upserted") {
+        addSummaryThread(
+          result.state.threads[op.turn.threadId]?.projectId ?? defaultProjectId,
+          op.turn.threadId,
+        );
       } else if (op.op === "privilegedCommand.upserted") {
         addSummaryThread(op.command.projectId, op.command.threadId);
       } else if (op.op === "permission.upserted") {
@@ -3305,6 +3408,7 @@ export class WsGateway {
           const onlyAffectedProjectId = affectedProjectIds.values().next().value;
           const serializedSummaries = JSON.stringify({
             t: "threadSummaries",
+            ...this.mainDb.readSpaceCatalogSummaries(),
             summaries,
             ...(projects.length > 0 ? { projects } : {}),
           } satisfies ServerFrame);
@@ -3325,6 +3429,7 @@ export class WsGateway {
                 filteredSummaries.length > 0 || filteredProjects.length > 0
                   ? JSON.stringify({
                       t: "threadSummaries",
+                      ...this.mainDb.readSpaceCatalogSummaries(),
                       summaries: filteredSummaries,
                       ...(filteredProjects.length > 0 ? { projects: filteredProjects } : {}),
                     } satisfies ServerFrame)
@@ -4241,6 +4346,7 @@ export class WsGateway {
           catchUpDeltas.length === 0 &&
           !stringSetsEqual(prevLiveThreads, nextLiveThreads);
         this.replayReadiness(client);
+        this.broadcastLocks(new Set([client]), false);
         if (!isPureLiveThreadsUpdate) {
           this.sendFrame(client.ws, this.sidebarFrame());
         }
@@ -4299,7 +4405,25 @@ export class WsGateway {
 
     const trackedClient = this.clients.get(client.ws);
     if (trackedClient) {
-      this.sendSerializedFrame(trackedClient, snap.json);
+      // snapshot に全 Project のスレッドが含まれるため、追加分だけを共有する。
+      const cache = options?.snapshotCache;
+      const catalog =
+        cache?.spaceCatalog ??
+        JSON.stringify({
+          t: "threadSummaries",
+          summaries: [],
+          ...this.mainDb.readSpaceCatalogSummaries(),
+        } satisfies ServerFrame);
+      if (cache) cache.spaceCatalog = catalog;
+      if (!this.sendSerializedFrame(trackedClient, snap.json)) return;
+      // 大きな snapshot が送信待ちの場合は送信進捗を待って最新のカタログを読む。
+      trackedClient.pendingSpaceCatalog =
+        this.extremeSocketBufferedBytes > 0 &&
+        this.getClientBufferedAmount(client.ws, trackedClient) > this.extremeSocketBufferedBytes;
+      if (!trackedClient.pendingSpaceCatalog) {
+        this.sendSerializedFrame(trackedClient, catalog);
+        this.broadcastLocks(new Set([client]), false);
+      }
       this.replayReadiness(client);
       return;
     }

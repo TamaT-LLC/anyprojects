@@ -375,6 +375,15 @@ CREATE INDEX IF NOT EXISTS idx_elicitations_pending_thread
   ON elicitations(thread_id, created_at) WHERE status = 'pending';`;
 
 export const MAIN_DB_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS avatar_assets (
+ id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+ byte_length INTEGER NOT NULL, vrm_version TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS avatar_slots (
+ slot_key TEXT PRIMARY KEY, asset_id TEXT NOT NULL REFERENCES avatar_assets(id) ON DELETE CASCADE,
+ updated_at INTEGER NOT NULL
+);
+
 -- 1. Event Sourcing & Outbox Core
 CREATE TABLE IF NOT EXISTS command_receipts (
   command_id TEXT PRIMARY KEY,
@@ -963,6 +972,7 @@ CREATE TABLE IF NOT EXISTS inflight_messages (
 `;
 
 export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
+ (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('avatar_assets','avatar_slots')) +
                  (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('attachments_json','model') AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
                  (SELECT COUNT(*) FROM pragma_table_info('projects')

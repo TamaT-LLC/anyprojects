@@ -511,6 +511,12 @@ export function validateVrmGlbBinary(
   bytes: Uint8Array,
   limits: Partial<typeof defaultLimits> = {},
 ): boolean {
+  return validatedVrmVersion(bytes, limits) !== null;
+}
+export function validatedVrmVersion(
+  bytes: Uint8Array,
+  limits: Partial<typeof defaultLimits> = {},
+): "1.0" | "0.x" | null {
   try {
     const policy = { ...defaultLimits, ...limits };
     for (const key of Object.keys(defaultLimits) as (keyof typeof defaultLimits)[])
@@ -534,8 +540,8 @@ export function validateVrmGlbBinary(
     const root = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json)));
     inspectJson(root);
     checkPayload(root, bin, policy);
-    return true;
+    return object(root.extensions).VRMC_vrm !== undefined ? "1.0" : "0.x";
   } catch {
-    return false;
+    return null;
   }
 }

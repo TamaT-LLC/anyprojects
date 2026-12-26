@@ -1010,7 +1010,13 @@ describe("WsGateway chunked streaming, UTF-16 safety, and frame-cache isolation"
       // each remote frame re-validates authorization live via isDeviceActive (no commit-scoped auth reuse).
       expect(snapshotSpy).toHaveBeenCalledTimes(1);
       expect(sidebarSpy).toHaveBeenCalledTimes(1);
-      expect(isDeviceActive).toHaveBeenCalledTimes(2);
+      // snapshot、横断カタログ、別 Project のサイドバーをそれぞれ再認可する。
+      expect(isDeviceActive).toHaveBeenCalledTimes(3);
+      expect(
+        remoteP1.frames.some(
+          (f) => f.t === "threadSummaries" && f.repositorySummaries !== undefined,
+        ),
+      ).toBe(true);
       expect(extrasProvider).toHaveBeenCalledTimes(1);
 
       const localASnap = localA.frames.find((f) => f.t === "snapshot");
