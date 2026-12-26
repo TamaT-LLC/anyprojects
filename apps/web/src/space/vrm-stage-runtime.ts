@@ -41,6 +41,7 @@ export interface SpaceAvatarState {
   variants: Readonly<Record<string, string>>;
 }
 export interface StageInput extends Space2DFloorProps {
+  selectionToken?: number;
   motionMode: "live" | "eco";
   visible?: boolean;
   avatarState?: SpaceAvatarState | null;
@@ -445,7 +446,12 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
   const asset = (id: string | undefined) => state?.assets.find((a) => a.id === id);
   const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
   const idle = { state: "idle", tone: "neutral", motion: "idle" } as const;
-  let left = MAX_SPACE_FULL_AVATARS - Number(floor.you?.lod === "full");
+  const hasYou = floor.rooms.length > 0;
+  const youProjectId =
+    floor.you?.projectId ??
+    [...floor.rooms].sort((a, b) => a.index - b.index)[0]?.projectId ??
+    null;
+  let left = MAX_SPACE_FULL_AVATARS - Number(hasYou);
   const now = p.nowMs ?? Date.now();
   for (const [i, r] of floor.rooms.entries()) {
     const center = rooms[i];
@@ -545,7 +551,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
         zone("booth", b.index, p.arenaTitlesById?.[b.id] ?? tr("Compare Booth", "Compare ブース")),
         b.candidates,
       );
-    if (floor.you?.projectId === r.projectId) {
+    if (youProjectId === r.projectId) {
       const selected = people.find((a) => a.threadId === floor.you?.threadId);
       const destination = selected && desks.find((d) => d.id === selected.deskId);
       people.push({
@@ -558,7 +564,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
         x: destination ? destination.x + 2.13 * destination.scale : center.x + 2.1,
         z: destination ? destination.z + 0.65 * destination.scale : center.z + 1.4,
         scale: selected?.scale ?? 1,
-        full: floor.you.lod === "full",
+        full: MAX_SPACE_FULL_AVATARS > 0,
         state: idle,
       });
     }
@@ -752,6 +758,81 @@ export function createSpaceStage(
     from = new THREE.Vector2(),
     to = new THREE.Vector2();
   let walking = 0;
+  let manualYou = false,
+    youHeading = 0.48;
+  const bounds = new THREE.Box2();
+  const marker = new THREE.Group();
+  const shadow = new THREE.Mesh(
+    new THREE.CircleGeometry(0.55, 32),
+    new THREE.MeshBasicMaterial({ color: 0x111b2a, transparent: true, opacity: 0.32 }),
+  );
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.55, 0.64, 32),
+    new THREE.MeshBasicMaterial({ color: 0xffce5c }),
+  );
+  marker.add(shadow, ring);
+  marker.rotation.x = -Math.PI / 2;
+  scene.add(marker);
+  const arrows = new Map<string, "left" | "right" | "up" | "down">([
+    ["ArrowLeft", "left"],
+    ["ArrowRight", "right"],
+    ["ArrowUp", "up"],
+    ["ArrowDown", "down"],
+  ] as const);
+  const pressedArrows = new Set<"left" | "right" | "up" | "down">();
+  const velocity = new THREE.Vector2();
+  let tapRemainingMs = 0;
+  const hasKeys = () => pressedArrows.size > 0 || tapRemainingMs > 0;
+  const stepping = () => (pressedArrows.size ? velocity.lengthSq() > 0 : tapRemainingMs > 0);
+  function setDirection() {
+    const sx = Number(pressedArrows.has("right")) - Number(pressedArrows.has("left"));
+    const sy = Number(pressedArrows.has("down")) - Number(pressedArrows.has("up"));
+    if (!sx && !sy) tapRemainingMs = 0;
+    velocity.set(sx + sy, sy - sx).normalize();
+  }
+  function clearArrows() {
+    pressedArrows.clear();
+    tapRemainingMs = 0;
+  }
+  function advanceYou(ms: number) {
+    if (stepping()) {
+      const elapsed = Math.min(ms, 100, pressedArrows.size ? Infinity : tapRemainingMs);
+      tapRemainingMs = Math.max(0, tapRemainingMs - elapsed);
+      const x = you.x,
+        z = you.y;
+      you.addScaledVector(velocity, (elapsed * 6.5) / 1000).clamp(bounds.min, bounds.max);
+      const dx = you.x - x,
+        dz = you.y - z;
+      if (dx || dz) {
+        youHeading = Math.atan2(dx, dz);
+        const { x: px0, y: py0 } = pixel.set(x, 1, z).project(camera);
+        const { x: px1, y: py1 } = pixel.set(you.x, 1, you.y).project(camera);
+        if (Math.abs(px0) > 1.05 || Math.abs(py0) > 1.05) {
+          manualCamera = true;
+          goal.x = you.x;
+          goal.y = you.y;
+        } else {
+          // 画面の外へ進む軸だけ追従し、中央へ戻る動きは妨げない。
+          if ((px1 > 0.68 && px1 > px0) || (px1 < -0.68 && px1 < px0)) {
+            const h = (dx - dz) / 2;
+            manualCamera = true;
+            goal.x += h;
+            goal.y -= h;
+          }
+          if ((py1 > 0.68 && py1 > py0) || (py1 < -0.68 && py1 < py0)) {
+            const v = (dx + dz) / 2;
+            manualCamera = true;
+            goal.x += v;
+            goal.y += v;
+          }
+        }
+      }
+    } else if (walking > 0) {
+      walking = Math.max(0, walking - ms);
+      you.lerpVectors(from, to, ease(1 - walking / duration));
+    }
+    marker.position.set(you.x, 0.025, you.y);
+  }
   let input: StageInput | undefined;
   let office: Layout = { rooms: [], desks: [], people: [], rowCounts: new Map() };
   let furniture: ReturnType<typeof buildFurniture> | undefined;
@@ -770,7 +851,7 @@ export function createSpaceStage(
       documentHidden: document.hidden,
       motionMode: input?.motionMode ?? "eco",
       hasCameraMotion: moving(),
-      hasActiveTransition: walking > 0 || transition > 0,
+      hasActiveTransition: stepping() || walking > 0 || transition > 0,
       hasRunningOrAttentionAgent: running,
     }),
     draw,
@@ -834,17 +915,10 @@ export function createSpaceStage(
       occupied.push({ x: px, y: py, w, h });
       el.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px) translate(-50%,-50%)`;
     }
+    if (marker.visible) label("agent:@you", you.x, 2.42 * marker.scale.x, you.y);
     for (const r of office.rooms) label(`room:${r.id}`, r.x - 7.35, 2.3, r.z - 5.3);
     for (const a of office.people) {
-      const x = a.threadId ? a.x : you.x,
-        z = a.threadId ? a.z : you.y;
-      label(
-        `agent:${a.id}`,
-        x,
-        (a.threadId ? 2.1 : 2.42) * a.scale,
-        z,
-        a.threadId ? 35 / a.scale : 16,
-      );
+      if (a.threadId) label(`agent:${a.id}`, a.x, 2.1 * a.scale, a.z, 35 / a.scale);
     }
     for (const d of office.desks) {
       if (d.kind === "studio") {
@@ -862,7 +936,7 @@ export function createSpaceStage(
   }
   function draw(ms: number) {
     transition = Math.max(0, transition - ms);
-    if (moving() || walking > 0) labelsDirty = true;
+    if (stepping() || moving() || walking > 0) labelsDirty = true;
     if (moving()) {
       view.lerp(goal, 1 - Math.exp(-ms / 130));
       if (!moving()) view.copy(goal);
@@ -873,15 +947,14 @@ export function createSpaceStage(
     camera.zoom = view.z;
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
-    walking = Math.max(0, walking - ms);
-    you.lerpVectors(from, to, ease(1 - walking / duration));
+    advanceYou(ms);
     const live = input?.motionMode === "live";
     for (const o of occupants.values()) {
       const { person: a, rig } = o;
       o.remaining = Math.max(0, o.remaining - ms);
       if (!rig) continue;
       const seated = a.threadId !== null;
-      const walk = !seated && walking > 0;
+      const walk = !seated && (stepping() || walking > 0);
       const action = a.state.motion;
       const animate = live || o.remaining > 0;
       const motion = walk
@@ -892,8 +965,7 @@ export function createSpaceStage(
       const root = rig.vrm.scene;
       if (!seated) {
         root.position.set(you.x, 0, you.y);
-        root.rotation.y =
-          (o.facing ?? 0) + (walk ? Math.atan2(to.x - from.x, to.y - from.y) : 0.48);
+        root.rotation.y = (o.facing ?? 0) + youHeading;
       } else {
         root.position.set(a.x, -0.29 * a.scale, a.z);
       }
@@ -945,24 +1017,41 @@ export function createSpaceStage(
   }
   function update(next: StageInput, layout: Layout) {
     if (signal.aborted) return;
+    const explicitSelect = input !== undefined && input.selectionToken !== next.selectionToken;
     const refocus =
       !input ||
+      explicitSelect ||
       input.focusedProjectId !== next.focusedProjectId ||
       (!next.focusedProjectId && office.rooms.length !== layout.rooms.length);
     const visitor = layout.people.find((a) => !a.threadId);
-    if (
-      visitor &&
-      (visitor.x !== to.x || visitor.z !== to.y || !office.people.some((a) => !a.threadId))
-    ) {
-      to.set(visitor.x, visitor.z);
-      if (office.people.some((a) => !a.threadId)) {
-        from.copy(you);
-        walking = duration;
-      } else {
-        from.copy(to);
+    const selected =
+      input?.focusedProjectId !== next.focusedProjectId ||
+      input?.selectedThreadId !== next.selectedThreadId ||
+      explicitSelect;
+    if (!visitor || selected || next.visible === false) clearArrows();
+    marker.visible = !!visitor;
+    if (!visitor) {
+      walking = 0;
+    } else {
+      marker.scale.setScalar(visitor.scale);
+      bounds.makeEmpty();
+      for (const room of layout.rooms) bounds.expandByPoint(new THREE.Vector2(room.x, room.z));
+      bounds.expandByVector(new THREE.Vector2(ROOM_WIDTH / 2 + 1.5, ROOM_DEPTH / 2 + 1.5));
+      if (!office.rooms.length) {
+        manualYou = false;
         walking = 0;
-      }
-    } else if (!visitor) walking = 0;
+        youHeading = 0.48;
+        you.set(visitor.x, visitor.z);
+        from.copy(you);
+        to.copy(you);
+      } else if (selected || (!manualYou && (visitor.x !== to.x || visitor.z !== to.y))) {
+        manualYou = false;
+        from.copy(you);
+        to.set(visitor.x, visitor.z);
+        walking = from.equals(to) ? 0 : duration;
+        if (walking) youHeading = Math.atan2(to.x - from.x, to.y - from.y);
+      } else if (manualYou) you.clamp(bounds.min, bounds.max);
+    }
     running = layout.people.some(
       (a) => a.state.motion === "typing" || a.state.motion === "hand_raise",
     );
@@ -1110,35 +1199,95 @@ export function createSpaceStage(
     },
     { passive: false, signal },
   );
-  canvas.addEventListener(
+  function excluded(target: EventTarget | null) {
+    const el = target instanceof Element ? target : document.activeElement;
+    return (
+      canvas.closest("[inert], [hidden]") ||
+      document.querySelector("dialog[open]") ||
+      el?.closest(
+        'input, textarea, select, [contenteditable="true"], [contenteditable=""], #ap-right, [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"], [role="radiogroup"], [role="slider"], [role="tree"]',
+      ) ||
+      (el?.closest("#ap-left") && !el.closest("[data-space-nav]"))
+    );
+  }
+  const modifier = (key: string) => key === "Meta" || key === "Control" || key === "Alt";
+  function stopKeys() {
+    clearArrows();
+    loop.refresh();
+  }
+  window.addEventListener("blur", stopKeys, { signal });
+  window.addEventListener(
+    "focusin",
+    (e) => {
+      if (hasKeys() && excluded(e.target)) stopKeys();
+    },
+    { signal },
+  );
+  window.addEventListener(
+    "keyup",
+    (e) => {
+      if (modifier(e.key) && pressedArrows.size) return stopKeys();
+      const arrow = arrows.get(e.key);
+      if (!arrow || !pressedArrows.delete(arrow)) return;
+      if (pressedArrows.size) setDirection();
+      loop.refresh();
+    },
+    { signal },
+  );
+  window.addEventListener(
     "keydown",
     (e) => {
-      switch (e.key) {
-        case "ArrowLeft":
-          pan(65, 0);
-          break;
-        case "ArrowRight":
-          pan(-65, 0);
-          break;
-        case "ArrowUp":
-          pan(0, 65);
-          break;
-        case "ArrowDown":
-          pan(0, -65);
-          break;
-        case "+":
-        case "=":
-          zoom(1.25);
-          break;
-        case "-":
-          zoom(0.8);
-          break;
-        case "Home":
-          focus();
-          break;
-        default:
-          return;
+      // macOS では Command を押したまま離した矢印の keyup が届かない。
+      if (modifier(e.key) || e.metaKey || e.ctrlKey || e.altKey) {
+        if (hasKeys()) stopKeys();
+        return;
       }
+      if (
+        !input ||
+        input.visible === false ||
+        document.hidden ||
+        !office.rooms.length ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        excluded(e.target)
+      )
+        return;
+      const arrow = arrows.get(e.key);
+      if (arrow && e.shiftKey) clearArrows();
+      if (arrow && !e.shiftKey) {
+        pressedArrows.add(arrow);
+        if (!e.repeat) tapRemainingMs = 150;
+        setDirection();
+        manualYou = true;
+        walking = 0;
+        loop.refresh();
+      } else
+        switch (e.key) {
+          case "ArrowLeft":
+            pan(65, 0);
+            break;
+          case "ArrowRight":
+            pan(-65, 0);
+            break;
+          case "ArrowUp":
+            pan(0, 65);
+            break;
+          case "ArrowDown":
+            pan(0, -65);
+            break;
+          case "+":
+          case "=":
+            zoom(1.25);
+            break;
+          case "-":
+            zoom(0.8);
+            break;
+          case "Home":
+            focus();
+            break;
+          default:
+            return;
+        }
       e.preventDefault();
     },
     { signal },
@@ -1146,7 +1295,11 @@ export function createSpaceStage(
   const observer = new ResizeObserver(resize);
   observer.observe(canvas);
   resize();
-  document.addEventListener("visibilitychange", loop.refresh, { signal });
+  document.addEventListener(
+    "visibilitychange",
+    () => (document.hidden ? stopKeys() : loop.refresh()),
+    { signal },
+  );
   canvas.addEventListener(
     "webglcontextlost",
     (e) => {
@@ -1161,6 +1314,7 @@ export function createSpaceStage(
   }
   function dispose() {
     if (signal.aborted) return;
+    clearArrows();
     events.abort();
     observer.disconnect();
     loop.dispose();
@@ -1168,6 +1322,10 @@ export function createSpaceStage(
     occupants.clear();
     publishAvatarFallbacks();
     furniture?.dispose();
+    for (const mesh of [shadow, ring]) {
+      mesh.geometry.dispose();
+      mesh.material.dispose();
+    }
     scene.clear();
     renderer.dispose();
   }

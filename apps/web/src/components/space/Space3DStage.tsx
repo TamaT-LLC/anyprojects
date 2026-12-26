@@ -1,5 +1,6 @@
 import {
   type Accessor,
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -93,6 +94,17 @@ export function Space3DStage(p: Space3DStageProps) {
       p.onWebGlFallback?.("webgl-unavailable");
     }
   });
+  const [selectionToken, bumpSelection] = createSignal(0);
+  const onSelectRoom = (id: string) =>
+    batch(() => {
+      p.onSelectRoom(id);
+      bumpSelection((n) => n + 1);
+    });
+  const onSelectAgent = (project: string, id: string) =>
+    batch(() => {
+      p.onSelectAgent(project, id);
+      bumpSelection((n) => n + 1);
+    });
   const snapshot = createMemo(
     (
       previous:
@@ -107,6 +119,9 @@ export function Space3DStage(p: Space3DStageProps) {
       if (!module) return;
       const input: StageInput = {
         ...p,
+        onSelectRoom,
+        onSelectAgent,
+        selectionToken: selectionToken(),
         avatarState: p.avatarTarget ? (p.avatarState ?? null) : null,
       };
       const connection = host();
@@ -128,7 +143,7 @@ export function Space3DStage(p: Space3DStageProps) {
   });
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
-    if (a?.threadId) p.onSelectAgent(a.projectId, a.threadId);
+    if (a?.threadId) onSelectAgent(a.projectId, a.threadId);
   };
   return (
     <div
@@ -142,8 +157,8 @@ export function Space3DStage(p: Space3DStageProps) {
         tabIndex={0}
         class="absolute inset-0 h-full w-full"
         aria-label={tr(
-          "Space office. Arrow keys to pan, + and − to zoom, Home to recenter.",
-          "Space オフィス。矢印キーで移動、＋と－で拡大縮小、Home で中央に戻ります。",
+          "Space office. Arrow keys to move YOU, Shift and arrow keys to pan, + and − to zoom, Home to recenter.",
+          "Space オフィス。矢印キーで YOU を移動、Shift＋矢印キーで視点移動、＋と－で拡大縮小、Home で中央に戻ります。",
         )}
         style={{ "touch-action": "none", cursor: "grab" }}
       />
@@ -189,6 +204,7 @@ export function Space3DStage(p: Space3DStageProps) {
             fallback={
               <div
                 ref={label(`agent:${id}`)}
+                data-space-you="true"
                 class="pointer-events-none absolute"
                 style={{
                   left: "0",
@@ -253,7 +269,7 @@ export function Space3DStage(p: Space3DStageProps) {
             data-space-project-id={id}
             data-space-beacon={String(r().beacon)}
             aria-pressed={p.focusedProjectId === id}
-            onClick={() => p.onSelectRoom(id)}
+            onClick={() => onSelectRoom(id)}
           >
             <strong class="truncate" style={{ "max-width": "12rem" }}>
               {r().name}
@@ -307,7 +323,7 @@ export function Space3DStage(p: Space3DStageProps) {
             onChange={(e) => {
               const value = e.currentTarget.value;
               e.currentTarget.value = "";
-              if (value.startsWith("r:")) p.onSelectRoom(value.slice(2));
+              if (value.startsWith("r:")) onSelectRoom(value.slice(2));
               else if (value) select(value.slice(2));
             }}
           >

@@ -404,6 +404,20 @@ function snapshot() {
   };
 }
 
+it("未選択でも先頭の部屋に YOU の枠を確保する", () => {
+  const input = snapshot();
+  const { people } = layoutSpaceOffice({
+    ...input,
+    focusedProjectId: null,
+    selectedThreadId: null,
+    floor: { ...input.floor, you: null, rooms: [...input.floor.rooms].reverse() },
+    onSelectRoom: vi.fn(),
+    onSelectAgent: vi.fn(),
+  });
+  expect(people.filter((a) => a.full)).toHaveLength(10);
+  expect(people.find((a) => a.id === "@you")).toMatchObject({ projectId: "p", full: true });
+});
+
 it("YOU を含め10体までに制限し、レビューとソファを配置し、モデル指定を優先する", () => {
   const asset = {
     id: "a26a47fc-b82d-47a2-b83a-d7d65a127994",
@@ -521,7 +535,7 @@ function checkCamera(canvas){
     }
     assert(!next,"camera did not settle");
   };
-  const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key}));
+  const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,shiftKey:key==="ArrowRight"}));
   const position=()=>{
     const label=get('[data-space-thread-id="lead"]').getBoundingClientRect();
     const rect=canvas.getBoundingClientRect();
@@ -550,6 +564,117 @@ function checkCamera(canvas){
   } finally {
     window.requestAnimationFrame=frame;
   }
+}
+function checkYouWalk(){
+  const frame=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
+  window.cancelAnimationFrame=()=>{next=undefined};
+  let next,now=0;
+  window.requestAnimationFrame=fn=>{next=fn;return 1};
+  const tick=()=>{
+    const fn=next;
+    next=undefined;
+    fn(now+=50);
+  };
+  const settle=()=>{
+    for(let i=0;i<40 && next;i++)tick();
+    assert(!next,"walk did not settle");
+  };
+  const room=get('[data-space-project-id="p"]'),lead=get('[data-space-thread-id="lead"]');
+  const pos=(el=get('[data-space-you="true"]'))=>{
+    assert(getComputedStyle(el).visibility==="visible","hidden "+el.textContent);
+    const {x,y}=el.getBoundingClientRect();
+    return [x,y];
+  };
+  const send=(type,key,opts={})=>document.activeElement.dispatchEvent(new KeyboardEvent(type,{key,bubbles:true,cancelable:true,...opts}));
+  const tap=key=>{send("keydown",key);send("keyup",key);settle()};
+  try{
+    room.focus();
+    const start=pos(),desk=pos(lead);
+    if(location.hash==="#walk"){
+      send("keydown","ArrowDown");
+      for(let i=0;i<11;i++)tick();
+      return;
+    }
+    tap("ArrowRight");
+    const right=pos();
+    assert(right[0]-start[0]>8 && Math.abs(right[1]-start[1])<4,"right "+start+" "+right);
+    tap("ArrowUp");
+    const up=pos();
+    assert(right[1]-up[1]>8 && Math.abs(right[0]-up[0])<4,"up "+right+" "+up);
+    assert(String(desk)===String(pos(lead)),"desk shifted");
+    const updated=structuredClone(projection());
+    updated.summariesById.lead.title+="!";
+    setProjection(updated);
+    settle();
+    assert(String(up)===String(pos()),"background snap");
+    get("[data-space-floor] select").focus();
+    tap("ArrowDown");
+    assert(String(up)===String(pos()),"select moved YOU");
+    room.focus();
+    const dialog=document.createElement("dialog");
+    document.body.append(dialog);
+    dialog.open=true;
+    tap("ArrowDown");
+    dialog.remove();
+    assert(String(up)===String(pos()),"dialog moved YOU");
+    lead.click();
+    settle();
+    assert(String(start)===String(pos()),"reselect missed desk");
+    for(const [key,stop] of [
+      ["ArrowRight",()=>send("keydown","Meta",{metaKey:true})],
+      ["ArrowLeft",()=>window.dispatchEvent(new Event("blur"))]
+    ]){
+      const before=pos();
+      send("keydown",key);
+      tick();tick();
+      const moved=pos();
+      assert(next && Math.abs(moved[0]-before[0])>4,"hold "+key);
+      stop();
+      assert(!next && String(pos())===String(moved),"stuck "+key);
+    }
+    send("keydown","ArrowLeft");
+    send("keydown","ArrowRight");
+    assert(!next,"opposing arrows");
+    send("keyup","ArrowLeft");
+    tick();tick();
+    assert(next && pos()[0]>start[0]+4,"resume held arrow");
+    send("keyup","ArrowRight");
+    settle();
+    for(const [id,nav] of [["ap-right",false],["ap-left",false],["ap-left",true]]){
+      const panel=document.createElement("div"),button=document.createElement("button");
+      panel.id=id;
+      if(nav)button.dataset.spaceNav="true";
+      panel.append(button);
+      document.body.append(panel);
+      button.focus();
+      const before=pos();
+      tap("ArrowDown");
+      assert(nav?pos()[1]>before[1]+8:String(before)===String(pos()),"focus "+id+nav);
+      panel.remove();
+    }
+    room.focus();
+    lead.click();
+    settle();
+    const panLeft=n=>{
+      for(let i=0;i<n;i++)send("keydown","ArrowLeft",{shiftKey:true});
+      settle();
+    };
+    panLeft(6);
+    const edge=pos(lead)[0];
+    tap("ArrowRight");
+    const followed=pos(lead)[0],outside=pos()[0];
+    assert(followed<edge-8 && outside<innerWidth,"outward follow");
+    tap("ArrowLeft");
+    assert(pos()[0]<outside-8 && Math.abs(pos(lead)[0]-followed)<1,"inward follow");
+    lead.click();
+    settle();
+    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"refocus");
+    panLeft(12);
+    tap("ArrowRight");
+    assert(Math.abs(pos()[0]-innerWidth/2)<40,"offscreen recovery");
+    lead.click();
+    settle();
+  }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
   assert(get('option[value="a:code"]').textContent.includes("Codex"),"HUD family");
@@ -633,6 +758,8 @@ async function run(){
   get('[data-space-project-id="p"]').click();
   assert(selected==="p","room");
   if(location.hash==="#stage")return;
+  checkYouWalk();
+  if(location.hash==="#walk")return;
   checkCamera(canvas);
   checkProjection();
   await checkFallback();
@@ -857,7 +984,7 @@ it.skipIf(!chrome)(
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, url);
     if (process.env.SPACE_SCREENSHOTS)
-      for (const name of ["stage", "fallback", "dialog"]) {
+      for (const name of ["walk", "stage", "fallback", "dialog"]) {
         await runChrome(
           chrome ?? "",
           args,

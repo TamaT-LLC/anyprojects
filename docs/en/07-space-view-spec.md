@@ -14,6 +14,8 @@ Place Project Rooms on a fixed four-column grid. Pass the previous slots into ea
 
 Reserve the central Command Desk for the Coordinator. Give each git Worker a Worktree Desk. Project reviewOf for a reviewer (role: review) as reviewOfThreadId and place the reviewer beside the subject, for example Claude beside Codex. A running or ready ArenaGroup seats candidates side by side in order in a Compare Booth, without duplicate desks. YOU moves to the focused room and stands at the inspected desk in that room.
 
+In 3D, YOU starts in the first room when nothing is selected. Use the arrow keys to walk through rooms and corridors. Selecting a room or agent again brings YOU back to that location.
+
 ## 3. Folder Studio and synchronization (INV-SPC-006)
 
 SessionManager FolderTurnLocks serialize one writer per rootPath across primary repoId, sharedWrite: true and additionalWriteRepoIds writable folders. Each folder has a LOCKED (1 writer) lamp and a waiting sofa. Reflect holding A while waiting for B in both studios.
@@ -32,7 +34,7 @@ Increment latestReqGen per request and unmount old cards. Disable decisions unti
 
 The five drag-and-drop slots are Claude / anthropic, Codex / openai, Gemini / google, Grok / xai and YOU / you. Resolve a model override first, then a family slot (infer from engine and model when absent), then the original bundled low-poly humanoid GLB. Bundle five .vrma clips named typing, hand_raise, walk, celebrate and idle.
 
-Default Live plays foreground typing, review nods, raised hands, walking, celebrations and camera pan or zoom at 24–30 FPS. Sleep seated SpringBone to stay below 1 ms/frame CPU. All idle without interaction or transition means 0 FPS. The Eco header toggle uses a static seated pose and CSS badge even while running. Only 1.5-second transitions and camera interaction wake Eco at up to 30 FPS.
+Default Live plays foreground typing, review nods, raised hands, walking, celebrations and camera pan or zoom at 24–30 FPS. Sleep seated SpringBone to stay below 1 ms/frame CPU. All idle without interaction or transition means 0 FPS. The Eco header toggle uses a static seated pose and CSS badge even while running. Eco renders 1.5-second transitions, camera interaction and YOU walking at up to 30 FPS. Releasing the keys stops walking and immediately restores 0 FPS once any minimum tap step and other motion finish.
 
 Drive animation by rAF(now) deltas without setTimeout or setInterval. Immediately stop at 0 FPS when invisible or document.hidden, retaining textures. On unmount, Host switch or webglcontextlost release GPU resources with dispose() and fall back to 2D if still displayed.
 
