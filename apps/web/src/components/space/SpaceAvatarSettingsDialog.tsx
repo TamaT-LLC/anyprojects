@@ -7,13 +7,24 @@ import {
   type UiLocale,
   validateVrmGlbBinary,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  onCleanup,
+  Show,
+  untrack,
+} from "solid-js";
+import { en, ja } from "../../i18n/index.js";
 import type { SpaceAvatarState, SpaceAvatarTarget } from "../../space/vrm-stage-runtime.js";
 import { Badge, Button, Card, Dialog, Input, Notice, Select } from "../ui/index.js";
-import { formatSpaceSlotLabel } from "./space-meta.js";
+import { formatSpaceSlotLabel, spaceText } from "./space-meta.js";
 
 export type { SpaceAvatarState, SpaceAvatarTarget };
 export interface SpaceAvatarSettingsDialogProps {
+  modelSuggestions?: readonly string[];
   open: boolean;
   onClose: () => void;
   locale: UiLocale;
@@ -32,7 +43,18 @@ type Change =
 const empty: SpaceAvatarState = { slots: {}, variants: {}, assets: [] };
 
 export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
-  const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
+  const tr = (key: Parameters<typeof spaceText>[1]) => spaceText(p.locale, key);
+  const format = (key: "Upload for {p0}" | "Clear assignments for {p0}?", value: string) =>
+    (p.locale === "ja" ? ja : en)[key].replace("{p0}", () => value);
+  const listId = createUniqueId();
+  function usages(id: string) {
+    return [
+      ...SPACE_AVATAR_SLOTS.filter((slot) => state().slots[slot] === id).map((slot) =>
+        formatSpaceSlotLabel(slot, p.locale),
+      ),
+      ...Object.keys(state().variants).filter((model) => state().variants[model] === id),
+    ];
+  }
   const local = () => canAccessLocalSpaceAvatars(p.authContext);
   const target = createMemo(() => (p.open && local() ? (p.avatarTarget ?? null) : null), null, {
     equals: (a, b) =>
@@ -67,23 +89,13 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
       case "INVALID_VRM":
         return tr(
           "Choose a valid, self-contained VRM 1.0 or 0.x file. External resources are blocked.",
-          "外部参照のない VRM 1.0 または 0.x の .vrm ファイルを選んでください。",
         );
       case "TOO_LARGE":
-        return tr(
-          "Each VRM file must be 50 MiB or smaller.",
-          "VRM ファイルは1件 50 MiB 以下にしてください。",
-        );
+        return tr("Each VRM file must be 50 MiB or smaller.");
       case "QUOTA_EXCEEDED":
-        return tr(
-          "Storage is full. Remove an avatar and try again.",
-          "保存上限に達しました。アバターを削除してから再度お試しください。",
-        );
+        return tr("Storage is full. Remove an avatar and try again.");
       default:
-        return tr(
-          "Could not update avatars. Reopen the dialog to reload.",
-          "アバターを更新できませんでした。画面を開き直して再読み込みしてください。",
-        );
+        return tr("Could not update avatars. Reopen the dialog to reload.");
     }
   }
   async function request(change?: Change) {
@@ -160,39 +172,24 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
     );
   }
   return (
-    <Dialog
-      open={p.open}
-      onClose={p.onClose}
-      size="lg"
-      title={tr("Space avatars", "Space アバター")}
-    >
+    <Dialog open={p.open} onClose={p.onClose} size="lg" title={tr("Space avatars")}>
       <Show
         when={local()}
         fallback={
           <Notice>
-            {tr(
-              "Custom VRM files stay on the host computer. Open Space locally to manage them.",
-              "カスタム VRM はホスト端末内にのみ保存されます。設定はホスト端末で開いてください。",
-            )}
+            {tr("Custom VRM files stay on the host computer. Open Space locally to manage them.")}
           </Notice>
         }
       >
         <Show
           when={target()}
-          fallback={
-            <Notice>
-              {tr(
-                "Connect to the local host to manage avatars.",
-                "アバターを設定するにはローカルホストに接続してください。",
-              )}
-            </Notice>
-          }
+          fallback={<Notice>{tr("Connect to the local host to manage avatars.")}</Notice>}
         >
           <div class="grid min-w-0 gap-3" aria-busy={busy()}>
             <div class={row}>
-              <strong>{tr("Drop a .vrm file on a slot", "各枠に .vrm をドロップ")}</strong>
+              <strong>{tr("Drop a .vrm file on a slot")}</strong>
               <Badge>
-                {MAX_VRM_ASSET_BYTES / MiB} MiB {tr("per file", "/ 件")}
+                {MAX_VRM_ASSET_BYTES / MiB} MiB {tr("per file")}
               </Badge>
               <Badge>
                 {(used() / MiB).toFixed(2)} / {MAX_VRM_TOTAL_QUOTA_BYTES / MiB} MiB
@@ -210,6 +207,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
             >
               <For each={SPACE_AVATAR_SLOTS}>
                 {(slot) => {
+                  let file!: HTMLInputElement;
                   const title = formatSpaceSlotLabel(slot, p.locale);
                   const selected = () => state().slots[slot] ?? "";
                   return (
@@ -217,6 +215,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                       padding="sm"
                       data-space-slot={slot}
                       style={{
+                        background: dragging() === slot ? "var(--accent-surface)" : undefined,
                         "border-color":
                           dragging() === slot ? "var(--accent-fg)" : "var(--border-strong)",
                       }}
@@ -224,7 +223,14 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                         e.preventDefault();
                         setDragging(slot);
                       }}
-                      onDragLeave={() => setDragging("")}
+                      onDragLeave={(e) => {
+                        if (
+                          e.relatedTarget instanceof Node &&
+                          e.currentTarget.contains(e.relatedTarget)
+                        )
+                          return;
+                        setDragging("");
+                      }}
                       onDrop={(e) => {
                         e.preventDefault();
                         setDragging("");
@@ -234,27 +240,35 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                       <div class="grid min-w-0 gap-2">
                         <div class={row}>
                           <strong>{title}</strong>
-                          <Badge>{slot}</Badge>
+                          <Badge>
+                            {state().assets.find((a) => a.id === selected())?.name ??
+                              tr("Bundled avatar")}
+                          </Badge>
                         </div>
                         <div class={row}>
                           {choices(
                             title,
                             selected,
                             (id) => void assign({ slot }, id),
-                            tr("Bundled avatar", "同梱アバター"),
+                            tr("Bundled avatar"),
                           )}
                           <Button
                             size="sm"
                             disabled={busy() || !selected()}
                             onClick={() => assign({ slot }, "")}
                           >
-                            {tr("Reset", "リセット")}
+                            {tr("Reset")}
                           </Button>
                         </div>
-                        <Input
+                        <Button size="sm" disabled={busy()} onClick={() => file.click()}>
+                          {tr("Upload .vrm…")}
+                        </Button>
+                        <input
+                          ref={file}
                           type="file"
-                          class="w-full"
-                          aria-label={tr("Upload for ", "アップロード先 ") + title}
+                          tabIndex={-1}
+                          class="sr-only"
+                          aria-label={format("Upload for {p0}", title)}
                           disabled={busy()}
                           accept=".vrm"
                           onChange={(e) => {
@@ -268,29 +282,28 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                 }}
               </For>
             </div>
-            <strong>{tr("Model overrides", "モデル別の割り当て")}</strong>
+            <strong>{tr("Model overrides")}</strong>
             <div class={row}>
               <Input
                 class="flex-1"
-                aria-label={tr("Model ID", "モデル ID")}
+                aria-label={tr("Model ID")}
                 value={model()}
                 disabled={busy()}
                 maxLength={256}
-                placeholder="claude-opus-5-6"
+                list={listId}
+                placeholder={p.modelSuggestions?.[0] ?? tr("Model ID")}
                 onInput={(e) => setModel(e.currentTarget.value)}
               />
-              {choices(
-                tr("Avatar for model", "モデル用アバター"),
-                asset,
-                setAsset,
-                tr("Choose avatar…", "アバターを選択…"),
-              )}
+              <datalist id={listId}>
+                <For each={p.modelSuggestions}>{(id) => <option value={id} />}</For>
+              </datalist>
+              {choices(tr("Avatar for model"), asset, setAsset, tr("Choose avatar…"))}
               <Button
                 variant="primary"
                 disabled={busy() || !model().trim() || !asset()}
                 onClick={() => assign({ modelId: model().trim() }, asset())}
               >
-                {tr("Assign", "割り当て")}
+                {tr("Assign")}
               </Button>
             </div>
             <For each={Object.keys(state().variants)}>
@@ -303,31 +316,27 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                     modelId,
                     () => state().variants[modelId] ?? "",
                     (id) => void assign({ modelId }, id),
-                    tr("Use family slot", "ファミリー枠を使用"),
+                    tr("Use family slot"),
                   )}
                   <Button size="sm" disabled={busy()} onClick={() => assign({ modelId }, "")}>
-                    {tr("Remove", "解除")}
+                    {tr("Remove")}
                   </Button>
                 </div>
               )}
             </For>
-            <strong>{tr("Avatar library", "アバターライブラリ")}</strong>
+            <strong>{tr("Avatar library")}</strong>
             <For
               each={state().assets}
-              fallback={
-                <small>
-                  {tr(
-                    "Upload an avatar to a slot to reuse it here.",
-                    "枠に登録したアバターは他の枠やモデルでも使えます。",
-                  )}
-                </small>
-              }
+              fallback={<small>{tr("Upload an avatar to a slot to reuse it here.")}</small>}
             >
               {(a) => (
                 <div class={row} data-space-asset={a.id}>
                   <span class="min-w-0 flex-1" style={{ "overflow-wrap": "anywhere" }}>
                     {a.name}
                   </span>
+                  <For each={usages(a.id)} fallback={<Badge>{tr("Unused")}</Badge>}>
+                    {(label) => <Badge>{label}</Badge>}
+                  </For>
                   <Badge>VRM {a.vrmVersion}</Badge>
                   <small>
                     {(a.byteLength / MiB).toFixed(2)} / {MAX_VRM_ASSET_BYTES / MiB} MiB
@@ -336,15 +345,17 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                     when={deleting() === a.id}
                     fallback={
                       <Button size="sm" disabled={busy()} onClick={() => setDeleting(a.id)}>
-                        {tr("Delete", "削除")}
+                        {tr("Delete")}
                       </Button>
                     }
                   >
                     <small>
-                      {tr("Also clears all assignments.", "割り当てもすべて解除します。")}
+                      {usages(a.id).length
+                        ? format("Clear assignments for {p0}?", usages(a.id).join(", "))
+                        : tr("Delete this file?")}
                     </small>
                     <Button size="sm" disabled={busy()} onClick={() => setDeleting("")}>
-                      {tr("Cancel", "キャンセル")}
+                      {tr("Cancel")}
                     </Button>
                     <Button
                       size="sm"
@@ -352,7 +363,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                       disabled={busy()}
                       onClick={() => request({ method: "DELETE", id: a.id })}
                     >
-                      {tr("Delete file", "ファイルを削除")}
+                      {tr("Delete file")}
                     </Button>
                   </Show>
                 </div>
@@ -362,7 +373,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
         </Show>
       </Show>
       <footer>
-        <Button onClick={p.onClose}>{tr("Close", "閉じる")}</Button>
+        <Button onClick={p.onClose}>{tr("Close")}</Button>
       </footer>
     </Dialog>
   );

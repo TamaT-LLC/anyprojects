@@ -1,11 +1,15 @@
 import { type ProjectThreadSummary, SPACE_TRANSITION_DURATION_MS } from "@anyprojects/contracts";
-import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, lazy, onCleanup, onMount, Show } from "solid-js";
 import { locale, t as tr } from "../../i18n/index.js";
 import type { SpaceController } from "../../space/controller.js";
+import { LazyPanelBoundary } from "../LazyBoundary.js";
 import { Button, Notice } from "../ui/index.js";
 import { Space2DFloor, type Space2DFloorProps } from "./Space2DFloor.js";
 import { Space3DStage } from "./Space3DStage.js";
-import { SpaceAvatarSettingsDialog } from "./SpaceAvatarSettingsDialog.js";
+
+const SpaceAvatarSettingsDialog = lazy(async () => ({
+  default: (await import("./SpaceAvatarSettingsDialog.js")).SpaceAvatarSettingsDialog,
+}));
 
 export function SpaceStage(props: {
   space: SpaceController;
@@ -14,6 +18,10 @@ export function SpaceStage(props: {
   onOpenDrawer: () => void;
 }) {
   const { space } = props;
+  // ローカルの Space に入った時点で先読みし、失敗は開いたときに境界で表示する。
+  createEffect(() => {
+    if (space.avatarTarget()) void SpaceAvatarSettingsDialog.preload().catch(() => undefined);
+  });
   let stage: HTMLDivElement | undefined;
   let previous = new Map<string, string>();
   const [until, setUntil] = createSignal<Record<string, number>>({});
@@ -146,16 +154,29 @@ export function SpaceStage(props: {
         />
       </Show>
       <Show when={space.avatarsOpen()}>
-        <SpaceAvatarSettingsDialog
-          open
-          onClose={() => space.setAvatarsOpen(false)}
-          locale={locale()}
-          authContext={space.authContext()}
-          avatarTarget={
-            space.avatarsOpen() && !space.avatarsLoading() ? space.avatarTarget() : null
-          }
-          onStateChange={space.updateAvatars}
-        />
+        <LazyPanelBoundary
+          modal
+          label={tr("Loading…")}
+          onDismiss={() => space.setAvatarsOpen(false)}
+        >
+          <SpaceAvatarSettingsDialog
+            modelSuggestions={[
+              ...new Set(
+                Object.values(props.summaries)
+                  .map((t) => t.executionModel?.trim() ?? "")
+                  .filter(Boolean),
+              ),
+            ].sort()}
+            open
+            onClose={() => space.setAvatarsOpen(false)}
+            locale={locale()}
+            authContext={space.authContext()}
+            avatarTarget={
+              space.avatarsOpen() && !space.avatarsLoading() ? space.avatarTarget() : null
+            }
+            onStateChange={space.updateAvatars}
+          />
+        </LazyPanelBoundary>
       </Show>
     </div>
   );

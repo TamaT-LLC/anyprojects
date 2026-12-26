@@ -1,5 +1,33 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "Upload for {p0}": "Upload for {p0}",
+  "Clear assignments for {p0}?": "Clear assignments for {p0}?",
+  "Delete this file?": "Delete this file?",
+  Unused: "Unused",
+  "Upload .vrm…": "Upload .vrm…",
+  "Choose a valid, self-contained VRM 1.0 or 0.x file. External resources are blocked.":
+    "Choose a valid, self-contained VRM 1.0 or 0.x file. External resources are blocked.",
+  "Each VRM file must be 50 MiB or smaller.": "Each VRM file must be 50 MiB or smaller.",
+  "Storage is full. Remove an avatar and try again.":
+    "Storage is full. Remove an avatar and try again.",
+  "Could not update avatars. Reopen the dialog to reload.":
+    "Could not update avatars. Reopen the dialog to reload.",
+  "Space avatars": "Space avatars",
+  "Custom VRM files stay on the host computer. Open Space locally to manage them.":
+    "Custom VRM files stay on the host computer. Open Space locally to manage them.",
+  "Connect to the local host to manage avatars.": "Connect to the local host to manage avatars.",
+  "Drop a .vrm file on a slot": "Drop a .vrm file on a slot",
+  "per file": "per file",
+  "Bundled avatar": "Bundled avatar",
+  "Model overrides": "Model overrides",
+  "Avatar for model": "Avatar for model",
+  "Choose avatar…": "Choose avatar…",
+  Assign: "Assign",
+  "Use family slot": "Use family slot",
+  "Avatar library": "Avatar library",
+  "Upload an avatar to a slot to reuse it here.": "Upload an avatar to a slot to reuse it here.",
+  "Delete file": "Delete file",
+
   Details: "Details",
   Recenter: "Recenter",
   "Open room · Enter": "Open room · Enter",
@@ -2543,6 +2571,36 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "Upload for {p0}": "アップロード先 {p0}",
+  "Clear assignments for {p0}?": "{p0} の割り当てを解除して削除しますか？",
+  "Delete this file?": "このファイルを削除しますか？",
+  Unused: "未使用",
+  "Upload .vrm…": ".vrm をアップロード…",
+  "Choose a valid, self-contained VRM 1.0 or 0.x file. External resources are blocked.":
+    "外部参照のない VRM 1.0 または 0.x の .vrm ファイルを選んでください。",
+  "Each VRM file must be 50 MiB or smaller.": "VRM ファイルは1件 50 MiB 以下にしてください。",
+  "Storage is full. Remove an avatar and try again.":
+    "保存上限に達しました。アバターを削除してから再度お試しください。",
+  "Could not update avatars. Reopen the dialog to reload.":
+    "アバターを更新できませんでした。画面を開き直して再読み込みしてください。",
+  "Space avatars": "Space アバター",
+  "Custom VRM files stay on the host computer. Open Space locally to manage them.":
+    "カスタム VRM はホスト端末内にのみ保存されます。設定はホスト端末で開いてください。",
+  "Connect to the local host to manage avatars.":
+    "アバターを設定するにはローカルホストに接続してください。",
+  "Drop a .vrm file on a slot": "各枠に .vrm をドロップ",
+  "per file": "/ 件",
+  "Bundled avatar": "同梱アバター",
+  "Model overrides": "モデル別の割り当て",
+  "Avatar for model": "モデル用アバター",
+  "Choose avatar…": "アバターを選択…",
+  Assign: "割り当て",
+  "Use family slot": "ファミリー枠を使用",
+  "Avatar library": "アバターライブラリ",
+  "Upload an avatar to a slot to reuse it here.":
+    "枠に登録したアバターは他の枠やモデルでも使えます。",
+  "Delete file": "ファイルを削除",
+
   Details: "詳細",
   Recenter: "中央に戻す",
   "Open room · Enter": "部屋を開く · Enter",
