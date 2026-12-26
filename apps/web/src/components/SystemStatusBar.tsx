@@ -5,6 +5,7 @@ import { getUpdateBridge } from "../desktop-bridge.js";
 import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
 import { t as tr } from "../i18n/index.js";
 import { formatDrainBannerText } from "../remote-auth.js";
+import { Badge, Button } from "./ui/index.js";
 
 export interface SystemStatusBarProps {
   readonly desktopUpdate?: DesktopUpdateStatus | null;
@@ -72,13 +73,13 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
           role="status"
           aria-label={tr("Remote Supervisor Mode")}
           data-remote-supervisor="true"
-          class="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-950/45 px-4 py-1.5 text-[12px] text-amber-100"
+          class="flex shrink-0 items-center justify-between gap-3 border-b border-(--privileged-border) bg-(--privileged-surface) px-4 py-1.5 text-xs text-(--privileged-fg)"
         >
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="rounded bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-200">
+            <Badge tone="privileged" class="font-mono uppercase">
               {tr("Remote Supervisor — Read & Approve/Deny Only")}
-            </span>
-            <span class="text-amber-200/90 wrap-anywhere">
+            </Badge>
+            <span class="text-(--privileged-fg) wrap-anywhere">
               {props.remoteDeviceName
                 ? tr("Paired device: {p0}. Prompts and project changes need a Full-scope token.", {
                     p0: props.remoteDeviceName,
@@ -103,7 +104,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
             data-desktop-update-state={update().kind}
             data-desktop-update-error={lastError() ? "true" : undefined}
             data-desktop-update-manual={update().manualUpdate}
-            class={`flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-4 py-1.5 text-xs ${lastError() ? "border-amber-500/35 bg-amber-950/45 text-amber-100" : "border-sky-500/30 bg-sky-950/45 text-sky-100"}`}
+            class={`flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-4 py-1.5 text-xs ${lastError() ? "border-(--privileged-border) bg-(--privileged-surface) text-(--privileged-fg)" : "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)"}`}
           >
             <div class="min-w-0 wrap-anywhere">
               <span>
@@ -115,16 +116,18 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
               </span>
               <Show when={lastError()}>
                 {(message) => (
-                  <p class="mt-0.5 max-h-28 overflow-y-auto text-amber-200">
+                  <p class="mt-0.5 max-h-28 overflow-y-auto text-(--privileged-fg)">
                     {tr("Last update error: {p0}", { p0: updateErrorText(message()) })}
                   </p>
                 )}
               </Show>
             </div>
             <Show when={update().kind === "available" && !update().manualUpdate}>
-              <button
+              <Button
+                size="sm"
                 type="button"
-                class={`shrink-0 rounded-md px-3 py-1 font-medium disabled:opacity-50 ${lastError() ? "bg-amber-200 text-amber-950" : "bg-sky-200 text-sky-950"}`}
+                variant={lastError() ? "secondary" : "primary"}
+                class="shrink-0"
                 disabled={update().checking}
                 title={tr("Drains active turns before restarting")}
                 onClick={startUpdate}
@@ -134,7 +137,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
                   : update().source === "local_bundle"
                     ? tr("Apply & Restart")
                     : tr("Update & Restart")}
-              </button>
+              </Button>
             </Show>
           </div>
         )}
@@ -148,26 +151,22 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
               aria-label={tr("Daemon Drain Banner")}
               data-daemon-draining="true"
               data-drain-ready={ready() ? "true" : "false"}
-              class={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-[12px] ${
+              class={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
                 ready()
-                  ? "border-emerald-500/35 bg-emerald-950/45 text-emerald-100"
-                  : "border-sky-500/35 bg-sky-950/45 text-sky-100"
+                  ? "border-(--success-border) bg-(--success-surface) text-(--success-fg)"
+                  : "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)"
               }`}
             >
               <div class="flex min-w-0 items-center gap-2">
-                <span
-                  class={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
-                    ready() ? "bg-emerald-500/25 text-emerald-200" : "bg-sky-500/25 text-sky-200"
-                  }`}
-                >
+                <Badge tone={ready() ? "success" : "accent"} class="font-mono uppercase">
                   {tr("Draining")}
-                </span>
+                </Badge>
                 <span data-drain-text="true" class="truncate">
                   {formatDrainBannerText(status())}
                 </span>
                 <Show when={status().pendingUpdateVersion}>
                   {(version) => (
-                    <span class="hidden shrink-0 font-mono text-[10.5px] opacity-80 md:inline">
+                    <span class="hidden shrink-0 font-mono text-xs opacity-80 md:inline">
                       {tr("update v")}
                       {version()}
                     </span>
@@ -175,25 +174,28 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
                 </Show>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   aria-label={tr("Cancel Drain")}
                   disabled={!props.isConnected || !props.canCancelDrain}
                   onClick={() => props.onCancelDrain()}
-                  class="rounded-md border border-zinc-600 bg-zinc-800/80 px-2.5 py-1 text-[11.5px] font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                  class="shrink-0"
                 >
                   {tr("Cancel Drain")}
-                </button>
+                </Button>
                 <Show when={!ready()}>
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     aria-label={tr("Force Interrupt Turns")}
                     disabled={!props.isConnected || !props.canForceInterrupt}
                     onClick={() => props.onForceInterrupt()}
-                    class="rounded-md border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                    variant="danger"
+                    class="shrink-0"
                   >
                     {tr("Force Interrupt Turns")}
-                  </button>
+                  </Button>
                 </Show>
               </div>
             </div>

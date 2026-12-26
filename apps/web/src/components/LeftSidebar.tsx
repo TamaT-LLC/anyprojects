@@ -6,6 +6,7 @@ import {
   resetNewThreadDraftInMap,
 } from "../new-thread-draft.js";
 import { HostAttentionList } from "./HostAttentionList.js";
+import { Badge, Button, Input } from "./ui/index.js";
 
 export * from "../new-thread-draft.js";
 
@@ -902,12 +903,12 @@ export function LeftSidebar(props: LeftSidebarProps) {
   const connDotClass = () => {
     switch (props.connectionStatus) {
       case "connected":
-        return "bg-emerald-400";
+        return "bg-(--success-fg)";
       case "connecting":
       case "reconnecting":
-        return "bg-amber-400 animate-pulse";
+        return "bg-(--privileged-fg) animate-pulse";
       case "disconnected":
-        return "bg-rose-500";
+        return "bg-(--danger-fg)";
     }
   };
 
@@ -953,7 +954,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       <Icon name={GitCompare} size={15} />
       <span class="min-w-0 flex-1">
         <span class="block truncate">{arena.title}</span>
-        <span class="block truncate text-xs text-zinc-400">
+        <span class="block truncate text-xs text-(--fg-muted)">
           {arena.workerThreadIds.length} {tr("versions ·")} {ARENA_STATUS[arena.status]}
           <Show when={arena.repoId ? repoById().get(arena.repoId) : undefined}>
             {(repo) => ` · ${repositoryName(repo(), props.repositories)}`}
@@ -1100,26 +1101,26 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   </Show>
                 </span>
               </Show>
-              <Show
-                when={
-                  (!coordinator() || props.threadSummaries[id]?.pendingInteractiveCount) &&
-                  item()?.pendingPermissionCount
-                }
-              >
-                {(n) => (
-                  <span class="shrink-0 text-xs text-amber-300">
-                    {props.threadSummaries[id]?.pendingInteractiveCount
-                      ? tr("{p0} pending", { p0: n() })
-                      : tr(n() === 1 ? "{count} approval" : "{count} approvals", { count: n() })}
-                  </span>
-                )}
-              </Show>
             </span>
+            <Show
+              when={
+                (!coordinator() || props.threadSummaries[id]?.pendingInteractiveCount) &&
+                item()?.pendingPermissionCount
+              }
+            >
+              {(n) => (
+                <Badge tone="accent" class="max-w-full">
+                  {props.threadSummaries[id]?.pendingInteractiveCount
+                    ? tr("{p0} pending", { p0: n() })
+                    : tr(n() === 1 ? "{count} approval" : "{count} approvals", { count: n() })}
+                </Badge>
+              )}
+            </Show>
             <Show when={chat()}>
               <span class="sr-only">{providerSummary()}</span>
             </Show>
             <Show when={!coordinator() && !chat()}>
-              <span class="flex text-[11.5px] text-zinc-400">
+              <span class="flex text-xs text-(--fg-muted)">
                 <span class="truncate">{provider()?.label}</span>
                 <span class="max-w-full shrink-0 truncate">&nbsp;· {statusLabel()}</span>
                 <span class="flex-1 truncate">
@@ -1140,7 +1141,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <Icon
               name={TriangleAlert}
               size={15}
-              class="text-rose-300"
+              class="text-(--danger-fg)"
               aria-label={tr("Worktree conflicts")}
             />
           </Show>
@@ -1290,7 +1291,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             aria-hidden="true"
             draggable={false}
           />
-          <span class="text-[15px] font-semibold tracking-tight">AnyProjects</span>
+          <span class="text-base font-semibold tracking-tight">AnyProjects</span>
           <button
             type="button"
             class="ap-icon ml-auto"
@@ -1325,7 +1326,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </div>
               <For each={unfiled()}>{threadRow}</For>
               <Show when={dragging() && dragging()?.projectId !== CHAT_SCOPE}>
-                <span class="block px-2 py-3 text-xs text-sky-300">
+                <span class="block px-2 py-3 text-xs text-(--accent-fg)">
                   {tr("Drop here to remove from project")}
                 </span>
               </Show>
@@ -1529,9 +1530,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                           <span
                             aria-hidden="true"
                             ref={workerFrame}
-                            class="ap-form-frame border border-zinc-800 bg-zinc-900/80"
+                            class="ap-form-frame border border-(--border-subtle) bg-(--bg-canvas)"
                           />
-                          <input
+                          <Input
                             type="text"
                             id="new-worker-title"
                             aria-label={tr("Worker task title")}
@@ -1540,7 +1541,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             onInput={(ev) =>
                               updateNewThreadDraft(projectId, { title: ev.currentTarget.value })
                             }
-                            class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
+                            class="w-full"
                             required
                           />
                           <ModelPicker
@@ -1573,7 +1574,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               loaded() && (props.repositories.length > 0 || !!threadDraft().repoId)
                             }
                             fallback={
-                              <p class="text-xs text-zinc-400">
+                              <p class="text-xs text-(--fg-muted)">
                                 {loaded()
                                   ? tr("Private workspace · No Git")
                                   : tr("Loading repositories…")}
@@ -1599,7 +1600,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                               )
                             }
                           >
-                            <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                            <label class="flex items-center gap-1.5 text-xs text-(--fg-default) select-none">
                               <input
                                 type="checkbox"
                                 aria-label={tr("Create Isolated Worktree")}
@@ -1609,23 +1610,25 @@ export function LeftSidebar(props: LeftSidebarProps) {
                                     createWorktree: ev.currentTarget.checked,
                                   })
                                 }
-                                class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                                class="rounded border-(--border-strong) bg-(--bg-well) accent-(--success-fg)"
                               />
                               {tr("Isolated Git Worktree")}
                             </label>
                           </Show>
-                          <p class="text-[10.5px] leading-snug text-zinc-400">
+                          <p class="text-xs leading-snug text-(--fg-muted)">
                             {tr(
                               "This creates a separate conversation without adding a task to the board.",
                             )}
                           </p>
-                          <button
+                          <Button
+                            size="sm"
                             type="submit"
                             disabled={!workerInput(projectId)}
-                            class="w-full rounded bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                            variant="primary"
+                            class="w-full h-auto min-h-8 py-1 whitespace-normal"
                           >
                             {tr("Add")}
-                          </button>
+                          </Button>
                         </form>
                       </Show>
 
@@ -1790,13 +1793,14 @@ export function LeftSidebar(props: LeftSidebarProps) {
                       </div>
                       <div class="flex shrink-0 items-center gap-1">
                         <Show when={stats().runningCount > 0}>
-                          <span
+                          <Badge
+                            tone="accent"
                             title={tr("{count} running", { count: stats().runningCount })}
-                            class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300"
+                            class="items-center gap-1 font-mono"
                           >
-                            <span class="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                            <span class="h-1.5 w-1.5 rounded-full bg-(--accent-fg) animate-pulse" />
                             {stats().runningCount}
-                          </span>
+                          </Badge>
                         </Show>
                         <Show
                           when={(!isActive() || !expanded()) && stats().pendingPermissionCount > 0}
@@ -1833,18 +1837,19 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             }}
                             class="ap-permission-button group grid shrink-0 place-items-center"
                           >
-                            <span class="ap-project-count bg-amber-500/25 text-amber-200 group-hover:bg-amber-500/35">
+                            <Badge tone="accent" class="ap-project-count">
                               {stats().pendingPermissionCount}
-                            </span>
+                            </Badge>
                           </button>
                         </Show>
                         <Show when={(!isActive() || !expanded()) && stats().conflictCount > 0}>
-                          <span
+                          <Badge
                             title={tr("{count} conflicts", { count: stats().conflictCount })}
-                            class="rounded-full bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-300"
+                            tone="danger"
+                            class="font-mono"
                           >
                             !
-                          </span>
+                          </Badge>
                         </Show>
                         <Show when={props.canEdit}>
                           <button
@@ -1900,7 +1905,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 <Icon name={Radio} size={16} />
                 {tr("Subscriptions")}
                 <span
-                  class="ml-auto text-xs text-zinc-400"
+                  class="ml-auto text-xs text-(--fg-muted)"
                   data-subscription-summary={`${enabledSubscriptionCount()}/${subscriptionList().length}`}
                 >
                   {enabledSubscriptionCount()}/{subscriptionList().length}
@@ -1908,7 +1913,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               </button>
               <Show when={subscriptionList().length}>
                 <details>
-                  <summary class="px-3 py-1 text-xs text-zinc-400">{tr("Sources")}</summary>
+                  <summary class="px-3 py-1 text-xs text-(--fg-muted)">{tr("Sources")}</summary>
                   <For each={subscriptionList()}>
                     {(sub) => (
                       <button
@@ -1916,25 +1921,25 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         data-sidebar-subscription={sub.id}
                         aria-label={tr("Subscription: {p0}", { p0: sub.name })}
                         onClick={() => props.onOpenSubscriptions?.()}
-                        class={`flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-zinc-900/90 ${
-                          sub.enabled ? "text-zinc-300" : "text-zinc-500"
+                        class={`flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-(--bg-canvas) ${
+                          sub.enabled ? "text-(--fg-default)" : "text-(--fg-muted)"
                         }`}
                       >
                         <span
                           class={`h-1.5 w-1.5 shrink-0 rounded-full ${
                             sub.lastError
-                              ? "bg-rose-400"
+                              ? "bg-(--danger-fg)"
                               : sub.enabled
-                                ? "bg-emerald-400"
-                                : "bg-zinc-600"
+                                ? "bg-(--success-fg)"
+                                : "bg-(--fg-subtle)"
                           }`}
                         />
                         <SubscriptionSourceBadge source={sub.source} />
-                        <span class="min-w-0 flex-1 truncate text-[11.5px]">{sub.name}</span>
+                        <span class="min-w-0 flex-1 truncate text-xs">{sub.name}</span>
                         <Show when={isUntrustedSubscription(sub)}>
                           <span
                             title={tr("Untrusted external source")}
-                            class="shrink-0 font-mono text-[9px] font-bold text-rose-300"
+                            class="shrink-0 font-mono text-xs font-bold text-(--danger-fg)"
                           >
                             {tr("UNTRUSTED")}
                           </span>
@@ -2039,9 +2044,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 });
               const tunnelDot = () => {
                 const state = endpoint().tunnelState;
-                if (state === "starting") return "bg-amber-400 animate-pulse";
-                if (state === "error") return "bg-rose-500";
-                return endpoint().isLocal ? "bg-zinc-500" : "bg-sky-400";
+                if (state === "starting") return "bg-(--privileged-fg) animate-pulse";
+                if (state === "error") return "bg-(--danger-fg)";
+                return endpoint().isLocal ? "bg-(--fg-subtle)" : "bg-(--accent-fg)";
               };
               return (
                 <button
@@ -2061,13 +2066,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   <Icon name={endpoint().isLocal ? Laptop : Server} size={16} />
                   <span class="min-w-0 flex-1 truncate text-left">{hostDisplayName()}</span>
                   <Show when={!endpoint().isLocal}>
-                    <span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-sky-300">
+                    <Badge tone="accent" class="font-mono uppercase">
                       {endpoint().tunnelState === "starting"
                         ? "SSH…"
                         : endpoint().tunnelState === "error"
                           ? tr("Err")
                           : tr("Remote")}
-                    </span>
+                    </Badge>
                   </Show>
                   <span class={`h-2 w-2 shrink-0 rounded-full ${tunnelDot()}`} />
                 </button>

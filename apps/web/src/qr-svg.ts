@@ -684,7 +684,9 @@ function escapeXmlAttr(value: string): string {
 export function renderQrSvg(text: string, options?: RenderQrSvgOptions): RenderedQrSvg {
   const { version, size: moduleCount, eccLevel, modules } = encodeQrFlat(text, options);
   const margin = Math.max(0, Math.floor(options?.margin ?? 4));
+  // ap-ui-ignore: ISO/IEC 18004 QR optical scanner contrast requires pure white/black modules
   const darkColor = options?.darkColor ?? "#000000";
+  // ap-ui-ignore: ISO/IEC 18004 QR optical scanner contrast requires pure white/black modules
   const lightColor = options?.lightColor ?? "#ffffff";
   const totalSize = moduleCount + margin * 2;
   const viewBox = `0 0 ${totalSize} ${totalSize}`;

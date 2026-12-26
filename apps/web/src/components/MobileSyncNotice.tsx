@@ -19,7 +19,7 @@ export function MobileSyncNotice(props: {
     <div
       role="status"
       data-mobile-sync-notice={props.state.transportConnected ? "syncing" : "disconnected"}
-      class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+      class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 bg-(--privileged-surface) px-3 py-2 text-xs text-(--privileged-fg)"
     >
       <span>
         {props.state.transportConnected ? "Syncing latest state…" : "Not connected"}
