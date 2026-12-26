@@ -600,6 +600,17 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       }
 
       // 2. contract_partial passing run MUST still keep adoptable = false and block adopt/PR
+      // Inject a contract_partial passed run directly and verify gate blocks it
+      const contractPassSpec = server.mainDb.getRepositoryVerificationSpec("repo-701");
+      const wtPath = wt?.worktreePath ?? "";
+      writeFileSync(join(wtPath, "app.js"), "export const value = 42;\n", "utf8");
+      const cpClean = await server.gitCheckpoint.createCheckpoint({
+        repoId: "repo-701",
+        worktreePath: wtPath,
+        threadId: "w-701",
+        turnId: "cp-contract",
+      });
+      // 先行する手動検証も成功させ、修正ターンの結果と取り違えないことを確認する。
       const contractRunId = "run-contract-701";
       await server.commandQueue.enqueue({
         source: "runtime",
@@ -611,16 +622,11 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
           runId: contractRunId,
         },
       });
-      // Inject a contract_partial passed run directly and verify gate blocks it
-      const contractPassSpec = server.mainDb.getRepositoryVerificationSpec("repo-701");
-      const wtPath = wt?.worktreePath ?? "";
-      writeFileSync(join(wtPath, "app.js"), "export const value = 42;\n", "utf8");
-      const cpClean = await server.gitCheckpoint.createCheckpoint({
-        repoId: "repo-701",
-        worktreePath: wtPath,
-        threadId: "w-701",
-        turnId: "cp-contract",
-      });
+      await waitFor(() =>
+        server.mainDb
+          .listVerificationRuns({ threadId: "w-701", status: "passed" })
+          .find((run) => run.id === contractRunId),
+      );
       const partialRunId = "run-partial-701";
       await server.commandQueue
         .enqueue({
@@ -647,9 +653,12 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         },
       });
       const passedRun = await waitFor(
-        () => server.mainDb.listVerificationRuns({ threadId: "w-701", status: "passed" })[0],
+        () =>
+          server.mainDb
+            .listVerificationRuns({ threadId: "w-701", status: "passed" })
+            .find((run) => run.turnId === "t-fix-701"),
         10_000,
-        "w-701 passed verification run",
+        "t-fix-701 passed verification run",
       );
       expect(passedRun.adoptable).toBe(true);
 
@@ -718,6 +727,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         expect(reviewCall.payload["independence"]).toBe("independent");
         expect(server.mainDb.listReviewVerdicts("proj-701")).toHaveLength(1);
         const checkpoint = server.commandQueue.getState().threads["w-701"]?.latestCheckpointRef;
+        expect(checkpoint).toBe(passedRun.checkpointRef);
         const commit = runGit(repoPath, ["rev-parse", `${checkpoint}^{commit}`]);
         const tree = runGit(repoPath, ["rev-parse", `${commit}^{tree}`]);
         const coordinator = server.udsMcpServer.issueCapabilityToken({
