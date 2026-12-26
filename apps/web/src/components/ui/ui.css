@@ -35,6 +35,9 @@
     background: var(--accent-fg);
     color: var(--bg-well);
   }
+  .ap-ui-button[data-variant="primary"]:enabled:hover {
+    filter: brightness(1.12);
+  }
   .ap-ui-button[data-variant="ghost"] {
     background: transparent;
     border-color: transparent;

@@ -84,13 +84,12 @@
     inset: 0;
     pointer-events: none;
     border-radius: 5px;
-    background: var(--color-zinc-800);
+    background: var(--bg-raised);
     translate: calc(var(--column) * (100% + var(--switch-gap)))
       calc(var(--row, 0) * (100% + var(--switch-gap)));
     transition: translate 120ms var(--ap-enter);
   }
   .ap-switch-track.ap-single-picker::before {
-    background: var(--bg-raised);
     border-radius: 7px;
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg-default) 3.5%, transparent);
   }

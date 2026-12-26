@@ -97,3 +97,9 @@ test("任意幅バリアントとスラッシュ修飾子をクラスごとに�
     tokens.map(token => "view.tsx:1: " + token));
   assert.deepEqual(violations("view.tsx", 'data-[state=open]:flex items[i] [data-foo="bar"]'), []);
 });
+
+test("標準パレットの変数参照だけを拒否し、テーマの無効化を許可する", () => {
+  assert.equal(violations("motion.css", "background: var(--color-zinc-800);").length, 1);
+  assert.equal(violations("tokens.css", "color: var( --color-sky-500, transparent);").length, 1);
+  assert.deepEqual(violations("styles.css", "@theme { --color-*: initial; }"), []);
+});

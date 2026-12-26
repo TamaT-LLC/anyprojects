@@ -835,7 +835,7 @@
   align-items: center;
   justify-items: center;
   position: relative;
-  width: 36px;
+  grid-template-columns: auto minmax(0, 1fr);
   min-height: 36px;
   border-radius: 10px;
 }
@@ -844,6 +844,7 @@
 }
 .ap-permission-field {
   flex: none;
+  width: 12rem;
   min-width: 0;
   max-width: 13rem;
 }
@@ -853,9 +854,6 @@
   display: none;
 }
 .ap-permission-mode {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
   cursor: pointer;
   height: 100%;
   min-width: 0;
@@ -871,10 +869,10 @@
 .ap-permission-mode:is(:hover, :focus-visible) {
   border-color: var(--muted);
 }
-@media (width < 640px) {
-  .ap-controls:has(.ap-permission-field) {
-    flex-wrap: wrap;
-  }
+.ap-controls:has(.ap-permission-field) {
+  flex-wrap: wrap;
+}
+@media (width < 640px), (pointer: coarse) {
   .ap-controls:has(.ap-permission-field) .ap-model-picker {
     flex: 1 1 0;
   }
@@ -910,8 +908,6 @@
     left: 7px;
   }
   .ap-permission-mode {
-    position: relative;
-    opacity: 1;
     display: block;
     appearance: none;
     min-height: 44px;
@@ -1314,7 +1310,7 @@
 }
 .ap-send:enabled:hover,
 .ap-primary:enabled:hover {
-  background: var(--accent-fg);
+  filter: brightness(1.12);
 }
 :is(.ap-icon, .ap-small, .ap-link, .ap-shortcut, .ap-inbox, .ap-nav-row, .ap-folder):hover,
 :is(.ap-thread-row, .ap-starters, .ap-panel-tabs) button:hover {
@@ -1540,6 +1536,9 @@
   .ap-mobile-nav {
     display: grid;
   }
+  html[data-keyboard-open] .ap-mobile-nav {
+    display: none;
+  }
 }
 
 dialog.ap-mobile-hosts-sheet,
@@ -1711,25 +1710,16 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   line-height: 1.4;
   color: var(--fg-default);
 }
-.ap-command-badge[data-kind="skill"] {
-  border-color: color-mix(in srgb, var(--success-fg) 30.2%, transparent);
-  background: color-mix(in srgb, var(--success-fg) 11%, transparent);
-  color: var(--success-fg);
-}
 .ap-command-badge[data-kind="workspace"] {
   border-color: color-mix(in srgb, var(--accent-fg) 33.3%, transparent);
   background: color-mix(in srgb, var(--accent-fg) 14.1%, transparent);
   color: var(--accent-fg);
 }
+.ap-command-badge[data-kind="skill"],
 .ap-command-badge[data-kind="command"] {
   border-color: color-mix(in srgb, var(--accent-fg) 30.2%, transparent);
   background: color-mix(in srgb, var(--accent-fg) 11%, transparent);
   color: var(--accent-fg);
-}
-.ap-command-badge[data-kind="project"] {
-  border-color: color-mix(in srgb, var(--privileged-fg) 30.2%, transparent);
-  background: color-mix(in srgb, var(--privileged-fg) 11%, transparent);
-  color: var(--privileged-fg);
 }
 .ap-command-desc {
   font-size: 12px;
@@ -1965,9 +1955,6 @@ dialog.ap-mobile-hosts-sheet::backdrop {
     clear: both;
   }
 
-  html[data-keyboard-open] .ap-mobile-nav {
-    display: none;
-  }
   html[data-keyboard-open] .ap-composer-wrap {
     padding-bottom: max(6px, var(--safe-bottom));
   }

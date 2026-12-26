@@ -18,6 +18,7 @@ export function violations(file, source) {
     results.push(file + ":" + (i+1) + ": " + value);
   }
   for (const [i,line] of lines.entries()) {
+    for (const match of line.matchAll(/\bvar\(\s*--color-[\w-]+\s*(?=[,)])/gi)) report(i, match[0]);
     if (file !== "tokens.css") for (const match of line.matchAll(raw)) report(i, match[0]);
     if (!css) for (const token of line.split(/[\s"'\x60]+/)) {
       if (palette.test(token) || breakpoint.test(token) || arbitrary.test(token)) report(i, token);
