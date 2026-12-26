@@ -53,6 +53,7 @@ import { PrivilegedCommandCard } from "./PrivilegedCommandCard.js";
 import { ResumeButton } from "./ProjectActivity.js";
 import { RoutingPatchTable } from "./RoutingPatchTable.js";
 import { UntrustedBadge } from "./subscription-meta.js";
+import { Badge, type BadgeProps, Button, Input, Notice } from "./ui/index.js";
 
 export interface ResolveDecisionFormInput {
   readonly decisionId: string;
@@ -122,16 +123,16 @@ export interface InspectorInboxPanelProps {
   readonly onCancelReminder: (threadId: string) => void;
 }
 
-function decisionRiskBadgeClasses(riskLevel: DecisionRiskLevel): string {
+function decisionRiskTone(riskLevel: DecisionRiskLevel): NonNullable<BadgeProps["tone"]> {
   switch (riskLevel) {
     case "critical":
-      return "border-rose-500/50 bg-rose-500/20 text-rose-200";
+      return "danger";
     case "high":
-      return "border-amber-500/45 bg-amber-500/20 text-amber-200";
+      return "privileged";
     case "medium":
-      return "border-sky-500/35 bg-sky-500/15 text-sky-200";
+      return "accent";
     case "low":
-      return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+      return "neutral";
   }
 }
 
@@ -163,38 +164,38 @@ function isSafeExternalUrl(url: string | null | undefined): url is string {
   return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
 }
 
-function trainStatusBadgeClasses(status: IntegrationTrainStatus): string {
+function trainStatusTone(status: IntegrationTrainStatus): NonNullable<BadgeProps["tone"]> {
   switch (status) {
     case "passed":
     case "adopted":
-      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
+      return "success";
     case "running":
     case "queued":
-      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
+      return "accent";
     case "failed":
     case "unmergeable":
     case "error":
     case "interrupted":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+      return "danger";
     case "cancelled":
-      return "border-zinc-700 bg-zinc-800/80 text-zinc-400";
+      return "neutral";
   }
 }
 
-function nodeStatusBadgeClasses(status: ExecutionPlanNode["status"]): string {
+function nodeStatusTone(status: ExecutionPlanNode["status"]): NonNullable<BadgeProps["tone"]> {
   switch (status) {
     case "verified":
-      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-200";
+      return "success";
     case "running":
     case "verifying":
     case "ready":
-      return "border-sky-500/35 bg-sky-500/15 text-sky-200";
+      return "accent";
     case "blocked":
     case "failed":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+      return "danger";
     case "pending":
     case "cancelled":
-      return "border-zinc-700 bg-zinc-800/80 text-zinc-300";
+      return "neutral";
   }
 }
 
@@ -325,7 +326,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       >
         <div class="py-7 text-center">
           <h2 class="text-sm font-semibold">{tr("Nothing needs your attention")}</h2>
-          <p class="mt-1 text-xs text-zinc-400">
+          <p class="mt-1 text-xs text-(--fg-muted)">
             {tr("Approvals and review requests will appear here.")}
           </p>
         </div>
@@ -357,23 +358,23 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   data-execution-plan-card={plan.id}
                   data-plan-summary={plan.id}
                   data-plan-status={plan.status}
-                  class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2 text-xs"
+                  class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2 text-xs"
                 >
                   <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0">
-                      <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                      <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                         {tr("Goal")}
                       </span>
                       <strong
                         data-plan-goal={plan.id}
-                        class="block truncate text-[12.5px] font-semibold text-zinc-100"
+                        class="block truncate text-xs font-semibold text-(--fg-default)"
                       >
                         {summary().goal}
                       </strong>
                     </div>
                     <span
                       data-plan-progress={plan.id}
-                      class="shrink-0 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200"
+                      class="shrink-0 rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)"
                     >
                       {planProgress(summary())}
                     </span>
@@ -381,9 +382,9 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                   <div
                     data-plan-blockers={plan.id}
-                    class={`text-[11px] ${summary().isBlocked ? "text-rose-200" : "text-zinc-400"}`}
+                    class={`text-xs ${summary().isBlocked ? "text-(--danger-fg)" : "text-(--fg-muted)"}`}
                   >
-                    <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
+                    <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
                       {tr("Blockers:")}
                     </span>
                     <span>{planBlockers(summary())}</span>
@@ -391,11 +392,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                   <div
                     data-plan-next-decision={summary().nextDecisionId ?? ""}
-                    class={`text-[11px] ${
-                      summary().nextDecisionQuestion ? "text-amber-200" : "text-zinc-400"
+                    class={`text-xs ${
+                      summary().nextDecisionQuestion
+                        ? "text-(--privileged-fg)"
+                        : "text-(--fg-muted)"
                     }`}
                   >
-                    <span class="mr-1 text-[9.5px] font-semibold uppercase text-zinc-500">
+                    <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
                       {tr("Next Decision:")}
                     </span>
                     <span>{summary().nextDecisionQuestion ?? tr("None")}</span>
@@ -405,12 +408,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     <div class="flex flex-wrap items-center gap-1.5">
                       <For each={planTrains()}>
                         {(train) => (
-                          <span
+                          <Badge
                             data-integration-train-badge={train.id}
                             data-train-status={train.status}
-                            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${trainStatusBadgeClasses(
-                              train.status,
-                            )}`}
+                            tone={trainStatusTone(train.status)}
+                            class="font-mono text-xs"
                           >
                             {tr("Train {p0} {p1} {p2}", {
                               p0: tr(train.status),
@@ -420,7 +422,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   ? tr(" · {p0} conflicts", { p0: train.conflictingFiles.length })
                                   : "",
                             })}
-                          </span>
+                          </Badge>
                         )}
                       </For>
                     </div>
@@ -430,7 +432,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     <div class="flex flex-wrap gap-1" data-train-conflicts={plan.id}>
                       <For each={planTrains().flatMap((train) => train.conflictingFiles)}>
                         {(filePath) => (
-                          <span class="rounded border border-rose-500/35 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                          <span class="rounded border border-(--danger-border) bg-(--danger-surface) px-1.5 py-0.5 font-mono text-xs text-(--danger-fg)">
                             {filePath}
                           </span>
                         )}
@@ -439,7 +441,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   </Show>
 
                   <div class="flex items-center justify-between gap-2 pt-0.5">
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       data-inspect-plan={plan.id}
                       aria-expanded={isExpanded()}
@@ -447,12 +450,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         togglePlanExpanded(plan.id);
                         if (isExpanded()) revealInline(ev, details);
                       }}
-                      class="rounded border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+                      class="rounded border border-(--border-strong) bg-(--bg-well) px-2 py-0.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--bg-raised)"
                     >
                       {tr("Inspect plan")}
-                    </button>
+                    </Button>
                     <Show when={linkedPrEntries().length > 0}>
-                      <span class="font-mono text-[10px] text-sky-300">
+                      <span class="font-mono text-xs text-(--accent-fg)">
                         {tr(
                           linkedPrEntries().length === 1
                             ? "{count} linked PR"
@@ -467,49 +470,46 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     <div
                       ref={details}
                       data-plan-details={plan.id}
-                      class="space-y-2 border-t border-zinc-800/80 pt-2"
+                      class="space-y-2 border-t border-(--border-subtle) pt-2"
                     >
                       <div class="space-y-1.5">
                         <For each={nodes()}>
                           {(node) => (
                             <div
                               data-plan-node={node.nodeId}
-                              class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 space-y-1"
+                              class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 space-y-1"
                             >
                               <div class="flex items-center justify-between gap-2">
                                 <div class="min-w-0 flex items-center gap-1.5">
-                                  <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-zinc-300">
+                                  <span class="rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
                                     {tr(node.stage)}
                                   </span>
-                                  <span class="truncate font-medium text-zinc-200">
+                                  <span class="truncate font-medium text-(--fg-default)">
                                     {node.title}
                                   </span>
                                 </div>
-                                <span
-                                  class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] ${nodeStatusBadgeClasses(
-                                    node.status,
-                                  )}`}
-                                >
+                                <Badge tone={nodeStatusTone(node.status)} class="font-mono text-xs">
                                   {tr(node.status)}
-                                </span>
+                                </Badge>
                               </div>
-                              <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                              <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-(--fg-muted)">
                                 <span>{tr("repo: {p0}", { p0: repoLabel(node.repoId) })}</span>
                                 <Show when={node.dependsOn.length > 0}>
                                   <span>{tr("deps: {p0}", { p0: node.dependsOn.join(", ") })}</span>
                                 </Show>
                                 <Show when={node.proofMode === "red_green"}>
-                                  <span class="text-sky-300">red→green</span>
+                                  <span class="text-(--accent-fg)">red→green</span>
                                 </Show>
                                 <Show when={node.assignedThreadId}>
                                   {(tid) => (
-                                    <button
+                                    <Button
+                                      size="sm"
                                       type="button"
                                       onClick={() => props.onSelectThread(tid())}
-                                      class="text-sky-300 hover:underline"
+                                      class="text-(--accent-fg) hover:underline"
                                     >
                                       {tr("thread:{p0}", { p0: tid().slice(-6) })}
-                                    </button>
+                                    </Button>
                                   )}
                                 </Show>
                               </div>
@@ -520,7 +520,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                       <Show when={linkedPrEntries().length > 0}>
                         <div data-plan-linked-prs={plan.id} class="space-y-1">
-                          <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                             {tr("Linked Pull Requests")}
                           </span>
                           <div class="flex flex-wrap gap-1.5">
@@ -530,7 +530,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   href={prUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  class="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20"
+                                  class="inline-flex items-center gap-1 rounded border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg) hover:bg-(--accent-surface)"
                                 >
                                   <span>{repoLabel(repoId)}</span>
                                   <Icon name={ArrowUpRight} size={11} />
@@ -543,12 +543,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                       <Show when={planTrains().length > 0}>
                         <div data-plan-integration-trains={plan.id} class="space-y-1">
-                          <span class="block text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                             {tr("Integration Trains")}
                           </span>
                           <For each={planTrains()}>
                             {(train) => (
-                              <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 font-mono text-[10px] text-zinc-300 space-y-1">
+                              <div class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 font-mono text-xs text-(--fg-default) space-y-1">
                                 <div class="flex items-center justify-between gap-2">
                                   <span>
                                     {tr("{p0} · {p1} members", {
@@ -556,16 +556,15 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                       p1: train.members.length,
                                     })}
                                   </span>
-                                  <span
-                                    class={`rounded-full border px-1.5 py-0.5 text-[9.5px] ${trainStatusBadgeClasses(
-                                      train.status,
-                                    )}`}
+                                  <Badge
+                                    tone={trainStatusTone(train.status)}
+                                    class="font-mono text-xs"
                                   >
                                     {tr(train.status)}
-                                  </span>
+                                  </Badge>
                                 </div>
                                 <Show when={train.combinedTreeHash}>
-                                  <div class="text-zinc-400">
+                                  <div class="text-(--fg-muted)">
                                     {tr("combined {combined} · base {base}", {
                                       combined: shortEvidenceHash(train.combinedTreeHash),
 
@@ -578,14 +577,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                     href={train.prUrl ?? undefined}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    class="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                                    class="inline-flex items-center gap-1 text-(--accent-fg) hover:underline"
                                   >
                                     {tr("Integrated PR")}
                                     <Icon name={ArrowUpRight} size={11} />
                                   </a>
                                 </Show>
                                 <Show when={train.conflictingFiles.length > 0}>
-                                  <div class="text-rose-300">
+                                  <div class="text-(--danger-fg)">
                                     {tr("conflicts: {p0}", {
                                       p0: train.conflictingFiles.join(", "),
                                     })}
@@ -616,27 +615,26 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               <div
                 data-integration-train={train.id}
                 data-train-status={train.status}
-                class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 px-3 py-2 text-xs space-y-1"
+                class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) px-3 py-2 text-xs space-y-1"
               >
                 <div class="flex items-center justify-between gap-2">
-                  <span class="font-mono text-[10.5px] text-zinc-200">
+                  <span class="font-mono text-xs text-(--fg-default)">
                     {tr("Integration Train · {p0} members", { p0: train.members.length })}
                   </span>
-                  <span
+                  <Badge
                     data-integration-train-badge={train.id}
                     data-train-status={train.status}
-                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${trainStatusBadgeClasses(
-                      train.status,
-                    )}`}
+                    tone={trainStatusTone(train.status)}
+                    class="font-mono text-xs"
                   >
                     {tr(train.status)}
-                  </span>
+                  </Badge>
                 </div>
                 <Show when={train.conflictingFiles.length > 0}>
                   <div class="flex flex-wrap gap-1" data-train-conflicts={train.id}>
                     <For each={train.conflictingFiles}>
                       {(filePath) => (
-                        <span class="rounded border border-rose-500/35 bg-rose-950/50 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                        <span class="rounded border border-(--danger-border) bg-(--danger-surface) px-1.5 py-0.5 font-mono text-xs text-(--danger-fg)">
                           {filePath}
                         </span>
                       )}
@@ -653,8 +651,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       <Show when={pendingDecisions().length > 0}>
         <section aria-label={tr("Decision Queue")} class="space-y-2.5">
           <div class="flex items-center justify-between px-0.5">
-            <h2 class="text-sm font-semibold text-zinc-100">{tr("Decision Queue")}</h2>
-            <span class="text-xs text-amber-200">
+            <h2 class="text-sm font-semibold text-(--fg-default)">{tr("Decision Queue")}</h2>
+            <span class="text-xs text-(--privileged-fg)">
               {tr("{p0} pending", { p0: pendingDecisions().length })}
             </span>
           </div>
@@ -799,10 +797,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     data-decision-card={decision.id}
                     data-decision-kind={decision.kind}
                     data-decision-trust={decision.trustLevel}
-                    class="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3 space-y-2.5"
+                    class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2.5"
                   >
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
-                      <span class="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-200">
+                      <span class="rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
                         {tr(decision.kind)}
                       </span>
                       <div class="flex items-center gap-1.5">
@@ -811,19 +809,18 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         </Show>
                         <Show when={decision.riskLevel}>
                           {(level) => (
-                            <span
-                              class={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] uppercase ${decisionRiskBadgeClasses(
-                                level(),
-                              )}`}
+                            <Badge
+                              tone={decisionRiskTone(level())}
+                              class="font-mono text-xs uppercase"
                             >
                               {tr(level())}
-                            </span>
+                            </Badge>
                           )}
                         </Show>
                       </div>
                     </div>
 
-                    <p class="text-[13px] font-semibold leading-snug text-zinc-100">
+                    <p class="text-xs font-semibold leading-snug text-(--fg-default)">
                       {questionText()}
                     </p>
 
@@ -844,28 +841,29 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       )}
                     </Show>
                     <Show when={isCriticalUnsandboxed()}>
-                      <div
+                      <Notice
+                        tone="danger"
                         role="alert"
                         data-unsandboxed-warning="true"
-                        class="rounded-lg border border-rose-500/50 bg-rose-950/50 px-2.5 py-2 text-[11px] leading-snug text-rose-100"
+                        class="text-xs leading-snug"
                       >
-                        <strong class="block font-semibold text-rose-200">
+                        <strong class="block font-semibold text-(--danger-fg)">
                           {tr("Critical: Unsandboxed Execution (human_approved_unsandboxed)")}
                         </strong>
                         {tr(
                           "OS sandbox is unavailable or bypassed. Approving executes verification directly on the host without filesystem or network isolation.",
                         )}
-                      </div>
+                      </Notice>
                     </Show>
 
-                    <div class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] text-zinc-300">
+                    <div class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2.5 py-1.5 text-xs text-(--fg-default)">
                       <span>
                         {privileged()
                           ? tr("One thread is waiting for approval.")
                           : decision.blockingScope.impactSummary}
                       </span>
                       <Show when={decision.blockingScope.continuingCount > 0}>
-                        <span class="ml-1.5 font-mono text-[10px] text-emerald-300">
+                        <span class="ml-1.5 font-mono text-xs text-(--accent-fg)">
                           {tr("({p0} continuing)", { p0: decision.blockingScope.continuingCount })}
                         </span>
                       </Show>
@@ -875,7 +873,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
                     <Show when={decision.evidence}>
                       {(ev) => (
-                        <div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                        <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-(--fg-muted)">
                           <Show when={ev().baseSha}>
                             <span>{tr("base {p0}", { p0: shortEvidenceHash(ev().baseSha) })}</span>
                           </Show>
@@ -894,7 +892,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             </span>
                           </Show>
                           <Show when={!privileged() && ev().summary}>
-                            <span class="text-zinc-300">{ev().summary}</span>
+                            <span class="text-(--fg-default)">{ev().summary}</span>
                           </Show>
                           <Show
                             when={
@@ -902,7 +900,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               Object.keys(ev().adoptedCommitsByRepoId ?? {}).length > 0
                             }
                           >
-                            <span data-adopted-repos={decision.id} class="text-emerald-300">
+                            <span data-adopted-repos={decision.id} class="text-(--success-fg)">
                               {tr("Adopted: {commits}", {
                                 commits: Object.entries(ev().adoptedCommitsByRepoId ?? {})
                                   .map(([rId, sha]) => `${rId}@${shortEvidenceHash(sha)}`)
@@ -923,7 +921,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       }
                     >
                       <div class="space-y-1.5">
-                        <input
+                        <Input
                           type="text"
                           aria-label={tr("Decision response note")}
                           placeholder={
@@ -941,10 +939,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               [decision.id]: ev.currentTarget.value,
                             }))
                           }
-                          class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                          class="w-full px-2 py-1 placeholder-(--fg-muted)"
                         />
                         <Show when={decision.kind === "question"}>
-                          <label class="inline-flex items-center gap-1.5 text-[10.5px] text-zinc-300 select-none">
+                          <label class="inline-flex items-center gap-1.5 text-xs text-(--fg-default) select-none">
                             <input
                               type="checkbox"
                               aria-label={tr("Record to SharedContext decisions")}
@@ -956,7 +954,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                   [decision.id]: ev.currentTarget.checked,
                                 }))
                               }
-                              class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                              class="rounded border-(--border-strong) bg-(--bg-well) accent-(--accent-fg)"
                             />
                             <span>{tr("Record answer in Shared Context decisions")}</span>
                           </label>
@@ -965,13 +963,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                     </Show>
 
                     <Show when={!privileged() && !authResult().allowed}>
-                      <p role="note" class="text-[10.5px] text-amber-300">
+                      <p role="note" class="text-xs text-(--privileged-fg)">
                         {!authResult().allowed ? (authResult() as { reason: string }).reason : ""}
                       </p>
                     </Show>
 
                     <Show when={hasBlockedAdoptOption()}>
-                      <p role="note" class="text-[10.5px] text-amber-300">
+                      <p role="note" class="text-xs text-(--privileged-fg)">
                         {decisionEvidence()?.adoptDisabledReason ??
                           (decision.options.some((opt) => opt.id.startsWith("adopt:"))
                             ? tr(
@@ -990,7 +988,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         }
                       >
                         {(tid) => (
-                          <button
+                          <Button
+                            size="sm"
                             type="button"
                             data-elicitation-jump={decision.sourceRefId}
                             onClick={() => {
@@ -1003,11 +1002,11 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                 dock?.scrollIntoView({ block: "nearest" });
                               });
                             }}
-                            class="flex w-full items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 text-left text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/25"
+                            class="flex w-full items-center justify-between gap-2 rounded-lg border border-(--accent-border) bg-(--accent-surface) px-3 py-1.5 text-left text-xs font-semibold text-(--accent-fg) transition-colors hover:bg-(--accent-surface)"
                           >
                             <span>{tr("Answer in thread")}</span>
                             <Icon name={ArrowUpRight} size={14} />
-                          </button>
+                          </Button>
                         )}
                       </Show>
                       <For each={decision.options}>
@@ -1027,6 +1026,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               noteText().trim().length === 0);
                           return (
                             <button
+                              data-size="sm"
                               type="button"
                               data-decision-option={option.id}
                               data-decision-recommended={String(isRecommended())}
@@ -1046,34 +1046,33 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                     : {}),
                                 })
                               }
-                              class={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                              class={`ap-ui-button flex h-auto min-w-0 whitespace-normal w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                                 isRecommended()
-                                  ? "border-emerald-500/45 bg-emerald-600/20 text-emerald-100 hover:bg-emerald-600/30"
-                                  : "border-zinc-700/80 bg-zinc-950/70 text-zinc-200 hover:bg-zinc-800"
+                                  ? "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg) hover:bg-(--accent-surface)"
+                                  : "border-(--border-strong) bg-(--bg-well) text-(--fg-default) hover:bg-(--bg-raised)"
                               }`}
                             >
                               <div class="min-w-0">
-                                <div class="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold">
+                                <div class="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
                                   <span>{optionText(option).label}</span>
                                   <Show when={isRecommended()}>
-                                    <span class="rounded bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-200">
+                                    <span class="rounded bg-(--accent-surface) px-1.5 py-0.5 font-mono text-xs uppercase text-(--accent-fg)">
                                       {tr("Recommended")}
                                     </span>
                                   </Show>
                                 </div>
                                 <Show when={optionText(option).detail}>
                                   {(detail) => (
-                                    <div class="text-[10.5px] text-zinc-400">{detail()}</div>
+                                    <div class="text-xs text-(--fg-muted)">{detail()}</div>
                                   )}
                                 </Show>
                               </div>
-                              <span
-                                class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${decisionRiskBadgeClasses(
-                                  option.riskLevel,
-                                )}`}
+                              <Badge
+                                tone={decisionRiskTone(option.riskLevel)}
+                                class="font-mono text-xs uppercase"
                               >
                                 {tr(option.riskLevel)}
-                              </span>
+                              </Badge>
                             </button>
                           );
                         }}
@@ -1109,8 +1108,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       <Show when={pendingPermissions().length > 0}>
         <section aria-label={tr("Permission Approval Tray")} class="space-y-2.5">
           <div class="flex items-center justify-between px-0.5">
-            <h2 class="text-sm font-semibold text-zinc-100">{tr("Approvals")}</h2>
-            <span class="text-xs text-amber-200">
+            <h2 class="text-sm font-semibold text-(--fg-default)">{tr("Approvals")}</h2>
+            <span class="text-xs text-(--privileged-fg)">
               {tr("{p0} pending", { p0: pendingPermissions().length })}
             </span>
           </div>
@@ -1133,19 +1132,21 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               </Show>
               <fieldset
                 aria-label={tr("Batch Permission Controls")}
-                class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
+                class="m-0 grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) p-2"
               >
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   data-batch-approve-trusted="true"
                   disabled={!props.canResolvePermissions || pendingByTrust().batchIds.length === 0}
                   onClick={() => props.onBatchResolve(pendingByTrust().batchIds, "approved")}
                   title={tr("Each external request needs its own approval.")}
-                  class="rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
+                  class="rounded-md border border-(--accent-border) bg-(--accent-surface) px-2 py-1 text-xs font-semibold text-(--accent-fg) hover:bg-(--accent-surface) disabled:opacity-50"
                 >
                   {tr("Approve All Trusted ({p0})", { p0: pendingByTrust().batchIds.length })}
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="sm"
                   type="button"
                   data-batch-deny-all="true"
                   disabled={!props.canResolvePermissions || pendingPermissions().length === 0}
@@ -1155,10 +1156,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       "denied",
                     )
                   }
-                  class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                  class="rounded-md border border-(--danger-border) bg-(--danger-surface) px-2 py-1 text-xs font-semibold text-(--danger-fg) hover:bg-(--danger-surface) disabled:opacity-50"
                 >
                   {tr("Deny All ({p0})", { p0: pendingPermissions().length })}
-                </button>
+                </Button>
               </fieldset>
             </details>
           </Show>
@@ -1167,22 +1168,24 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
       <Show when={props.activity.pendingInteractive.length}>
         <section class="space-y-2" data-interactive-inbox>
-          <h3 class="text-xs font-semibold text-zinc-300">{tr("Interactive Surfaces")}</h3>
+          <h3 class="text-xs font-semibold text-(--fg-default)">{tr("Interactive Surfaces")}</h3>
           <For each={props.activity.pendingInteractive}>
             {(surface) => (
-              <article class="space-y-1 rounded-lg border border-zinc-700 p-3 text-xs">
+              <article class="space-y-1 rounded-lg border border-(--border-strong) p-3 text-xs">
                 <strong class="break-words">{surface.title}</strong>
-                <div class="text-zinc-400">
+                <div class="text-(--fg-muted)">
                   {props.activity.threadSummaries?.[surface.threadId]?.title}
                 </div>
                 <Show when={surface.untrusted}>
-                  <span class="mr-2 rounded bg-amber-500/10 px-1 text-amber-300">
+                  <span class="mr-2 rounded bg-(--untrusted-surface) px-1 text-(--untrusted-fg)">
                     {tr("Untrusted external source")}
                   </span>
                 </Show>
-                <button
+                <Button
+                  size="sm"
                   type="button"
-                  class="text-sky-300 hover:underline"
+                  variant="ghost"
+                  class="min-w-0 h-auto py-1.5 whitespace-normal text-left text-(--accent-fg) hover:underline"
                   data-locate-surface={surface.id}
                   onClick={() =>
                     props.onLocateSurface
@@ -1191,7 +1194,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   }
                 >
                   {tr("Open in conversation")}
-                </button>
+                </Button>
               </article>
             )}
           </For>
@@ -1202,11 +1205,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         {(path) => (
           <section
             aria-label={tr("Chat files")}
-            class="space-y-1 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 text-xs leading-relaxed"
+            class="space-y-1 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 text-xs leading-relaxed"
           >
-            <h2 class="text-sm font-semibold text-zinc-100">{tr("Chat files")}</h2>
-            <p class="text-zinc-400">{tr("This folder stays with the chat when you move it.")}</p>
-            <code class="block select-all break-all text-zinc-200">{path()}</code>
+            <h2 class="text-sm font-semibold text-(--fg-default)">{tr("Chat files")}</h2>
+            <p class="text-(--fg-muted)">
+              {tr("This folder stays with the chat when you move it.")}
+            </p>
+            <code class="block select-all break-all text-(--fg-default)">{path()}</code>
           </section>
         )}
       </Show>
@@ -1236,13 +1241,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   tabindex="-1"
                   data-failover-id={suggestion.id}
                   data-failover-status={suggestion.status}
-                  class="space-y-3 rounded-xl border border-amber-400/25 bg-amber-500/5 p-3 text-[13px] text-amber-100"
+                  class="space-y-3 rounded-xl border border-(--privileged-border) bg-(--privileged-surface) p-3 text-xs text-(--privileged-fg)"
                 >
                   <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                    <span class="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+                    <span class="shrink-0 rounded bg-(--privileged-surface) px-1.5 py-0.5 font-mono text-xs font-bold uppercase text-(--privileged-fg)">
                       {tr("Usage limit")}
                     </span>
-                    <span class="break-words text-zinc-200" title={suggestion.reason}>
+                    <span class="break-words text-(--fg-default)" title={suggestion.reason}>
                       <Show
                         when={targetLabel()}
                         fallback={tr(
@@ -1270,7 +1275,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                             props.circuitNowMs,
                           ) === "open";
                         return (
-                          <button
+                          <Button
+                            size="sm"
                             type="button"
                             data-failover-action="accept"
                             aria-label={tr("Switch to {p0} & Continue", {
@@ -1284,23 +1290,24 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                               suggestionStaleOrArchived()
                             }
                             onClick={() => props.onAcceptFailover(suggestion.id, target())}
-                            class="rounded-md border border-emerald-400/40 bg-sky-700 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-600 disabled:opacity-50"
+                            class="rounded-md border border-(--accent-border) bg-(--accent-surface) px-2.5 py-1 text-xs font-semibold text-(--fg-default) transition-colors hover:bg-(--accent-surface) disabled:opacity-50"
                           >
                             {tr("Switch to {p0} & Continue", { p0: ENGINE_META[target()].label })}
-                          </button>
+                          </Button>
                         );
                       }}
                     </Show>
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       data-failover-action="dismiss"
                       aria-label={tr("Dismiss Failover")}
                       disabled={!props.isConnected || !props.canDismissFailover}
                       onClick={() => props.onDismissFailover(suggestion.id)}
-                      class="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                      class="rounded-md border border-(--privileged-border) bg-(--privileged-surface) px-2 py-1 text-xs font-medium text-(--privileged-fg) hover:bg-(--privileged-surface) disabled:opacity-50"
                     >
                       {tr("Dismiss")}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               );
@@ -1322,7 +1329,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 {thread.title}
                 <Icon name={ArrowUpRight} size={16} />
               </button>
-              <div class="shrink-0 empty:hidden mr-3 [&>button]:w-auto! [&>button]:min-h-7! max-[650px]:[&>button]:min-h-10! [&>button]:rounded-full! [&>button]:bg-sky-400/10 [&>button]:px-2! [&>button]:py-0.5! [&>button]:text-xs!">
+              <div class="mr-3 shrink-0 empty:hidden [&>button]:w-auto! [&>button]:min-h-8! [&>button]:pointer-coarse:min-h-11! [&>button]:rounded-full! [&>button]:bg-(--accent-surface) [&>button]:px-3! [&>button]:py-1!">
                 <ResumeButton threadId={thread.id} />
               </div>
             </div>
@@ -1395,7 +1402,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
       <Show when={hasConflicts() && props.selectedThread}>
         {(t) => (
-          <div class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2">
+          <div class="flex items-center justify-between gap-2 rounded-xl border border-(--danger-border) bg-(--danger-surface) px-3 py-2">
             <div class="min-w-0">
               <ConflictBadge
                 conflictThreadIds={t().conflictThreadIds}
@@ -1404,13 +1411,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 compact
               />
             </div>
-            <button
+            <Button
+              size="sm"
               type="button"
               onClick={() => props.onOpenThreadDiff(t().id)}
-              class="shrink-0 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/25"
+              class="shrink-0 rounded border border-(--danger-border) bg-(--danger-surface) px-2 py-0.5 text-xs font-medium text-(--danger-fg) hover:bg-(--danger-surface)"
             >
               {tr("View Diff")}
-            </button>
+            </Button>
           </div>
         )}
       </Show>
@@ -1426,14 +1434,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         {(worker) => (
           <section
             aria-label={tr("Remind Later")}
-            class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2"
+            class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                 {tr("Remind Later")}
               </span>
               <Show when={worker().remindAt !== null}>
-                <span class="rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-300">
+                <span class="rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)">
                   {formatReminderTime(worker().remindAt)}
                 </span>
               </Show>
@@ -1442,19 +1450,21 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
             <Show
               when={worker().remindAt === null}
               fallback={
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   aria-label={tr("Wake Worker Now")}
                   disabled={!props.isConnected || !props.canScheduleReminder}
                   onClick={() => props.onCancelReminder(worker().id)}
-                  class="w-full rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-50"
+                  class="w-full rounded-md border border-(--accent-border) bg-(--accent-surface) px-2.5 py-1.5 text-xs font-semibold text-(--accent-fg) hover:bg-(--accent-surface) disabled:opacity-50"
                 >
                   {tr("Wake Now")}
-                </button>
+                </Button>
               }
             >
               <div class="grid grid-cols-3 gap-1.5">
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   data-remind-preset="15m"
                   aria-label={tr("Remind in +15m")}
@@ -1466,11 +1476,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       "Check worker progress in 15 minutes",
                     )
                   }
-                  class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
                 >
                   {tr("+15m")}
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="sm"
                   type="button"
                   data-remind-preset="1h"
                   aria-label={tr("Remind in +1h")}
@@ -1482,11 +1493,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       "Check worker progress in 1 hour",
                     )
                   }
-                  class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
                 >
                   {tr("+1h")}
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="sm"
                   type="button"
                   data-remind-preset="tomorrow_9am"
                   aria-label={tr("Remind Tomorrow 9:00")}
@@ -1498,10 +1510,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       "Resume worker tomorrow morning",
                     )
                   }
-                  class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 hover:border-violet-500/50 hover:text-violet-200 disabled:opacity-50"
+                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
                 >
                   {tr("Tomorrow 9:00")}
-                </button>
+                </Button>
               </div>
             </Show>
           </section>
@@ -1521,16 +1533,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               {(decision) => (
                 <div
                   data-resolved-decision={decision.id}
-                  class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2"
+                  class="rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="truncate text-[11.5px] text-zinc-200">{decision.question}</span>
-                    <span class="shrink-0 rounded-full border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                    <span class="truncate text-xs text-(--fg-default)">{decision.question}</span>
+                    <span class="shrink-0 rounded-full border border-(--border-strong) bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
                       {tr(decision.status)}
                     </span>
                   </div>
                   <Show when={decision.chosenOptionId}>
-                    <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-400">
+                    <div class="mt-1 truncate font-mono text-xs text-(--fg-muted)">
                       {tr("chosen: {p0}", { p0: decision.chosenOptionId })}
                     </div>
                   </Show>
@@ -1539,14 +1551,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
             </For>
             <For each={resolvedPermissions()}>
               {(perm) => (
-                <div class="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-2">
+                <div class="rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="truncate font-mono text-[11.5px] text-zinc-300">
+                    <span class="truncate font-mono text-xs text-(--fg-default)">
                       {perm.toolName}
                     </span>
                     <PermissionStatusBadge status={perm.status} />
                   </div>
-                  <div class="mt-1 truncate font-mono text-[10.5px] text-zinc-500">
+                  <div class="mt-1 truncate font-mono text-xs text-(--fg-muted)">
                     {perm.inputSummary}
                   </div>
                 </div>

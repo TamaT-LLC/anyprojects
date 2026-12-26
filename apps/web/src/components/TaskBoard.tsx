@@ -21,6 +21,7 @@ import {
   TASK_STATUS_META,
   type TaskBoardViewMode,
 } from "./task-meta.js";
+import { Button, Select } from "./ui/index.js";
 
 export {
   ALL_TASK_STATUSES,
@@ -87,14 +88,19 @@ function TaskSummary(props: { text: string }) {
       <p
         ref={paragraph}
         data-expanded={expanded()}
-        class="text-[13px] leading-relaxed text-zinc-300 break-words"
+        class="text-xs leading-relaxed text-(--fg-default) break-words"
       >
         {props.text}
       </p>
       <Show when={clipped()}>
-        <button type="button" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
+        <Button
+          size="sm"
+          type="button"
+          aria-expanded={expanded()}
+          onClick={() => setExpanded(!expanded())}
+        >
           {expanded() ? tr("Show less") : tr("Full summary")}
-        </button>
+        </Button>
       </Show>
     </div>
   );
@@ -181,12 +187,14 @@ function TaskCard(props: {
       data-task-id={props.task.id}
       data-task-status={props.task.status}
       class={`rounded-xl border p-2.5 space-y-2 transition-colors ${
-        isSelected() ? "border-sky-500/45 bg-sky-950/20" : "border-zinc-800/90 bg-zinc-900/60"
+        isSelected()
+          ? "border-(--accent-border) bg-(--accent-surface)"
+          : "border-(--border-subtle) bg-(--bg-canvas)"
       }`}
     >
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0 flex-1">
-          <h3 class="text-sm font-semibold leading-snug text-zinc-100 break-words">
+          <h3 class="text-sm font-semibold leading-snug text-(--fg-default) break-words">
             {props.task.title}
           </h3>
           <Show when={assignedThread()}>
@@ -194,17 +202,18 @@ function TaskCard(props: {
               <div class="mt-1 flex flex-wrap items-center gap-1.5">
                 <Show when={workerAttention()}>
                   {(label) => (
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
-                      class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                      class="min-w-0 h-auto py-1.5 whitespace-normal text-left text-xs font-medium text-(--privileged-fg)"
                       onClick={() => props.onSelectThread(thread().id)}
                     >
                       {label()}
-                    </button>
+                    </Button>
                   )}
                 </Show>
                 <ResumeButton threadId={thread().id} />
-                <span class="truncate text-xs text-zinc-400">
+                <span class="truncate text-xs text-(--fg-muted)">
                   {ENGINE_META[thread().preferredEngine].label} ·{" "}
                   {threadTarget(thread(), props.repositories)}
                   <Show when={thread().title !== props.task.title}> · {thread().title}</Show>
@@ -213,19 +222,19 @@ function TaskCard(props: {
             )}
           </Show>
         </div>
-        <select
+        <Select
           aria-label={tr("Task Status: {p0}", { p0: props.task.title })}
           value={props.task.status}
           disabled={!props.isConnected}
           onChange={(ev) =>
             props.onUpdateTaskStatus(props.task.id, ev.currentTarget.value as TaskStatus)
           }
-          class="rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+          class="px-1.5 py-0.5"
         >
           <For each={ALL_TASK_STATUSES}>
             {(status) => <option value={status}>{TASK_STATUS_META[status].label}</option>}
           </For>
-        </select>
+        </Select>
       </div>
 
       <Show when={checkpointSummary()}>{(summary) => <TaskSummary text={summary()} />}</Show>
@@ -267,14 +276,15 @@ function TaskCard(props: {
             <Show when={navigableThreadId()}>
               {(threadId) => (
                 <>
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     aria-label={tr("Jump to thread for {p0}", { p0: props.task.title })}
                     onClick={() => props.onSelectThread(threadId())}
-                    class="rounded border border-zinc-700/80 bg-zinc-800/90 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
+                    class="rounded border border-(--border-strong) bg-(--bg-raised) px-2 py-0.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--bg-raised)"
                   >
                     {tr("Conversation")}
-                  </button>
+                  </Button>
                   <Show
                     when={
                       !assignedThread()?.readOnly &&
@@ -285,14 +295,15 @@ function TaskCard(props: {
                     }
                   >
                     {(openDiff) => (
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
                         aria-label={tr("View diff for {p0}", { p0: props.task.title })}
                         onClick={() => openDiff()(threadId())}
-                        class="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20"
+                        class="rounded border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 text-xs font-medium text-(--accent-fg) transition-colors hover:bg-(--accent-surface)"
                       >
                         {tr("Changes")}
-                      </button>
+                      </Button>
                     )}
                   </Show>
                 </>
@@ -305,7 +316,7 @@ function TaskCard(props: {
                   href={href()}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10.5px] text-emerald-300 underline decoration-emerald-400/50 underline-offset-2 hover:bg-emerald-500/20"
+                  class="rounded border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg) underline decoration-(--accent-fg) underline-offset-2 hover:bg-(--accent-surface)"
                 >
                   {tr("Open PR ↗")}
                 </a>
@@ -400,17 +411,17 @@ export function TaskBoard(props: TaskBoardProps) {
       {/* Header & Controls */}
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
+          <span class="text-xs font-semibold tracking-tight text-(--fg-default)">
             {tr("Tracked Tasks")}
           </span>
-          <span class="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
+          <span class="rounded-full bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs text-(--fg-default)">
             {board().count}
           </span>
         </div>
 
         <ResumeAllButton threadIds={board().normal.map((task) => task.assignedThreadId)} />
         <div
-          class="ap-switch-track grid grid-cols-2 gap-1 rounded-md border border-zinc-800 bg-zinc-900 p-0.5"
+          class="ap-switch-track grid grid-cols-2 gap-1 rounded-md border border-(--border-subtle) bg-(--bg-canvas) p-0.5"
           style={{ "--column": viewMode() === "kanban" ? 0 : 1 }}
         >
           <button
@@ -418,10 +429,10 @@ export function TaskBoard(props: TaskBoardProps) {
             aria-label={tr("Kanban View")}
             aria-pressed={viewMode() === "kanban"}
             onClick={() => setViewMode("kanban")}
-            class={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+            class={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
               viewMode() === "kanban"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
+                ? "bg-(--bg-raised) text-(--fg-default)"
+                : "text-(--fg-muted) hover:text-(--fg-default)"
             }`}
           >
             {tr("Kanban")}
@@ -431,10 +442,10 @@ export function TaskBoard(props: TaskBoardProps) {
             aria-label={tr("List View")}
             aria-pressed={viewMode() === "list"}
             onClick={() => setViewMode("list")}
-            class={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+            class={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
               viewMode() === "list"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
+                ? "bg-(--bg-raised) text-(--fg-default)"
+                : "text-(--fg-muted) hover:text-(--fg-default)"
             }`}
           >
             {tr("List")}
@@ -444,7 +455,8 @@ export function TaskBoard(props: TaskBoardProps) {
 
       <Show when={(board().count > 0 || props.tasks.length > 0) && props.onOpenCoordinatorForTask}>
         {(openCoord) => (
-          <button
+          <Button
+            size="sm"
             type="button"
             disabled={!props.isConnected}
             onClick={() => openCoord()()}
@@ -452,19 +464,19 @@ export function TaskBoard(props: TaskBoardProps) {
             title={tr("Prepare a task request in the main chat")}
           >
             {tr("+ Request a task")}
-          </button>
+          </Button>
         )}
       </Show>
       {/* Cancelled Filter */}
       <Show when={cancelledCount() || showCancelled()}>
         <div class="flex items-center justify-between px-0.5">
-          <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 select-none">
+          <label class="inline-flex items-center gap-1.5 text-xs text-(--fg-muted) select-none">
             <input
               type="checkbox"
               aria-label={tr("Show Cancelled Tasks")}
               checked={showCancelled()}
               onChange={(ev) => setShowCancelled(ev.currentTarget.checked)}
-              class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+              class="rounded border-(--border-strong) bg-(--bg-well) accent-(--accent-fg)"
             />
             {tr("Show cancelled ({p0})", { p0: cancelledCount() })}
           </label>
@@ -476,8 +488,8 @@ export function TaskBoard(props: TaskBoardProps) {
           <Show
             when={props.tasks.length === 0}
             fallback={
-              <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
-                <p class="text-[12px] leading-relaxed text-zinc-400">
+              <div class="rounded-xl border border-dashed border-(--border-subtle) bg-(--bg-canvas) px-3.5 py-5 text-center space-y-2.5">
+                <p class="text-xs leading-relaxed text-(--fg-muted)">
                   {tr(
                     props.tasks.length === 1
                       ? "{count} tracked task is hidden because cancelled tasks are filtered out. Enable Show cancelled to view it."
@@ -486,25 +498,26 @@ export function TaskBoard(props: TaskBoardProps) {
                   )}
                 </p>
                 <Show when={!showCancelled() && cancelledCount() > 0}>
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     onClick={() => setShowCancelled(true)}
-                    class="rounded-md border border-zinc-700 bg-zinc-800/90 px-3 py-1.5 text-[11.5px] font-medium text-zinc-100 transition-colors hover:bg-zinc-700"
+                    class="rounded-md border border-(--border-strong) bg-(--bg-raised) px-3 py-1.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--bg-raised)"
                   >
                     {tr("Show cancelled ({p0})", { p0: cancelledCount() })}
-                  </button>
+                  </Button>
                 </Show>
               </div>
             }
           >
-            <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-5 text-center space-y-2.5">
-              <p class="text-[12px] leading-relaxed text-zinc-300">
+            <div class="rounded-xl border border-dashed border-(--border-subtle) bg-(--bg-canvas) px-3.5 py-5 text-center space-y-2.5">
+              <p class="text-xs leading-relaxed text-(--fg-default)">
                 {tr(
                   "Ask the coordinator to assign a task in the main chat. You can track its progress and review changes here.",
                 )}
               </p>
               <Show when={(props.manualWorkerCount ?? 0) > 0}>
-                <p class="text-[11px] text-zinc-400">
+                <p class="text-xs text-(--fg-muted)">
                   {tr(
                     props.manualWorkerCount === 1
                       ? "{count} manual worker active in the left sidebar."
@@ -515,14 +528,15 @@ export function TaskBoard(props: TaskBoardProps) {
               </Show>
               <Show when={props.onOpenCoordinatorForTask}>
                 {(openCoord) => (
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     disabled={!props.isConnected}
                     onClick={() => openCoord()()}
-                    class="rounded-md bg-sky-600/90 px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+                    class="rounded-md bg-(--accent-surface) px-3 py-1.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--accent-surface) disabled:opacity-50"
                   >
                     {tr("Request a task in main chat")}
-                  </button>
+                  </Button>
                 )}
               </Show>
             </div>
@@ -569,13 +583,14 @@ export function TaskBoard(props: TaskBoardProps) {
               <fieldset class="ap-task-filters" aria-label={tr("Filter tasks by status")}>
                 <For each={occupied()}>
                   {(status) => (
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       aria-pressed={currentColumn() === status}
                       onClick={() => setSelectedColumn(status)}
                     >
                       {TASK_STATUS_META[status].label} · {groupedTasks()[status].length}
-                    </button>
+                    </Button>
                   )}
                 </For>
               </fieldset>
@@ -587,16 +602,16 @@ export function TaskBoard(props: TaskBoardProps) {
                     <div
                       data-task-column={status}
                       data-current={currentColumn() === status}
-                      class="rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2.5 space-y-2"
+                      class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-2.5 space-y-2"
                     >
                       <div class="flex items-center justify-between px-0.5">
                         <div class="flex items-center gap-1.5">
                           <span class={`h-1.5 w-1.5 rounded-full ${meta().dotClass}`} />
-                          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                          <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                             {meta().label}
                           </span>
                         </div>
-                        <span class="font-mono text-[10px] text-zinc-500">
+                        <span class="font-mono text-xs text-(--fg-muted)">
                           {columnTasks().length}
                         </span>
                       </div>
@@ -604,7 +619,7 @@ export function TaskBoard(props: TaskBoardProps) {
                       <Show
                         when={columnTasks().length > 0}
                         fallback={
-                          <div class="rounded-lg border border-dashed border-zinc-800/70 px-2.5 py-2 text-center text-[11px] text-zinc-600">
+                          <div class="rounded-lg border border-dashed border-(--border-subtle) px-2.5 py-2 text-center text-xs text-(--fg-muted)">
                             {tr("Empty")}
                           </div>
                         }

@@ -58,19 +58,19 @@ const STATUS_BADGE_STYLES: Record<
 > = {
   added: {
     label: "A",
-    cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    cls: "border-(--success-border) bg-(--success-surface) text-(--success-fg)",
   },
   deleted: {
     label: "D",
-    cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+    cls: "border-(--danger-border) bg-(--danger-surface) text-(--danger-fg)",
   },
   renamed: {
     label: "R",
-    cls: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+    cls: "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)",
   },
   modified: {
     label: "M",
-    cls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+    cls: "border-(--privileged-border) bg-(--privileged-surface) text-(--privileged-fg)",
   },
 };
 

@@ -107,6 +107,7 @@ import type {
 } from "./shared-context-drafts.js";
 import type { CreateSubscriptionInput } from "./subscription-meta.js";
 import type { TaskBoardViewMode } from "./task-meta.js";
+import { Button, FieldLabel, Select } from "./ui/index.js";
 
 export {
   computeReminderTimestamp,
@@ -775,19 +776,23 @@ export function RightInspector(props: RightInspectorProps) {
               : tabs().find((t) => t.id === activeTab())?.name}
         </span>
         <Show when={activeTab() !== "inspector" && pendingApprovals()}>
-          <button
+          <Button
+            size="sm"
             type="button"
-            class="ap-review-link"
+            variant="ghost"
+            class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-review-link"
             onClick={() => setActiveTab("inspector")}
             title={tr("Review requests in inbox")}
           >
             {tr(pendingApprovals() === 1 ? "{count} approval" : "{count} approvals", {
               count: pendingApprovals(),
             })}
-          </button>
+          </Button>
         </Show>
-        <button
+        <Button
+          size="sm"
           type="button"
+          variant="ghost"
           class="ap-icon ml-auto"
           aria-label={inSettings() ? tr("Back to project details") : tr("Project settings")}
           title={inSettings() ? tr("Back to project details") : tr("Settings & status")}
@@ -799,16 +804,18 @@ export function RightInspector(props: RightInspectorProps) {
           <Show when={hasUnsavedSetupScript()}>
             <span class="ap-unsaved" title={tr("Unsaved project settings draft")} />
           </Show>
-        </button>
-        <button
+        </Button>
+        <Button
+          size="sm"
           type="button"
+          variant="ghost"
           class="ap-icon"
           aria-label={tr("Close details")}
           title={tr("Close details (Esc)")}
           onClick={props.onClose}
         >
           <Icon name={X} size={18} />
-        </button>
+        </Button>
       </div>
       <Show when={props.mobileSyncNotice}>
         {(notice) => <MobileSyncNotice state={notice()} onReconnect={props.onReconnectWorkspace} />}
@@ -848,7 +855,10 @@ export function RightInspector(props: RightInspectorProps) {
                   (reviewConflicts().length || props.reviewThread?.conflictThreadIds.length)
                 }
               >
-                <span class="ap-unsaved bg-rose-400" title={tr("Worktree conflicts detected")} />
+                <span
+                  class="ap-unsaved bg-(--danger-fg)"
+                  title={tr("Worktree conflicts detected")}
+                />
               </Show>
               <Show
                 when={
@@ -857,7 +867,7 @@ export function RightInspector(props: RightInspectorProps) {
                 }
               >
                 <span
-                  class="ap-unsaved bg-sky-400"
+                  class="ap-unsaved bg-(--accent-fg)"
                   title={
                     isDaemonDraining() ? tr("Daemon draining") : tr("Pairing token ready to copy")
                   }
@@ -986,9 +996,9 @@ export function RightInspector(props: RightInspectorProps) {
               </LazyPanelBoundary>
             </Match>
             <Match when={activeTab() === "diff"}>
-              <label class="ap-review-target">
+              <FieldLabel class="ap-review-target">
                 <span>{tr("Review changes in")}</span>
-                <select
+                <Select
                   aria-label={tr("Review changes in")}
                   value={props.reviewThread?.id ?? ""}
                   onChange={(ev) => props.onOpenThreadDiff(ev.currentTarget.value)}
@@ -1001,8 +1011,8 @@ export function RightInspector(props: RightInspectorProps) {
                       </option>
                     )}
                   </For>
-                </select>
-              </label>
+                </Select>
+              </FieldLabel>
               <Show
                 when={
                   props.reviewThread?.arenaGroupId &&
@@ -1011,9 +1021,15 @@ export function RightInspector(props: RightInspectorProps) {
                 }
               >
                 {(id) => (
-                  <button type="button" class="ap-link" onClick={() => props.onSelectArena(id())}>
+                  <Button
+                    size="sm"
+                    type="button"
+                    variant="ghost"
+                    class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-link"
+                    onClick={() => props.onSelectArena(id())}
+                  >
                     {tr("Compare all versions")} <Icon name={ArrowUpRight} size={14} />
-                  </button>
+                  </Button>
                 )}
               </Show>
               <Show when={outcome() || props.reviewThread?.finishNextSteps}>
@@ -1038,7 +1054,7 @@ export function RightInspector(props: RightInspectorProps) {
               </Show>
               <Show when={hasReviewRepository() && props.diffError}>
                 {(message) => (
-                  <p role="alert" class="text-sm text-rose-300">
+                  <p role="alert" class="text-sm text-(--danger-fg)">
                     {message()}
                   </p>
                 )}
@@ -1046,7 +1062,7 @@ export function RightInspector(props: RightInspectorProps) {
               <Show
                 when={hasReviewRepository()}
                 fallback={
-                  <div class="space-y-3 text-xs leading-relaxed text-zinc-400">
+                  <div class="space-y-3 text-xs leading-relaxed text-(--fg-muted)">
                     <Show when={reviewThreadEvidence()}>
                       {(ev) => (
                         <EvidenceCard
@@ -1074,14 +1090,16 @@ export function RightInspector(props: RightInspectorProps) {
                           {(path) => (
                             <div>
                               <p>{tr("Local folder · Created on first use")}</p>
-                              <code class="block select-all break-all text-zinc-200">{path()}</code>
+                              <code class="block select-all break-all text-(--fg-default)">
+                                {path()}
+                              </code>
                             </div>
                           )}
                         </Show>
                       }
                     >
                       {(folder) => (
-                        <code class="block select-all break-all text-zinc-200">
+                        <code class="block select-all break-all text-(--fg-default)">
                           {folder().rootPath}
                         </code>
                       )}
@@ -1260,10 +1278,10 @@ export function RightInspector(props: RightInspectorProps) {
 
             <Match when={activeTab() === "settings"}>
               <section class="space-y-2 p-3" aria-label={tr("Appearance")}>
-                <label class="flex items-center justify-between gap-2">
+                <FieldLabel class="flex items-center justify-between gap-2">
                   {tr("Language")}
-                  <select
-                    class="rounded border border-zinc-700 bg-zinc-950 p-1"
+                  <Select
+                    class="p-1"
                     data-ui-locale=""
                     aria-label={tr("Language")}
                     value={localePreference()}
@@ -1275,8 +1293,8 @@ export function RightInspector(props: RightInspectorProps) {
                     <option value="system">{tr("Auto (System)")}</option>
                     <option value="ja">日本語</option>
                     <option value="en">English</option>
-                  </select>
-                </label>
+                  </Select>
+                </FieldLabel>
               </section>
               <PanelErrorBoundary>
                 <Show when={props.activeProject?.id} keyed>
@@ -1303,14 +1321,14 @@ export function RightInspector(props: RightInspectorProps) {
                     <section
                       data-project-settings=""
                       aria-label={tr("Project Settings")}
-                      class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
+                      class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2.5"
                     >
                       <div class="flex items-center justify-between gap-2">
-                        <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                           {tr("Project Settings ·")} {project().name}
                         </span>
                       </div>
-                      <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+                      <label class="flex items-center justify-between gap-2 text-xs text-(--fg-default) select-none">
                         <span>{tr("Switch engines automatically at usage limits")}</span>
                         <input
                           type="checkbox"
@@ -1324,7 +1342,7 @@ export function RightInspector(props: RightInspectorProps) {
                               autoFailoverEnabled: nextValue,
                             });
                           }}
-                          class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
+                          class="rounded border-(--border-strong) bg-(--bg-well) accent-(--accent-fg)"
                         />
                       </label>
                       <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>

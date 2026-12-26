@@ -6,8 +6,8 @@ import type {
 import { createEffect, createMemo, createSignal, Index, onCleanup, onMount, Show } from "solid-js";
 import type { FilePreviewTarget } from "../file-references.js";
 import { t as tr } from "../i18n/index.js";
-
 import { MediaGalleryItem } from "./MediaGallery.js";
+import { Button, CodeWell } from "./ui/index.js";
 export interface SharedFilePreviewProps {
   readonly target: FilePreviewTarget;
   readonly projectId: string;
@@ -113,26 +113,27 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
   };
   return (
     <dialog
+      style={{ "max-height": "85dvh", width: "min(94vw, 64rem)" }}
       ref={dialog}
       data-file-preview=""
       aria-label={tr("File preview")}
-      class="m-auto max-h-[85dvh] w-[min(94vw,64rem)] overflow-hidden rounded-xl border border-zinc-700 bg-zinc-950 p-0 text-zinc-100 shadow-2xl backdrop:bg-black/60"
+      class="m-auto overflow-hidden rounded-xl border border-(--border-strong) bg-(--bg-well) p-0 text-(--fg-default) shadow-2xl backdrop:bg-(--bg-well)/60"
       onCancel={(event) => {
         event.preventDefault();
         props.onClose();
       }}
     >
-      <div class="flex max-h-[85dvh] flex-col">
-        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 p-4">
+      <div class="flex flex-col" style={{ "max-height": "85dvh" }}>
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) p-4">
           <div class="min-w-0 flex-1 basis-56">
             <strong class="break-all">{props.target.path.split("/").at(-1)}</strong>
             <Show when={props.target.line}>
-              <code class="ml-2 rounded bg-blue-400/15 px-1.5 py-0.5 text-xs text-blue-200">
+              <code class="ml-2 rounded bg-(--accent-surface) px-1.5 py-0.5 text-xs text-(--accent-fg)">
                 #{props.target.line}
               </code>
             </Show>
             <p
-              class="mt-1 line-clamp-2 select-text break-all text-xs text-zinc-400"
+              class="mt-1 line-clamp-2 select-text break-all text-xs text-(--fg-muted)"
               title={props.target.path}
             >
               {copy() === "Select the path to copy it"
@@ -141,9 +142,15 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-4 text-sm">
-            <button type="button" class="ap-link min-h-9" onClick={() => void copyPath()}>
+            <Button
+              size="sm"
+              type="button"
+              variant="ghost"
+              class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-link min-h-9"
+              onClick={() => void copyPath()}
+            >
               {tr(copy())}
-            </button>
+            </Button>
             <Show when={props.target.githubUrl}>
               {(url) => (
                 <a class="ap-link" href={url()} target="_blank" rel="noopener noreferrer">
@@ -151,13 +158,14 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                 </a>
               )}
             </Show>
-            <button
+            <Button
+              size="sm"
               type="button"
-              class="min-h-9 rounded-md bg-zinc-800 px-3"
+              class="min-w-0 h-auto py-1.5 whitespace-normal text-left min-h-9"
               onClick={props.onClose}
             >
               {tr("Close")}
-            </button>
+            </Button>
           </div>
         </header>
         <Show
@@ -167,7 +175,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
               when={media()}
               keyed
               fallback={
-                <p role="status" class="p-5 text-sm text-zinc-300">
+                <p role="status" class="p-5 text-sm text-(--fg-default)">
                   {message()}
                 </p>
               }
@@ -187,7 +195,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
           {(current) => (
             <>
               <Show when={current().truncated}>
-                <p class="border-b border-zinc-800 bg-zinc-900 px-4 py-2 text-xs text-zinc-400">
+                <p class="border-b border-(--border-subtle) bg-(--bg-canvas) px-4 py-2 text-xs text-(--fg-muted)">
                   {tr("Showing lines {p1}–{p2} of {p0}", {
                     p0: current().totalLines,
                     p1: current().startLine,
@@ -195,7 +203,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                   })}
                 </p>
               </Show>
-              <pre class="min-h-0 overflow-auto overscroll-contain py-3 font-mono text-xs leading-5">
+              <CodeWell class="min-h-0 overflow-auto overscroll-contain py-3 font-mono text-xs leading-5">
                 <Index each={lines()}>
                   {(text, index) => {
                     const number = current().startLine + index;
@@ -204,9 +212,9 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                     return (
                       <span
                         data-highlighted-line={highlighted ? "true" : undefined}
-                        class={`flex w-max min-w-full border-l-2 pr-4 ${highlighted ? "border-blue-400 bg-blue-400/15" : "border-transparent"}`}
+                        class={`flex w-max min-w-full border-l-2 pr-4 ${highlighted ? "border-(--accent-border) bg-(--accent-surface)" : "border-transparent"}`}
                       >
-                        <span class="mr-4 inline-block w-14 shrink-0 select-none text-right text-zinc-500">
+                        <span class="mr-4 inline-block w-14 shrink-0 select-none text-right text-(--fg-muted)">
                           {number}
                         </span>
                         {text()}
@@ -214,7 +222,7 @@ export function SharedFilePreview(props: SharedFilePreviewProps) {
                     );
                   }}
                 </Index>
-              </pre>
+              </CodeWell>
             </>
           )}
         </Show>
