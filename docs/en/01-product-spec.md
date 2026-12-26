@@ -66,6 +66,15 @@ Compare actual outputs and results from different approaches or engines under id
   * A structured document shared across project threads (`goal`, `architecture`, `decisions`, `discoveries`).
   * SQLite holds authoritative versions. Inject differences at every agent turn start to preserve knowledge across engine switches.
   * One click can export one way to a repository directory such as `docs/` for a PR.
+  * **Rules from a conversation**
+    * Project conversations show **Save as project rule** on user messages and completed replies. It opens a draft in the `Context` tab without using an LLM turn.
+    * Save to a new `decisions` entry, which is the default, or add to a new or existing `architecture` section.
+    * Keep this draft separate from the manual forms. When a draft already has text, append to it instead of replacing it.
+    * Only `local` and `full` scopes can use it. Hide it for turns triggered by external input (`untrusted`), Workers that have ever run such a turn, and messages whose trust cannot be confirmed.
+  * **Instruction files and Skills**
+    * For each connected repository and folder, the `Context` tab lists `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.gemini/GEMINI.md` and the Skill names under `.agents/skills`, `.claude/skills` and `.gemini/skills`, up to 50 Skills per repository.
+    * Each item shows which of the 4 engines read it automatically with default settings. The table follows each engine's official documentation, and `INSTRUCTION_ENGINE_SUPPORT` in `@anyprojects/contracts` is authoritative. Claude reads `AGENTS.md` only in repositories without a `CLAUDE.md`.
+    * The server returns only existence, size and Skill folder names. It never reads file contents or follows symbolic links. The `supervisor` scope receives `REMOTE_SCOPE_FORBIDDEN`.
 * **Shared Task Board**
   * List and Kanban views cover all project tasks (`queued` / `in_progress` / `review` / `merged` / `cancelled`).
   * Cards show the engine icon, latest `checkpoint` summary and **file conflicts with other Workers including uncommitted changes**. Open the assigned thread's diff and PR form there. Approval requests collect in Inbox.

@@ -17,6 +17,7 @@ export * from "./library.js";
 export * from "./media.js";
 export * from "./permission-envelope.js";
 export * from "./privileged-command.js";
+export * from "./project-instructions.js";
 export * from "./protocol.js";
 export * from "./remote.js";
 export * from "./remote-compatibility.js";

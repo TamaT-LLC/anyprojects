@@ -423,6 +423,47 @@ export const en = {
   "Edit Goal": "Edit Goal",
   "+ Section": "+ Section",
   "Save note": "Save note",
+  "Save as project rule": "Save as project rule",
+  "New project rule": "New project rule",
+  "Edit the message into a rule. Every engine receives it from its next turn.":
+    "Edit the message into a rule. Every engine receives it from its next turn.",
+  "Save rule to": "Save rule to",
+  "Adds one rule or decision": "Adds one rule or decision",
+  "Adds to a lasting section": "Adds to a lasting section",
+  Section: "Section",
+  "Create a new section": "Create a new section",
+  "Removed section": "Removed section",
+  "This section no longer exists. Choose another one.":
+    "This section no longer exists. Choose another one.",
+  "You are editing this section below. Save or cancel that edit first.":
+    "You are editing this section below. Save or cancel that edit first.",
+  "The rule is added to the end of this section.": "The rule is added to the end of this section.",
+  "Rule title": "Rule title",
+  "Rule text": "Rule text",
+  "Discard draft": "Discard draft",
+  "Save rule": "Save rule",
+  "Instruction Files & Skills": "Instruction Files & Skills",
+  "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
+    "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
+  "{p0} reads this": "{p0} reads this",
+  "{p0} reads CLAUDE.md instead by default": "{p0} reads CLAUDE.md instead by default",
+  "{p0} does not read this automatically": "{p0} does not read this automatically",
+  "This folder could not be opened. Check its location.":
+    "This folder could not be opened. Check its location.",
+  "No instruction files or Skills found.": "No instruction files or Skills found.",
+  "Link \u00b7 contents not checked": "Link \u00b7 contents not checked",
+  "{count} Skill": "{count} Skill",
+  "{count} Skills": "{count} Skills",
+  "+{count} more": "+{count} more",
+  "Only some Skills are listed because this repository has many.":
+    "Only some Skills are listed because this repository has many.",
+  "Connect a repository or folder to check its files.":
+    "Connect a repository or folder to check its files.",
+  "Couldn't check the files. Refresh to try again.":
+    "Couldn't check the files. Refresh to try again.",
+  "Checking files\u2026": "Checking files\u2026",
+  "Based on each engine's default settings and the files in the connected folder.":
+    "Based on each engine's default settings and the files in the connected folder.",
   Architecture: "Architecture",
   "Project Goal": "Project Goal",
   "Goal Heading": "Goal Heading",
@@ -2839,6 +2880,48 @@ export const ja = {
   "Edit Goal": "目標を編集",
   "+ Section": "＋ セクション",
   "Save note": "メモを保存",
+  "Save as project rule": "案件ルールに追加",
+  "New project rule": "案件ルールの下書き",
+  "Edit the message into a rule. Every engine receives it from its next turn.":
+    "メッセージをルールの文面に整えて保存します。全エンジンに次のターンから共有されます。",
+  "Save rule to": "ルールの保存先",
+  "Adds one rule or decision": "ルールや決定を1件追加",
+  "Adds to a lasting section": "長く使うセクションに追加",
+  Section: "セクション",
+  "Create a new section": "新しいセクションを作成",
+  "Removed section": "削除されたセクション",
+  "This section no longer exists. Choose another one.":
+    "このセクションはなくなりました。別の保存先を選んでください。",
+  "You are editing this section below. Save or cancel that edit first.":
+    "このセクションは下で編集中です。先に保存するか、キャンセルしてください。",
+  "The rule is added to the end of this section.": "このセクションの末尾に追記します。",
+  "Rule title": "ルールのタイトル",
+  "Rule text": "ルールの内容",
+  "Discard draft": "下書きを破棄",
+  "Save rule": "ルールを保存",
+  "Instruction Files & Skills": "ルールファイル・Skills 適用状況",
+  "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
+    "Shared Context に保存したルールは4つのエンジンすべてに届きます。リポジトリ内のファイルは、一部のエンジンにしか届かない場合があります。",
+  "{p0} reads this": "{p0} が読み込みます",
+  "{p0} reads CLAUDE.md instead by default":
+    "{p0} は既定で CLAUDE.md を優先し、このファイルは読みません",
+  "{p0} does not read this automatically": "{p0} は自動では読み込みません",
+  "This folder could not be opened. Check its location.":
+    "このフォルダを開けませんでした。場所を確認してください。",
+  "No instruction files or Skills found.": "ルールファイルと Skills は見つかりませんでした。",
+  "Link \u00b7 contents not checked": "リンク · 内容は未確認",
+  "{count} Skill": "{count} 件の Skill",
+  "{count} Skills": "{count} 件の Skills",
+  "+{count} more": "ほか {count} 件",
+  "Only some Skills are listed because this repository has many.":
+    "件数が多いため、Skills の一部だけを表示しています。",
+  "Connect a repository or folder to check its files.":
+    "リポジトリかフォルダを接続すると、ファイルを確認できます。",
+  "Couldn't check the files. Refresh to try again.":
+    "ファイルを確認できませんでした。更新してやり直してください。",
+  "Checking files\u2026": "ファイルを確認中…",
+  "Based on each engine's default settings and the files in the connected folder.":
+    "各エンジンの既定設定と、接続中のフォルダにあるファイルに基づく表示です。",
   Architecture: "アーキテクチャ",
   "Project Goal": "プロジェクトの目標",
   "Goal Heading": "目標の見出し",

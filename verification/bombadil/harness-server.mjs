@@ -6502,6 +6502,44 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        if (frame.t === "requestProjectInstructions") {
+          const { requestId } = frame;
+          if (authContext.mode !== "local" && authContext.scope !== "full") {
+            counters.remote_scope_rejections += 1;
+            safeSend(ws, {
+              t: "projectInstructions",
+              requestId,
+              ok: false,
+              code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+            });
+            return;
+          }
+          const subscribed = subscriptionsBySocket.get(ws);
+          const project = state.projects[frame.projectId];
+          if (subscribed !== frame.projectId || !project || isHidden(project)) {
+            safeSend(ws, { t: "projectInstructions", requestId, ok: false, code: "NOT_FOUND" });
+            return;
+          }
+          safeSend(ws, {
+            t: "projectInstructions",
+            requestId,
+            ok: true,
+            projectId: frame.projectId,
+            repositories: Object.values(state.repositories)
+              .filter((repo) => repo.projectId === frame.projectId)
+              .map((repo) => ({
+                repoId: repo.id,
+                available: true,
+                files: [
+                  { path: "AGENTS.md", byteSize: 2048 },
+                  { path: "CLAUDE.md", byteSize: 640 },
+                ],
+                skills: [{ root: ".agents/skills", names: ["release-check", "ui-review"] }],
+                skillsTruncated: false,
+              })),
+          });
+          return;
+        }
         if (frame.t === "requestVerificationCatalog") {
           const { requestId, threadId } = frame;
           safeSend(ws, {

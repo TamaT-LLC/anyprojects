@@ -37,6 +37,7 @@ import {
   buildContextEntryDraftKey,
   type ContextEntryDraftState,
   type GoalDraftState,
+  type RuleDraftState,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
   shouldClearContextEntryDraftOnAck,
@@ -414,6 +415,7 @@ function arePersistedUiSnapshotsEqual(
     a.archNewByProject === b.archNewByProject &&
     a.archEditByProject === b.archEditByProject &&
     a.entryDraftsByKey === b.entryDraftsByKey &&
+    a.ruleDraftsByProject === b.ruleDraftsByProject &&
     a.setupScriptDraftsByProject === b.setupScriptDraftsByProject &&
     a.modelDraftsByKey === b.modelDraftsByKey &&
     a.appliedConfigByKey === b.appliedConfigByKey
@@ -504,6 +506,11 @@ type PendingDraftSettlement =
       readonly kind: "contextEntry";
       readonly key: string;
       readonly submitted: ContextEntryDraftState;
+    }
+  | {
+      readonly kind: "rule";
+      readonly projectId: string;
+      readonly submitted: RuleDraftState;
     }
   | {
       readonly kind: "setupScript";
@@ -642,6 +649,10 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const [entryDraftsByKey, setEntryDraftsByKey] = createSignal<
     Record<string, ContextEntryDraftState>
   >(initialSession.entryDraftsByKey ?? {});
+  const [ruleDraftsByProject, setRuleDraftsByProject] = createSignal<
+    Record<string, RuleDraftState>
+  >(initialSession.ruleDraftsByProject ?? {});
+  const [savingRuleProjects, setSavingRuleProjects] = createSignal<ReadonlySet<string>>(new Set());
   const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>(
     initialSession.prDraftsByKey ?? {},
   );
@@ -825,6 +836,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           }
           return { ...prev, [settlement.key]: cur - 1 };
         });
+      } else if (settlement.kind === "rule") {
+        setRuleSaving(settlement.projectId, false);
       } else if (settlement.kind === "setupScript") {
         setPendingSetupScriptCountsByProject((prev) => {
           const cur = prev[settlement.projectId] ?? 0;
@@ -888,6 +901,10 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           delete copy[settlement.key];
           return copy;
         });
+      } else if (settlement.kind === "rule") {
+        // 保存中に追記された下書きは、送信した内容と別のオブジェクトになるため残る。
+        if (ruleDraftsByProject()[settlement.projectId] === settlement.submitted)
+          handleRuleDraftChange(settlement.projectId, null);
       } else if (settlement.kind === "setupScript") {
         setSetupScriptDraftsByProject((prev) => {
           if (
@@ -1102,6 +1119,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     setArchNewByProject({});
     setArchEditByProject({});
     setEntryDraftsByKey({});
+    setRuleDraftsByProject({});
+    setSavingRuleProjects(new Set<string>());
     setPrDraftsByKey({});
     setSetupScriptDraftsByProject({});
     setModelDraftsByKey({});
@@ -1280,6 +1299,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       setArchNewByProject(restored.archNewByProject ?? {});
       setArchEditByProject(restored.archEditByProject ?? {});
       setEntryDraftsByKey(restored.entryDraftsByKey ?? {});
+      setRuleDraftsByProject(restored.ruleDraftsByProject ?? {});
       setPrDraftsByKey(restored.prDraftsByKey ?? {});
       setSetupScriptDraftsByProject(restored.setupScriptDraftsByProject ?? {});
       setModelDraftsByKey(restored.modelDraftsByKey ?? {});
@@ -1436,11 +1456,16 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           view?.showProjectError(tr("Connection lost. Check the project list after reconnecting."));
           pendingDraftSettlements.delete(cmdId);
         }
-        if (settlement.kind === "contextEntry" || settlement.kind === "setupScript") {
+        if (
+          settlement.kind === "contextEntry" ||
+          settlement.kind === "rule" ||
+          settlement.kind === "setupScript"
+        ) {
           pendingDraftSettlements.delete(cmdId);
         }
       }
       setPendingEntryCountsByKey({});
+      setSavingRuleProjects(new Set<string>());
       setPendingSetupScriptCountsByProject({});
     }
   });
@@ -1611,6 +1636,26 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       return { ...prev, [key]: next };
     });
   };
+
+  const currentRuleDraft = () => ruleDraftsByProject()[store.state.projectId];
+
+  function handleRuleDraftChange(projectId: string, next: RuleDraftState | null) {
+    if (!projectId) return;
+    setRuleDraftsByProject((prev) => {
+      if (next) return { ...prev, [projectId]: next };
+      const { [projectId]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }
+
+  function setRuleSaving(projectId: string, saving: boolean) {
+    setSavingRuleProjects((prev) => {
+      const next = new Set(prev);
+      if (saving) next.add(projectId);
+      else next.delete(projectId);
+      return next;
+    });
+  }
 
   const handleSetupScriptDraftChange = (projectId: string, next: string | null) => {
     if (!projectId) {
@@ -1821,6 +1866,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       archNewByProject: archNewByProject(),
       archEditByProject: archEditByProject(),
       entryDraftsByKey: entryDraftsByKey(),
+      ruleDraftsByProject: ruleDraftsByProject(),
       setupScriptDraftsByProject: setupScriptDraftsByProject(),
       modelDraftsByKey: modelDraftsByKey(),
       appliedConfigByKey: appliedConfigByKey(),
@@ -2103,8 +2149,13 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       archNewByProject,
       archEditByProject,
       entryDraftsByKey,
+      ruleDraftsByProject,
       prDraftsByKey,
       setupScriptDraftsByProject,
+      currentRuleDraft,
+      handleRuleDraftChange,
+      savingRuleProjects,
+      setRuleSaving,
       currentThreadDraft,
       currentGoalDraft,
       currentArchNewDraft,

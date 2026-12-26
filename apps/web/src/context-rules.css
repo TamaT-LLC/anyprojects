@@ -1,0 +1,183 @@
+.ap-rule-field > span {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ap-rule-draft {
+  padding: 12px;
+  border: 1px solid #93cfff35;
+  border-radius: 12px;
+  background: #93cfff09;
+}
+.ap-rule-draft:focus {
+  outline: 1px solid var(--blue);
+  outline-offset: 1px;
+}
+.ap-rule-draft h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.ap-rule-draft p,
+.ap-instructions p {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.ap-rule-draft form {
+  margin-top: 10px;
+}
+.ap-rule-draft fieldset {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.ap-rule-draft fieldset:disabled {
+  opacity: 0.6;
+}
+.ap-rule-destinations {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ap-rule-destinations label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+  cursor: pointer;
+}
+.ap-rule-destinations label:has(input:checked) {
+  border-color: var(--blue);
+}
+.ap-rule-destinations input {
+  margin-top: 2px;
+}
+.ap-rule-destinations strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.ap-rule-destinations span span {
+  display: block;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.ap-rule-field :is(input, select, textarea) {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: #ebedf0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.ap-rule-field textarea {
+  resize: vertical;
+}
+.ap-rule-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.ap-rule-actions button,
+.ap-instructions-footer button {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.ap-rule-actions button[type="submit"] {
+  border-color: transparent;
+  background: #0369a1;
+  color: #fff;
+  font-weight: 600;
+}
+.ap-rule-actions button:disabled,
+.ap-instructions-footer button:disabled {
+  opacity: 0.5;
+}
+
+.ap-instructions {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.ap-instructions > summary {
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.ap-instructions-body {
+  display: grid;
+  gap: 12px;
+  padding: 0 12px 12px;
+}
+.ap-instructions-tip,
+.ap-instruction-list > li {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.ap-instructions h4 {
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ap-instruction-list {
+  display: grid;
+  gap: 10px;
+}
+.ap-instruction-list > li > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 10px;
+  font-size: 12px;
+}
+.ap-instruction-list > li > div span {
+  color: var(--muted);
+}
+.ap-instructions p.ap-skill-names {
+  overflow-wrap: anywhere;
+}
+.ap-engine-coverage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ap-engine-coverage > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid #6ee7b740;
+  border-radius: 6px;
+  color: #a7f3d0;
+  font-size: 11px;
+}
+.ap-engine-coverage > li[data-support="conditional"] {
+  border-color: #fcd34d40;
+  color: #fde68a;
+}
+.ap-engine-coverage > li[data-support="none"] {
+  border-color: var(--line);
+  color: var(--muted);
+}
+.ap-engine-coverage > li[data-support="none"] [data-provider-icon] {
+  opacity: 0.45;
+}
+.ap-instructions-footer {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}

@@ -21,6 +21,7 @@ import {
   isFilePreviewResult,
   isPrivilegedResultFrame,
   isPrivilegedSessionFrame,
+  isProjectInstructionsReply,
   isSurfaceValues,
   isValidPrivilegedInput,
   LOCAL_WS_TOKEN_HEADER,
@@ -36,6 +37,7 @@ import {
   type PrivilegedCommandSummary,
   type PrivilegedRequestAction,
   type PrivilegedSessionView,
+  type ProjectInstructionsReply,
   type PushPlatform,
   type PushPrivacyMode,
   type PushSubscriptionFilter,
@@ -45,6 +47,7 @@ import {
   type RemoteScope,
   type RemoteSleepPolicy,
   type RepositoryDirectory,
+  type RepositoryInstructions,
   type ReviewGuideFrame,
   type ReviewGuideRequest,
   type RoutingPreset,
@@ -334,6 +337,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
         : typeof f.path === "string" && (typeof f.content === "string" || f.content === null))
     );
   }
+  if (t === "projectInstructions") return isProjectInstructionsReply(value);
   if (t === "surfaceDraft") {
     const f = value as Partial<SurfaceDraftReply>;
     if (typeof f.requestId !== "string" || typeof f.ok !== "boolean") return false;
@@ -1123,6 +1127,27 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         : null;
     },
   };
+  const instructionRequests = new Map<string, (reply: ProjectInstructionsReply | null) => void>();
+  /** `null` は取得できなかったことを示す。未対応の旧デーモンは応答しないため、時間切れで返る。 */
+  function requestProjectInstructions(
+    projectId: string,
+  ): Promise<readonly RepositoryInstructions[] | null> {
+    const requestId = ulid();
+    return new Promise((resolve) => {
+      const timeout = AbortSignal.timeout(15000);
+      const cancel = () => finish(null);
+      function finish(reply: ProjectInstructionsReply | null) {
+        timeout.removeEventListener("abort", cancel);
+        instructionRequests.delete(requestId);
+        resolve(reply?.ok && reply.projectId === projectId ? reply.repositories : null);
+      }
+      timeout.addEventListener("abort", cancel);
+      instructionRequests.set(requestId, finish);
+      const frame = { t: "requestProjectInstructions", requestId, projectId } as const;
+      if (!isClientFrameAllowedForAuthContext(frame, store.state.authContext) || !sendFrame(frame))
+        cancel();
+    });
+  }
   const verificationRequests = new Map<string, (reply: VerificationReply | null) => void>();
   function requestVerification(
     target: VerificationTarget,
@@ -2155,6 +2180,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
     for (const finish of routingOutcomeRequests.values()) finish(null);
+    for (const finish of instructionRequests.values()) finish(null);
     clearHtmlRequests();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
@@ -2639,6 +2665,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "routingOutcomes") {
         routingOutcomeRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
+      if (parsed.t === "projectInstructions") {
+        instructionRequests.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "surfaceDraft") {
@@ -4340,6 +4370,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     reviewGuides,
     requestVerification,
     requestRoutingOutcomes,
+    requestProjectInstructions,
     requestHtmlArtifact,
     requestHtmlDocument,
     openSurfaceDraft,

@@ -80,6 +80,7 @@ import { EvidenceCard } from "./EvidenceCard.js";
 import type { VerificationRequest } from "./FormalVerificationPanel.js";
 import { Icon } from "./Icon.js";
 import type { ResolveDecisionFormInput } from "./InspectorInboxPanel.js";
+import type { RequestProjectInstructions } from "./InstructionFilesPanel.js";
 import {
   type ProjectSettingsUpdateInput,
   reconcileSetupScriptSync,
@@ -94,6 +95,7 @@ import type {
 } from "./RemoteAccessPanel.js";
 import { type ChangeRepository, threadTarget } from "./RepositoryControls.js";
 import type { ReviewGuides } from "./ReviewGuidePanel.js";
+import type { RuleDraftActions } from "./RuleDraftCard.js";
 import type { CurationActions } from "./SharedContextPanel.js";
 import type {
   AppendContextEntryInput,
@@ -255,6 +257,8 @@ export interface RightInspectorProps {
   readonly reviewGuides?: ReviewGuides;
   readonly requestVerification?: VerificationRequest;
   readonly requestRoutingOutcomes?: import("../ws-client.js").WorkspaceWsClient["requestRoutingOutcomes"];
+  readonly requestInstructions?: RequestProjectInstructions | undefined;
+  readonly rule?: RuleDraftActions | undefined;
   readonly onStartVerificationOnboarding?: StartVerificationOnboarding;
   readonly verificationOnboardingDisabledReason?: string | undefined;
   readonly onHarnessDetected?: () => void;
@@ -936,6 +940,9 @@ export function RightInspector(props: RightInspectorProps) {
                   onReplaceContextSection={props.onReplaceContextSection}
                   onAppendContextEntry={props.onAppendContextEntry}
                   curation={props.curation}
+                  rule={props.rule}
+                  repositories={props.repositories}
+                  requestInstructions={props.requestInstructions}
                   onReviewContextProposal={props.onReviewContextProposal}
                 />
               </LazyPanelBoundary>

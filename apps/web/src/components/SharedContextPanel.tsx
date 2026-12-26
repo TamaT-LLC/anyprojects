@@ -1,4 +1,5 @@
 import type {
+  ProjectRepository,
   SharedContextDocName,
   SharedContextEntry,
   SharedContextEntryDocName,
@@ -21,6 +22,8 @@ import {
 } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
+import { InstructionFilesPanel, type RequestProjectInstructions } from "./InstructionFilesPanel.js";
+import { type RuleDraftActions, RuleDraftCard } from "./RuleDraftCard.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -36,6 +39,7 @@ import {
   isGoalDraftDirty,
   type ReplaceContextSectionInput,
   resolveGoalDraftForProject,
+  slugifySectionId,
 } from "./shared-context-drafts.js";
 
 export {
@@ -52,6 +56,7 @@ export {
   isContextEntryDraftDirty,
   isGoalDraftDirty,
   type ReplaceContextSectionInput,
+  type RuleDraftState,
   resolveGoalDraftForProject,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
@@ -60,8 +65,6 @@ export {
 } from "./shared-context-drafts.js";
 
 const WHITESPACE_RUN_RE = /\s+/g;
-const SLUG_NON_ALNUM_RE = /[^a-z0-9]+/g;
-const SLUG_TRIM_HYPHEN_RE = /^-|-$/g;
 
 export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
   "goal",
@@ -166,6 +169,9 @@ export interface CurationActions {
 }
 export interface SharedContextPanelProps {
   readonly curation?: CurationActions | undefined;
+  readonly rule?: RuleDraftActions | undefined;
+  readonly repositories?: readonly ProjectRepository[] | undefined;
+  readonly requestInstructions?: RequestProjectInstructions | undefined;
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
   readonly sharedContext: SharedContextState;
@@ -209,15 +215,6 @@ export interface SharedContextPanelProps {
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
   readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
-}
-
-function slugifySectionId(heading: string): string {
-  const slug = heading
-    .toLowerCase()
-    .replace(SLUG_NON_ALNUM_RE, "-")
-    .replace(SLUG_TRIM_HYPHEN_RE, "")
-    .slice(0, 32);
-  return slug.length > 0 ? slug : "section";
 }
 
 function proposalStatusClass(status: SharedContextProposal["status"]): string {
@@ -555,6 +552,27 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   };
   return (
     <section aria-label={tr("Shared Context")} class="space-y-3.5" ref={panel}>
+      <Show when={props.projectId && props.rule?.draft ? props.projectId : undefined} keyed>
+        {(projectId) => (
+          <Show when={props.rule}>
+            {(rule) => (
+              <Show when={rule().draft}>
+                {(draft) => (
+                  <RuleDraftCard
+                    projectId={projectId}
+                    draft={draft()}
+                    actions={rule()}
+                    architecture={archDoc()}
+                    editingSectionId={editingSectionId()}
+                    isConnected={props.isConnected}
+                    onSaved={setSelectedDoc}
+                  />
+                )}
+              </Show>
+            )}
+          </Show>
+        )}
+      </Show>
       <div class="ap-context-search">
         <p title={props.projectName}>
           {tr("Goals and notes shared across project conversations.")}
@@ -1361,6 +1379,20 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             })()}
           </Match>
         </Switch>
+        <Show when={props.requestInstructions}>
+          {(request) => (
+            <Show when={props.projectId}>
+              {(projectId) => (
+                <InstructionFilesPanel
+                  projectId={projectId()}
+                  repositories={props.repositories ?? []}
+                  isConnected={props.isConnected}
+                  request={request()}
+                />
+              )}
+            </Show>
+          )}
+        </Show>
       </Show>
     </section>
   );

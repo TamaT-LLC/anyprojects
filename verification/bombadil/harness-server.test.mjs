@@ -822,3 +822,33 @@ test("Routing の実績は購読中のプロジェクトだけに返す", { time
   assert.ok(rest.every((slot) => slot.sampleSize === 0));
   assert.equal(await request("@chats"), null);
 });
+
+test("ルールファイルの走査は購読中の Project と full 以上に限り、supervisor を拒否する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+  const local = await openClient(server.wsUrl);
+  const ask = (client, requestId, projectId) =>
+    client.exchange(
+      { t: "requestProjectInstructions", requestId, projectId },
+      (f) => f.t === "projectInstructions" && f.requestId === requestId,
+    );
+  const { projectId, repoId } = DEFAULT_FIXTURE;
+  const reply = await ask(local, "ok", projectId);
+  assert.equal(reply.ok, true);
+  assert.equal(reply.projectId, projectId);
+  const repo = reply.repositories.find((item) => item.repoId === repoId);
+  assert.deepEqual(
+    repo.files.map((file) => file.path),
+    ["AGENTS.md", "CLAUDE.md"],
+  );
+  assert.equal((await ask(local, "chat", "@chats")).code, "NOT_FOUND");
+  await local.snapshot("@chats");
+  assert.equal((await ask(local, "moved", projectId)).code, "NOT_FOUND");
+
+  const supervisor = await openClient(
+    `${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
+  );
+  assert.equal((await ask(supervisor, "denied", projectId)).code, "REMOTE_SCOPE_FORBIDDEN");
+});

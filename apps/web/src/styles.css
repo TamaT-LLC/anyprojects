@@ -1,5 +1,6 @@
 @import "tailwindcss" source("./");
 @import "./inspector.css";
+@import "./context-rules.css";
 @import "./markdown.css";
 @import "./html-artifact.css";
 @import "./model-picker.css";
@@ -515,6 +516,51 @@
 .ap-reply {
   max-width: 100%;
   contain: layout style;
+}
+/* 吹き出しの右端に専用の幅を取り、本文とボタンが重ならないようにする。 */
+.ap-bubble:has(.ap-promote-rule) {
+  padding-right: 42px;
+}
+.ap-promote-rule {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  margin-block: -4px;
+  border-radius: 7px;
+  color: var(--muted);
+  opacity: 0.65;
+}
+.ap-bubble .ap-promote-rule {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  margin: 0;
+}
+.ap-promote-rule:is(:hover, :focus-visible) {
+  color: var(--blue);
+  background: #ffffff12;
+  opacity: 1;
+}
+@media (hover: hover) {
+  [data-message-id]:not(:hover, :focus-within) > div > .ap-promote-rule {
+    opacity: 0;
+  }
+}
+@media (pointer: coarse) {
+  .ap-promote-rule {
+    width: 36px;
+    height: 36px;
+    margin-block: -8px;
+  }
+  .ap-bubble:has(.ap-promote-rule) {
+    padding-right: 48px;
+  }
+  .ap-bubble .ap-promote-rule {
+    top: 4px;
+    right: 6px;
+  }
 }
 .ap-messages > [data-message-status="complete"] {
   content-visibility: auto;

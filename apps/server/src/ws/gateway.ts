@@ -107,6 +107,10 @@ import type { EngineLoginService } from "../runtime/engine-login.js";
 import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
 import { readArtifact, scanCatalog, verificationRoot } from "../verification/catalog.js";
 import {
+  instructionRepositories,
+  scanProjectInstructions,
+} from "../verification/repo-instructions.js";
+import {
   ArenaPreviewSession,
   buildInlineArenaPreviews,
   previewCandidates,
@@ -1001,6 +1005,7 @@ interface ClientSubscriptionState {
   pendingMediaOpens: number;
   pendingFilePreviews: number;
   pendingHtmlReads: number;
+  scanningInstructions: boolean;
   readonly inFlightMediaReads: Set<InFlightE2eeMediaRead>;
   foreground: boolean;
   alive: boolean;
@@ -1272,6 +1277,12 @@ function isClientFrame(value: unknown): value is ClientFrame {
         (typeof f.path === "string" && f.path.length <= 1024))
     );
   }
+  if (obj.t === "requestProjectInstructions")
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      "projectId" in value &&
+      isValidMediaRequestId(value.projectId)
+    );
   if (obj.t === "resolveMcpReadiness")
     return (
       "threadId" in value &&
@@ -2295,6 +2306,7 @@ export class WsGateway {
       pendingMediaOpens: 0,
       pendingFilePreviews: 0,
       pendingHtmlReads: 0,
+      scanningInstructions: false,
       inFlightMediaReads: new Set(),
       foreground: false,
       alive: true,
@@ -3519,6 +3531,13 @@ export class WsGateway {
           cancelled: true,
           paths: [],
         });
+      } else if (parsed.t === "requestProjectInstructions") {
+        this.sendFrame(client.ws, {
+          t: "projectInstructions",
+          requestId: parsed.requestId,
+          ok: false,
+          code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        });
       }
       return;
     }
@@ -3648,6 +3667,9 @@ export class WsGateway {
       case "requestVerificationCatalog":
       case "requestVerificationArtifact":
         void this.handleVerification(client, parsed);
+        break;
+      case "requestProjectInstructions":
+        void this.handleProjectInstructions(client, parsed);
         break;
       case "requestArenaPreview":
         void this.handlePreview(client, parsed);
@@ -4034,6 +4056,55 @@ export class WsGateway {
       content,
       ...(content === null && { error: "Verification unavailable" }),
     });
+  }
+
+  private async handleProjectInstructions(
+    client: ClientSubscriptionState,
+    { requestId, projectId }: Extract<ClientFrame, { t: "requestProjectInstructions" }>,
+  ) {
+    const lookup = () =>
+      client.subscribed &&
+      client.projectId === projectId &&
+      this.clients.has(client.ws) &&
+      this.isClientStillAuthorized(client)
+        ? instructionRepositories(this.commandQueue.getState(), projectId)
+        : null;
+    const repositories = lookup();
+    if (repositories && client.scanningInstructions) {
+      this.sendFrame(client.ws, { t: "projectInstructions", requestId, ok: false, code: "BUSY" });
+      return;
+    }
+    if (repositories) {
+      client.scanningInstructions = true;
+      const results = await scanProjectInstructions(repositories, this.dataDir)
+        .catch(() => null)
+        .finally(() => {
+          client.scanningInstructions = false;
+        });
+      // 走査中の購読変更、ゴミ箱への移動、接続解除、端末失効も反映する。
+      const current = lookup();
+      if (results && current) {
+        const unchanged = (repoId: string) => {
+          const rootPath = repositories.find((repo) => repo.id === repoId)?.rootPath;
+          return current.some((repo) => repo.id === repoId && repo.rootPath === rootPath);
+        };
+        this.sendFrame(client.ws, {
+          t: "projectInstructions",
+          requestId,
+          ok: true,
+          projectId,
+          repositories: results.filter(({ repoId }) => unchanged(repoId)),
+        });
+        return;
+      }
+    }
+    if (this.clients.has(client.ws) && this.isClientStillAuthorized(client))
+      this.sendFrame(client.ws, {
+        t: "projectInstructions",
+        requestId,
+        ok: false,
+        code: "NOT_FOUND",
+      });
   }
 
   private async handlePreview(

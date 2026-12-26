@@ -284,6 +284,8 @@ export function isClientFrameAllowedForAuthContext(
         : context.scope === "full" && transport === "e2ee";
     case "resolveMcpReadiness":
     case "engineAuth.request":
+    // Skill 名などリポジトリの内部構成を supervisor に渡さない。
+    case "requestProjectInstructions":
       return context.mode === "local" || context.scope === "full";
     case "filePreview.request":
       if (frame.action.kind === "share" || frame.action.kind === "revoke") {

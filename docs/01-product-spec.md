@@ -64,6 +64,15 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
   * プロジェクト内でスレッドをまたいで共有する構造化ドキュメント（`goal`, `architecture`, `decisions`, `discoveries`）。
   * SQLite を正本としてバージョン管理し、全エージェントのターン開始時に差分を自動で注入するため、途中でエンジンを切り替えても前提知識が失われない。
   * 必要時はワンクリックでリポジトリ内の `docs/` 等へ一方向エクスポート（PR 用ファイル出力）が可能。
+  * 会話からのルール追加
+    * Project 内の会話で、ユーザーのメッセージと完了した返信に「案件ルールに追加」を表示する。押すと `Context` タブに下書きを開く。LLM のターンは使わない。
+    * 保存先は `decisions` への追加（既定）か、`architecture` の新規または既存セクションへの追記から選ぶ。
+    * 下書きは手入力用のフォームと分けて保持する。入力中の下書きがあるときは、上書きせず末尾に追記する。
+    * `local` / `full` スコープだけが使える。外部起因（`untrusted`）のターン、一度でもそのターンを実行した Worker、信頼度を確認できないメッセージには表示しない。
+  * ルールファイルと Skills の適用状況
+    * `Context` タブで、接続中の各リポジトリとフォルダにある `AGENTS.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`GEMINI.md`、`.gemini/GEMINI.md` と、`.agents/skills`、`.claude/skills`、`.gemini/skills` の Skill 名を表示する。Skill は1リポジトリにつき最大50件とする。
+    * ファイルごとに、4エンジンが既定設定で自動的に読むかを示す。対応表は各エンジンの公式ドキュメントに基づき、`@anyprojects/contracts` の `INSTRUCTION_ENGINE_SUPPORT` を正本とする。Claude は `CLAUDE.md` がないリポジトリでだけ `AGENTS.md` を読む。
+    * サーバーは存在、サイズ、Skill のフォルダ名だけを返し、本文は読まない。シンボリックリンクは辿らない。`supervisor` スコープには `REMOTE_SCOPE_FORBIDDEN` を返す。
 * Shared Task Board
   * プロジェクト内の全タスク（`queued` / `in_progress` / `review` / `merged` / `cancelled`）をカンバンおよびリスト形式で可視化。
   * 各カードに担当エンジンアイコン、進捗要約（最新 `checkpoint`）、他 Worker との未コミット込みファイル競合バッジを表示する。担当スレッドの差分と PR 作成画面を開くことができ、承認依頼は Inbox にまとめる。
