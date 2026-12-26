@@ -1,10 +1,13 @@
+import type { GithubPrSubscriptionConfig } from "@anyprojects/contracts";
 import { describe, expect, it } from "vitest";
 import {
   buildSubscriptionConfigFromDraft,
   describeCronSchedule,
   inferGithubRepoSlugs,
   STARTER_RECIPES,
+  summarizeSubscriptionConfig,
 } from "./components/SubscriptionsPanel.js";
+import { getPrWatchStatus } from "./components/subscription-meta.js";
 
 function repository(rootPath: string, isPrimary = false) {
   return { id: rootPath, projectId: "project", rootPath, isPrimary, defaultBaseBranch: "main" };
@@ -78,3 +81,44 @@ it.each([
 ])("describes %s", (schedule, description) =>
   expect(describeCronSchedule(schedule)).toBe(description),
 );
+
+describe("One-shot PR watch", () => {
+  const config: GithubPrSubscriptionConfig = {
+    source: "github_pr",
+    repo: "org/app",
+    events: [],
+    oneShot: { prNumber: 7, expiresAt: 100, watchStateChange: false },
+  };
+  it("summarizes the PR and the watched signals", () => {
+    expect(summarizeSubscriptionConfig(config)).toBe(
+      "org/app#7 · Checks finished, New reviews or comments",
+    );
+  });
+  it.each([
+    [true, null, undefined, "watching"],
+    [false, 99, "checks_settled", "completed"],
+    // The final poll can pass the deadline and still find a result.
+    [false, 100, "checks_settled", "completed"],
+    [false, 100, "activity_increased", "completed"],
+    [false, 100, "state_changed", "completed"],
+    [false, 100, "expired", "expired"],
+    [false, null, undefined, "stopped"],
+  ] as const)(
+    "enabled=%s, last triggered at %s with reason %s is %s",
+    (enabled, lastTriggeredAt, firedReason, status) => {
+      const cursorStateJson = JSON.stringify({ runId: "run", firedReason });
+      expect(getPrWatchStatus({ config, enabled, lastTriggeredAt, cursorStateJson })).toBe(status);
+    },
+  );
+  it("does not label recurring subscriptions", () => {
+    const { oneShot: _, ...recurring } = config;
+    expect(
+      getPrWatchStatus({
+        config: recurring,
+        enabled: true,
+        lastTriggeredAt: null,
+        cursorStateJson: null,
+      }),
+    ).toBeNull();
+  });
+});

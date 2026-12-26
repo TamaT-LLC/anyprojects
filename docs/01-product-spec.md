@@ -72,12 +72,13 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
 スターターレシピを選び、設定を確認してから作成する。Cron にはプリセットと即時実行（`Run now`）がある。ローカルの Cron は既定で信頼済みとして扱う。
 
 * 対応ソース
-  1. `github_pr`: 指定リポジトリの新規 PR / レビューコメント検知（`gh` CLI ポーリング）
+  1. `github_pr`: 指定リポジトリの新規 PR / レビューコメント検知（`gh` CLI ポーリング）。Coordinator は `watch_github_pr` で1件の PR を単発監視できる。チェックの完了、レビューやコメントの増加、マージまたはクローズ、期限切れのいずれかで1回だけ起動し、同時に監視を終了する。待機中は LLM のトークンを消費しない。
   2. `github_ci`: PR または対象ブランチの CI 失敗検知
   3. `slack`: Slack Socket Mode による指定チャンネルのメンション・バグ報告監視
   4. `cron`: 標準5フィールド cron 式による定期メンテナンス（Gardening / リグレッション監査）
 * Untrusted 実行の承認制限
   * 外部入力（PR コメント・Slack メッセージ等）から起動したターンはすべて `trust_level = "untrusted"` としてマークする。
+  * 単発の PR 監視だけは `trusted` で起動する。起動時に渡すのは検証済みの `owner/repo`、PR 番号、固定の状態名、件数だけで、PR のタイトル、本文、コメント、ブランチ名、ユーザー名、チェック名など GitHub 上の文字列は一切含めない。
   * `untrusted` 起因のターンでは、Coordinator による `spawn_worker` の実行およびファイル変更・外部通信を伴う Permission は自動承認せず、**必ず人間の明示的な承認を経る**（プロンプトインジェクション経由の RCE 防止）。
 
 ### 2.8 Mobile Companion（iOS / Android E2EE シェル）

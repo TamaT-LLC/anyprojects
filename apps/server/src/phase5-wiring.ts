@@ -1,9 +1,11 @@
 import {
   type ClientCommandPayload,
   DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+  getGithubPrOneShotWatch,
   type MobilePairingTicketQrPayload,
   type PairedDeviceRecord,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type RecordSubscriptionTriggerCommand,
   type RemoteAuthContext,
   type SubscriptionConfig,
   type SubscriptionTriggerPayload,
@@ -354,6 +356,20 @@ async function dispatchSystemCommand(
   }
 }
 
+/** What a poll result was based on, so the queue can reject it if that has changed meanwhile. */
+function expectedSubscriptionState(subscription: {
+  readonly config?: SubscriptionConfig;
+  readonly cursorStateJson?: string | null;
+}): Pick<RecordSubscriptionTriggerCommand, "expectedConfig" | "expectedCursorStateJson"> {
+  const { config, cursorStateJson } = subscription;
+  if (config === undefined) {
+    return {};
+  }
+  return getGithubPrOneShotWatch(config) !== null && cursorStateJson !== undefined
+    ? { expectedConfig: config, expectedCursorStateJson: cursorStateJson }
+    : { expectedConfig: config };
+}
+
 /** Creates the SubscriptionRunner record callbacks wired to `CommandQueue`. */
 export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
   readonly recordTrigger: (input: {
@@ -361,6 +377,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
       readonly id: string;
       readonly projectId: string;
       readonly config?: SubscriptionConfig;
+      readonly cursorStateJson?: string | null;
     };
     readonly trigger: SubscriptionTriggerPayload;
     readonly cursorStateJson: string | null;
@@ -370,6 +387,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
       readonly id: string;
       readonly projectId: string;
       readonly config?: SubscriptionConfig;
+      readonly cursorStateJson?: string | null;
     };
     readonly cursorStateJson?: string | null;
     readonly lastError: string | null;
@@ -393,7 +411,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           coordinatorThreadId: coordinator.id,
           inboxItemId: ulid(),
           cursorStateJson,
-          ...(subscription.config !== undefined ? { expectedConfig: subscription.config } : {}),
+          ...expectedSubscriptionState(subscription),
         },
       });
     },
@@ -406,7 +424,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           subscriptionId: subscription.id,
           ...(cursorStateJson !== undefined ? { cursorStateJson } : {}),
           lastError,
-          ...(subscription.config !== undefined ? { expectedConfig: subscription.config } : {}),
+          ...expectedSubscriptionState(subscription),
         },
       });
     },

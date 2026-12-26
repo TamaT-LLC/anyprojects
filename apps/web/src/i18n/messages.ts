@@ -156,8 +156,8 @@ export const en = {
     "Use a static build, a standalone {html} or a {image} screenshot in this version’s workspace.",
   "This pushes the branch and opens a pull request on GitHub against {branch}.":
     "This pushes the branch and opens a pull request on GitHub against {branch}.",
-  "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.":
-    "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
+  "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.":
+    "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
   "Connected as paired device {device}. Pairing and Tailscale configuration are local-only.":
     "Connected as paired device {device}. Pairing and Tailscale configuration are local-only.",
   "This applies the changes to the local base branch. The other versions will be archived and their workspaces removed.":
@@ -884,6 +884,12 @@ export const en = {
   "Name (optional)": "Name (optional)",
   "Cron Schedule": "Cron Schedule",
   "No events yet": "No events yet",
+  "One-shot PR #{p0}": "One-shot PR #{p0}",
+  Watching: "Watching",
+  Stopped: "Stopped",
+  "Checks finished": "Checks finished",
+  "New reviews or comments": "New reviews or comments",
+  "Merged or closed": "Merged or closed",
   "Review comment": "Review comment",
   "+ Subscription": "+ Subscription",
   "PR Review Watch": "PR Review Watch",
@@ -2565,8 +2571,8 @@ export const ja = {
     "この候補のワークスペースに静的ビルド、単独で動く {html}、またはスクリーンショット {image} を用意してください。",
   "This pushes the branch and opens a pull request on GitHub against {branch}.":
     "ブランチをプッシュし、GitHub で {branch} 向けの PR を作成します。",
-  "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default and can start Workers automatically. GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.":
-    "このプロジェクトの {coordinator} を自動で起動します。ローカルの Cron は既定で信頼され、Worker を自動起動できます。GitHub PR、GitHub CI、Slack のイベントは信頼されません。Coordinator は調査できますが、Worker の起動には承認が必要です。",
+  "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.":
+    "このプロジェクトの {coordinator} を自動で起動します。ローカルの Cron は既定で信頼されます。Coordinator による単発の PR 監視も、件数と状態だけを伝えるため信頼されます。どちらも Worker を自動起動できます。それ以外の GitHub PR、GitHub CI、Slack のイベントは信頼されません。Coordinator は調査できますが、Worker の起動には承認が必要です。",
   "Connected as paired device {device}. Pairing and Tailscale configuration are local-only.":
     "ペアリング済み端末 {device} として接続中です。ペアリングと Tailscale の設定はローカルでのみ行えます。",
   "This applies the changes to the local base branch. The other versions will be archived and their workspaces removed.":
@@ -3298,6 +3304,12 @@ export const ja = {
   "Name (optional)": "名前（任意）",
   "Cron Schedule": "Cron スケジュール",
   "No events yet": "イベントはまだありません",
+  "One-shot PR #{p0}": "単発監視 PR #{p0}",
+  Watching: "監視中",
+  Stopped: "停止",
+  "Checks finished": "チェックの完了",
+  "New reviews or comments": "新しいレビューまたはコメント",
+  "Merged or closed": "マージまたはクローズ",
   "Review comment": "レビューコメント",
   "+ Subscription": "＋ 自動トリガー",
   "PR Review Watch": "PR レビュー監視",

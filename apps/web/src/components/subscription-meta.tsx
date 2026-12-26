@@ -1,4 +1,6 @@
 import {
+  getGithubPrOneShotWatch,
+  parseGithubPrWatchRun,
   resolveSubscriptionConfigTrustLevel,
   resolveSubscriptionTrustLevel,
   type SubscriptionConfig,
@@ -68,6 +70,49 @@ export function SubscriptionSourceBadge(props: { readonly source: SubscriptionSo
       class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${sourceBadgeClass(props.source)}`}
     >
       {formatSubscriptionSourceLabel(props.source)}
+    </span>
+  );
+}
+
+export type PrWatchStatus = "watching" | "completed" | "expired" | "stopped";
+
+/** Status of a one-shot PR watch, or `null` for a recurring subscription. */
+export function getPrWatchStatus(
+  record: Pick<SubscriptionRecord, "config" | "enabled" | "lastTriggeredAt" | "cursorStateJson">,
+): PrWatchStatus | null {
+  if (!getGithubPrOneShotWatch(record.config)) return null;
+  if (record.enabled) return "watching";
+  if (record.lastTriggeredAt === null) return "stopped";
+  // The last poll may pass the deadline and still find a result, so ask why it fired, not when.
+  return parseGithubPrWatchRun(record.cursorStateJson)?.firedReason === "expired"
+    ? "expired"
+    : "completed";
+}
+
+function formatPrWatchStatus(status: PrWatchStatus): string {
+  switch (status) {
+    case "watching":
+      return tr("Watching");
+    case "completed":
+      return tr("Completed");
+    case "expired":
+      return tr("Expired");
+    case "stopped":
+      return tr("Stopped");
+  }
+}
+
+export function PrWatchBadge(props: { readonly prNumber: number; readonly status: PrWatchStatus }) {
+  return (
+    <span
+      data-pr-watch-status={props.status}
+      class={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+        props.status === "watching"
+          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+          : "border-zinc-700 bg-zinc-800 text-zinc-300"
+      }`}
+    >
+      {tr("One-shot PR #{p0}", { p0: props.prNumber })} · {formatPrWatchStatus(props.status)}
     </span>
   );
 }

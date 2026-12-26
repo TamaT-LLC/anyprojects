@@ -388,7 +388,7 @@ describe("MCP tool catalog", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(25);
+    expect(coordTools).toHaveLength(26);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -415,6 +415,7 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
       "get_routing_config",
       "propose_routing_update",
+      "watch_github_pr",
     ]);
 
     expect(workerTools).toHaveLength(10);
@@ -491,7 +492,7 @@ describe("MCP tool catalog", () => {
         },
       });
     }
-    for (const name of ["get_routing_config", "propose_routing_update"]) {
+    for (const name of ["get_routing_config", "propose_routing_update", "watch_github_pr"]) {
       expect(isToolAllowedForRole("coordinator", name)).toBe(true);
       expect(getServerInstructionsForRole("coordinator")).toContain(name);
       for (const role of [
