@@ -746,7 +746,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 >
                   <For each={snapshot().hosts}>
                     {(host) => (
-                      <option value={host.id}>
+                      <option value={host.id} selected={host.id === snapshot().activeHostId}>
                         {formatDesktopHostDisplayName(host)} (
                         {formatDesktopHostTransportLabel(host.transport)})
                       </option>

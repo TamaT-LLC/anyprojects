@@ -1,4 +1,8 @@
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { beforeAll, expect, it, vi } from "vitest";
@@ -270,3 +274,63 @@ it("処理中に Escape 連打で強制的に閉じても open が維持され�
   expect(dialog.open).toBe(false);
   dispose();
 });
+
+const chrome =
+  process.env.CHROME_PATH ??
+  (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : "/usr/bin/google-chrome");
+it.skipIf(!existsSync(chrome))(
+  "Select はホスト一覧の再生成後も同じ activeHostId を表示する",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "select-dom-"));
+    try {
+      const entry = join(dir, "hosts.tsx");
+      writeFileSync(
+        entry,
+        `
+ import {For,createSignal} from "solid-js";
+ import {render} from "solid-js/web";
+ import {Select} from "/src/components/ui/Field.tsx";
+ const activeHostId="remote";
+ const [hosts,setHosts]=createSignal([{id:"local"},{id:"remote"}]);
+ render(()=><Select value={activeHostId}><For each={hosts()}>{host=><option value={host.id}>{host.id}</option>}</For></Select>,document.body);
+ const el=document.querySelector("select");
+ const previous=el.options[1];
+ setHosts(hosts().map(host=>({...host})));
+ document.body.dataset.result=[previous!==el.options[1],el.value].join("-");
+ `,
+      );
+      await build({
+        root: fileURLToPath(new URL("../", import.meta.url)),
+        configFile: false,
+        logLevel: "silent",
+        resolve: { conditions: ["browser"] },
+        plugins: [solidPlugin()],
+        build: {
+          outDir: dir,
+          emptyOutDir: false,
+          lib: { entry, formats: ["iife"], name: "hosts", fileName: () => "hosts.js" },
+        },
+      });
+      const page = join(dir, "index.html");
+      writeFileSync(page, '<body><script src="./hosts.js"></script></body>');
+      const html = execFileSync(
+        chrome,
+        [
+          "--headless",
+          "--no-first-run",
+          "--disable-background-networking",
+          `--user-data-dir=${join(dir, "profile")}`,
+          "--dump-dom",
+          pathToFileURL(page).href,
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 12000 },
+      );
+      expect(html).toContain('data-result="true-remote"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

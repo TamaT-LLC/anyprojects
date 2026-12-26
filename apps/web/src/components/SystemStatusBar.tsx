@@ -101,6 +101,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
           <div
             role="status"
             aria-label={tr("Desktop update")}
+            data-tone={lastError() ? "caution" : "info"}
             data-desktop-update-state={update().kind}
             data-desktop-update-error={lastError() ? "true" : undefined}
             data-desktop-update-manual={update().manualUpdate}
@@ -158,7 +159,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
               }`}
             >
               <div class="flex min-w-0 items-center gap-2">
-                <Badge tone={ready() ? "success" : "accent"} class="font-mono uppercase">
+                <Badge tone={ready() ? "success" : "accent"} class="shrink-0 font-mono uppercase">
                   {tr("Draining")}
                 </Badge>
                 <span data-drain-text="true" class="truncate">

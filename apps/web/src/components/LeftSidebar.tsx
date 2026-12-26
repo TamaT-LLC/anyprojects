@@ -1937,12 +1937,13 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         <SubscriptionSourceBadge source={sub.source} />
                         <span class="min-w-0 flex-1 truncate text-xs">{sub.name}</span>
                         <Show when={isUntrustedSubscription(sub)}>
-                          <span
+                          <Badge
+                            tone="untrusted"
                             title={tr("Untrusted external source")}
-                            class="shrink-0 font-mono text-xs font-bold text-(--danger-fg)"
+                            class="shrink-0 font-mono font-bold"
                           >
                             {tr("UNTRUSTED")}
-                          </span>
+                          </Badge>
                         </Show>
                       </button>
                     )}
