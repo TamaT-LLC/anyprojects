@@ -1,13 +1,22 @@
 import {
   buildSpaceFloorViewModel,
+  canAccessLocalSpaceAvatars,
   canExecuteSpaceDrawerAction,
   type ProjectThreadSummary,
 } from "@anyprojects/contracts";
 import { batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { HostRuntime } from "../host-runtime.js";
 import type { WorkspaceStore } from "../store.js";
-import { loadSpaceMotion, type SpaceMotionMode, saveSpaceMotion } from "../ui-session-storage.js";
+import {
+  loadSpaceMotion,
+  loadSpaceRenderer,
+  type SpaceMotionMode,
+  type SpaceRendererMode,
+  saveSpaceMotion,
+  saveSpaceRenderer,
+} from "../ui-session-storage.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
+import type { SpaceAvatarState } from "./vrm-stage-runtime.js";
 
 interface Selection {
   hostId: string;
@@ -29,15 +38,103 @@ function isActiveThread(
 
 export function createSpaceController(
   store: WorkspaceStore,
-  ws: Pick<WorkspaceWsClient, "setSpaceActive" | "spaceRequest" | "setSubscription">,
+  ws: Pick<
+    WorkspaceWsClient,
+    "getSpaceAvatarsHttpTarget" | "setSpaceActive" | "spaceRequest" | "setSubscription"
+  >,
   currentHostId: () => string | null,
   isWorkspaceCurrent: () => boolean,
   resetTab: () => void,
+  isMobileCompanion: boolean,
 ) {
   const { state } = store;
   const [open, setOpen] = createSignal(false);
   const [selection, setSelection] = createSignal<Selection>();
   const [motion, setMotion] = createSignal(loadSpaceMotion(currentHostId() ?? ""));
+  const [renderer, setRenderer] = createSignal(loadSpaceRenderer(currentHostId() ?? ""));
+  const [webGlFallbackReason, setFallback] = createSignal<string>();
+  const [dismissed, setDismissed] = createSignal(false);
+  const effectiveRenderer = (): SpaceRendererMode =>
+    isMobileCompanion || webGlFallbackReason() ? "2d" : renderer();
+  function changeRenderer(mode: SpaceRendererMode) {
+    if (isMobileCompanion) return;
+    setFallback(undefined);
+    setRenderer(mode);
+    const id = currentHostId();
+    if (id) saveSpaceRenderer(id, mode);
+  }
+  function onWebGlFallback(reason: string) {
+    setDismissed(false);
+    setFallback(reason);
+  }
+  const [dialogHost, setDialogHost] = createSignal<string | null>(null);
+  const avatarsOpen = () => dialogHost() !== null && dialogHost() === currentHostId();
+  const setAvatarsOpen = (value: boolean) => setDialogHost(value ? currentHostId() : null);
+  const authContext = () => state.authContext;
+  const connection = createMemo(
+    () => {
+      const id = currentHostId();
+      if (!id || isMobileCompanion || !open() || !canAccessLocalSpaceAvatars(authContext()))
+        return null;
+      const target = ws.getSpaceAvatarsHttpTarget();
+      return target ? { id, target } : null;
+    },
+    null,
+    {
+      equals: (a, b) =>
+        a?.id === b?.id &&
+        a?.target.url === b?.target.url &&
+        JSON.stringify(a?.target.headers) === JSON.stringify(b?.target.headers),
+    },
+  );
+  const [loadingSource, setLoadingSource] = createSignal<ReturnType<typeof connection>>(null);
+  const [avatars, setAvatars] = createSignal<{
+    source: NonNullable<ReturnType<typeof connection>>;
+    state: SpaceAvatarState;
+  }>();
+  const avatarState = () => {
+    const value = avatars();
+    return value && value.source === connection() ? value.state : null;
+  };
+  function updateAvatars(state: SpaceAvatarState) {
+    const source = connection();
+    if (source) setAvatars({ source, state });
+  }
+  createEffect(() => {
+    const source = connection();
+    setAvatars(undefined);
+    setLoadingSource(source);
+    if (!source) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    onCleanup(() => controller.abort());
+    void fetch(source.target.url, {
+      headers: source.target.headers,
+      signal,
+      cache: "no-store",
+      redirect: "error",
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const data = await response.json();
+        if (
+          data.ok &&
+          Array.isArray(data.assets) &&
+          data.slots &&
+          data.variants &&
+          !signal.aborted &&
+          source === connection() &&
+          !avatarState()
+        )
+          updateAvatars(data);
+      })
+      .catch(() => {
+        /* 取得できない場合は同梱の素体を使う。 */
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoadingSource(null);
+      });
+  });
   let generation = 0;
   const targetProjectId = () => selection()?.projectId ?? null;
   const selectedThreadId = () => selection()?.threadId ?? null;
@@ -50,6 +147,7 @@ export function createSpaceController(
     ) => {
       const hostId = currentHostId();
       const floor = buildSpaceFloorViewModel({
+        variants: avatarState()?.variants ?? {},
         projects: Object.values(state.projects),
         threadSummaries: Object.values(state.threadSummaries),
         repositorySummaries: state.spaceRepositorySummaries,
@@ -66,6 +164,7 @@ export function createSpaceController(
   const attention = createMemo(() => floor().rooms.filter((room) => room.beacon).length);
 
   function close() {
+    setAvatarsOpen(false);
     setOpen(false);
     setSelection(undefined);
     ws.setSpaceActive(false);
@@ -91,7 +190,11 @@ export function createSpaceController(
     on(
       currentHostId,
       (hostId) => {
-        close();
+        setAvatarsOpen(false);
+        setSelection(undefined);
+        resetTab();
+        setFallback(undefined);
+        setRenderer(loadSpaceRenderer(hostId ?? ""));
         generation = 0;
         setMotion(loadSpaceMotion(hostId ?? ""));
       },
@@ -236,6 +339,20 @@ export function createSpaceController(
     select,
     motion,
     changeMotion,
+    currentHostId,
+    isMobileCompanion,
+    changeRenderer,
+    effectiveRenderer,
+    onWebGlFallback,
+    showFallback: () => !!webGlFallbackReason() && !dismissed(),
+    dismissFallback: () => setDismissed(true),
+    avatarsOpen,
+    avatarsLoading: () => !!connection() && loadingSource() === connection(),
+    setAvatarsOpen,
+    authContext,
+    avatarTarget: () => connection()?.target ?? null,
+    avatarState,
+    updateAvatars,
     targetProjectId,
     selectedThreadId,
     floor,

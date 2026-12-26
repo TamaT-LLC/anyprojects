@@ -378,6 +378,7 @@ function snapshot() {
   const focusedProjectId = "p",
     selectedThreadId = "lead";
   const floor = buildSpaceFloorViewModel({
+    variants: { "codex-dev": "a26a47fc-b82d-47a2-b83a-d7d65a127994" },
     projects: [
       { id: "p", name: "Studio" },
       { id: "q", name: "Tools" },
@@ -405,7 +406,7 @@ function snapshot() {
 
 it("YOU を含め10体までに制限し、レビューとソファを配置し、モデル指定を優先する", () => {
   const asset = {
-    id: "variant",
+    id: "a26a47fc-b82d-47a2-b83a-d7d65a127994",
     sha256: "a".repeat(64),
     name: "model.vrm",
     byteLength: 4,
@@ -419,14 +420,15 @@ it("YOU を含め10体までに制限し、レビューとソファを配置し�
     avatarState: {
       slots: { openai: "family" },
       assets: [asset, { ...asset, id: "family" }],
-      variants: { "codex-dev": "variant" },
+      variants: { "codex-dev": asset.id },
     },
   });
   expect(people.filter((a) => a.full)).toHaveLength(10);
   expect(people.filter((a) => !a.full)).toHaveLength(4);
   const person = (id: string) => people.find((a) => a.id === id);
   expect(person("@you")?.full).toBe(true);
-  expect(person("code")?.asset?.id).toBe("variant");
+  expect(person("code")?.slot).toBe("openai");
+  expect(person("code")?.asset?.id).toBe(asset.id);
   expect(person("review")?.z).toBe(person("code")?.z);
   expect(person("review")?.x).not.toBe(person("code")?.x);
   expect(person("queue")?.state.state).toBe("waiting_lock");
@@ -550,6 +552,8 @@ function checkCamera(canvas){
   }
 }
 function checkProjection(){
+  assert(get('option[value="a:code"]').textContent.includes("Codex"),"HUD family");
+  assert(!get("[data-space-floor]").outerHTML.includes("a26a47fc-b82d-47a2-b83a-d7d65a127994"),"HUD asset ID");
   const room=get('[data-space-project-id="p"]'),agent=get('[data-space-thread-id="lead"]');
   const studio=get('[data-space-zone="studio"]'),lock=get("[data-space-folder-locked]");
   const select=get("[data-space-floor] select"),option=get('option[value="a:lead"]');

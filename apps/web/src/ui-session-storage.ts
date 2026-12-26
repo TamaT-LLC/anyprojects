@@ -336,6 +336,24 @@ export function saveSpaceMotion(hostId: string, mode: SpaceMotionMode) {
   }
 }
 
+export type SpaceRendererMode = "3d" | "2d";
+const SPACE_RENDERER_KEY = "anyprojects.ui.space.renderer:";
+export function loadSpaceRenderer(hostId: string): SpaceRendererMode {
+  try {
+    return resolveDefaultStorage()?.getItem(SPACE_RENDERER_KEY + hostId) === "2d" ? "2d" : "3d";
+  } catch {
+    return "3d";
+  }
+}
+
+export function saveSpaceRenderer(hostId: string, mode: SpaceRendererMode) {
+  try {
+    resolveDefaultStorage()?.setItem(SPACE_RENDERER_KEY + hostId, mode);
+  } catch {
+    // ストレージが使えない場合も現在の表示には反映する。
+  }
+}
+
 function resolveDefaultStorage(): Storage | null {
   try {
     return typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null;

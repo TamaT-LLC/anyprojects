@@ -25,12 +25,15 @@ interface Harness {
   store: WorkspaceStore;
   send: (data: unknown) => void;
   subscriptions: Extract<ClientFrame, { t: "subscribe" }>[];
+  reconnect: () => void;
   setHost: (id: string) => void;
   dispose: () => void;
 }
 let mount: (
   resolvePermission: (id: string, decision: string) => void,
   runtime?: HostRuntime,
+  mobile?: boolean,
+  target?: string,
 ) => Harness;
 let createPool: typeof createHostSessionPool;
 let pool: ReturnType<typeof createHostSessionPool> | undefined;
@@ -49,7 +52,7 @@ beforeAll(async () => {
     import {SpaceThreadDrawer} from "/src/components/space/SpaceThreadDrawer.tsx";
     import {setLocalePreference} from "/src/i18n/index.ts";
     export {createHostSessionPool as createPool} from "/src/host-session-pool.ts";
-    export function mount(onResolvePermission,runtime){
+    export function mount(onResolvePermission,runtime,mobile=false,target){
       setLocalePreference("en");
       const root=createElement("div");
       const noop=()=>{};
@@ -61,11 +64,11 @@ beforeAll(async () => {
         if(frame.t==="subscribe")subscriptions.push(frame);
       }};
       const store=runtime?.store??createWorkspaceStore({requestBody:noop,resubscribe:noop});
-      const ws=runtime?.ws??createWorkspaceWsClient({store,initialProjectId:"A",createSocket:()=>socket});
+      const ws=runtime?.ws??createWorkspaceWsClient({store,initialProjectId:"A",surfaceHostId:host,...(target?{url:new URL("/ws",target).href.replace("http:","ws:"),localToken:"apl_test"}:{}),createSocket:()=>socket});
       if(!runtime)socket.onopen({});
       let space;
       const unmount=render(()=>{
-        space=createSpaceController(store,ws,host,()=>ws.status()==="connected",()=>setDrawer(false));
+        space=createSpaceController(store,ws,host,()=>ws.status()==="connected",()=>setDrawer(false),mobile);
         return [
           createComponent(WorkspaceHeader,{
             space,panels:{left:()=>true,right:drawer},projectName:"Alpha",connected:true,
@@ -80,7 +83,7 @@ beforeAll(async () => {
           }}),
         ];
       },root);
-      return {root,space,store,subscriptions,setHost,send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();if(!runtime){ws.dispose();store.dispose()}}};
+      return {root,space,store,subscriptions,setHost,reconnect(){ws.switchEndpoint({url:"ws://localhost/ws",localToken:"apl_test",resetSubscription:true,initialProjectId:"A"});socket.onopen({})},send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();if(!runtime){ws.dispose();store.dispose()}}};
     }
   `;
   const result = await build({
@@ -94,14 +97,28 @@ beforeAll(async () => {
         name: "space-harness",
         enforce: "pre",
         resolveId(id) {
+          if (id.endsWith("/Space3DStage.js")) return "\0stage";
           if (id.endsWith("/Icon.js")) return "\0icon";
           if (id.endsWith(entry)) return `\0${entry}`;
           return id === renderer ? `\0${renderer}` : null;
         },
         load(id) {
+          if (id === "\0stage")
+            return `
+            import {createElement} from "${renderer}";
+            import {createEffect} from "solid-js";
+            export function Space3DStage(props){
+              const el=createElement("canvas");
+              createEffect(()=>{el.props.avatars=props.avatarState});
+              el.props.onClick=()=>props.onWebGlFallback("webgl-unavailable");
+              return el;
+            }
+          `;
           if (id === "\0icon") return "export const Icon=()=>null";
           if (id === `\0${entry}`) return source;
-          return id === `\0${renderer}` ? universalRendererSource : null;
+          return id === `\0${renderer}`
+            ? universalRendererSource.replace('kind: "element"', 'showModal(){},kind: "element"')
+            : null;
         },
       },
       solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
@@ -154,7 +171,10 @@ function snapshot(projectId: string, requestId?: string) {
       threads: { [id]: threads.find((t) => t.id === id) },
       turns: {},
       threadSummaries: Object.fromEntries(
-        threads.map((t) => [t.id, { ...t, pendingPermissionCount: 1, conflictCount: 0 }]),
+        threads.map((t) => [
+          t.id,
+          { ...t, executionModel: "test-model", pendingPermissionCount: 1, conflictCount: 0 },
+        ]),
       ),
       timeline: { [id]: ["msg"] },
       items: {
@@ -180,15 +200,17 @@ function snapshot(projectId: string, requestId?: string) {
           createdAt: Date.now(),
         },
       },
+      authContext: { mode: "local", scope: "local" },
       safeMode: { active: false },
     },
   };
 }
 const click = (node: TestNode) =>
   (node.props.onClick as (event: { detail: number }) => void)({ detail: 1 });
-function setup(runtime?: HostRuntime) {
+function setup(runtime?: HostRuntime, mode: "2d" | "3d" | "mobile" = "2d", target?: string) {
   const resolve = vi.fn();
-  ui = mount(resolve, runtime);
+  ui = mount(resolve, runtime, mode === "mobile", target);
+  if (mode === "2d") ui.space.changeRenderer("2d");
   if (!runtime) ui.send(snapshot("A"));
   const { root } = ui;
   const by = (key: string, value = "true") => findOne(root, (n) => n.props[key] === value);
@@ -617,4 +639,140 @@ it("移動中の Project がゴミ箱に入ったら部屋と選択を解除す�
   expect(space.targetProjectId()).toBeNull();
   expect(space.selectedThreadId()).toBeNull();
   expect(collectNodes(root, (n) => !!n.props["data-space-drawer-syncing"])).toHaveLength(0);
+});
+
+it("3D が既定で Host 別に表示を保存し、WebGL 障害の通知を閉じて再試行できる", () => {
+  const values = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (k: string) => values.get(k),
+    setItem: (k: string, v: string) => values.set(k, v),
+  });
+  const { space, by, setHost, root } = setup(undefined, "3d");
+  space.enter();
+  expect(space.effectiveRenderer()).toBe("3d");
+  click(by("data-space-renderer-mode", "2d"));
+  expect(space.effectiveRenderer()).toBe("2d");
+  setHost("second");
+  expect(space.effectiveRenderer()).toBe("3d");
+  setHost("local");
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(by("data-space-renderer-mode", "3d"));
+  click(findOne(root, (n) => n.tag === "canvas"));
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(findOne(by("data-space-webgl-notice"), (n) => n.tag === "button"));
+  expect(collectNodes(root, (n) => !!n.props["data-space-webgl-notice"])).toHaveLength(0);
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(by("data-space-renderer-mode", "3d"));
+  expect(space.effectiveRenderer()).toBe("3d");
+});
+it("Mobile Companion は 2D に固定し切替を表示しない", () => {
+  const { space, root } = setup(undefined, "mobile");
+  space.enter();
+  space.changeRenderer("3d");
+  expect(space.effectiveRenderer()).toBe("2d");
+  expect(collectNodes(root, (n) => !!n.props["data-space-renderer-mode"])).toHaveLength(0);
+});
+it("ローカルのモデル割当を投影し、Host 切替で古い取得と設定を破棄する", async () => {
+  const url = "http://localhost/api/space/avatars";
+  const uuid = "a26a47fc-b82d-47a2-b83a-d7d65a127994";
+  const data = { ok: true, assets: [], slots: {}, variants: { "test-model": "first" } };
+  const get = vi.fn(async (_url: string, init: RequestInit) =>
+    Response.json(
+      init.method === "PUT"
+        ? { ok: true, state: { ...data, variants: { "test-model": uuid } } }
+        : data,
+    ),
+  );
+  vi.stubGlobal("fetch", get);
+  const { space, setHost, send, root, by } = setup(undefined, "3d", url);
+  space.enter();
+  await vi.waitFor(() => expect(space.avatarState()?.variants).toEqual(data.variants));
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(get).toHaveBeenCalledWith(
+    url,
+    expect.objectContaining({ headers: { "x-anyprojects-local-token": "apl_test" } }),
+  );
+  click(by("data-space-open-avatars"));
+  expect(collectNodes(root, (n) => !!n.props["data-space-slot"])).toHaveLength(5);
+  expect(get).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(by("data-space-variant", "test-model")).toBeDefined());
+  const select = findOne(by("data-space-variant", "test-model"), (n) => n.tag === "select");
+  (select.props.onChange as (event: { currentTarget: { value: string } }) => void)({
+    currentTarget: { value: uuid },
+  });
+  await vi.waitFor(() =>
+    expect(findOne(root, (n) => n.tag === "canvas").props.avatars).toMatchObject({
+      variants: { "test-model": uuid },
+    }),
+  );
+  expect(space.floor().rooms[1]?.commandDesk[0]?.slot).toBe(uuid);
+
+  space.changeRenderer("2d");
+  const agent = by("data-space-thread-id", "b");
+  expect(getText(agent)).toContain("Codex");
+  expect(getText(agent)).not.toContain(uuid);
+  expect(agent.props["data-space-model-family"]).toBe("openai");
+  setHost("second");
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(space.avatarsOpen()).toBe(false);
+  expect(space.avatarState()).toBeNull();
+  expect(get.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  const snap = snapshot("A");
+  send({
+    ...snap,
+    state: { ...snap.state, authContext: { mode: "remote", scope: "full", deviceId: "other" } },
+  });
+  expect(space.avatarTarget()).toBeNull();
+  space.close();
+  space.enter();
+  expect(get).toHaveBeenCalledTimes(3);
+});
+
+it("接続直後と認証情報を欠く snapshot、リモートへの切替時には VRM を取得しない", () => {
+  const get = vi.fn(async () => Response.json({ ok: true, assets: [], variants: {}, slots: {} }));
+  vi.stubGlobal("fetch", get);
+  ui = mount(vi.fn(), undefined, false, "http://localhost/api/space/avatars");
+  const { space, send, setHost } = ui;
+  space.enter();
+  expect(get).not.toHaveBeenCalled();
+  const snap = snapshot("A");
+  send({ ...snap, state: { ...snap.state, authContext: undefined } });
+  space.enter();
+  expect(get).not.toHaveBeenCalled();
+  send(snap);
+  expect(get).toHaveBeenCalledTimes(1);
+  ui.reconnect();
+  expect(space.avatarTarget()).toBeNull();
+  expect(get).toHaveBeenCalledTimes(1);
+  setHost("remote");
+  expect(space.avatarTarget()).toBeNull();
+  send({
+    ...snap,
+    state: { ...snap.state, authContext: { mode: "remote", scope: "full", deviceId: "remote" } },
+  });
+  space.setAvatarsOpen(true);
+  expect(get).toHaveBeenCalledTimes(1);
+});
+it("初回取得失敗後も設定を開くたびに再取得し最新の割当を反映する", async () => {
+  let version = 0;
+  const get = vi.fn(async () => {
+    if (++version === 1) throw new Error("offline");
+    return Response.json({
+      ok: true,
+      assets: [],
+      slots: {},
+      variants: { "test-model": String(version) },
+    });
+  });
+  vi.stubGlobal("fetch", get);
+  const { space, by } = setup(undefined, "3d", "http://localhost/api/space/avatars");
+  space.enter();
+  await vi.waitFor(() => expect(space.avatarsLoading()).toBe(false));
+  expect(space.avatarState()).toBeNull();
+  for (const value of ["2", "3"]) {
+    click(by("data-space-open-avatars"));
+    await vi.waitFor(() => expect(space.avatarState()?.variants["test-model"]).toBe(value));
+    space.setAvatarsOpen(false);
+  }
+  expect(get).toHaveBeenCalledTimes(3);
 });

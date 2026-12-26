@@ -10,6 +10,7 @@ import {
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
   formatSpaceStateLabel,
+  resolveSpaceBaseAvatarSlot,
 } from "./space-meta.js";
 
 type Floor = ReturnType<typeof buildSpaceFloorViewModel>;
@@ -88,6 +89,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
       return (
         <Show when={p.summariesById[a().threadId]}>
           {(summary) => {
+            const slot = () => resolveSpaceBaseAvatarSlot(a().slot, summary());
             const state = createMemo(() =>
               deriveSpaceAgentState(
                 summary(),
@@ -101,7 +103,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 class="min-h-11 min-w-0 gap-2"
                 style={selectionStyle(p.selectedThreadId === a().threadId)}
                 data-space-thread-id={a().threadId}
-                data-space-model-family={summary().modelFamily ?? a().slot}
+                data-space-model-family={slot()}
                 data-space-state={state().state}
                 data-space-lod={a().lod}
                 aria-pressed={p.selectedThreadId === a().threadId}
@@ -117,7 +119,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 >
                   {a().lod === "orb" ? "●" : "◆"}
                 </span>
-                <strong>{formatSpaceSlotLabel(a().slot, p.locale)}</strong>
+                <strong>{formatSpaceSlotLabel(slot(), p.locale)}</strong>
                 <span>
                   {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)} ·{" "}
                   {summary().title}

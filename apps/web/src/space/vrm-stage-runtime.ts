@@ -2,8 +2,7 @@
 import {
   MAX_SPACE_FULL_AVATARS,
   MAX_VRM_ASSET_BYTES,
-  resolveSpaceAvatarSlot,
-  SPACE_AVATAR_SLOTS,
+  type SPACE_AVATAR_SLOTS,
   SPACE_TRANSITION_DURATION_MS,
   shouldRunSpaceRenderLoop,
   validateVrmGlbBinary,
@@ -18,7 +17,10 @@ import {
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { Space2DFloorProps } from "../components/space/Space2DFloor.js";
-import { deriveSpaceAgentState } from "../components/space/space-meta.js";
+import {
+  deriveSpaceAgentState,
+  resolveSpaceBaseAvatarSlot,
+} from "../components/space/space-meta.js";
 import { getBundledVrmaBinary, getBundledVrmBinary } from "./bundled-vrm-assets.js";
 
 export interface SpaceAvatarTarget {
@@ -491,14 +493,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
       const size = desk.scale * Math.min(1, 3 / Math.max(1, agents.length));
       for (const [j, a] of agents.entries()) {
         const summary = p.summariesById[a.threadId];
-        const family = summary
-          ? resolveSpaceAvatarSlot(
-              summary.preferredEngine,
-              summary.executionModel,
-              summary.modelFamily,
-            )
-          : a.slot;
-        const slot = SPACE_AVATAR_SLOTS.find((s) => s === family) ?? "openai";
+        const slot = resolveSpaceBaseAvatarSlot(a.slot, summary);
         const model = summary?.executionModel;
         const variant =
           model && state && Object.hasOwn(state.variants, model)
@@ -726,7 +721,15 @@ export function createSpaceStage(
   fallback: (reason: string) => void,
   onAvatarFallback?: (reasons: ReadonlySet<SpaceAvatarFallback>) => void,
 ) {
+  // Three.js はコンテキスト生成失敗をコンソールに出力するため、先に可用性を確認する。
+  const context = canvas.getContext("webgl2", {
+    antialias: false,
+    powerPreference: "low-power",
+    alpha: false,
+  });
+  if (!context || context.isContextLost()) throw new Error("WebGL unavailable");
   const renderer = new THREE.WebGLRenderer({
+    context,
     canvas,
     antialias: false,
     powerPreference: "low-power",

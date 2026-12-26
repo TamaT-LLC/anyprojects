@@ -374,6 +374,8 @@ export function App() {
   ) {
     const pool = createHostSessionPool(bridge);
     onCleanup(pool.dispose);
+    // Host ごとに Workspace を再作成する。選択や設定を引き継がず、表示中の画面だけを保つ。
+    const navigation = { spaceOpen: false };
     return (
       <HostLabelContext.Provider value={pool.currentLabel}>
         <Show
@@ -381,7 +383,7 @@ export function App() {
           keyed
           fallback={<HostLoading failed={!!pool.problem()} />}
         >
-          {(runtime) => <Workspace runtime={runtime} pool={pool} />}
+          {(runtime) => <Workspace runtime={runtime} pool={pool} navigation={navigation} />}
         </Show>
       </HostLabelContext.Provider>
     );
@@ -402,7 +404,11 @@ function HostLoading(props: { failed: boolean }) {
   );
 }
 
-function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostSessionPool }) {
+function Workspace(props: {
+  readonly runtime: HostRuntime;
+  readonly pool?: HostSessionPool;
+  readonly navigation?: { spaceOpen: boolean };
+}) {
   const pool = props.pool;
   const {
     store,
@@ -552,6 +558,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     () => {
       if (rightTab() === "thread") setRightTab("inspector");
     },
+    mobileBridge !== null,
   );
   if (store.state.composingChat) setFocusThreadId(chatDraftKey(store.state.projectId));
   onCleanup(
@@ -1195,6 +1202,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     const project = focus ? activeProject() : undefined;
     space.enter(project?.id, project ? (selectedThread()?.id ?? null) : null);
   };
+  const navigation = props.navigation;
+  if (navigation) {
+    if (navigation.spaceOpen) enterSpace(false);
+    createEffect(() => {
+      navigation.spaceOpen = space.open();
+    });
+  }
   const mobileSyncNotice = () =>
     mobileBridge !== null && !isWorkspaceCurrent()
       ? {

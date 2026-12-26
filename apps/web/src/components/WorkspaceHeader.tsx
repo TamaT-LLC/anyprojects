@@ -237,6 +237,31 @@ export function WorkspaceHeader(props: {
             )}
           </Show>
         </div>
+        <Show when={!props.space.isMobileCompanion}>
+          <fieldset class="flex items-center gap-1" aria-label={tr("Floor view")}>
+            <For each={["3d", "2d"] as const}>
+              {(mode) => (
+                <Button
+                  size="sm"
+                  variant={props.space.effectiveRenderer() === mode ? "secondary" : "ghost"}
+                  data-space-renderer-mode={mode}
+                  aria-pressed={props.space.effectiveRenderer() === mode}
+                  onClick={() => props.space.changeRenderer(mode)}
+                >
+                  {mode.toUpperCase()}
+                </Button>
+              )}
+            </For>
+          </fieldset>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-space-open-avatars="true"
+            onClick={() => props.space.setAvatarsOpen(true)}
+          >
+            {tr("Avatars")}
+          </Button>
+        </Show>
         <fieldset class="flex items-center gap-1" aria-label={tr("Motion")}>
           <For each={["live", "eco"] as const}>
             {(mode) => (
