@@ -1,4 +1,4 @@
-import type { TrustLevel } from "./domain.js";
+import type { PermissionEscalationReason, TrustLevel } from "./domain.js";
 import type { EngineId } from "./engines.js";
 import type {
   ModelFamily,
@@ -266,6 +266,8 @@ export interface DecisionEvidenceRef {
   /** `reason: "routing_update_proposal"` の Decision が適用する変更案。 */
   readonly routingPatch?: RoutingUpdatePatch | null;
   readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>> | null;
+  /** `kind: "permission"` の Decision が承認を求めた理由。 */
+  readonly escalationReason?: PermissionEscalationReason | null;
 }
 
 export interface DecisionBlockingScope {

@@ -356,7 +356,8 @@ CREATE TABLE permissions (
   resolved_at INTEGER,
   trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
   origin TEXT,
-  subscription_id TEXT
+  subscription_id TEXT,
+  escalation_reason_json TEXT -- Added in v25. Older rows stay NULL, meaning no recorded reason.
 );
 
 -- 5. Coordinator Durable Inbox

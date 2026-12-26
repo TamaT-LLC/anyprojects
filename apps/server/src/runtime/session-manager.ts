@@ -64,6 +64,8 @@ import {
   isPlaceholderToolSummary,
   matchesExtraAllowedCommands,
   normalizeToolCallDisplay,
+  type PermissionEscalationCode,
+  type PermissionEscalationReason,
   type PermissionMode,
   redactSecretElicitationContent,
   requestsPrivilegeEscalation,
@@ -1081,7 +1083,7 @@ function targetsProtectedFolder(
   return false;
 }
 
-export function evaluatePermissionPolicy(params: {
+export interface PermissionPolicyParams {
   readonly mcpServerConflict?: boolean;
   readonly invalidWrapperArguments?: boolean;
   readonly engine?: EngineId;
@@ -1098,6 +1100,8 @@ export function evaluatePermissionPolicy(params: {
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
   readonly protectedFolderRoots?: readonly string[];
+  /** 承認理由に付ける、`protectedFolderRoots` の各フォルダの ID。 */
+  readonly protectedFolderRepoIds?: ReadonlyMap<string, string>;
   readonly secretsDir?: string;
   readonly toolCwd?: string;
   readonly readOnly?: boolean;
@@ -1105,7 +1109,52 @@ export function evaluatePermissionPolicy(params: {
   readonly trustLevel?: TrustLevel;
   /** Extra shell-free commands approved on a running `ExecutionPlan.permissionEnvelope`. */
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
-}): PermissionPolicyOutcome {
+}
+
+export type PermissionPolicyResult =
+  | { readonly outcome: Exclude<PermissionPolicyOutcome, "escalate"> }
+  | { readonly outcome: "escalate"; readonly escalationReason: PermissionEscalationReason };
+
+export function evaluatePermissionPolicy(params: PermissionPolicyParams): PermissionPolicyOutcome {
+  return evaluatePermissionPolicyDetailed(params).outcome;
+}
+
+const AUTO_ALLOW: PermissionPolicyResult = { outcome: "auto_allow" };
+const DENY_COORDINATOR: PermissionPolicyResult = { outcome: "deny_coordinator" };
+
+function escalate(code: PermissionEscalationCode): PermissionPolicyResult {
+  return { outcome: "escalate", escalationReason: { code } };
+}
+
+/** 保護フォルダに触れた要求について、どのフォルダかを特定する。 */
+function describeProtectedFolderEscalation(
+  params: PermissionPolicyParams,
+  roots: readonly string[],
+): PermissionPolicyResult {
+  const touches = (candidates: readonly string[]) =>
+    targetsProtectedFolder(
+      params.rawInput,
+      params.toolKind === "execute",
+      params.worktreePath,
+      candidates,
+    );
+  // 対象のパスを解決できない要求は、保護フォルダがなくても一致する。触れたとは断定しない。
+  const root = touches([]) ? undefined : roots.find((candidate) => touches([candidate]));
+  if (root === undefined) return escalate("outside_worktree");
+  const folderRepoId = params.protectedFolderRepoIds?.get(root);
+  return {
+    outcome: "escalate",
+    escalationReason: {
+      code: "unassigned_local_folder",
+      ...(folderRepoId !== undefined ? { folderRepoId } : {}),
+      folderName: basename(root),
+    },
+  };
+}
+
+export function evaluatePermissionPolicyDetailed(
+  params: PermissionPolicyParams,
+): PermissionPolicyResult {
   const hasExplicitToolName = params.hasExplicitToolName !== false;
   const mcpServer = resolvePermissionMcpServer({
     toolName: params.toolName,
@@ -1136,7 +1185,7 @@ export function evaluatePermissionPolicy(params: {
       true,
     )
   )
-    return "deny_secret";
+    return { outcome: "deny_secret" };
 
   const eager = params.engine === "antigravity" && params.toolName.startsWith(EAGER_PREFIX);
   if (
@@ -1148,18 +1197,22 @@ export function evaluatePermissionPolicy(params: {
       mcpServer !== undefined &&
       mcpServer !== ANYPROJECTS_MCP_SERVER_NAME)
   )
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("mcp_validation_required");
   const builtin = eager
     ? eagerBuiltin && (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
     : isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName);
   if (builtin) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
-    return "auto_allow";
+    return AUTO_ALLOW;
   }
 
   // カタログ外の名前を信頼済み外部 MCP として再許可しない。
   if (eager && mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("mcp_validation_required");
 
   const privileged =
     params.privileged ??
@@ -1168,19 +1221,21 @@ export function evaluatePermissionPolicy(params: {
       params.toolKind === "execute" ? params.title : undefined,
     );
   if (privileged)
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("privileged_command");
 
   if (params.role === "coordinator") {
     if (mcpServer !== undefined) {
       // Only explicitly trusted turns auto-allow external MCP tools (fail-closed when omitted or untrusted),
       // matching Lean `untrusted_external_mcp_requires_approval` and docs §3.1(3).
-      return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
+      return params.trustLevel === "trusted" ? AUTO_ALLOW : escalate("untrusted_turn");
     }
-    return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
+    return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? AUTO_ALLOW : DENY_COORDINATOR;
   }
 
   if (params.readOnly === true && !COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
-    return "deny_coordinator";
+    return DENY_COORDINATOR;
   }
 
   if (
@@ -1194,11 +1249,11 @@ export function evaluatePermissionPolicy(params: {
       params.protectedFolderRoots,
     )
   )
-    return "escalate";
+    return describeProtectedFolderEscalation(params, params.protectedFolderRoots);
 
   if (mcpServer !== undefined) {
     // External MCP tools for workers/chat also fail closed unless explicitly trusted.
-    return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
+    return params.trustLevel === "trusted" ? AUTO_ALLOW : escalate("untrusted_turn");
   }
 
   if (
@@ -1206,38 +1261,37 @@ export function evaluatePermissionPolicy(params: {
     !params.readOnly &&
     (params.role === "worker" || params.role === "chat")
   ) {
-    if (params.permissionMode === "auto_trusted") return "auto_allow";
+    if (params.permissionMode === "auto_trusted") return AUTO_ALLOW;
     if (
       params.permissionMode === "auto_worktree" &&
       params.toolKind === "execute" &&
       params.worktreePath &&
       isLocalWorktreeCommand(params.rawInput, params.worktreePath)
     )
-      return "auto_allow";
+      return AUTO_ALLOW;
   }
 
   // Worker policy (docs/03 §3.2):
   // - 書き込みの自動許可は自身の作業ツリー内に限定する
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
-    if (!params.worktreePath || params.trustLevel !== "trusted") {
-      // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
-      return "escalate";
-    }
+    // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
+    if (params.trustLevel !== "trusted") return escalate("untrusted_turn");
+    if (!params.worktreePath) return escalate("outside_worktree");
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
     if (paths.length > 0 && areAllPathsInsideDirectory(paths, params.worktreePath)) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
-    return "escalate";
+    return escalate("outside_worktree");
   }
 
   if (COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
     if (paths.length === 0) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
     if (params.worktreePath && areAllPathsInsideDirectory(paths, params.worktreePath)) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
     if (
       (params.role === "worker" || params.role === "chat") &&
@@ -1254,9 +1308,9 @@ export function evaluatePermissionPolicy(params: {
           return roots.some((root) => areAllPathsInsideDirectory([target], root));
         })
       )
-        return "auto_allow";
+        return AUTO_ALLOW;
     }
-    return "escalate";
+    return escalate("outside_worktree");
   }
 
   if (
@@ -1268,10 +1322,15 @@ export function evaluatePermissionPolicy(params: {
     matchesExtraAllowedCommands(params.rawInput, params.extraAllowedCommands) &&
     areCommandRawInputPathsWithinWorktree(params.rawInput, params.worktreePath)
   ) {
-    return "auto_allow";
+    return AUTO_ALLOW;
   }
 
-  return "escalate";
+  if (params.trustLevel !== "trusted") return escalate("untrusted_turn");
+  return escalate(
+    params.permissionMode === "auto_worktree" && params.toolKind === "execute"
+      ? "auto_worktree_rejected"
+      : "standard_mode",
+  );
 }
 
 // 確認画面では切り詰めず、方向制御文字や不可視の空白を明示する。
@@ -8501,9 +8560,10 @@ export class SessionManager {
                   isCurrentLocalFolder(folder),
               )
             : undefined;
-        const policy = attachmentViolation
-          ? "deny_coordinator"
-          : evaluatePermissionPolicy({
+        const unassignedFolders = localFolders.filter((folder) => folder.id !== assignedFolder?.id);
+        const policyResult: PermissionPolicyResult = attachmentViolation
+          ? DENY_COORDINATOR
+          : evaluatePermissionPolicyDetailed({
               engine: session.engine,
               catalogRole: session.catalogRole,
               mcpServerConflict: event.mcpServerConflict === true,
@@ -8521,9 +8581,10 @@ export class SessionManager {
                 ? { hasExplicitToolName: event.hasExplicitToolName }
                 : {}),
               additionalReadableRoots,
-              protectedFolderRoots: localFolders
-                .filter((folder) => folder.id !== assignedFolder?.id)
-                .map((folder) => folder.rootPath),
+              protectedFolderRoots: unassignedFolders.map((folder) => folder.rootPath),
+              protectedFolderRepoIds: new Map(
+                unassignedFolders.map((folder) => [folder.rootPath, folder.id]),
+              ),
               worktreePath:
                 role === "chat"
                   ? session.cwd
@@ -8534,6 +8595,8 @@ export class SessionManager {
               trustLevel: activeTurnTrust,
               ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
             });
+
+        const policy = policyResult.outcome;
 
         if (policy === "auto_allow") {
           recordDecision("approved");
@@ -8622,6 +8685,9 @@ export class SessionManager {
             ...(privileged ? { privileged: true } : {}),
             trustLevel: activeTurnTrust,
             origin: "acp",
+            ...(policyResult.outcome === "escalate"
+              ? { escalationReason: policyResult.escalationReason }
+              : {}),
           },
         });
         break;

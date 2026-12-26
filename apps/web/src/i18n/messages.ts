@@ -255,6 +255,19 @@ export const en = {
   "Batch Permission Controls": "Batch Permission Controls",
   "Approve once": "Approve once",
   "One thread is waiting for approval.": "One thread is waiting for approval.",
+  "Why approval is needed:": "Why approval is needed:",
+  "Touches another connected folder ({p0})": "Touches another connected folder ({p0})",
+  "Touches another connected folder": "Touches another connected folder",
+  "Could not confirm it stays inside the assigned work area":
+    "Could not confirm it stays inside the assigned work area",
+  "Could not confirm this command is safe and limited to the work area":
+    "Could not confirm this command is safe and limited to the work area",
+  "Requests administrator privileges": "Requests administrator privileges",
+  "Comes from an untrusted turn": "Comes from an untrusted turn",
+  "The current permission mode asks before this kind of action":
+    "The current permission mode asks before this kind of action",
+  "Could not verify the MCP server or its arguments":
+    "Could not verify the MCP server or its arguments",
   "Privileged command": "Privileged command",
   "Individual approval is required. Privileged execution cannot be stopped once started.":
     "Individual approval is required. Privileged execution cannot be stopped once started.",
@@ -2665,6 +2678,18 @@ export const ja = {
   "Batch Permission Controls": "権限の一括操作",
   "Approve once": "今回だけ承認",
   "One thread is waiting for approval.": "1 件のスレッドが承認を待っています。",
+  "Why approval is needed:": "承認が必要な理由：",
+  "Touches another connected folder ({p0})": "未割当の接続フォルダ（{p0}）への操作",
+  "Touches another connected folder": "未割当の接続フォルダへの操作",
+  "Could not confirm it stays inside the assigned work area":
+    "割り当てられた作業領域内の操作と確認できません",
+  "Could not confirm this command is safe and limited to the work area":
+    "作業領域内で完結する安全なコマンドと確認できません",
+  "Requests administrator privileges": "管理者権限を要求しています",
+  "Comes from an untrusted turn": "信頼されていないターンからの要求です",
+  "The current permission mode asks before this kind of action":
+    "現在の権限モードでは確認が必要な操作です",
+  "Could not verify the MCP server or its arguments": "MCP サーバーまたは引数を確認できません",
   "Privileged command": "特権コマンド",
   "Individual approval is required. Privileged execution cannot be stopped once started.":
     "個別に承認が必要です。特権実行の開始後は強制停止できません",

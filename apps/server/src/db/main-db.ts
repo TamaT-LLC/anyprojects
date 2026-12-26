@@ -167,7 +167,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 24;
+const MAIN_DB_SCHEMA_VERSION = 25;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -645,6 +645,7 @@ interface RawPermissionRow {
   trust_level?: string | null;
   origin?: string | null;
   subscription_id?: string | null;
+  escalation_reason_json?: string | null;
 }
 
 interface RawEventRow {
@@ -1552,7 +1553,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 88 &&
+      ) === 89 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1662,6 +1663,7 @@ export class MainDb {
           ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
           ["origin", "TEXT"],
           ["subscription_id", "TEXT"],
+          ["escalation_reason_json", "TEXT"],
         ]);
         ensureColumns(this.writer, "coordinator_inbox", [["summary", "TEXT"]]);
         ensureColumns(this.writer, "subscriptions", [
@@ -1708,7 +1710,7 @@ export class MainDb {
       })();
     } else {
       // Idempotently ensure lightweight partial/expression indexes added for bounded snapshot
-      // queries on existing schema-version-24 databases without bumping user_version.
+      // queries on up-to-date databases without bumping user_version.
       const existingBoundedIndexes = Number(
         (
           this.writer

@@ -56,6 +56,10 @@ const MODEL_OR_EFFORT_CONFIG_IDS = new Set([
   "reasoning_effort",
 ]);
 const MODEL_CONFIG_CANDIDATE_IDS: readonly string[] = ["model"];
+/** 許可の判定を AnyProjects に一元化するため、Claude は常に「毎回確認する」モードで動かす。 */
+const CLAUDE_PERMISSION_MODE = "default";
+const PERMISSION_MODE_CONFIG_ID = "mode";
+const MAX_PERMISSION_MODE_SYNC_ATTEMPTS = 3;
 const EFFORT_CONFIG_CANDIDATE_IDS: readonly string[] = [
   "effort",
   "thought_level",
@@ -1392,6 +1396,11 @@ export class AcpSessionClient {
   private suppressingReplay = false;
   private suppressedReplayCount = 0;
   private activePromptCount = 0;
+  private cancelGeneration = 0;
+  private supportsInitialConfigOptions = false;
+  /** エージェントが最後に報告した権限モード。未報告なら undefined。 */
+  private reportedPermissionMode: string | undefined;
+  private permissionModeSync: Promise<void> | undefined;
 
   public constructor(options: AcpSessionClientOptions) {
     this.engine = options.engine;
@@ -1625,6 +1634,9 @@ export class AcpSessionClient {
     const rawResult = asRecord(raw);
     const caps = deriveEngineCaps(this.engine, rawResult);
     this.caps = caps;
+    this.supportsInitialConfigOptions = isRecord(
+      asRecord(asRecord(rawResult["agentCapabilities"])["sessionCapabilities"])["options"],
+    );
     return { caps, rawResult };
   }
 
@@ -1649,6 +1661,7 @@ export class AcpSessionClient {
     if (mergedMeta) {
       payload["_meta"] = mergedMeta;
     }
+    this.preparePermissionMode(payload);
 
     this.toolMetadata.clear();
     this.sessionConfigOptions = [];
@@ -1671,11 +1684,13 @@ export class AcpSessionClient {
     this.sessionId = sessionId;
     this.sessionModels = rawResult["models"];
     this.captureConfigOptions(rawResult["configOptions"]);
+    this.capturePermissionMode(rawResult["modes"], rawResult["configOptions"]);
     this.captureAvailableCommands(rawResult["availableCommands"]);
     const tierLabel = extractAntigravityTierLabel(rawResult);
     if (tierLabel) {
       this.emitEvent({ type: "PlanTierDetected", engine: this.engine, planLabel: tierLabel });
     }
+    await this.ensurePermissionMode(sessionId, params.timeoutMs);
 
     return {
       sessionId,
@@ -1702,6 +1717,7 @@ export class AcpSessionClient {
     if (mergedMeta) {
       payload["_meta"] = mergedMeta;
     }
+    this.preparePermissionMode(payload);
 
     this.suppressingReplay = suppressReplay;
     this.suppressedReplayCount = 0;
@@ -1730,7 +1746,9 @@ export class AcpSessionClient {
       this.cachedModelConfigOption = undefined;
       this.cachedEffortConfigOption = undefined;
       this.captureConfigOptions(rawResult["configOptions"]);
+      this.capturePermissionMode(rawResult["modes"], rawResult["configOptions"]);
       this.captureAvailableCommands(rawResult["availableCommands"]);
+      await this.ensurePermissionMode(effectiveSessionId, params.timeoutMs);
       return {
         sessionId: effectiveSessionId,
         returnedSessionId,
@@ -1784,7 +1802,7 @@ export class AcpSessionClient {
       });
       const rawResult = asRecord(raw);
       if (rawResult["configOptions"] !== undefined) {
-        this.captureConfigOptions(rawResult["configOptions"]);
+        this.captureConfigOptions(rawResult["configOptions"], targetSessionId);
       }
       return {
         applied: true,
@@ -2015,6 +2033,31 @@ export class AcpSessionClient {
       });
     }
 
+    const cancelGeneration = this.cancelGeneration;
+    const modeSync = this.ensurePermissionMode(targetSessionId);
+    if (modeSync) {
+      await modeSync;
+      // モードの同期中に中断された場合は、プロンプトを送らずに終える。
+      if (cancelGeneration !== this.cancelGeneration) {
+        const cancelSemantics = this.getCancelSemantics();
+        const rewound = cancelSemantics === "rewind";
+        this.emitEvent({
+          type: "TurnEnded",
+          sessionId: targetSessionId,
+          stopReason: "cancelled",
+          cancelSemantics,
+          rewound,
+        });
+        return {
+          sessionId: targetSessionId,
+          stopReason: "cancelled",
+          cancelSemantics,
+          rewound,
+          rawResult: {},
+        };
+      }
+    }
+
     const promptBlocks: readonly AcpContentBlock[] =
       typeof params.prompt === "string" ? [{ type: "text", text: params.prompt }] : params.prompt;
 
@@ -2102,6 +2145,7 @@ export class AcpSessionClient {
   public async cancel(sessionId?: string): Promise<CancelSessionResult> {
     const targetSessionId = sessionId ?? this.sessionId;
     const cancelSemantics = this.getCancelSemantics();
+    this.cancelGeneration += 1;
     // Always reply cancelled to pending permission & elicitation requests first so
     // the agent never deadlocks waiting for user input while handling cancel.
     const cancelledPermissionCount = this.cancelPendingPermissions(targetSessionId);
@@ -3286,6 +3330,8 @@ export class AcpSessionClient {
       const replayUpdate = asRecord(replayParams["update"]);
       if (replayUpdate["sessionUpdate"] === "available_commands_update") {
         this.captureAvailableCommands(replayUpdate["availableCommands"]);
+      } else if (replayUpdate["sessionUpdate"] === "current_mode_update") {
+        this.capturePermissionMode(replayUpdate, undefined);
       }
       this.suppressedReplayCount += 1;
       return;
@@ -3511,7 +3557,16 @@ export class AcpSessionClient {
       }
 
       case "config_option_update": {
-        this.captureConfigOptions(update["configOptions"]);
+        this.captureConfigOptions(update["configOptions"], sessionId);
+        this.reassertPermissionMode(sessionId);
+        return;
+      }
+
+      case "current_mode_update": {
+        if (sessionId === this.sessionId) {
+          this.capturePermissionMode(update, undefined);
+          this.reassertPermissionMode(sessionId);
+        }
         return;
       }
 
@@ -3648,12 +3703,113 @@ export class AcpSessionClient {
     );
   }
 
-  private captureConfigOptions(raw: unknown): void {
+  private captureConfigOptions(raw: unknown, sessionId = this.sessionId): void {
     if (!Array.isArray(raw)) {
       return;
     }
     this.sessionConfigOptions = raw.filter(isRecord);
     this.syncCachedConfigOptions();
+    if (sessionId === this.sessionId) this.capturePermissionMode(undefined, raw);
+  }
+
+  private preparePermissionMode(payload: Record<string, unknown>): void {
+    this.reportedPermissionMode = undefined;
+    if (this.engine === "claude" && this.supportsInitialConfigOptions) {
+      payload["configOptions"] = [
+        { configId: PERMISSION_MODE_CONFIG_ID, value: CLAUDE_PERMISSION_MODE },
+      ];
+    }
+  }
+
+  private capturePermissionMode(modes: unknown, configOptions: unknown): void {
+    if (this.engine !== "claude") return;
+    const option = Array.isArray(configOptions)
+      ? configOptions.find((item) => asRecord(item)["id"] === PERMISSION_MODE_CONFIG_ID)
+      : undefined;
+    const reported = [asRecord(modes)["currentModeId"], asRecord(option)["currentValue"]].filter(
+      (mode): mode is string => typeof mode === "string" && mode.length > 0,
+    );
+    // 2 つの報告が食い違うときは、同期が必要な側を採用する。
+    const mode = reported.find((item) => item !== CLAUDE_PERMISSION_MODE) ?? reported[0];
+    if (mode !== undefined) this.reportedPermissionMode = mode;
+  }
+
+  private hasPermissionModeDrift(): boolean {
+    return (
+      this.reportedPermissionMode !== undefined &&
+      this.reportedPermissionMode !== CLAUDE_PERMISSION_MODE
+    );
+  }
+
+  /** ずれがあるときだけ同期する。戻せなければ拒否し、別モードのままターンを始めない。 */
+  private ensurePermissionMode(
+    sessionId: string,
+    timeoutMs = this.defaultRequestTimeoutMs,
+  ): Promise<void> | undefined {
+    if (sessionId !== this.sessionId) return undefined;
+    if (!this.permissionModeSync && this.hasPermissionModeDrift()) {
+      this.permissionModeSync = this.syncPermissionMode(sessionId, timeoutMs).finally(() => {
+        this.permissionModeSync = undefined;
+      });
+    }
+    return this.permissionModeSync;
+  }
+
+  /** ターンの途中でモードが変わったときも戻す。失敗は次のターン開始前に再試行する。 */
+  private reassertPermissionMode(sessionId: string): void {
+    // plan は変更を自動許可しない。途中で解除すると計画の承認が壊れるため、次のターンで戻す。
+    if (this.reportedPermissionMode === "plan") return;
+    this.ensurePermissionMode(sessionId)?.catch((error: unknown) => {
+      this.diagnostics.push(
+        `Failed to restore Claude permission mode: ${error instanceof Error ? error.message : "unknown"}`,
+      );
+    });
+  }
+
+  private async syncPermissionMode(sessionId: string, timeoutMs: number): Promise<void> {
+    for (let attempt = 0; attempt < MAX_PERMISSION_MODE_SYNC_ATTEMPTS; attempt += 1) {
+      const drifted = this.reportedPermissionMode;
+      // 応答より先に届いた報告を上書きしないよう、要求中は未報告に戻す。
+      this.reportedPermissionMode = undefined;
+      try {
+        await this.requestPermissionMode(sessionId, timeoutMs);
+      } catch (error) {
+        if (sessionId === this.sessionId) this.reportedPermissionMode ??= drifted;
+        throw error;
+      }
+      if (sessionId !== this.sessionId) return;
+      this.reportedPermissionMode ??= CLAUDE_PERMISSION_MODE;
+      if (!this.hasPermissionModeDrift()) return;
+    }
+    throw new UnknownEngineError({
+      engine: this.engine,
+      message: `Claude did not switch to permission mode "${CLAUDE_PERMISSION_MODE}" (reported "${this.reportedPermissionMode}")`,
+      stderr: this.getStderr(),
+    });
+  }
+
+  private async requestPermissionMode(sessionId: string, timeoutMs: number): Promise<void> {
+    try {
+      await this.sendRequest(
+        "session/set_mode",
+        { sessionId, modeId: CLAUDE_PERMISSION_MODE },
+        { timeoutMs },
+      );
+    } catch (error) {
+      if (
+        !(error instanceof AcpEngineError) ||
+        error.rpcCode !== JSON_RPC_METHOD_NOT_FOUND ||
+        !this.sessionConfigOptions.some((option) => option["id"] === PERMISSION_MODE_CONFIG_ID)
+      ) {
+        throw error;
+      }
+      const raw = await this.sendRequest(
+        "session/set_config_option",
+        { sessionId, configId: PERMISSION_MODE_CONFIG_ID, value: CLAUDE_PERMISSION_MODE },
+        { timeoutMs },
+      );
+      this.captureConfigOptions(asRecord(raw)["configOptions"], sessionId);
+    }
   }
 
   private findConfigOption(
@@ -3718,7 +3874,7 @@ export class AcpSessionClient {
         );
         const rawResult = asRecord(raw);
         if (rawResult["configOptions"] !== undefined) {
-          this.captureConfigOptions(rawResult["configOptions"]);
+          this.captureConfigOptions(rawResult["configOptions"], targetSessionId);
         }
         return {
           applied: true,

@@ -48,7 +48,7 @@ import {
   resolveEffectiveCircuitState,
 } from "./inspector-helpers.js";
 import { formatReminderTime } from "./LeftSidebar.js";
-import { PermissionCard, PrivilegedReview } from "./PermissionCard.js";
+import { EscalationReasonLine, PermissionCard, PrivilegedReview } from "./PermissionCard.js";
 import { PrivilegedCommandCard } from "./PrivilegedCommandCard.js";
 import { ResumeButton } from "./ProjectActivity.js";
 import { RoutingPatchTable } from "./RoutingPatchTable.js";
@@ -860,6 +860,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                         </span>
                       </Show>
                     </div>
+
+                    <EscalationReasonLine reason={decision.evidence?.escalationReason} />
 
                     <Show when={decision.evidence}>
                       {(ev) => (

@@ -8841,6 +8841,7 @@ export function decide(
           : {}),
         ...(command.origin !== undefined ? { origin: command.origin } : {}),
         ...(permissionSubscriptionId ? { subscriptionId: permissionSubscriptionId } : {}),
+        ...(command.escalationReason ? { escalationReason: command.escalationReason } : {}),
       };
       events.push(
         {
@@ -11141,6 +11142,7 @@ export function decide(
           trustLevel: "untrusted",
           origin: "mcp_spawn_worker",
           ...(spawnSubscriptionId ? { subscriptionId: spawnSubscriptionId } : {}),
+          escalationReason: { code: "untrusted_turn" },
         };
         events.push({
           eventId: ctx.nextId(),
@@ -12390,6 +12392,7 @@ export function decide(
           trustLevel: "untrusted",
           origin: "mcp_fork_arena",
           ...(arenaSubscriptionId ? { subscriptionId: arenaSubscriptionId } : {}),
+          escalationReason: { code: "untrusted_turn" },
         };
         events.push({
           eventId: ctx.nextId(),

@@ -12,6 +12,7 @@ import type {
   InboxItemKind,
   MaxRepairAttempts,
   PermissionDecision,
+  PermissionEscalationReason,
   PermissionMode,
   PermissionOrigin,
   ProjectRepositoryKind,
@@ -313,6 +314,7 @@ export interface RequestPermissionCommand {
   /** Omitted = `"acp"`. */
   readonly origin?: PermissionOrigin;
   readonly subscriptionId?: string | null;
+  readonly escalationReason?: PermissionEscalationReason | null;
 }
 
 export interface ResolvePermissionCommand {

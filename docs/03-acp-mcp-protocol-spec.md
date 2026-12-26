@@ -173,6 +173,29 @@ Project Settings と Coordinator の Composer でプロジェクト既定値を�
 
 Coordinator と readOnly スレッドの非読取ホスト操作は常に拒否する。外部 Subscription 等による untrusted ターンや信頼度未指定時には緩和せず、変更、実行、外部 MCP は承認に回す。内蔵 MCP の Worker 起動には §2 の承認規則が適用される。
 
+#### Claude の権限モードの固定
+Claude の ACP セッションは常に `default`（Manual）で動かし、許可と拒否を上記の `PermissionMode` に一元化する。`~/.claude/settings.json` の `permissions.defaultMode` や、アダプタの既定値 `auto` には従わない。
+
+* `initialize` が `sessionCapabilities.options` を広告した場合は、`session/new` と `session/load`（fast fork を含む）の `configOptions` に `mode = "default"` を指定する。
+* 応答、`current_mode_update`、`config_option_update` で別のモードが報告されたら `session/set_mode` で戻す。`-32601` の場合は、広告された `mode` 設定を `session/set_config_option` で変更する。
+* ターンの途中でも戻す。ただし `plan` は計画の承認を壊さないよう維持し、次のターンの前に戻す。
+* 戻せない場合はセッションの開始または `session/prompt` の送信を中止する。モードを報告しないアダプタには何も送らない。
+
+#### 承認を求めた理由（`escalationReason`）
+ポリシーが承認に回した要求には、判定した分岐を `Permission.escalationReason` と Decision の `evidence.escalationReason` に記録する。判定結果は変えない。記録のない旧データや未知のコードでは理由を表示しない。
+
+| `code` | 承認に回した理由 |
+| :--- | :--- |
+| `unassigned_local_folder` | 割り当てられていない接続フォルダに触れる。`folderRepoId` と `folderName` で対象を示す |
+| `outside_worktree` | 対象が作業領域の外にある、または中に収まると確認できない |
+| `auto_worktree_rejected` | `auto_worktree` の実行要求を、作業領域内の安全なコマンドと確認できない |
+| `privileged_command` | 特権コマンドを検出した |
+| `untrusted_turn` | ターンが untrusted、または信頼度が未指定。untrusted ターンからの `spawn_worker` / `fork_arena` を含む |
+| `standard_mode` | 現在のモードがこの種類の操作を自動許可しない。`auto_worktree` での `fetch` なども含む |
+| `mcp_validation_required` | MCP の接続先が矛盾している、または引数を解釈できない |
+
+supervisor にも配信されるため、`folderName` はパスの末尾だけとし、絶対パスを含めない。
+
 #### standard のファイル操作と承認要求
 * 自動許可（`trusted` ターン）: 自身の割り当て `worktree_path` または専用 Workspace 配下へのファイル読み書き、および `"anyprojects"` MCP ツール。
 * 人間への非同期承認要求（UI Permission Tray & OS 通知）: `worktree_path` 外への書き込み、`git push`、破壊的コマンド、外部ネットワーク送信、および `trustLevel = "untrusted"` ターン（承認済み外部 Subscription 由来 Worker を含む）におけるファイル変更・外部通信（Coordinator に同期承認させると循環待ちデッドロックになるため、承認主体は常に人間または事前定義ルールとする）。

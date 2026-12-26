@@ -373,6 +373,7 @@ export function buildPermissionDecisionFromAcp(
     recommendedOptionId: permission.privileged || trustLevel === "untrusted" ? null : "approve",
     evidence: {
       summary: permission.inputSummary,
+      ...(permission.escalationReason ? { escalationReason: permission.escalationReason } : {}),
     },
     blockingScope: buildBlockingScope(
       state,

@@ -1,7 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ALL_PERMISSION_MODES, CHAT_SCOPE, type Command } from "@anyprojects/contracts";
+import { basename, join } from "node:path";
+import {
+  ALL_PERMISSION_MODES,
+  CHAT_SCOPE,
+  type Command,
+  type PermissionEscalationReason,
+} from "@anyprojects/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
@@ -10,6 +15,7 @@ import {
   allowsImmediateMcpInput,
   allowsStagedAttachmentAccess,
   evaluatePermissionPolicy,
+  evaluatePermissionPolicyDetailed,
   privilegedInputSummary,
 } from "../src/runtime/session-manager.js";
 
@@ -581,7 +587,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(24);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
       expect(
         db.writer
           .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
@@ -639,7 +645,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(24);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");
@@ -702,6 +708,206 @@ describe("Permission Mode", () => {
       expect(db.readWorkspaceSnapshot(CHAT_SCOPE).state.threads["chat"]?.permissionMode).toBe(
         "auto_trusted",
       );
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("承認を求めた理由", () => {
+  const base = {
+    role: "worker",
+    toolName: "tool",
+    toolKind: "execute",
+    trustLevel: "trusted",
+    permissionMode: "standard",
+    rawInput: { command: "curl example.com" },
+  } as const;
+  const reasonOf = (params: Parameters<typeof evaluatePermissionPolicyDetailed>[0]) => {
+    const result = evaluatePermissionPolicyDetailed(params);
+    expect(evaluatePermissionPolicy(params)).toBe(result.outcome);
+    return result.outcome === "escalate" ? result.escalationReason : result.outcome;
+  };
+
+  it("承認に回した分岐ごとに理由を返す", () => {
+    const worktreePath = fixture();
+    const input = { ...base, worktreePath };
+    const sudo = { command: "sudo id" };
+    const outside = { path: "/etc/hosts" };
+    for (const [params, code] of [
+      [input, "standard_mode"],
+      [{ ...input, toolKind: "fetch" }, "standard_mode"],
+      [{ ...input, permissionMode: "auto_worktree" }, "auto_worktree_rejected"],
+      [{ ...input, permissionMode: "auto_worktree", toolKind: "fetch" }, "standard_mode"],
+      [{ ...input, permissionMode: "auto_trusted", rawInput: sudo }, "privileged_command"],
+      [{ ...input, trustLevel: "untrusted", rawInput: sudo }, "privileged_command"],
+      [{ ...input, trustLevel: "untrusted" }, "untrusted_turn"],
+      [{ ...input, trustLevel: "untrusted", mcpServer: "mail" }, "untrusted_turn"],
+      [
+        { ...input, role: "coordinator", trustLevel: "untrusted", mcpServer: "mail" },
+        "untrusted_turn",
+      ],
+      [
+        { ...input, trustLevel: "untrusted", toolKind: "write", rawInput: { path: "a" } },
+        "untrusted_turn",
+      ],
+      [{ ...input, toolKind: "write", rawInput: outside }, "outside_worktree"],
+      [{ ...input, toolKind: "write", rawInput: {} }, "outside_worktree"],
+      [{ ...input, toolKind: "read", rawInput: outside }, "outside_worktree"],
+      [
+        { ...input, worktreePath: null, toolKind: "write", rawInput: { path: "a" } },
+        "outside_worktree",
+      ],
+      [{ ...input, mcpServerConflict: true }, "mcp_validation_required"],
+      [{ ...input, invalidWrapperArguments: true }, "mcp_validation_required"],
+    ] as const) {
+      expect(reasonOf(params), JSON.stringify(params)).toEqual({ code });
+    }
+    const { trustLevel: _omitted, ...unspecified } = input;
+    expect(reasonOf(unspecified)).toEqual({ code: "untrusted_turn" });
+    expect(reasonOf({ ...input, toolKind: "write", rawInput: { path: "a" } })).toBe("auto_allow");
+    expect(reasonOf({ ...input, role: "coordinator" })).toBe("deny_coordinator");
+  });
+
+  it("触れた接続フォルダを特定し、絶対パスは含めない", () => {
+    const worktreePath = fixture();
+    const [first, second] = [fixture(), join(fixture(), "docs folder")];
+    mkdirSync(second);
+    const params = {
+      ...base,
+      permissionMode: "auto_trusted",
+      worktreePath,
+      protectedFolderRoots: [first, second],
+      protectedFolderRepoIds: new Map([
+        [first, "repo-1"],
+        [second, "repo-2"],
+      ]),
+    } as const;
+    const expected = {
+      code: "unassigned_local_folder",
+      folderRepoId: "repo-2",
+      folderName: "docs folder",
+    };
+    const write = reasonOf({
+      ...params,
+      toolKind: "write",
+      rawInput: { path: join(second, "a.md") },
+    });
+    expect(write).toEqual(expected);
+    expect(reasonOf({ ...params, rawInput: { command: `touch "${second}/a.md"` } })).toEqual(
+      expected,
+    );
+    expect(JSON.stringify(write)).not.toContain(second);
+    const { protectedFolderRepoIds: _ids, ...withoutIds } = params;
+    expect(reasonOf({ ...withoutIds, rawInput: { path: first } })).toEqual({
+      code: "unassigned_local_folder",
+      folderName: basename(first),
+    });
+  });
+
+  it("対象のパスを解決できない場合は、特定のフォルダに触れたとは示さない", () => {
+    expect(
+      reasonOf({
+        ...base,
+        permissionMode: "auto_trusted",
+        worktreePath: fixture(),
+        protectedFolderRoots: [fixture()],
+        rawInput: { command: "echo file://remote-host/share/a.md" },
+      }),
+    ).toEqual({ code: "outside_worktree" });
+  });
+
+  it("v24 の承認履歴を維持して列を補い、新しい理由を保存・復元する", () => {
+    const path = join(fixture(), "main.db");
+    let db = new MainDb(path);
+    let state = createEmptyOrchestratorState();
+    let seq = 0;
+    const nextId = () => String(++seq);
+    const apply = (command: Command & { projectId: string }) => {
+      const ctx = { now: ++seq, commandId: nextId(), nextId };
+      const result = decide(state, command, ctx);
+      state = result.nextState;
+      return new EventSink(db).commit({
+        ...ctx,
+        commandType: command.type,
+        projectId: command.projectId,
+        events: result.events,
+        outboxEffects: result.outboxEffects,
+      });
+    };
+    const request = (permissionId: string, escalationReason?: PermissionEscalationReason) =>
+      apply({
+        type: "RequestPermission",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        turnId: "turn",
+        permissionId,
+        engineGeneration: 1,
+        acpRequestId: permissionId,
+        toolName: "bash",
+        toolKind: "execute",
+        inputSummary: "ls",
+        ...(escalationReason ? { escalationReason } : {}),
+      });
+    const columns = () =>
+      db.writer
+        .prepare("SELECT name FROM pragma_table_info('permissions') WHERE name LIKE 'escalation%'")
+        .all();
+    const reason = {
+      code: "unassigned_local_folder",
+      folderRepoId: "repo",
+      folderName: "docs",
+    } as const;
+    try {
+      apply({
+        type: "StartChat",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        turnId: "turn",
+        userMessageId: "msg",
+        engine: "codex",
+        text: "hi",
+      });
+      request("old");
+      db.writer.exec("ALTER TABLE permissions DROP COLUMN escalation_reason_json");
+      db.writer.pragma("user_version = 24");
+      db.close();
+      for (let i = 0; i < 2; i++) {
+        db = new MainDb(path);
+        expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+        expect(columns()).toEqual([{ name: "escalation_reason_json" }]);
+        expect(db.readOrchestratorState().permissions["old"]).toMatchObject({ status: "pending" });
+        if (i === 0) db.close();
+      }
+      expect(db.readOrchestratorState().permissions["old"]).not.toHaveProperty("escalationReason");
+
+      request("new", reason);
+      const restored = db.readOrchestratorState();
+      expect(restored.permissions["new"]?.escalationReason).toEqual(reason);
+      expect(restored.decisions["decision:perm:new"]?.evidence?.escalationReason).toEqual(reason);
+      expect(restored.decisions["decision:perm:old"]?.evidence).not.toHaveProperty(
+        "escalationReason",
+      );
+      expect(
+        apply({
+          type: "ResolvePermission",
+          projectId: CHAT_SCOPE,
+          permissionId: "new",
+          decision: "denied",
+        }).ops,
+      ).toContainEqual(
+        expect.objectContaining({
+          op: "permission.upserted",
+          permission: expect.objectContaining({ status: "denied", escalationReason: reason }),
+        }),
+      );
+      const store = db.writer.prepare("UPDATE permissions SET escalation_reason_json = ?");
+      for (const broken of ["{", "null", '{"code":"future_code"}']) {
+        store.run(broken);
+        expect(db.readOrchestratorState().permissions["new"]).not.toHaveProperty(
+          "escalationReason",
+        );
+      }
     } finally {
       db.close();
     }

@@ -3,6 +3,7 @@ import {
   isUntrustedPermission,
   type Permission,
   type PermissionDecision,
+  type PermissionEscalationReason,
   type Project,
   type RemoteAuthContext,
   type Thread,
@@ -16,6 +17,7 @@ import { Icon } from "./Icon.js";
 import {
   canApproveAndEnableAutoTrusted,
   canApproveAndEnableAutoWorktree,
+  describeEscalationReason,
   describeUntrustedPermission,
   permissionPrompt,
   permissionWait,
@@ -73,6 +75,23 @@ export function PrivilegedReview(props: {
         </Show>
       </div>
     </div>
+  );
+}
+
+export function EscalationReasonLine(props: {
+  readonly reason: PermissionEscalationReason | null | undefined;
+}) {
+  return (
+    <Show when={props.reason && describeEscalationReason(props.reason)}>
+      {(label) => (
+        <div
+          data-escalation-reason={props.reason?.code}
+          class="mt-1.5 text-xs leading-relaxed text-zinc-300 [overflow-wrap:anywhere]"
+        >
+          <span class="text-zinc-400">{tr("Why approval is needed:")}</span> {label()}
+        </div>
+      )}
+    </Show>
   );
 }
 
@@ -150,6 +169,7 @@ export function PermissionCard(props: {
           {describeUntrustedPermission(perm, props.subscriptionName)}
         </p>
       </Show>
+      <EscalationReasonLine reason={perm.escalationReason} />
       <Show when={props.onSelectThread}>
         {(select) => (
           <button

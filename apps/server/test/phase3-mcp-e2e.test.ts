@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   COORDINATOR_TOOL_NAMES,
@@ -504,6 +504,17 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
         { timeout: 5000 },
       );
       if (!approval) throw new Error("編集の承認要求がありません");
+      const escalationReason = {
+        code: "unassigned_local_folder",
+        folderRepoId: "local",
+        folderName: basename(rootPath),
+      };
+      expect(approval.escalationReason).toEqual(escalationReason);
+      const stored = server.mainDb.readWorkspaceSnapshot(projectId).state;
+      expect(stored.permissions[approval.id]?.escalationReason).toEqual(escalationReason);
+      expect(stored.decisions?.[`decision:perm:${approval.id}`]?.evidence).toMatchObject({
+        escalationReason,
+      });
       await queue.enqueueClientCommand(randomUUID(), {
         type: "ResolvePermission",
         projectId,

@@ -678,6 +678,7 @@ describe("Phase 5 server end-to-end integration", () => {
     const permBeforeApproval = server.commandQueue.getState().permissions[spawnPermId];
     expect(permBeforeApproval?.trustLevel).toBe("untrusted");
     expect(permBeforeApproval?.origin).toBe("mcp_spawn_worker");
+    expect(permBeforeApproval?.escalationReason).toEqual({ code: "untrusted_turn" });
     expect(permBeforeApproval?.inputSummary).toContain("ap5-secondary-");
     expect(server.commandQueue.getState().threads[workerId]?.repoId).toBe("repo-2");
     await expect(
@@ -725,6 +726,7 @@ describe("Phase 5 server end-to-end integration", () => {
     expect(readFileSync(join(approved.worktreePath, "secondary-only.txt"), "utf8")).toBe("repo-2");
     expect(workerPerm.trustLevel).toBe("untrusted");
     expect(workerPerm.origin).toBe("acp");
+    expect(workerPerm.escalationReason).toEqual({ code: "untrusted_turn" });
 
     // Approve worker write permission -> worker completes
     ws.send({
@@ -770,6 +772,7 @@ describe("Phase 5 server end-to-end integration", () => {
     );
     expect(arenaPerm?.inputSummary).toContain("ap5-secondary-");
     expect(arenaPerm?.trustLevel).toBe("untrusted");
+    expect(arenaPerm?.escalationReason).toEqual({ code: "untrusted_turn" });
     for (const aw of arenaWorkers) {
       expect(readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === aw)).toBe(
         false,
