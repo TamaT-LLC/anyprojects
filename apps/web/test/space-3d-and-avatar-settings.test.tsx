@@ -1,10 +1,9 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import {
   buildSpaceFloorViewModel,
   type ProjectThreadSummary,
@@ -510,7 +509,7 @@ const dispose=render(()=><>
 function checkCamera(canvas){
   const frame=window.requestAnimationFrame;
   let next,now=0;
-  // 仮想時刻の Chrome でも同じ順序でリサイズとカメラの減衰を進める。
+  // リサイズとカメラの減衰だけをフレーム単位で進める。
   window.requestAnimationFrame=fn=>{next=fn;return 1};
   const settle=()=>{
     for(let i=0;i<3 && next;i++){
@@ -708,8 +707,93 @@ async function run(){
   dispose();
   document.body.textContent="space passed";
 }
-run().catch(e=>document.body.textContent=e.stack||e);
+run().then(
+  ()=>window.spaceResult(location.hash || document.body.outerHTML),
+  e=>window.spaceResult(e.stack || String(e))
+);
 `;
+
+interface ChromeMessage {
+  id?: number;
+  result?: { targetId?: string; sessionId?: string; data?: string; errorText?: string };
+  method?: string;
+  params?: { name?: string; payload?: string };
+  error?: { message: string };
+}
+
+// 仮想時計は File.arrayBuffer() の実際の読み込みより先に進む。
+// CDP の非公開パイプで完了通知を受け取り、実時間の上限は Chrome プロセスに設ける。
+async function runChrome(executable: string, args: string[], url: string, screenshot?: string) {
+  const child = spawn(executable, [...args, "--remote-debugging-pipe", "about:blank"], {
+    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    timeout: 35_000,
+  });
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  const input = child.stdio[3];
+  const output = child.stdio[4];
+  if (!input || !("write" in input) || !output || !("setEncoding" in output))
+    throw new Error("Chrome CDP パイプを開けません");
+  child.on("error", (error) => output.destroy(error));
+  input.on("error", (error) => output.destroy(error));
+  const stream = output.setEncoding("utf8")[Symbol.asyncIterator]();
+  let buffer = "";
+  let id = 0;
+  let sessionId: string | undefined;
+  const send = (method: string, params: Record<string, unknown> = {}) => {
+    input.write(`${JSON.stringify({ id: ++id, method, params, sessionId })}\0`);
+    return id;
+  };
+  async function receive(matches: (message: ChromeMessage) => boolean) {
+    while (true) {
+      const end = buffer.indexOf("\0");
+      if (end === -1) {
+        const chunk = await stream.next();
+        if (chunk.done) throw new Error("試験完了前に Chrome が終了しました");
+        buffer += chunk.value;
+        continue;
+      }
+      const message: ChromeMessage = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (message.error) throw new Error(message.error.message);
+      if (matches(message)) return message;
+    }
+  }
+  async function call(method: string, params?: Record<string, unknown>) {
+    const request = send(method, params);
+    return (await receive((m) => m.id === request)).result;
+  }
+  try {
+    const target = await call("Target.createTarget", { url: "about:blank" });
+    const attached = await call("Target.attachToTarget", {
+      targetId: target?.targetId,
+      flatten: true,
+    });
+    sessionId = attached?.sessionId;
+    if (!sessionId) throw new Error("Chrome のテストページに接続できません");
+    await call("Runtime.enable");
+    await call("Runtime.addBinding", { name: "spaceResult" });
+    send("Page.navigate", { url });
+    const done = await receive((m) => {
+      if (m.result?.errorText) throw new Error(m.result.errorText);
+      return m.method === "Runtime.bindingCalled" && m.params?.name === "spaceResult";
+    });
+    expect(done.params?.payload).toBe(screenshot ? new URL(url).hash : "<body>space passed</body>");
+    if (screenshot) {
+      const image = await call("Page.captureScreenshot", { format: "png" });
+      if (!image?.data) throw new Error("スクリーンショットを取得できません");
+      await writeFile(screenshot, Buffer.from(image.data, "base64"));
+    }
+  } finally {
+    sessionId = undefined;
+    if (input.writable) send("Browser.close");
+    await exited;
+    input.destroy();
+    output.destroy();
+  }
+}
 
 it.skipIf(!chrome)(
   "Chrome の file:// で HUD の DOM とフォーカス、代替通知、GPU 解放、アバター設定を検証する",
@@ -754,7 +838,7 @@ it.skipIf(!chrome)(
       .join("");
     await writeFile(
       html,
-      `<!doctype html><meta charset=utf-8>${css}<div id="root"></div><script>window.onerror=m=>document.body.textContent=m</script><script type="module" src="./${entry.fileName}"></script>`,
+      `<!doctype html><meta charset=utf-8>${css}<div id="root"></div><script>window.onerror=m=>window.spaceResult(String(m))</script><script type="module" src="./${entry.fileName}"></script>`,
     );
     const args = [
       "--headless",
@@ -764,25 +848,17 @@ it.skipIf(!chrome)(
       "--enable-unsafe-swiftshader",
       "--use-angle=swiftshader",
       "--window-size=1280,900",
-      "--virtual-time-budget=9000",
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
-    const run = promisify(execFile);
     const url = pathToFileURL(html).href;
-    const { stdout } = await run(chrome ?? "", [...args, "--dump-dom", url], { timeout: 35000 });
-    expect(stdout.slice(stdout.indexOf("<body"), stdout.indexOf("<body") + 500)).toContain(
-      "<body>space passed</body>",
-    );
+    await runChrome(chrome ?? "", args, url);
     if (process.env.SPACE_SCREENSHOTS)
       for (const name of ["stage", "fallback", "dialog"]) {
-        await run(
+        await runChrome(
           chrome ?? "",
-          [
-            ...args,
-            `--screenshot=${join(process.env.SPACE_SCREENSHOTS, `${name}.png`)}`,
-            `${url}#${name}`,
-          ],
-          { timeout: 30000 },
+          args,
+          `${url}#${name}`,
+          join(process.env.SPACE_SCREENSHOTS, `${name}.png`),
         );
       }
   },
