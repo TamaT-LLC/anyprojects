@@ -1922,7 +1922,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     const snapshot: PersistedUiSessionState = {
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
-      rightTab: rightTab(),
+      rightTab: rightTab() === "thread" ? "inspector" : rightTab(),
       selectedContextDoc: selectedContextDoc(),
       taskViewMode: taskViewMode(),
       taskShowCancelled: taskShowCancelled(),
@@ -2008,7 +2008,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   createEffect(() => {
     if (
       store.state.projectId === CHAT_SCOPE &&
-      !["inspector", "settings", "remote"].includes(rightTab())
+      !["inspector", "settings", "remote", "thread"].includes(rightTab())
     )
       setRightTab("inspector");
   });

@@ -501,6 +501,9 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  readonly spaceActive: boolean;
+  readonly spaceAttention: number;
+  readonly onSpace: () => void;
   readonly pool?: HostSessionPool | undefined;
   readonly workerDrafts?: ReturnType<typeof createSignal<Record<string, NewThreadDraft>>>;
   readonly modelHistory: ModelHistory;
@@ -946,7 +949,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
       class="ap-nav-row"
       data-arena-item={arena.id}
       data-arena-status={arena.status}
-      aria-current={isArenaSelected(arena.id) ? "page" : undefined}
+      aria-current={!props.spaceActive && isArenaSelected(arena.id) ? "page" : undefined}
       title={`${arena.title} · ${arena.engines.join(" / ")}`}
       aria-label={tr("Open Arena: {p0}", { p0: arena.title })}
       onClick={() => props.onSelectArena(arena.id)}
@@ -1070,7 +1073,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
           data-project-id={item()?.projectId}
           data-reminded-worker={reminder() ? id : undefined}
           data-archived-worker={status() === "archived" ? id : undefined}
-          aria-current={selected() ? "page" : undefined}
+          aria-current={!props.spaceActive && selected() ? "page" : undefined}
           title={[
             title(),
             providerSummary(),
@@ -1301,6 +1304,33 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <Icon name={PanelLeft} size={16} />
           </button>
         </div>
+        <nav class="px-3 pt-3" aria-label={tr("Space")}>
+          <Button
+            class="w-full justify-start"
+            variant={props.spaceActive ? "secondary" : "ghost"}
+            data-space-nav="true"
+            aria-current={props.spaceActive ? "page" : undefined}
+            onClick={props.onSpace}
+          >
+            <Icon name={Blocks} size={16} />
+            {tr("Space")}
+            <Show when={props.spaceAttention > 0}>
+              <Badge
+                class="ml-auto"
+                tone="privileged"
+                aria-live="polite"
+                aria-label={tr(
+                  props.spaceAttention === 1
+                    ? "{p0} project needs attention"
+                    : "{p0} projects need attention",
+                  { p0: props.spaceAttention },
+                )}
+              >
+                {props.spaceAttention}
+              </Badge>
+            </Show>
+          </Button>
+        </nav>
         <div class="ap-scroll min-h-0 flex-1 overflow-y-auto p-3">
           <Show when={props.pool?.multiple() && props.pool}>
             {(pool) => <HostAttentionList pool={pool()} />}

@@ -153,6 +153,7 @@ export const DEFAULT_FIXTURE = {
   projectId: "proj-harness-01",
   projectName: "AnyProjects Verification Workspace",
   repoId: "repo-harness-01",
+  folderId: "notes",
   repoPath: "/tmp/anyprojects-harness-repo",
   coordinatorThreadId: "thread-coord-01",
   workerThreadId: "thread-worker-01",
@@ -384,6 +385,31 @@ function createInitialState(origin) {
     revision: 1,
     createdAt: now - 55_000,
     updatedAt: now - 55_000,
+  };
+
+  const studio = {
+    id: DEFAULT_FIXTURE.folderId,
+    projectId: project.id,
+    kind: "folder",
+    rootPath: "/tmp/anyprojects-harness-notes",
+    isPrimary: false,
+    defaultBaseBranch: "",
+  };
+  const second = { ...project, id: "proj-studio", name: "Release planning", createdAt: now - 1000 };
+  const secondRepo = {
+    ...repository,
+    id: "release",
+    projectId: second.id,
+    rootPath: "/tmp/anyprojects-harness-release",
+    checkoutIdentity: "release",
+  };
+  const secondCoordinator = {
+    ...coordThread,
+    id: "thread-studio",
+    projectId: second.id,
+    title: "Release schedule",
+    status: "idle",
+    preferredEngine: "codex",
   };
 
   const workerConflict = {
@@ -1094,7 +1120,7 @@ function createInitialState(origin) {
     id: DEFAULT_FIXTURE.seedNonGitThreadId,
     projectId: DEFAULT_FIXTURE.projectId,
     role: "worker",
-    repoId: null,
+    repoId: studio.id,
     requiresWorktree: false,
     origin: "spawned",
     arenaGroupId: null,
@@ -1523,8 +1549,8 @@ function createInitialState(origin) {
     companionConfig: companionStatus,
     companionStatus: toPublicCompanionStatus(companionStatus),
     daemonStatus,
-    projects: { [project.id]: project },
-    repositories: { [repository.id]: repository },
+    projects: { [project.id]: project, [second.id]: second },
+    repositories: { [repository.id]: repository, [studio.id]: studio, [secondRepo.id]: secondRepo },
     threads: {
       [coordThread.id]: coordThread,
       [workerThread.id]: workerThread,
@@ -1536,6 +1562,7 @@ function createInitialState(origin) {
       [unmergeableThread.id]: unmergeableThread,
       [staleThread.id]: staleThread,
       [nonGitThread.id]: nonGitThread,
+      [secondCoordinator.id]: secondCoordinator,
     },
     turns: Object.fromEntries(
       [seedTurn, completedArenaTurn(arenaClaudeThread), completedArenaTurn(arenaCodexThread)].map(
@@ -1560,6 +1587,7 @@ function createInitialState(origin) {
       [unmergeableThread.id]: [],
       [staleThread.id]: [],
       [nonGitThread.id]: [],
+      [secondCoordinator.id]: [],
     },
     items: {
       [welcomeMessage.id]: welcomeMessage,
@@ -1635,7 +1663,10 @@ function createInitialState(origin) {
       [seedTaskPrimary.id]: seedTaskPrimary,
       [seedTaskSecondary.id]: seedTaskSecondary,
     },
-    sharedContextByProject: new Map([[DEFAULT_FIXTURE.projectId, sharedContext]]),
+    sharedContextByProject: new Map([
+      [DEFAULT_FIXTURE.projectId, sharedContext],
+      [second.id, { docs: {}, entries: [], proposals: [], overallVersion: 0 }],
+    ]),
     arenas: {
       [seedArena.id]: seedArena,
     },
@@ -2491,6 +2522,10 @@ export async function startHarnessServer(options = {}) {
           );
     return {
       library: thread.library,
+      repoId: thread.repoId ?? null,
+      arenaGroupId: thread.arenaGroupId ?? null,
+      additionalWriteRepoIds: thread.additionalWriteRepoIds ?? [],
+      reviewOfThreadId: thread.reviewOfThreadId ?? null,
       id: thread.id,
       projectId: thread.projectId,
       role: thread.role,
@@ -2822,6 +2857,45 @@ export async function startHarnessServer(options = {}) {
     }
   }
 
+  let lockRevision = 0;
+  function sendSpaceCatalog(client, summaries, projects) {
+    const visible = (row) => !isHidden(state.projects[row.projectId]) && !isHidden(row);
+    const repositorySummaries = Object.values(state.repositories)
+      .filter(visible)
+      .map(({ id, projectId, kind }) => ({ id, projectId, kind: kind ?? "git" }));
+    const arenaSummaries = Object.values(state.arenas)
+      .filter(visible)
+      .map(({ id, projectId, status, workerThreadIds }) => ({
+        id,
+        projectId,
+        status,
+        candidateThreadIds: workerThreadIds,
+      }));
+    safeSend(client, {
+      t: "threadSummaries",
+      summaries,
+      projects,
+      repositorySummaries,
+      arenaSummaries,
+    });
+    const folder = repositorySummaries.find((r) => r.id === DEFAULT_FIXTURE.folderId);
+    const owner = state.threads[DEFAULT_FIXTURE.seedNonGitThreadId];
+    const detailed = clientAuthContexts.get(client)?.scope !== "supervisor";
+    const entry = detailed
+      ? {
+          held: true,
+          ownerThreadId: owner && visible(owner) && owner.status !== "archived" ? owner.id : null,
+          waitingThreadIds: [],
+        }
+      : { held: true };
+    safeSend(client, {
+      t: "space.folderLocks",
+      epoch: state.epoch,
+      revision: ++lockRevision,
+      byRepoId: folder ? { [folder.id]: entry } : {},
+    });
+  }
+
   function broadcastDelta(ops, projectId) {
     for (const [ws, session] of previews) {
       if (["adopted", "discarded"].includes(state.arenas[session.arenaId]?.status))
@@ -2847,8 +2921,12 @@ export async function startHarnessServer(options = {}) {
       // 全体の seq を使うため、購読対象外でも空の差分でカーソルだけ進める。
       const scopedOps = byProject.get(subscriptionsBySocket.get(client)) ?? [];
       safeSend(client, { t: "delta", prevSeq, seq: state.seq, ops: scopedOps });
-      if (summaries.length || projects.length)
-        safeSend(client, { t: "threadSummaries", summaries, projects });
+      if (
+        summaries.length ||
+        projects.length ||
+        ops.some((op) => op.op === "arena.upserted" || op.op === "repositories.changed")
+      )
+        sendSpaceCatalog(client, summaries, projects);
     }
     return state.seq;
   }
@@ -6339,6 +6417,11 @@ export async function startHarnessServer(options = {}) {
           subscribedClients.add(ws);
           subscriptionsBySocket.set(ws, projectId);
           safeSend(ws, reply);
+          sendSpaceCatalog(
+            ws,
+            Object.values(snapshot.state.threadSummaries),
+            Object.values(snapshot.state.projects),
+          );
           return;
         }
         if (

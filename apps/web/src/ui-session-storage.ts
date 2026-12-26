@@ -318,6 +318,24 @@ function isAppliedEngineConfig(value: unknown): value is AppliedEngineConfig {
   );
 }
 
+export type SpaceMotionMode = "live" | "eco";
+const SPACE_MOTION_KEY = "anyprojects.ui.space.motion:";
+export function loadSpaceMotion(hostId: string): SpaceMotionMode {
+  try {
+    return resolveDefaultStorage()?.getItem(SPACE_MOTION_KEY + hostId) === "eco" ? "eco" : "live";
+  } catch {
+    return "live";
+  }
+}
+
+export function saveSpaceMotion(hostId: string, mode: SpaceMotionMode) {
+  try {
+    resolveDefaultStorage()?.setItem(SPACE_MOTION_KEY + hostId, mode);
+  } catch {
+    // ストレージが使えない場合も現在の表示には反映する。
+  }
+}
+
 function resolveDefaultStorage(): Storage | null {
   try {
     return typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null;

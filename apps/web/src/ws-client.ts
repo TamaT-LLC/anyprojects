@@ -887,7 +887,15 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 差分購読では未到達の送信を判定できない。解放後は snapshot を受け取るまで全量を要求する。
   let needsReconnectSnapshot = false;
 
+  // 同じ Project に戻っても、直前の購読で受け取ったデータを再利用しない。
+  let spaceActive = false;
+  const [spaceRequest, setSpaceRequest] = createSignal<string>();
   function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
+    if (untrack(spaceRequest) || (spaceActive && forceFullSnapshot)) {
+      requestId ??= `space-${ulid()}`;
+      setSpaceRequest(requestId);
+      forceFullSnapshot = true;
+    }
     const frame = buildSubscribeFrame(
       forceFullSnapshot || needsReconnectSnapshot || (!!acceptEpoch && !workspaceVerified()),
       requestId,
@@ -2527,7 +2535,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         setClientPresence(foreground && (typeof document === "undefined" || !document.hidden));
       // Delta catch-up has no scoped completion frame, including when there are zero deltas.
       // On mobile use the existing snapshot path as a positive synchronization barrier.
-      sendSubscribe(requireFreshMobileSnapshot || hostSnapshotRequired);
+      sendSubscribe(requireFreshMobileSnapshot || hostSnapshotRequired || spaceActive);
       batch(() => {
         setStatus("connected");
         setReconnectAttempt(0);
@@ -2558,6 +2566,21 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
+      const spaceRequestId = spaceRequest();
+      if (parsed.t === "snapshot") {
+        if (
+          (spaceRequestId ||
+            (typeof parsed.requestId === "string" && parsed.requestId.startsWith("space-"))) &&
+          parsed.requestId !== spaceRequestId
+        )
+          return;
+      } else if (
+        spaceRequestId &&
+        (parsed.t === "delta" || parsed.t === "stream" || parsed.t === "stream.reset")
+      ) {
+        // Project ID のない差分は、これから受け取る全量 snapshot に含まれる。
+        return;
+      }
       if (parsed.t === "privileged.session" || parsed.t === "privileged.result") {
         batch(() => handlePrivileged(parsed));
         return;
@@ -2788,7 +2811,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
-        if (parsed.t === "snapshot") needsReconnectSnapshot = false;
+        if (parsed.t === "snapshot") {
+          needsReconnectSnapshot = false;
+          setSpaceRequest(undefined);
+        }
         if (
           previousIdentity !== privilegedIdentity() ||
           !store.state.privilegedCommandsSupported ||
@@ -3041,6 +3067,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
 
     batch(() => {
       if (next.resetSubscription === true) {
+        setSpaceRequest(undefined);
         resetPrivileged();
         store.clearPrivilegedTerminals();
         store.setEngineUsage(null);
@@ -4379,6 +4406,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     disconnect,
     dispose,
     setSubscription,
+    setSpaceActive(value: boolean) {
+      spaceActive = value;
+    },
+    spaceRequest,
     setLiveThreads,
     resubscribe,
     requestBody,

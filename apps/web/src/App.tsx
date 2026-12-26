@@ -13,7 +13,17 @@ import {
   type Thread,
   type Turn,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, lazy, on, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  lazy,
+  Match,
+  on,
+  onCleanup,
+  Show,
+  Switch,
+} from "solid-js";
 import { ulid } from "ulid";
 import { type ArenaAdoptionStrategy, matchesArenaDraft } from "./arena-review.js";
 import { AttachmentHttpContext } from "./components/Attachments.js";
@@ -71,6 +81,8 @@ import {
   type ReplaceContextSectionInput,
   resolveRuleSubmission,
 } from "./components/shared-context-drafts.js";
+import { SpaceStage } from "./components/space/SpaceStage.js";
+import { SpaceThreadDrawer } from "./components/space/SpaceThreadDrawer.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
 import { Tour } from "./components/Tour.js";
@@ -102,6 +114,7 @@ import {
 import { canPromoteMessage, hasUntrustedWorkerTurn } from "./rule-promotion.js";
 import { isLiveTurn } from "./running-turn.js";
 import { releaseSharedShikiResources } from "./shiki-client.js";
+import { createSpaceController } from "./space/controller.js";
 import type { createWorkspaceStore } from "./store.js";
 import {
   onboardingDisabledReason,
@@ -1160,7 +1173,28 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
   };
 
-  const isWorkspaceCurrent = () => isConnected() && wsClient.isMobileWorkspaceCurrent();
+  const isWorkspaceCurrent = () =>
+    isConnected() && wsClient.isMobileWorkspaceCurrent() && !wsClient.spaceRequest();
+  const space = createSpaceController(
+    store,
+    wsClient,
+    props.runtime.hostId,
+    isWorkspaceCurrent,
+    () => {
+      if (rightTab() === "thread") setRightTab("inspector");
+    },
+  );
+  const exitSpace = () => {
+    space.close();
+    panels.closeOverlay();
+    store.selectArena(null);
+  };
+  const enterSpace = (focus: boolean) => {
+    panels.closeOverlay();
+    if (panels.right()) panels.close();
+    const project = focus ? activeProject() : undefined;
+    space.enter(project?.id, project ? (selectedThread()?.id ?? null) : null);
+  };
   const mobileSyncNotice = () =>
     mobileBridge !== null && !isWorkspaceCurrent()
       ? {
@@ -1306,6 +1340,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   };
 
   const handleNewChat = (projectId: string = CHAT_SCOPE) => {
+    space.close();
     panels.close();
     store.newChat(projectId);
     setFocusThreadId(chatDraftKey(projectId));
@@ -1347,11 +1382,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     } else setMoveSource({ ...source });
   };
   const handleSelectProject = (projectId: string) => {
+    space.close();
     panels.close();
     store.selectProject(projectId);
   };
 
   const handleSelectThread = (threadId: string) => {
+    space.close();
     panels.closeOverlay();
     store.selectThread(threadId);
   };
@@ -1388,6 +1425,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   };
 
   const handleSelectProjectThread = (projectId: string, threadId: string) => {
+    space.close();
     if (store.state.projectId !== projectId) panels.close();
     else panels.closeOverlay();
     if (store.state.projectId === projectId) {
@@ -1471,6 +1509,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   }
 
   const handleSelectArena = (arenaId: string) => {
+    space.close();
     panels.close();
     store.selectArena(arenaId);
   };
@@ -1503,6 +1542,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   };
 
   const handleOpenCoordinatorForTask = () => {
+    space.close();
     panels.close();
     const coord = coordinatorThread();
     if (coord) {
@@ -1576,6 +1616,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
     });
     if (created?.sent) {
+      space.close();
       store.selectThread(created.threadId);
       setFocusThreadId(created.threadId);
     }
@@ -1681,7 +1722,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   };
 
   const grantingFolders = new Set<string>();
-  const grantFolder = (permissionId: string, repoId: string) => {
+  const grantFolder = (permissionId: string, repoId: string, stillCurrent?: () => boolean) => {
     const projectId = store.state.projectId;
     const permission = store.state.permissions[permissionId];
     if (
@@ -1697,6 +1738,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       grantingFolders.delete(permissionId);
       if (
         !error &&
+        (stillCurrent?.() ?? true) &&
         store.state.projectId === projectId &&
         store.state.permissions[permissionId]?.status === "pending"
       )
@@ -2240,6 +2282,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     }
     setMobileHostsOpen(false);
     if (tab === "chat") {
+      if (space.open()) exitSpace();
       panels.close();
       return;
     }
@@ -2431,6 +2474,9 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               )}
             </Show>
             <LeftSidebar
+              spaceActive={space.open()}
+              spaceAttention={space.attention()}
+              onSpace={() => enterSpace(false)}
               pool={pool}
               workerDrafts={props.runtime.drafts.workerDrafts}
               onOpenTour={openTour}
@@ -2512,16 +2558,23 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
 
             <main
               class="ap-main"
+              data-space-view={space.open() ? "true" : undefined}
+              data-space-host={space.open() ? props.runtime.hostId() : undefined}
+              data-space-target={space.open() ? space.targetProjectId() : undefined}
+              data-space-selection={space.open() ? space.selectedThreadId() : undefined}
               inert={panels.overlay()}
               aria-label={
-                selectedArena()
-                  ? tr("Arena Split Comparison")
-                  : activeProject()
-                    ? tr("Project chat")
-                    : tr("Chat")
+                space.open()
+                  ? tr("Space")
+                  : selectedArena()
+                    ? tr("Arena Split Comparison")
+                    : activeProject()
+                      ? tr("Project chat")
+                      : tr("Chat")
               }
-              data-thread-id={selectedThread()?.id}
+              data-thread-id={space.open() ? undefined : selectedThread()?.id}
               data-prompt-ready={
+                !space.open() &&
                 isWorkspaceCurrent() &&
                 !composerBlockedReason() &&
                 !startingChat() &&
@@ -2529,10 +2582,14 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                 !turnPending() &&
                 !isLiveTurn(activeTurn())
               }
-              data-arena-view={selectedArena()?.id}
-              data-arena-status={selectedArena()?.status}
+              data-arena-view={space.open() ? undefined : selectedArena()?.id}
+              data-arena-status={space.open() ? undefined : selectedArena()?.status}
             >
               <WorkspaceHeader
+                space={space}
+                focusedProjectName={store.state.projects[space.targetProjectId() ?? ""]?.name}
+                onFocusInSpace={() => enterSpace(true)}
+                onExitSpace={exitSpace}
                 hasFormalVerification={
                   !!verifiedProject() && verifiedProject() === store.state.projectId
                 }
@@ -2574,9 +2631,15 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                 onOpenPanel={openPanel}
                 onSelectThread={handleSelectThread}
               />
-              <Show
-                when={selectedArena()}
-                fallback={
+              <Switch>
+                <Match when={space.open()}>
+                  <SpaceStage
+                    space={space}
+                    summaries={store.state.threadSummaries}
+                    onOpenDrawer={() => openPanel("thread")}
+                  />
+                </Match>
+                <Match when={!selectedArena()}>
                   <div class="ap-chat-stage">
                     <ChatTimeline
                       openSurface={setSurfaceId}
@@ -2726,85 +2789,103 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       )}
                     </Show>
                   </div>
-                }
-              >
-                {(arena) => (
-                  <LazyPanelBoundary
-                    label={tr("Loading comparison view…")}
-                    title={tr("Couldn't load comparison view.")}
-                  >
-                    <ArenaSplitView
-                      pendingPermissions={allPermissions().filter(
-                        (p) =>
-                          p.status === "pending" && arena().workerThreadIds.includes(p.threadId),
-                      )}
-                      project={activeProject()}
-                      authContext={authContext()}
-                      nowMs={store.circuitNowMs()}
-                      canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
-                      canUpdateThreadPermissionMode={store.isCommandAllowed(
-                        "UpdateThreadPermissionMode",
-                      )}
-                      onResolvePermission={handleResolvePermission}
-                      onBatchResolve={handleBatchResolvePermissions}
-                      onApproveArenaAndEnableAutoTrusted={(workers, ids) => {
-                        if (
-                          !isWorkspaceCurrent() ||
-                          !store.isCommandAllowed("UpdateThreadPermissionMode") ||
-                          !store.isCommandAllowed("ResolvePermission") ||
-                          arena().projectId !== store.state.loadedProjectId
-                        )
-                          return;
-                        for (const threadId of workers)
-                          wsClient?.updateThreadPermissionMode({
-                            projectId: arena().projectId,
-                            threadId,
-                            permissionMode: "auto_trusted",
-                          });
-                        handleBatchResolvePermissions(ids, "approved");
-                      }}
-                      repositories={repositories()}
-                      arena={arena()}
-                      requestHtmlArtifact={wsClient.requestHtmlArtifact}
-                      threads={store.state.threads}
-                      turns={store.state.turns}
-                      diffs={store.state.diffs}
-                      diffLoading={store.state.diffLoading}
-                      diffError={store.state.diffError}
-                      diffReceivedCount={store.state.diffReceivedCount}
-                      worktrees={store.state.worktrees}
-                      safeMode={store.state.safeMode}
-                      lastError={store.state.lastError}
-                      isConnected={isConnected()}
-                      canManage={store.isCommandAllowed("AdoptArenaWinner")}
-                      items={store.state.items}
-                      timeline={store.state.timeline}
-                      historyLoadingByThread={arenaHistoryLoadingByThread()}
-                      canPreview={wsClient?.canPreview() ?? false}
-                      observePreviews={(id, receive) =>
-                        wsClient?.observePreviews(id, receive) ?? (() => {})
-                      }
-                      wsUrl={wsClient?.wsUrl ?? ""}
-                      onOpenInbox={() => openPanel("inspector")}
-                      onPreparePreview={preparePreview}
-                      onBackToChat={handleBackToChat}
-                      onSelectThread={handleSelectThread}
-                      onRequestDiff={handleRequestDiffForThread}
-                      onAdoptWinner={handleAdoptArenaWinner}
-                      onDiscardArena={handleDiscardArena}
-                      onDismissError={() => store.clearError()}
-                      verificationSpecs={store.state.verificationSpecs}
-                      verificationRuns={store.state.verificationRuns}
-                      reviewVerdicts={store.state.reviewVerdicts}
-                      canRunVerification={store.isCommandAllowed("RunVerification")}
-                      onRunVerification={handleRunVerification}
-                    />
-                  </LazyPanelBoundary>
-                )}
-              </Show>
+                </Match>
+                <Match when={selectedArena()}>
+                  {(arena) => (
+                    <LazyPanelBoundary
+                      label={tr("Loading comparison view…")}
+                      title={tr("Couldn't load comparison view.")}
+                    >
+                      <ArenaSplitView
+                        pendingPermissions={allPermissions().filter(
+                          (p) =>
+                            p.status === "pending" && arena().workerThreadIds.includes(p.threadId),
+                        )}
+                        project={activeProject()}
+                        authContext={authContext()}
+                        nowMs={store.circuitNowMs()}
+                        canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                        canUpdateThreadPermissionMode={store.isCommandAllowed(
+                          "UpdateThreadPermissionMode",
+                        )}
+                        onResolvePermission={handleResolvePermission}
+                        onBatchResolve={handleBatchResolvePermissions}
+                        onApproveArenaAndEnableAutoTrusted={(workers, ids) => {
+                          if (
+                            !isWorkspaceCurrent() ||
+                            !store.isCommandAllowed("UpdateThreadPermissionMode") ||
+                            !store.isCommandAllowed("ResolvePermission") ||
+                            arena().projectId !== store.state.loadedProjectId
+                          )
+                            return;
+                          for (const threadId of workers)
+                            wsClient?.updateThreadPermissionMode({
+                              projectId: arena().projectId,
+                              threadId,
+                              permissionMode: "auto_trusted",
+                            });
+                          handleBatchResolvePermissions(ids, "approved");
+                        }}
+                        repositories={repositories()}
+                        arena={arena()}
+                        requestHtmlArtifact={wsClient.requestHtmlArtifact}
+                        threads={store.state.threads}
+                        turns={store.state.turns}
+                        diffs={store.state.diffs}
+                        diffLoading={store.state.diffLoading}
+                        diffError={store.state.diffError}
+                        diffReceivedCount={store.state.diffReceivedCount}
+                        worktrees={store.state.worktrees}
+                        safeMode={store.state.safeMode}
+                        lastError={store.state.lastError}
+                        isConnected={isConnected()}
+                        canManage={store.isCommandAllowed("AdoptArenaWinner")}
+                        items={store.state.items}
+                        timeline={store.state.timeline}
+                        historyLoadingByThread={arenaHistoryLoadingByThread()}
+                        canPreview={wsClient?.canPreview() ?? false}
+                        observePreviews={(id, receive) =>
+                          wsClient?.observePreviews(id, receive) ?? (() => {})
+                        }
+                        wsUrl={wsClient?.wsUrl ?? ""}
+                        onOpenInbox={() => openPanel("inspector")}
+                        onPreparePreview={preparePreview}
+                        onBackToChat={handleBackToChat}
+                        onSelectThread={handleSelectThread}
+                        onRequestDiff={handleRequestDiffForThread}
+                        onAdoptWinner={handleAdoptArenaWinner}
+                        onDiscardArena={handleDiscardArena}
+                        onDismissError={() => store.clearError()}
+                        verificationSpecs={store.state.verificationSpecs}
+                        verificationRuns={store.state.verificationRuns}
+                        reviewVerdicts={store.state.reviewVerdicts}
+                        canRunVerification={store.isCommandAllowed("RunVerification")}
+                        onRunVerification={handleRunVerification}
+                      />
+                    </LazyPanelBoundary>
+                  )}
+                </Match>
+              </Switch>
             </main>
             <RightInspector
+              spaceActive={space.open()}
+              spaceThreadDrawer={() => (
+                <SpaceThreadDrawer
+                  space={space}
+                  store={store}
+                  privileged={wsClient.privileged}
+                  drafts={props.runtime.drafts.elicitationDrafts}
+                  submitting={isSubmittingElicitation()}
+                  onResolvePermission={handleResolvePermission}
+                  onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                  onGrantFolder={grantFolder}
+                  onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
+                  onResolveElicitation={handleResolveElicitation}
+                  onOpenFull={exitSpace}
+                />
+              )}
               onLocateSurface={(threadId, id) => {
+                space.close();
                 const projectId =
                   store.state.threadSummaries[threadId]?.projectId ?? store.state.projectId;
                 if (projectId !== store.state.projectId) panels.close();
@@ -2970,6 +3051,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       ),
                     }).sent
                   ) {
+                    space.close();
                     store.selectThread(coord.id);
                     panels.close();
                   }

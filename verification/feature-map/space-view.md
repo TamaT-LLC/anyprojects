@@ -1,0 +1,21 @@
+English | [日本語](./ja/space-view.md) · [Feature Map](./README.md)
+
+# Space floor and Thread drawer
+
+## Open Space
+
+Choose **Space** at the top of the sidebar (`#ap-left [data-space-nav]`). Its badge counts active projects that need attention. **Focus in Space** (`[data-focus-in-space]`) brings the current room into view and marks the selected desk with **YOU**. At widths below 1060 px the sidebar closes when the floor opens.
+
+## Read the floor
+
+- `main[data-space-view="true"] [data-space-floor]` shows a room per active project. Select its name to focus it. Check `data-space-room-slot` and `data-space-desk-slot` across attention changes and Worker archival.
+- Look for the Coordinator at the Command Desk, Workers at worktree desks and Compare candidates in the booth. In Folder Studio, `[data-space-folder-locked="true"]` marks a writer and `[data-space-waiting-sofa]` lists waiting agents.
+- Choose **Live** (default) or **Eco** with `[data-space-motion-mode]`. The pressed button identifies the mode for this Host in this browser session. The 2D floor shows completion briefly in either mode.
+
+## Inspect a thread
+
+Select `[data-space-thread-id]` to open `#ap-right #tab-thread`. While `[data-space-drawer-syncing]` is present, decisions are unavailable. After synchronization, `[data-space-thread-drawer]` shows recent messages and tool calls, pending permissions, individual privileged commands and agent questions. Use **Open full thread** (`[data-space-open-full-thread]`) to write a message or open an interactive surface. **Back to chat** (`[data-exit-space]`) and sidebar navigation also leave Space.
+
+## Verify
+
+`spaceShellAndDrawerIntegrity` checks both sidebars, the absence of floor approvals and the identity of actionable drawer items. `exercisesSpaceView` follows the mode switch, agent selection and return to the same thread. The harness includes the Release planning room, the notes folder and the default comparison.

@@ -1,5 +1,16 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  Space: "Space",
+  Thread: "Thread",
+  "Focus in Space": "Focus in Space",
+  Live: "Live",
+  Eco: "Eco",
+  Motion: "Motion",
+  "Open full thread": "Open full thread",
+  "Select an agent in Space to view its thread.": "Select an agent in Space to view its thread.",
+  Assistant: "Assistant",
+  "{p0} project needs attention": "{p0} project needs attention",
+  "{p0} projects need attention": "{p0} projects need attention",
   "Select up to {p0} MCP servers.": "Select up to {p0} MCP servers.",
   Missing: "Missing",
   "Empty (0 bytes)": "Empty (0 bytes)",
@@ -2500,6 +2511,18 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  Space: "Space",
+  Thread: "スレッド",
+  "Focus in Space": "Space で表示",
+  Live: "Live",
+  Eco: "Eco",
+  Motion: "モーション",
+  "Open full thread": "スレッドを全画面で開く",
+  "Select an agent in Space to view its thread.":
+    "Space でエージェントを選ぶと、ここにスレッドが表示されます。",
+  Assistant: "アシスタント",
+  "{p0} project needs attention": "要対応のプロジェクト {p0} 件",
+  "{p0} projects need attention": "要対応のプロジェクト {p0} 件",
   "Select up to {p0} MCP servers.": "MCP サーバーは最大 {p0} 件まで選択できます。",
   Missing: "ファイルなし",
   "Empty (0 bytes)": "空（0 バイト）",
