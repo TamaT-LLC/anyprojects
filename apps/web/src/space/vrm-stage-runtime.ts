@@ -410,6 +410,7 @@ interface Desk extends Position {
   label: string;
   locked?: boolean;
   ready?: boolean;
+  screens?: number;
   scale: number;
 }
 interface Person extends Position {
@@ -420,10 +421,13 @@ interface Person extends Position {
   slot: Slot;
   asset: Asset | undefined;
   review: boolean;
+  reviewOf?: string | undefined;
   full: boolean;
   scale: number;
   state: ReturnType<typeof deriveSpaceAgentState>;
 }
+// 床面の重なり順は席数やアバター倍率に依存させない。
+export const YOU_MARKER_Y = 0.029;
 const ROOM_WIDTH = 16;
 const ROOM_DEPTH = 12;
 const familyColor: Record<Slot, number> = {
@@ -508,7 +512,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
       for (const [j, a] of agents.entries()) {
         const summary = p.summariesById[a.threadId];
         const slot = resolveSpaceBaseAvatarSlot(a.slot, summary);
-        const model = summary?.executionModel;
+        const model = summary?.executionModel?.trim();
         const variant =
           model && state && Object.hasOwn(state.variants, model)
             ? state.variants[model]
@@ -523,6 +527,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
           slot,
           asset: custom,
           scale: size,
+          reviewOf: summary?.reviewOfThreadId ?? undefined,
           review: !!summary?.reviewOfThreadId,
           full: a.lod === "full" && left >= 0,
           x: desk.x + (j - (agents.length - 1) / 2) * 1.16 * size,
@@ -548,6 +553,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
     for (const { desk, repoId } of studios) group(desk, waitingByRepo.get(repoId) ?? [], true);
     for (const b of r.booths) {
       const desk: Desk = zone("booth", b.index, `Compare ${(b.index ?? 0) + 1}`);
+      desk.screens = Math.max(1, Math.min(b.candidates.length, 6));
       desk.ready = !!p.readyArenas?.has(b.id);
       group(desk, b.candidates);
     }
@@ -576,137 +582,312 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
 }
 type Layout = ReturnType<typeof layoutSpaceOffice>;
 
-// 家具を形状ごとにまとめ、部屋数に依存せず少数の draw call で描く。
-function buildFurniture(layout: Layout, focused: string | null, selected: string | null) {
-  const group = new THREE.Group();
-  type Part = [number, number, number, number, number, number, number];
-  const blocks: Part[] = [],
-    lights: Part[] = [],
-    shadows: Part[] = [],
-    orbs: Part[] = [];
-  const box = (...part: Part) => blocks.push(part);
-  const glow = (x: number, y: number, z: number, r: number, c: number) =>
-    lights.push([x, y, z, r, r, r, c]);
-  const shadow = (x: number, z: number, w: number, d: number) =>
-    shadows.push([x, 0.025, z, w, 0.012, d, 0x111c30]);
-  const amber = 0xffba40,
-    ink = 0x25374c,
-    mint = 0x66efc4;
-  for (const { x, z, id, beacon } of layout.rooms) {
-    const trim = focused === id ? 0x75cfff : 0x526c89;
-    box(x, -0.48, z, 16, 0.64, 12, ink);
-    box(x, -0.15, z, 16, 0.16, 12, trim);
-    box(x, -0.045, z, 15.8, 0.09, 11.8, 0xa5bbca);
-    for (let i = -5; i <= 5; i++) box(x, 0.002, z + i, 15.78, 0.004, 0.012, 0x91a8bf);
-    box(x, 0.62, z - 5.86, 15.8, 1.24, 0.18, 0x58708e);
-    box(x - 7.84, 0.62, z, 0.16, 1.24, 11.8, 0x69829c);
-    box(x, 1.28, z - 5.86, 15.9, 0.08, 0.23, trim);
-    box(x - 7.84, 1.28, z, 0.24, 0.08, 11.95, trim);
-    for (let i = -2; i <= 2; i++) {
-      box(x + i * 2.75, 0.77, z - 5.75, 2.5, 0.68, 0.08, 0x9cdcec);
-      box(x + i * 2.75, 0.42, z - 5.66, 2.59, 0.09, 0.25, 0xc8deed);
-    }
-    for (const side of [-1, 1]) {
-      const px = x + side * 7.08,
-        pz = z + 5.12;
-      shadow(px, pz, 0.63, 0.46);
-      box(px, 0.28, pz, 0.65, 0.56, 0.65, 0xeff0df);
-      for (let n = -1; n <= 1; n++)
-        box(
-          px + n * 0.21,
-          0.8,
-          pz + n * 0.12,
-          0.25,
-          1.15 - Math.abs(n) * 0.48,
-          0.29,
-          n === 0 ? 0x2da285 : 0x5fc593,
-        );
-    }
-    box(x + 7, 1, z - 5, 0.15, 2, 0.15, ink);
-    glow(x + 7, 2, z - 5, beacon ? 0.36 : 0.19, beacon ? amber : mint);
+function officePalette(canvas?: HTMLCanvasElement) {
+  const style = canvas && getComputedStyle(canvas),
+    root = canvas && getComputedStyle(document.documentElement);
+  const token = (name: string, fallback: number) => {
+    const value = style?.getPropertyValue(name).trim() || root?.getPropertyValue(name).trim();
+    return value ? new THREE.Color(fallback).setStyle(value).getHex() : fallback;
+  };
+  return {
+    well: token("--bg-well", 0x090a0c),
+    panel: token("--bg-panel", 0x111215),
+    canvas: token("--bg-canvas", 0x17181b),
+    raised: token("--bg-raised", 0x222428),
+    wall: token("--fg-subtle", 0x71717a),
+    muted: token("--fg-muted", 0xa4a7af),
+    light: token("--fg-default", 0xf4f4f5),
+    accent: token("--accent-fg", 0xa2d5ff),
+    danger: token("--danger-fg", 0xfda4af),
+    amber: token("--privileged-fg", 0xfcd34d),
+    success: token("--success-fg", 0x86efac),
+  };
+}
+type Palette = ReturnType<typeof officePalette>;
+type Part = [number, number, number, number, number, number, number, number?];
+function fillInstances(mesh: THREE.InstancedMesh, parts: Part[]) {
+  const matrix = new THREE.Matrix4(),
+    rotation = new THREE.Matrix4(),
+    color = new THREE.Color();
+  mesh.count = parts.length;
+  parts.forEach(([x, y, z, w, h, d, c, angle], i) => {
+    matrix.makeScale(w, h, d);
+    if (angle) matrix.premultiply(rotation.makeRotationY(angle));
+    mesh.setMatrixAt(i, matrix.setPosition(x, y, z));
+    mesh.setColorAt(i, color.setHex(c));
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  mesh.boundingSphere = null;
+}
+function releaseBatch(mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.Material>) {
+  mesh.removeFromParent();
+  mesh.geometry.dispose();
+  mesh.material.dispose();
+  mesh.dispose();
+}
+function reviewLinks(layout: Layout) {
+  const byId = new Map(layout.people.map((a) => [a.id, a]));
+  return layout.people.flatMap((a) => {
+    const target = a.reviewOf && byId.get(a.reviewOf);
+    return target && target.projectId === a.projectId && target !== a
+      ? [[a.x, a.z, target.x, target.z, a.scale] as const]
+      : [];
+  });
+}
+function buildFurniture(layout: Layout, c: Palette, links: ReturnType<typeof reviewLinks>) {
+  const blocks: Part[] = [];
+  const box = (...p: Part) => blocks.push(p);
+  const counts = { screens: 0, ready: 0, bands: links.length, locks: 0 };
+  if (layout.rooms.length) {
+    const xs = layout.rooms.map((r) => r.x),
+      zs = layout.rooms.map((r) => r.z);
+    const left = Math.min(...xs) - 8.6,
+      right = Math.max(...xs) + 8.6,
+      back = Math.min(...zs) - 6.6,
+      front = Math.max(...zs) + 6.6;
+    box((left + right) / 2, -0.23, (front + back) / 2, right - left, 0.32, front - back, c.panel);
+    for (const x of new Set(xs))
+      if (x + 9 < right)
+        box(x + 8.75, -0.06, (front + back) / 2, 1.6, 0.04, front - back, c.canvas);
+    for (const z of new Set(zs))
+      if (z + 7 < front)
+        box((left + right) / 2, -0.055, z + 6.75, right - left, 0.04, 1.6, c.canvas);
   }
-  for (const { x, z, kind, locked, scale: s } of layout.desks) {
-    const studio = kind === "studio";
-    const accent =
-      kind === "command" ? 0x2e7090 : kind === "booth" ? 0x815ba5 : studio ? 0x3c877e : 0x526476;
-    const part = (dx: number, y: number, dz: number, w: number, h: number, d: number, c: number) =>
-      box(x + dx * s, y * s, z + dz * s, w * s, h * s, d * s, c);
-    part(0, 0.01, 0, 4.48, 0.02, 3.22, accent);
-    shadow(x, z, 2.1 * s, 1.36 * s);
-    for (const side of [-1, 1]) part(1.45 * side, 0.39, 0.18, 0.24, 0.76, 0.66, ink);
-    part(0, 0.8, 0.18, 3.55, 0.14, 0.89, kind === "command" ? 0xf3c080 : 0xefe6d8);
-    for (const dx of kind === "booth" ? [-0.86, 0.86] : [0]) {
-      part(dx, 0.9, 0.48, 0.54, 0.08, 0.17, ink);
-      part(dx, 1.1, 0.53, 0.64, 0.38, 0.08, ink);
-      part(dx, 1.1, 0.58, 0.51, 0.27, 0.03, 0x7bcaf4);
+  for (const { x, z } of layout.rooms) {
+    box(x, -0.045, z, 15.8, 0.09, 11.8, c.raised);
+    for (const sign of [-1, 1]) {
+      box(x + sign * 4.6, 0.56, z - 5.86, 6.6, 1.12, 0.17, c.wall);
+      box(x - 7.84, 0.56, z + sign * 3.6, 0.17, 1.12, 4.6, c.wall);
+      box(x + sign * 1.3, 0.68, z - 5.86, 0.2, 1.36, 0.25, c.muted);
+      box(x - 7.84, 0.68, z + sign * 1.3, 0.25, 1.36, 0.2, c.muted);
+    }
+    box(x, 0.01, z - 5.78, 2.6, 0.02, 0.32, c.wall);
+    box(x - 7.76, 0.01, z, 0.32, 0.02, 2.6, c.wall);
+  }
+  for (const [x, z, u, v, s] of links)
+    box(
+      (x + u) / 2,
+      0.024,
+      (z + v) / 2,
+      Math.hypot(u - x, v - z),
+      0.004,
+      0.18 * s,
+      c.muted,
+      Math.atan2(z - v, u - x),
+    );
+  for (const { x, z, kind, locked, ready, screens, scale: s } of layout.desks) {
+    const part = (
+      dx: number,
+      y: number,
+      dz: number,
+      w: number,
+      h: number,
+      d: number,
+      color: number,
+    ) => box(x + dx * s, y * s, z + dz * s, w * s, h * s, d * s, color);
+    const command = kind === "command",
+      studio = kind === "studio";
+    part(0, 0.008, 0, 4.48, 0.016, 3.22, command ? c.wall : c.canvas);
+    if (command) {
+      part(0, 0.28, -1.42, 3.65, 0.56, 0.35, c.raised);
+      for (const side of [-1, 1]) {
+        part(0, 0.018, side * 1.56, 4.4, 0.004, 0.06, c.muted);
+        part(side * 2.17, 0.018, 0, 0.06, 0.004, 3.08, c.muted);
+      }
+    }
+    for (const side of [-1, 1]) part(side * 1.4, 0.39, 0.24, 0.18, 0.78, 0.78, c.wall);
+    part(0, 0.8, 0.43, command ? 4 : 3.5, 0.13, studio ? 1.15 : 0.7, c.muted);
+    if (kind === "worktree") part(0, 0.92, 0.82, 3.7, 0.32, 0.09, c.wall);
+    const n = screens ?? (command ? 3 : 1);
+    if (screens) counts.screens += screens;
+    for (let i = 0; i < n; i++) {
+      const dx = ((i - (n - 1) / 2) * 3.5) / n,
+        w = Math.min(1.15, 3.1 / n),
+        dz = command ? -1.42 : 0.69,
+        y = command ? 1.48 : 1.21;
+      part(dx, y - 0.25, dz, 0.1, 0.48, 0.12, c.wall);
+      part(dx, y, dz, w, command ? 0.76 : 0.5, 0.1, c.panel);
+      part(dx, y, dz + 0.06, w * 0.87, command ? 0.6 : 0.38, 0.04, c.light);
+      if (screens && i > 0) part(dx - 1.75 / n, 0.65, 0.08, 0.05, 1.3, 1.42, c.wall);
     }
     if (studio) {
-      part(0, 0.25, 1, 3.44, 0.46, 0.68, 0x78c1ac);
-      part(0, 0.51, 0.69, 3.44, 0.76, 0.17, 0x428b87);
-      glow(x + 1.43 * s, 1.06 * s, z + 0.2 * s, 0.16 * s, locked ? amber : mint);
-    }
-    if (kind === "booth")
-      for (const side of [-1, 1]) part(1.9 * side, 0.6, -0.1, 0.1, 1.2, 2.32, 0xb091cc);
-  }
-  const orbPeople: Person[] = [];
-  for (const a of layout.people) {
-    if (a.slot === "you" && a.full) continue;
-    const s = a.scale;
-    shadow(a.x, a.z, 0.49 * s, 0.41 * s);
-    if ((a.threadId && a.threadId === selected) || a.state.motion === "hand_raise")
-      glow(a.x, 2.1 * s, a.z, 0.13 * s, a.threadId === selected ? 0xf2ffff : amber);
-    if (a.full) {
-      if (a.state.state !== "waiting_lock") {
-        box(a.x, 0.25 * s, a.z, 0.24 * s, 0.5 * s, 0.24 * s, ink);
-        box(a.x, 0.48 * s, a.z, 0.62 * s, 0.1 * s, 0.54 * s, ink);
-        box(a.x, 0.75 * s, a.z - 0.23 * s, 0.62 * s, 0.56 * s, 0.1 * s, ink);
+      part(0, 0.26, 1.08, 3.4, 0.5, 0.64, c.wall);
+      part(0, 0.5, 0.8, 3.4, 0.8, 0.14, c.muted);
+      if (locked) {
+        counts.locks++;
+        part(0, 0.56, 1.54, 3.72, 0.13, 0.12, c.amber);
+        for (const side of [-1, 1]) part(side * 1.82, 0.3, 1.54, 0.14, 0.6, 0.14, c.wall);
       }
-    } else {
-      orbPeople.push(a);
-      orbs.push([a.x, 1.35 * s, a.z, 0.4 * s, 0.4 * s, 0.4 * s, familyColor[a.slot]]);
+    }
+    if (screens) {
+      for (const side of [-1, 1]) part(side * 1.9, 0.69, -0.1, 0.1, 1.38, 2.32, c.wall);
+      if (ready) {
+        counts.ready++;
+        part(0, 1.62, -1.22, 3.88, 0.22, 0.25, c.success);
+        part(0, 1.88, -1.22, 0.36, 0.36, 0.36, c.success);
+      }
     }
   }
-  function batch(parts: Part[], geometry: THREE.BufferGeometry, material: THREE.Material) {
-    const mesh = new THREE.InstancedMesh(geometry, material, parts.length);
-    const matrix = new THREE.Matrix4(),
-      color = new THREE.Color();
-    parts.forEach(([x, y, z, w, h, d, c], i) => {
-      mesh.setMatrixAt(i, matrix.makeScale(w, h, d).setPosition(x, y, z));
-      mesh.setColorAt(i, color.setHex(c));
-    });
-    group.add(mesh);
+  const mesh = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(),
+    new THREE.MeshLambertMaterial(),
+    blocks.length,
+  );
+  fillInstances(mesh, blocks);
+  return { mesh, counts, dispose: () => releaseBatch(mesh) };
+}
+
+// 状態とカーソルの変化は既存バッファへ書き込む。容量不足のときだけ拡張する。
+export function createOfficeMeshes(scene: THREE.Scene, c = officePalette()) {
+  let key = "",
+    furniture: ReturnType<typeof buildFurniture> | undefined,
+    rebuilds = 0;
+  const batches = new Map<
+    string,
+    THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>
+  >();
+  function batch(
+    name: string,
+    parts: Part[],
+    geometry: () => THREE.BufferGeometry,
+    capacity = parts.length,
+  ) {
+    const needed = Math.max(1, parts.length, capacity);
+    let mesh = batches.get(name);
+    if (!mesh || mesh.instanceMatrix.count < needed) {
+      if (mesh) releaseBatch(mesh);
+      mesh = new THREE.InstancedMesh(
+        geometry(),
+        new THREE.MeshBasicMaterial(),
+        THREE.MathUtils.ceilPowerOfTwo(needed),
+      );
+      batches.set(name, mesh);
+      scene.add(mesh);
+    }
+    fillInstances(mesh, parts);
     return mesh;
   }
-  batch(blocks, new THREE.BoxGeometry(), new THREE.MeshLambertMaterial());
-  batch(lights, new THREE.SphereGeometry(1, 12, 8), new THREE.MeshBasicMaterial());
-  batch(
-    shadows,
-    new THREE.SphereGeometry(1, 12, 6),
-    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.32, depthWrite: false }),
-  );
-  const orbMesh = batch(orbs, new THREE.SphereGeometry(1, 16, 10), new THREE.MeshBasicMaterial());
-  batch(
-    orbs.map(([x, y, z, w, h, d, c]) => [x, y, z, w * 1.34, h * 1.34, d * 1.34, c]),
-    new THREE.SphereGeometry(1, 12, 8),
-    new THREE.MeshBasicMaterial({
-      transparent: true,
-      opacity: 0.27,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    }),
-  );
+  const orbPeople: Person[] = [];
+  function cursors(layout: Layout, selected: string | null, near?: string | null) {
+    const rings: Part[] = [];
+    for (const a of layout.people) {
+      if (!a.threadId) continue;
+      const ring = (radius: number, color: number) =>
+        rings.push([a.x, 0.032, a.z, radius * a.scale, 1, radius * a.scale, color]);
+      if (a.threadId === selected) ring(0.88, c.accent);
+      if (a.threadId === near) ring(0.71, c.accent);
+      if (a.state.state !== "idle") ring(0.54, tones[a.state.state]);
+    }
+    batch(
+      "rings",
+      rings,
+      () => new THREE.RingGeometry(0.9, 1, 40).rotateX(-Math.PI / 2),
+      layout.people.length + 2,
+    );
+  }
+  const tones = {
+    needs_human: c.amber,
+    error: c.danger,
+    running: c.accent,
+    completed: c.success,
+    celebrating: c.success,
+    waiting_lock: c.muted,
+    queued: c.wall,
+    idle: c.wall,
+  };
+  function update(layout: Layout, selected: string | null, near?: string | null) {
+    const links = reviewLinks(layout);
+    const next = JSON.stringify([
+      layout.rooms.map((r) => [r.id, r.x, r.z]),
+      layout.desks.map((d) => [d.id, d.x, d.z, d.scale, d.kind, d.locked, d.ready, d.screens]),
+      links,
+    ]);
+    if (next !== key) {
+      furniture?.dispose();
+      furniture = buildFurniture(layout, c, links);
+      scene.add(furniture.mesh);
+      key = next;
+      rebuilds++;
+    }
+    const bars: Part[] = [],
+      orbs: Part[] = [];
+    orbPeople.length = 0;
+    const levels = new Map<string, number>();
+    for (const a of layout.people) {
+      if (!a.threadId) continue;
+      const { x, z, scale: s } = a,
+        state = a.state.state,
+        color = tones[state];
+      const level =
+        state === "needs_human"
+          ? 3
+          : state === "error"
+            ? 2
+            : state === "idle" || state === "completed"
+              ? 0
+              : 1;
+      levels.set(a.projectId, Math.max(level, levels.get(a.projectId) ?? 0));
+      if (!a.full) {
+        orbPeople.push(a);
+        orbs.push([x, 1.35 * s, z, 0.4 * s, 0.4 * s, 0.4 * s, familyColor[a.slot]]);
+      } else if (state !== "waiting_lock") {
+        bars.push(
+          [x, 0.3 * s, z, 0.24 * s, 0.6 * s, 0.24 * s, c.raised],
+          [x, 0.5 * s, z, 0.64 * s, 0.12 * s, 0.56 * s, c.wall],
+          [x, 0.75 * s, z - 0.23 * s, 0.62 * s, 0.56 * s, 0.1 * s, c.wall],
+        );
+      }
+      const mark = (y: number, w: number, h: number) =>
+        bars.push([x, y * s, z, w * s, h * s, w * s, color]);
+      if (state === "needs_human") {
+        mark(2.18, 0.16, 0.62);
+        mark(2.51, 0.34, 0.16);
+      } else if (state === "error") {
+        mark(2.34, 0.23, 0.45);
+        mark(1.95, 0.19, 0.17);
+      } else if (state === "running") mark(2, 0.17, 0.17);
+      else if (state === "completed" || state === "celebrating") mark(2, 0.38, 0.1);
+    }
+    for (const { id, x, z } of layout.rooms) {
+      const level = levels.get(id) ?? 0,
+        color = [c.raised, c.muted, c.danger, c.amber][level] ?? c.wall;
+      for (const side of [-1, 1]) {
+        bars.push(
+          [x + side * 4.6, 0.009, z + 5.84 * side, 6.6, 0.018, 0.09, color],
+          [x + side * 4.6, 0.009, z - 5.84 * side, 6.6, 0.018, 0.09, color],
+          [x + 7.82 * side, 0.009, z, 0.09, 0.018, 11.7, color],
+        );
+      }
+      if (level >= 2)
+        bars.push(
+          [x + 7, 1, z - 5, 0.12, 2, 0.12, c.wall],
+          [x + 7, 2, z - 5, 0.45, level === 3 ? 0.75 : 0.36, 0.45, color],
+        );
+    }
+    batch(
+      "bars",
+      bars,
+      () => new THREE.BoxGeometry(),
+      layout.people.length * 5 + layout.rooms.length * 8,
+    );
+    const orbMesh = batch(
+      "orbs",
+      orbs,
+      () => new THREE.SphereGeometry(1, 16, 10),
+      layout.people.length,
+    );
+    cursors(layout, selected, near);
+    return { orbMesh, orbPeople };
+  }
   return {
-    group,
-    orbMesh,
-    orbPeople,
+    update,
+    cursors,
+    stats: () => ({ furnitureRebuilds: rebuilds, ...furniture?.counts }),
     dispose() {
-      group.removeFromParent();
-      for (const mesh of group.children)
-        if (mesh instanceof THREE.InstancedMesh) {
-          mesh.geometry.dispose();
-          mesh.material.dispose();
-          mesh.dispose();
-        }
+      furniture?.dispose();
+      for (const mesh of batches.values()) releaseBatch(mesh);
+      batches.clear();
     },
   };
 }
@@ -745,10 +926,12 @@ export function createSpaceStage(
     alpha: false,
   });
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x111b2a);
-  const sun = new THREE.DirectionalLight(0xfff0da, 2.1);
+  const palette = officePalette(canvas);
+  const meshes = createOfficeMeshes(scene, palette);
+  scene.background = new THREE.Color(palette.well);
+  const sun = new THREE.DirectionalLight(palette.light, 2.1);
   sun.position.set(4, 10, 7);
-  scene.add(sun, new THREE.HemisphereLight(0xe6f5ff, 0xbcb7df, 1.85));
+  scene.add(sun, new THREE.HemisphereLight(palette.light, palette.muted, 1.85));
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 4000);
   const direction = new THREE.Vector3(1, 1, 1).normalize();
   const pool = createSpaceAvatarPool(target);
@@ -767,11 +950,11 @@ export function createSpaceStage(
   const marker = new THREE.Group();
   const shadow = new THREE.Mesh(
     new THREE.CircleGeometry(0.55, 32),
-    new THREE.MeshBasicMaterial({ color: 0x111b2a, transparent: true, opacity: 0.32 }),
+    new THREE.MeshBasicMaterial({ color: palette.well, transparent: true, opacity: 0.32 }),
   );
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(0.55, 0.64, 32),
-    new THREE.MeshBasicMaterial({ color: 0xffce5c }),
+    new THREE.MeshBasicMaterial({ color: palette.amber }),
   );
   marker.add(shadow, ring);
   marker.rotation.x = -Math.PI / 2;
@@ -834,18 +1017,18 @@ export function createSpaceStage(
       walking = Math.max(0, walking - ms);
       you.lerpVectors(from, to, ease(1 - walking / duration));
     }
-    marker.position.set(you.x, 0.025, you.y);
+    marker.position.set(you.x, YOU_MARKER_Y, you.y);
   }
   let input: StageInput | undefined;
   let office: Layout = { rooms: [], desks: [], people: [], rowCounts: new Map() };
-  let furniture: ReturnType<typeof buildFurniture> | undefined;
+  let furniture: ReturnType<typeof meshes.update> | undefined;
   let width = 1,
     height = 1;
   let running = false;
   let transition = 0;
   let initialized = false;
   let manualCamera = false;
-  let furnitureKey = "";
+
   let labelsDirty = true;
   const moving = () => view.distanceToSquared(goal) > 0.000001;
   const loop = createSpaceLoop(
@@ -886,6 +1069,7 @@ export function createSpaceStage(
     destination = target;
     // 次の描画より先に Enter を受けても移動先を開く。
     proximate = target;
+    meshes.cursors(office, input?.selectedThreadId ?? null, target.threadId);
     input?.onProximity?.(target);
     from.copy(you);
     to.set(a.x, a.z + 1.9 * a.scale);
@@ -999,7 +1183,7 @@ export function createSpaceStage(
       label(
         `agent:${a.id}`,
         a.x,
-        2.1 * a.scale,
+        3.25 * a.scale,
         a.z,
         rank === 6 && ["idle", "completed", "celebrating"].includes(a.state.state)
           ? 18 / a.scale
@@ -1060,6 +1244,7 @@ export function createSpaceStage(
       if (!walking && !destination?.threadId) destination = null;
       if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId) {
         proximate = next;
+        meshes.cursors(office, input?.selectedThreadId ?? null, next?.threadId);
         input?.onProximity?.(next);
       }
     }
@@ -1220,27 +1405,7 @@ export function createSpaceStage(
     office = layout;
     sizes.clear();
     labelsDirty = true;
-    const key = JSON.stringify([
-      next.focusedProjectId,
-      next.selectedThreadId,
-      layout.rooms,
-      layout.desks,
-      layout.people.map((a) => [
-        a.id,
-        a.slot,
-        a.x,
-        a.z,
-        a.full,
-        a.scale,
-        a.state.motion === "hand_raise",
-      ]),
-    ]);
-    if (furnitureKey !== key) {
-      furnitureKey = key;
-      furniture?.dispose();
-      furniture = buildFurniture(layout, next.focusedProjectId, next.selectedThreadId);
-      scene.add(furniture.group);
-    }
+    furniture = meshes.update(layout, next.selectedThreadId, proximate?.threadId);
     if (refocus && !preserve && (selected || !manualYou)) focus();
     else loop.refresh();
   }
@@ -1470,7 +1635,7 @@ export function createSpaceStage(
     pool.dispose();
     occupants.clear();
     publishAvatarFallbacks();
-    furniture?.dispose();
+    meshes.dispose();
     for (const mesh of [shadow, ring]) {
       mesh.geometry.dispose();
       mesh.material.dispose();
@@ -1478,5 +1643,12 @@ export function createSpaceStage(
     scene.clear();
     renderer.dispose();
   }
-  return { update, jump, zoom, focus, dispose };
+  return {
+    update,
+    jump,
+    zoom,
+    focus,
+    dispose,
+    stats: () => ({ ...meshes.stats(), ...renderer.info.memory }),
+  };
 }

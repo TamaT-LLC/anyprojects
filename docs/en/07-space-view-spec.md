@@ -69,3 +69,11 @@ Walk with the arrow keys. With the canvas focused, press N for the next agent or
 Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
 
 Proximity starts at 2.6 × scale and ends beyond 3.0 × scale. A challenger must be at least 0.35 units closer. Label priority is selected, nearby, needs input, error, room, running, other, then YOU. Queued and completed agents are stationary except for a 1.5 second celebration on completion.
+
+### 3D layout and status
+
+Rooms measure 16 × 12 and share a floor with 1.5 units between rooms. Doorways interrupt the left and back walls. A raised Command Desk, partitioned Worktree desks and a bench in the Folder Studio distinguish the zones. A floor band connects each reviewer to the reviewed seat. A bar marks a studio with an active writer. Compare has one to six monitors based on candidate count and a green header when ready. Readiness alone never joins the attention queue.
+
+Colors come from UI tokens. Only Eco orbs use model family colors. Room edges dim when quiet and brighten during activity. Attention and errors also light a beacon. Outer, middle and inner seat rings indicate selection, proximity and status respectively. Overhead markers show a sign for attention, an exclamation mark for errors, a dot for running and a dash for completion. Selection, proximity and status updates reuse the furniture.
+
+Local avatar settings accept .vrm drops anywhere on a card. Enter a model ID directly or choose from trimmed, deduplicated suggestions. The library lists usage and identifies the slots and models that deletion will clear.

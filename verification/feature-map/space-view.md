@@ -28,3 +28,8 @@ Select `[data-space-thread-id]` to open `#ap-right #tab-thread`. While `[data-sp
 Walk with the arrow keys. With the canvas focused, press N for the next agent or Shift+N for the previous one. The Attention button also cycles through privileged commands, approvals, questions or interactive surfaces, then errors. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
 
 Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
+
+## Check 3D and avatars
+
+- Check the left and back doorways, reviewer bands, studio lock bar, Compare candidate monitors and green ready header. Moving YOU shifts the proximity ring independently of the outer selection ring and overhead status markers.
+- Drop a file on any `[data-space-slot]` or use its upload button. The model ID field `input[list]` accepts suggestions and free text. Match each `[data-space-asset]` usage or unused badge against the deletion confirmation.

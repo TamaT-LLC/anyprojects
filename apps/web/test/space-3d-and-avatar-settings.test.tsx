@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import { build } from "vite";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
 import {
+  createOfficeMeshes,
   createSpaceAvatarPool,
   createSpaceLoadingManager,
   createSpaceLoop,
@@ -21,6 +22,7 @@ import {
   layoutSpaceOffice,
   loadSpaceMotion,
   spacePixelRatio,
+  YOU_MARKER_Y,
 } from "../src/space/vrm-stage-runtime.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -394,7 +396,7 @@ it("特権、承認、質問、エラーの順に両方向へ循環し、順番�
     motion: "idle",
   });
 });
-function snapshot() {
+function snapshot(executionModel = "codex-dev") {
   function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): ProjectThreadSummary {
     return {
       id,
@@ -413,7 +415,7 @@ function snapshot() {
   }
   const threads = [
     worker("lead", { role: "coordinator", modelFamily: "google" }),
-    worker("code", { executionModel: "codex-dev" }),
+    worker("code", { executionModel }),
     worker("review", { modelFamily: "anthropic", reviewOfThreadId: "code" }),
     worker("writer", { repoId: "folder", modelFamily: "xai" }),
     worker("queue", { repoId: "folder" }),
@@ -451,6 +453,92 @@ function snapshot() {
   };
 }
 
+it("Command Desk と5人席の床よりレビュー帯、YOU、状態リングが高い", () => {
+  const input = snapshot();
+  const pair = input.floor.rooms[0]?.worktreeDesks.find((d) => d.threadId === "code");
+  if (!pair?.reviewers[0]) throw Error("review");
+  for (let i = 0; i < 3; i++) pair.reviewers.push({ ...pair.reviewers[0], threadId: `extra${i}` });
+  const layout = layoutSpaceOffice({ ...input, onSelectRoom: vi.fn(), onSelectAgent: vi.fn() });
+  expect(layout.people.find((a) => a.id === "review")?.scale).toBeCloseTo(0.6);
+  const scene = new THREE.Scene(),
+    meshes = createOfficeMeshes(scene);
+  meshes.update(layout, "lead", "review");
+  const mats: number[] = [],
+    bands: number[] = [],
+    rings: number[] = [];
+  for (const mesh of scene.children) {
+    if (!(mesh instanceof THREE.InstancedMesh)) continue;
+    expect(mesh.count).toBeLessThanOrEqual(mesh.instanceMatrix.count);
+    for (let i = 0; i < mesh.count; i++) {
+      const m = new THREE.Matrix4();
+      mesh.getMatrixAt(i, m);
+      const y = m.elements[13],
+        h = m.elements[5];
+      if (mesh.geometry instanceof THREE.RingGeometry) rings.push(y);
+      else if (mesh.geometry instanceof THREE.BoxGeometry) {
+        if (Math.abs(m.elements[0] - 4.48) < 0.001) mats.push(y + h / 2);
+        if (Math.abs(Math.hypot(m.elements[8], m.elements[10]) - 0.18 * 0.6) < 0.001)
+          bands.push(y + h / 2);
+      }
+    }
+  }
+  expect(mats).toHaveLength(layout.desks.length);
+  expect(Math.max(...mats)).toBeLessThanOrEqual(0.02);
+  expect(bands).toHaveLength(1);
+  expect(Math.min(...bands)).toBeGreaterThan(Math.max(...mats));
+  expect(Math.max(...bands)).toBeLessThan(YOU_MARKER_Y);
+  expect(rings.length).toBeGreaterThan(2);
+  expect(Math.min(...rings)).toBeGreaterThan(YOU_MARKER_Y);
+  meshes.dispose();
+});
+
+it("選択・近接・状態更新は家具を維持し、Compare と施錠の変更だけを反映する", () => {
+  const input = {
+    ...snapshot(),
+    onSelectRoom: vi.fn(),
+    onSelectAgent: vi.fn(),
+    readyArenas: new Set(["ab"]),
+  };
+  const scene = new THREE.Scene(),
+    meshes = createOfficeMeshes(scene);
+  const project = () => layoutSpaceOffice(input);
+  meshes.update(project(), null);
+  expect(meshes.stats()).toMatchObject({
+    furnitureRebuilds: 1,
+    screens: 2,
+    ready: 1,
+    bands: 1,
+    locks: 1,
+  });
+  const original = [...scene.children];
+  for (const status of ["idle", "needs_input", "failed", "completed"] as const) {
+    const t = input.summariesById.code;
+    if (!t) throw Error("code");
+    input.summariesById.code = { ...t, status };
+    meshes.update(project(), "code", "review");
+    meshes.cursors(project(), null, "lead");
+    for (const [index, mesh] of original.entries()) expect(scene.children[index]).toBe(mesh);
+    expect(meshes.stats().furnitureRebuilds).toBe(1);
+  }
+  const booth = input.floor.rooms[0]?.booths[0],
+    studio = input.floor.rooms[0]?.folderStudios[0];
+  if (!booth?.candidates[0] || !studio) throw Error("fixture");
+  booth.candidates.push({ ...booth.candidates[0], threadId: "third" });
+  meshes.update(project(), null);
+  expect(meshes.stats()).toMatchObject({ screens: 3, furnitureRebuilds: 2 });
+  const unlocked = project();
+  const desk = unlocked.desks.find((d) => d.kind === "studio");
+  if (!desk) throw Error("studio");
+  desk.locked = false;
+  const compare = unlocked.desks.find((d) => d.kind === "booth");
+  if (!compare) throw Error("compare");
+  compare.ready = false;
+  meshes.update(unlocked, null);
+  expect(meshes.stats()).toMatchObject({ locks: 0, ready: 0, furnitureRebuilds: 3 });
+  meshes.dispose();
+  expect(scene.children).toHaveLength(0);
+});
+
 it("未選択でも先頭の部屋に YOU の枠を確保する", () => {
   const input = snapshot();
   const { people } = layoutSpaceOffice({
@@ -474,8 +562,9 @@ it("YOU を含め10体までに制限し、レビューとソファを配置し�
     vrmVersion: "1.0",
     createdAt: 0,
   };
+  // 未正規化の投影でファミリー枠になっていても、描画時はモデル割り当てを優先する。
   const { people, desks } = layoutSpaceOffice({
-    ...snapshot(),
+    ...snapshot(" codex-dev "),
     onSelectRoom: vi.fn(),
     onSelectAgent: vi.fn(),
     avatarState: {
@@ -541,6 +630,10 @@ if(visual.includes("-")){
 if(visual.startsWith("drawer"))initial.summariesById.lead.pendingInteractiveCount=1;initial.readyArenas=new Set(["ab"]);initial.locale=ja?"ja":"en";setLocalePreference(initial.locale);
 const titles=ja?["リリース計画","検索の高速化","変更のレビュー","索引を更新","入力を検証","配色を確認","カード表示","リスト表示"]:["Release plan","Optimize search","Review patch","Update index","Validate input","Check contrast","Card view","List view"];
 Object.values(initial.summariesById).forEach((t,i)=>{t.title=titles[i]||"API "+i});
+const booth=initial.floor.rooms[0].booths[0];
+booth.candidates.push({...booth.candidates[0],threadId:"third"});
+initial.summariesById.third={...initial.summariesById.one,id:"third",title:"API"};
+initial.summariesById.writer.status="failed";initial.summariesById.review.status="completed";
 if(visual.startsWith("overview")){
 initial.floor.you=null;initial.focusedProjectId=null;initial.selectedThreadId=null;initial.summariesById.orb0.status="failed";
 }else initial.floor.rooms=initial.floor.rooms.slice(0,1);
@@ -580,7 +673,7 @@ for (const key of ["drawElements","deleteBuffer"]) {
 const dispose=render(()=><>
   <Space3DStage jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
     onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>{selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
-  <SpaceAvatarSettingsDialog locale="en" open={open()} onClose={()=>setOpen(false)}
+  <SpaceAvatarSettingsDialog modelSuggestions={["codex-dev","gemini-pro"]} locale={initial.locale} open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
     onStateChange={s=>{changes.push(s);setSaved(s)}}/>
 </>,get("#root"));
@@ -842,10 +935,19 @@ async function checkFallback(){
   setAvatars(null);
   assert(!notice() && !fallback,"stale fallback after reset");
 }
+function checkAssignments(){
+ const labels=[...document.querySelectorAll("[data-space-slot] button[aria-label]")].map(b=>b.ariaLabel);
+ for(const name of ["Claude","Codex","Gemini","Grok","YOU"])assert(labels.includes(ja?name+" 用の .vrm をアップロード":"Upload .vrm for "+name),"upload "+name);
+ assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
+}
 async function run(){
   await wait(()=>renders>=24 || fallback,"VRM render");
   assert(!fallback,"fallback "+fallback);
-  if(visual==="startup"){
+  if(visual.startsWith("dialog")){
+ window.fetch=async()=>Response.json({ok:true,slots:{openai:"a",google:"b"},variants:{"codex-dev":"a"},assets:["a","b"].map((id,i)=>({id,name:i?"Iris.vrm":"Nova.vrm",byteLength:3400000,vrmVersion:"1.0"}))});
+ setLocal(true);setOpen(true);await wait(()=>saved(),"dialog");checkAssignments();get("dialog input[list]").focus();return;
+ }
+ if(visual==="startup"){
     assert(!selected&&get("[data-space-context-dock]")?.innerText.includes("ask"),"pending jump lost");
     assert(document.activeElement===get("canvas"),"pending jump focus");
     get("[data-space-floor] select").focus();
@@ -878,6 +980,11 @@ closeDrawer();panel.remove();
 }
 if(visual.includes("-")){
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    if(visual.startsWith("close")){
+      canvas.focus();
+      canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"+",bubbles:true}));
+      for(let i=0;i<8;i++)await new Promise(resolve=>requestAnimationFrame(resolve));
+    }
     assert(get("[data-space-context-dock]"),"dock");
     if(visual.startsWith("overview"))for(const id of ["ask","orb0"]){
       const el=get('[data-space-thread-id="'+id+'"]');
@@ -941,6 +1048,14 @@ if(visual.includes("-")){
   await wait(()=>saved(),"GET");
   assert(document.querySelectorAll("[data-space-slot]").length===5,"slots");
   const slot=s=>get('[data-space-slot="'+s+'"]');
+  const card=slot("anthropic");
+ assert(!card.innerText.includes("anthropic")&&card.querySelector("input.sr-only"),"human labels");
+ card.dispatchEvent(new DragEvent("dragover",{bubbles:true,cancelable:true}));
+ card.dispatchEvent(new DragEvent("dragleave",{bubbles:true,relatedTarget:card.querySelector("strong")}));
+ assert(card.style.background.includes("--accent-surface"),"child dragleave");
+ card.dispatchEvent(new DragEvent("dragleave",{bubbles:true}));
+ assert(!card.style.background,"leave");
+ assert(get("dialog input[list]").list.options[1].value==="gemini-pro","suggestions");
   const transfer=bytes=>{
     const dataTransfer=new DataTransfer();
     dataTransfer.items.add(new File([bytes],"demo.vrm"));
@@ -965,12 +1080,20 @@ if(visual.includes("-")){
   change(get("dialog select[aria-label='Avatar for model']"),"google");
   get("dialog button[data-variant=primary]").click();
   await wait(()=>saved().variants["codex-dev"]==="google","model");
+  assert(get("[data-space-asset=google]").innerText.includes("codex-dev"),"variant usage");
+  checkAssignments();
   if(location.hash==="#dialog")return;
   get("[data-space-variant] button").click();
   await wait(()=>!saved().variants["codex-dev"],"remove model");
   slot("google").querySelector("button").click();
   await wait(()=>!saved().slots.google,"reset");
+  const unused=get("[data-space-asset=google]");
+  assert(unused.innerText.includes("Unused"),"unused badge");
+  unused.querySelector("button").click();
+  assert(unused.innerText.includes("Delete this file?")&&!unused.innerText.includes("assignments"),"unused confirmation");
+  unused.querySelector("button").click();
   get("[data-space-asset=openai] button").click();
+  assert(get("[data-space-asset=openai]").innerText.includes("Codex, Grok"),"delete impact");
   get("[data-space-asset=openai] button[data-variant=danger]").click();
   await wait(()=>!saved().slots.xai && saved().assets.length===1,"delete");
   assert(changes.length===8 && calls.join()==="GET,POST,POST,PUT,PUT,PUT,PUT,DELETE","requests");
@@ -1125,8 +1248,15 @@ it.skipIf(!chrome)(
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);
-    if (process.env.SPACE_SCREENSHOTS)
+    const screenshots =
+      process.env.SPACE_SCREENSHOTS === "1"
+        ? fileURLToPath(new URL("../../../out/space/", import.meta.url))
+        : process.env.SPACE_SCREENSHOTS;
+    if (screenshots) await mkdir(screenshots, { recursive: true });
+    if (screenshots)
       for (const name of [
+        "dialog-en",
+        "dialog-ja",
         "close-en",
         "overview-en",
         "drawer-en",
@@ -1134,12 +1264,7 @@ it.skipIf(!chrome)(
         "overview-ja",
         "drawer-ja",
       ]) {
-        await runChrome(
-          chrome ?? "",
-          args,
-          `${url}#${name}`,
-          join(process.env.SPACE_SCREENSHOTS, `${name}.png`),
-        );
+        await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
       }
   },
   180_000,

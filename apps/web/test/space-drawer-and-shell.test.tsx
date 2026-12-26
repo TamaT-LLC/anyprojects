@@ -775,8 +775,14 @@ it("ローカルのモデル割当を投影し、Host 切替で古い取得と�
   );
   vi.stubGlobal("fetch", get);
   const { space, setHost, send, root, by } = setup(undefined, "3d", url);
+  const padded = snapshot("A");
+  const summary = padded.state.threadSummaries.b;
+  if (!summary) throw Error("b");
+  summary.executionModel = " test-model ";
+  send(padded);
   space.enter();
   await vi.waitFor(() => expect(space.avatarState()?.variants).toEqual(data.variants));
+  expect(space.floor().rooms[1]?.commandDesk[0]?.slot).toBe("first");
   expect(get).toHaveBeenCalledTimes(1);
   expect(get).toHaveBeenCalledWith(
     url,
