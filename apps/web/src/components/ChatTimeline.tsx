@@ -639,20 +639,20 @@ function MessageCard(props: {
               )}
             </Show>
             <Show when={props.isPendingAck}>
-              <span class="rounded ap-fill-raised px-1.5 py-0.5 font-mono text-xs ap-ink-muted">
+              <Badge tone="neutral" class="font-mono ap-ink-muted">
                 {tr("sending…")}
-              </span>
+              </Badge>
             </Show>
             <Show when={props.item.status === "streaming"}>
-              <span class="inline-flex items-center gap-1 rounded ap-fill-accent-surface px-1.5 py-0.5 font-mono text-xs ap-ink-accent">
+              <Badge tone="accent" class="items-center gap-1 font-mono">
                 <span class="h-1.5 w-1.5 rounded-full ap-fill-accent animate-pulse" />
                 {tr("streaming")}
-              </span>
+              </Badge>
             </Show>
             <Show when={props.item.status === "interrupted"}>
-              <span class="rounded ap-fill-privileged-surface px-1.5 py-0.5 font-mono text-xs ap-ink-privileged">
+              <Badge tone="privileged" class="font-mono">
                 {tr("interrupted")}
-              </span>
+              </Badge>
             </Show>
             <Show when={!props.isPendingAck && props.canPromoteRule?.(props.item)}>
               <button
@@ -1019,7 +1019,7 @@ function BtwChipCard(props: {
         </Badge>
       </Show>
       <span class="max-w-80 truncate font-medium ap-ink-default">{props.chip.title}</span>
-      <Badge tone={btwStatusBadgeTone(status())} class="gap-1 font-mono uppercase">
+      <Badge tone={btwStatusBadgeTone(status())} class="items-center gap-1 font-mono uppercase">
         <ThreadStatusDot status={status()} />
         {tr(status())}
       </Badge>
@@ -2592,9 +2592,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
       <Show when={props.safeMode.active}>
         <div class="flex items-center justify-between border-b ap-line-privileged ap-fill-privileged-surface px-4 py-2 text-xs ap-ink-privileged">
           <div class="flex items-center gap-2">
-            <span class="rounded ap-fill-privileged-surface px-1.5 py-0.5 font-mono text-xs font-bold uppercase ap-ink-privileged">
+            <Badge tone="privileged" class="shrink-0 font-mono font-bold uppercase">
               {tr("Safe Mode")}
-            </span>
+            </Badge>
             <span>
               {props.safeMode.reason ??
                 tr("Crash-loop detected; autonomous outbox workers and subscriptions are paused.")}
@@ -3853,9 +3853,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     <Badge
                       data-composer-mode="true"
                       tone={mode().badgeTone}
-                      class="ap-config truncate"
+                      class="ap-config min-w-0 max-w-full"
                     >
-                      {mode().label}
+                      <span class="truncate">{mode().label}</span>
                     </Badge>
                   )}
                 </Show>
