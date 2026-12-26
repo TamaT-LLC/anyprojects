@@ -668,6 +668,7 @@ export class UdsMcpServer {
   private onToolActivity: ((threadId: string) => void) | undefined;
   private resolveWorkspaceDir: ((threadId: string) => string | undefined) | undefined;
   private readonly inFlightTurnMedia = new Map<string, { count: number; bytes: number }>();
+  private readonly prWatchLocks = new Map<string, Promise<void>>();
   private readonly nextId: () => string;
   private readonly now: () => number;
 
@@ -4061,6 +4062,23 @@ export class UdsMcpServer {
     return target.ownerRepo;
   }
 
+  /** Runs changes to the watch of one PR in call order, so each call sees the previous result. */
+  private async withPrWatchLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.prWatchLocks.get(key);
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.prWatchLocks.set(key, tail);
+    try {
+      await previous;
+      return await run();
+    } finally {
+      release();
+      if (this.prWatchLocks.get(key) === tail) this.prWatchLocks.delete(key);
+    }
+  }
+
   private async handleWatchGithubPr(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
@@ -4101,80 +4119,84 @@ export class UdsMcpServer {
     const { projectId } = grant;
     const repo = await this.resolveWatchedRepoSlug(grant, args);
     const repoKey = repo.toLowerCase();
-    const watchesThisPr = ({ projectId: owner, config }: SubscriptionRecord) =>
-      owner === projectId &&
-      config.source === "github_pr" &&
-      config.repo.toLowerCase() === repoKey &&
-      getGithubPrOneShotWatch(config)?.prNumber === prNumber;
-    const matches = Object.values(this.commandQueue.getState().subscriptions).filter(watchesThisPr);
-    const active = matches.filter(({ enabled }) => enabled);
-    const existing = active[0] ?? matches[0];
-    for (const { id } of cancel ? active : active.slice(1)) {
-      await this.commandQueue.enqueue({
-        source: "external",
-        command: { type: "UpdateSubscription", projectId, subscriptionId: id, enabled: false },
-      });
-    }
-    if (cancel) {
-      return { status: active.length > 0 ? "cancelled" : "not_watching", repo, prNumber };
-    }
+    return this.withPrWatchLock(`${projectId}\0${repoKey}\0${prNumber}`, async () => {
+      const watchesThisPr = ({ projectId: owner, config }: SubscriptionRecord) =>
+        owner === projectId &&
+        config.source === "github_pr" &&
+        config.repo.toLowerCase() === repoKey &&
+        getGithubPrOneShotWatch(config)?.prNumber === prNumber;
+      const matches = Object.values(this.commandQueue.getState().subscriptions).filter(
+        watchesThisPr,
+      );
+      const active = matches.filter(({ enabled }) => enabled);
+      const existing = active[0] ?? matches[0];
+      for (const { id } of cancel ? active : active.slice(1)) {
+        await this.commandQueue.enqueue({
+          source: "external",
+          command: { type: "UpdateSubscription", projectId, subscriptionId: id, enabled: false },
+        });
+      }
+      if (cancel) {
+        return { status: active.length > 0 ? "cancelled" : "not_watching", repo, prNumber };
+      }
 
-    const config: GithubPrSubscriptionConfig = {
-      source: "github_pr",
-      repo,
-      events: [],
-      pollIntervalSeconds,
-      oneShot: {
-        prNumber,
-        watchChecks,
-        watchReviewsAndComments,
-        watchStateChange,
-        ...(headSha !== undefined ? { expectedHeadOid: headSha } : {}),
-        expiresAt: this.now() + expiresInMinutes * 60_000,
-      },
-    };
-    // One ID per PR: concurrent calls collide on create instead of leaving two pollers.
-    let subscriptionId =
-      existing?.id ??
-      `pr-watch-${sha256Hex(JSON.stringify([projectId, repoKey, prNumber])).slice(0, 32)}`;
-    const shared = { projectId, name: `PR watch ${repo}#${prNumber}`, config, enabled: true };
-    const create = () =>
-      this.commandQueue.enqueue({
-        source: "external",
-        command: { type: "CreateSubscription", ...shared, subscriptionId },
-      });
-    const update = () =>
-      this.commandQueue.enqueue({
-        source: "external",
-        command: { type: "UpdateSubscription", ...shared, subscriptionId },
-      });
-    if (existing) {
-      await update();
-    } else {
-      try {
-        await create();
-      } catch (err) {
-        if (!(err instanceof OrchestratorError) || err.code !== "ALREADY_EXISTS") {
-          throw err;
-        }
-        const holder = this.commandQueue.getState().subscriptions[subscriptionId];
-        if (holder && watchesThisPr(holder)) {
-          await update();
-        } else {
-          // Another subscription holds the ID; leave it alone.
-          subscriptionId = `pr-watch-${this.nextId().toLowerCase()}`;
+      const config: GithubPrSubscriptionConfig = {
+        source: "github_pr",
+        repo,
+        events: [],
+        pollIntervalSeconds,
+        oneShot: {
+          prNumber,
+          watchChecks,
+          watchReviewsAndComments,
+          watchStateChange,
+          ...(headSha !== undefined ? { expectedHeadOid: headSha } : {}),
+          expiresAt: this.now() + expiresInMinutes * 60_000,
+        },
+      };
+      // One ID per PR, so other clients creating the same watch collide instead of adding a poller.
+      let subscriptionId =
+        existing?.id ??
+        `pr-watch-${sha256Hex(JSON.stringify([projectId, repoKey, prNumber])).slice(0, 32)}`;
+      const shared = { projectId, name: `PR watch ${repo}#${prNumber}`, config, enabled: true };
+      const create = () =>
+        this.commandQueue.enqueue({
+          source: "external",
+          command: { type: "CreateSubscription", ...shared, subscriptionId },
+        });
+      const update = () =>
+        this.commandQueue.enqueue({
+          source: "external",
+          command: { type: "UpdateSubscription", ...shared, subscriptionId },
+        });
+      if (existing) {
+        await update();
+      } else {
+        try {
           await create();
+        } catch (err) {
+          if (!(err instanceof OrchestratorError) || err.code !== "ALREADY_EXISTS") {
+            throw err;
+          }
+          const holder = this.commandQueue.getState().subscriptions[subscriptionId];
+          if (holder && watchesThisPr(holder)) {
+            await update();
+          } else {
+            // Another subscription holds the ID; leave it alone.
+            subscriptionId = `pr-watch-${this.nextId().toLowerCase()}`;
+            await create();
+          }
         }
       }
-    }
-    return {
-      status: "watching",
-      subscriptionId,
-      repo,
-      prNumber,
-      replaced: active.length > 0,
-      pollIntervalSeconds,
-      expiresAt: config.oneShot?.expiresAt,
-    };
+      return {
+        status: "watching",
+        subscriptionId,
+        repo,
+        prNumber,
+        replaced: active.length > 0,
+        pollIntervalSeconds,
+        expiresAt: config.oneShot?.expiresAt,
+      };
+    });
   }
 }

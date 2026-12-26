@@ -877,6 +877,51 @@ describe("watch_github_pr", () => {
     }
   });
 
+  it("leaves a single watch for concurrent calls while another subscription holds the ID", async () => {
+    const h = await setup();
+    const args = { prNumber: 7, repo: "acme/app" };
+    const id = String((await h.callTool(args)).payload["subscriptionId"]);
+    await h.run({ type: "DeleteSubscription", projectId: "p", subscriptionId: id });
+    await h.run({
+      type: "CreateSubscription",
+      projectId: "p",
+      subscriptionId: id,
+      name: "Holder",
+      config: watchConfig({ prNumber: 8 }),
+      enabled: true,
+    });
+    const watches = () => h.db.listSubscriptions().filter((record) => record.id !== id);
+
+    const results = await Promise.all([
+      h.callTool(args),
+      h.callTool({ ...args, repo: "Acme/App" }),
+      h.callTool(args),
+    ]);
+    expect(results.map(({ isError }) => isError)).toEqual([false, false, false]);
+    expect(watches()).toEqual([
+      expect.objectContaining({
+        enabled: true,
+        trustLevel: "trusted",
+        name: "PR watch acme/app#7",
+      }),
+    ]);
+    expect(new Set(results.map(({ payload }) => payload["subscriptionId"]))).toEqual(
+      new Set([watches()[0]?.id]),
+    );
+    expect(results.map(({ payload }) => payload["replaced"])).toEqual([false, true, true]);
+    h.github.pr = openPr({ state: "MERGED" });
+    await h.tick();
+    expect(h.triggers.filter(({ summary }) => summary.includes("#7 "))).toHaveLength(1);
+
+    // A cancellation waits for the call before it.
+    const [, cancelled] = await Promise.all([
+      h.callTool(args),
+      h.callTool({ ...args, cancel: true }),
+    ]);
+    expect(cancelled?.payload).toMatchObject({ status: "cancelled" });
+    expect(watches().map(({ enabled }) => enabled)).toEqual([false]);
+  });
+
   it("is limited to trusted Coordinator turns", async () => {
     const h = await setup();
     const args = { prNumber: 7, repo: "acme/app" };
