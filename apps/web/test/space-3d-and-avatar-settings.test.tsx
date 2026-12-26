@@ -1,0 +1,590 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import {
+  buildSpaceFloorViewModel,
+  type ProjectThreadSummary,
+  SPACE_AVATAR_SLOTS,
+} from "@anyprojects/contracts";
+import * as THREE from "three";
+import { build } from "vite";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
+import {
+  createSpaceAvatarPool,
+  createSpaceLoadingManager,
+  createSpaceLoop,
+  decodeSpaceTexture,
+  layoutSpaceOffice,
+  loadSpaceMotion,
+  spacePixelRatio,
+} from "../src/space/vrm-stage-runtime.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("全5枠に5つの VRMA をリターゲットし、着席中は SpringBone を更新しない", async () => {
+  const pool = createSpaceAvatarPool();
+  onTestFinished(() => pool.dispose());
+  for (const slot of SPACE_AVATAR_SLOTS) {
+    const { vrm, mixer, clips, pose } = await pool.retain(slot);
+    const head = vrm.humanoid.getRawBoneNode("head");
+    expect(head).toBeTruthy();
+    const spring = vi.fn();
+    Object.defineProperty(vrm, "springBoneManager", { value: { update: spring } });
+    for (const name of ["typing", "idle", "walk", "hand_raise", "celebrate"] as const) {
+      expect(loadSpaceMotion(name)).toBe(loadSpaceMotion(name));
+      const clip = clips.get(name);
+      expect(clip).toBeInstanceOf(THREE.AnimationClip);
+      expect(clip?.validate()).toBe(true);
+      expect(clip?.tracks.length).toBeGreaterThan(2);
+      pose(name, 0.1, false);
+      expect(mixer.time).toBeGreaterThan(0);
+      expect(head?.quaternion.equals(new THREE.Quaternion())).toBe(false);
+    }
+    expect(spring).toHaveBeenCalledTimes(3);
+  }
+});
+
+it("すべての URL を拒否し CAS の検査不合格バイナリを描画しない", async () => {
+  const manager = createSpaceLoadingManager();
+  for (const url of [
+    "https://example.com",
+    "http://localhost",
+    "file:///x",
+    "data:,x",
+    "blob:x",
+    "./x",
+    "//x",
+    "/x",
+    "",
+  ]) {
+    expect(() => manager.resolveURL(url)).toThrow("blocked");
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("bad")),
+  );
+  const pool = createSpaceAvatarPool({ url: "http://localhost/api/space/avatars", headers: {} });
+  await expect(
+    pool.retain("you", {
+      id: "id",
+      sha256: "a".repeat(64),
+      byteLength: 3,
+      name: "bad.vrm",
+      createdAt: 0,
+      vrmVersion: "1.0",
+    }),
+  ).rejects.toThrow("Invalid VRM");
+  expect(pool.usedBytes()).toBe(0);
+  pool.dispose();
+});
+
+function stubTextures() {
+  const bitmap = { width: 2048, height: 1024, close: vi.fn() };
+  const drawImage = vi.fn();
+  vi.stubGlobal(
+    "createImageBitmap",
+    vi.fn(async () => bitmap),
+  );
+  vi.stubGlobal(
+    "OffscreenCanvas",
+    class {
+      getContext() {
+        return { drawImage };
+      }
+    },
+  );
+  return { bitmap, drawImage };
+}
+
+it("画像を縦横比を保って縮小し、失敗時もビットマップを閉じる", async () => {
+  const { bitmap, drawImage } = stubTextures();
+  const image = await decodeSpaceTexture(new Blob());
+  expect([image.width, image.height]).toEqual([512, 256]);
+  expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 512, 256);
+  drawImage.mockImplementationOnce(() => {
+    throw Error("decode");
+  });
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.stubGlobal("document", { createElement: () => ({ getContext: () => ({ drawImage }) }) });
+  await expect(decodeSpaceTexture(new Blob())).rejects.toThrow("decode");
+  expect(bitmap.close).toHaveBeenCalledTimes(2);
+});
+
+// 同梱 GLB に埋め込み画像と材質の参照を加え、実ローダーで共有を検査する。
+function texturedAvatar(textureCount = 1) {
+  const bytes = getBundledVrmBinary("openai");
+  const offset = 20 + new DataView(bytes.buffer).getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, offset)));
+  const data = Buffer.from(bytes.subarray(offset + 8));
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cWZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  json.images = [{ bufferView: json.bufferViews.length, mimeType: "image/png" }];
+  json.textures = Array.from({ length: textureCount }, (_, sampler) => ({ source: 0, sampler }));
+  json.samplers = json.textures.map(() => ({}));
+  for (let i = 1; i < textureCount; i++) {
+    const material =
+      json.materials.push({ pbrMetallicRoughness: { baseColorTexture: { index: i } } }) - 1;
+    const primitives = json.meshes[0].primitives;
+    primitives.push({ ...primitives[0], material });
+  }
+  json.materials[0].pbrMetallicRoughness.baseColorTexture = { index: 0 };
+  json.bufferViews.push({ buffer: 0, byteOffset: data.length, byteLength: png.length });
+  json.buffers[0].byteLength = data.length + png.length;
+  const body = Buffer.from(JSON.stringify(json));
+  const padded = Math.ceil(body.length / 4) * 4;
+  const result = Buffer.alloc(28 + padded + data.length + png.length, 32);
+  result.set(bytes.subarray(0, 20));
+  result.writeUInt32LE(result.length, 8);
+  result.writeUInt32LE(padded, 12);
+  result.set(body, 20);
+  result.writeUInt32LE(data.length + png.length, 20 + padded);
+  result.writeUInt32LE(0x004e4942, 24 + padded);
+  result.set(data, 28 + padded);
+  result.set(png, 28 + padded + data.length);
+  return result;
+}
+
+it("CAS を1度取得し、独立した VRM 間で geometry と texture の最終参照まで共有する", async () => {
+  const { bitmap } = stubTextures();
+  const bytes = texturedAvatar();
+  const fetchMock = vi.fn(async () => new Response(bytes));
+  vi.stubGlobal("fetch", fetchMock);
+  const target = { url: "http://localhost/api/space/avatars", headers: { Authorization: "local" } };
+  const pool = createSpaceAvatarPool(target);
+  const asset = {
+    id: "a",
+    name: "test.vrm",
+    sha256: "b".repeat(64),
+    createdAt: 0,
+    byteLength: bytes.length,
+    vrmVersion: "1.0",
+  };
+  const [a, b] = await Promise.all([pool.retain("google", asset), pool.retain("xai", asset)]);
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(bitmap.close).toHaveBeenCalledOnce();
+  function skin(root: THREE.Object3D) {
+    const mesh = root.getObjectByProperty("type", "SkinnedMesh");
+    if (!(mesh instanceof THREE.SkinnedMesh)) throw Error("skin");
+    return mesh;
+  }
+  const first = skin(a.vrm.scene),
+    second = skin(b.vrm.scene);
+  expect(a.vrm).not.toBe(b.vrm);
+  expect(a.mixer).not.toBe(b.mixer);
+  expect(first.skeleton).not.toBe(second.skeleton);
+  expect(first.geometry).toBe(second.geometry);
+  expect(first.material).not.toBe(second.material);
+  expect(first.material.map).toBeInstanceOf(THREE.Texture);
+  expect(first.material.map).toBe(second.material.map);
+  const geometry = vi.spyOn(first.geometry, "dispose");
+  const texture = vi.spyOn(first.material.map, "dispose");
+  a.release();
+  a.release();
+  expect(geometry).not.toHaveBeenCalled();
+  expect(texture).not.toHaveBeenCalled();
+  expect(pool.usedBytes()).toBeGreaterThan(0);
+  pool.dispose();
+  expect(geometry).toHaveBeenCalledOnce();
+  expect(texture).toHaveBeenCalledOnce();
+  expect(pool.usedBytes()).toBe(0);
+});
+
+it("GPU 予算を超えるモデルを登録せず、同梱素体への切替余地を残す", async () => {
+  const { bitmap } = stubTextures();
+  bitmap.height = bitmap.width;
+  const bytes = texturedAvatar(20);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(bytes)),
+  );
+  const pool = createSpaceAvatarPool({ url: "http://localhost/api/space/avatars", headers: {} });
+  await expect(
+    pool.retain("google", {
+      id: "a",
+      byteLength: bytes.length,
+      sha256: "a".repeat(64),
+      name: "large.vrm",
+      createdAt: 0,
+      vrmVersion: "1.0",
+    }),
+  ).rejects.toThrow("budget");
+  expect(pool.usedBytes()).toBe(0);
+  await pool.retain("google");
+  expect(pool.usedBytes()).toBeLessThan(36 * 1024 * 1024);
+  pool.dispose();
+});
+
+it("停止条件は予約済み rAF も破棄し、Live では描画間隔とピクセル数を制限する", () => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let n = 0;
+  vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => {
+    frames.set(++n, f);
+    return n;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  const state = {
+    visible: true,
+    documentHidden: false,
+    motionMode: "live" as "live" | "eco",
+    hasCameraMotion: false,
+    hasActiveTransition: false,
+    hasRunningOrAttentionAgent: false,
+  };
+  const draw = vi.fn();
+  const loop = createSpaceLoop(() => state, draw);
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.hasRunningOrAttentionAgent = true;
+  loop.refresh();
+  draw.mockClear();
+  for (const time of [0, 16, 33, 50, 67]) {
+    const next = frames.get(n);
+    frames.delete(n);
+    next?.(time);
+  }
+  expect(draw).toHaveBeenCalledTimes(3);
+  state.documentHidden = true;
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.documentHidden = false;
+  state.motionMode = "eco";
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.hasActiveTransition = true;
+  loop.refresh();
+  expect(frames.size).toBe(1);
+  state.visible = false;
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.visible = true;
+  loop.refresh();
+  loop.dispose();
+  expect(frames.size).toBe(0);
+  for (const width of [1024, 3840, 5120]) {
+    const dpr = spacePixelRatio(width, 2880, 3);
+    expect(dpr).toBeLessThanOrEqual(1.5);
+    expect(width * dpr * 2880 * dpr).toBeLessThanOrEqual(1920 * 1080 * 1.5 + 0.001);
+  }
+});
+
+function snapshot() {
+  function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): ProjectThreadSummary {
+    return {
+      id,
+      projectId: "p",
+      title: id,
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "codex",
+      status: "running",
+      pendingPermissionCount: 0,
+      remindAt: null,
+      conflictCount: 0,
+      updatedAt: 0,
+      ...fields,
+    };
+  }
+  const threads = [
+    worker("lead", { role: "coordinator", modelFamily: "google" }),
+    worker("code", { executionModel: "codex-dev" }),
+    worker("review", { modelFamily: "anthropic", reviewOfThreadId: "code" }),
+    worker("writer", { repoId: "folder", modelFamily: "xai" }),
+    worker("queue", { repoId: "folder" }),
+    worker("ask", { pendingPermissionCount: 1, modelFamily: "anthropic" }),
+    worker("one"),
+    worker("two", { modelFamily: "google" }),
+    ...Array.from({ length: 5 }, (_, i) => worker(`orb${i}`, { projectId: "q", status: "idle" })),
+  ];
+  const focusedProjectId = "p",
+    selectedThreadId = "lead";
+  const floor = buildSpaceFloorViewModel({
+    projects: [
+      { id: "p", name: "Studio" },
+      { id: "q", name: "Tools" },
+    ],
+    threadSummaries: threads,
+    repositorySummaries: [{ id: "folder", kind: "folder", projectId: "p" }],
+    folderLocksByRepoId: {
+      folder: { held: true, ownerThreadId: "writer", waitingThreadIds: ["queue"] },
+    },
+    arenaSummaries: [
+      { id: "ab", projectId: "p", candidateThreadIds: ["one", "two"], status: "ready" },
+    ],
+    focusedProjectId,
+    selectedThreadId,
+  });
+  return {
+    floor,
+    focusedProjectId,
+    selectedThreadId,
+    locale: "en" as const,
+    motionMode: "eco" as const,
+    summariesById: Object.fromEntries(threads.map((t) => [t.id, t])),
+  };
+}
+
+it("YOU を含め10体までに制限し、レビューとソファを配置し、モデル指定を優先する", () => {
+  const asset = {
+    id: "variant",
+    sha256: "a".repeat(64),
+    name: "model.vrm",
+    byteLength: 4,
+    vrmVersion: "1.0",
+    createdAt: 0,
+  };
+  const { people, desks } = layoutSpaceOffice({
+    ...snapshot(),
+    onSelectRoom: vi.fn(),
+    onSelectAgent: vi.fn(),
+    avatarState: {
+      slots: { openai: "family" },
+      assets: [asset, { ...asset, id: "family" }],
+      variants: { "codex-dev": "variant" },
+    },
+  });
+  expect(people.filter((a) => a.full)).toHaveLength(10);
+  expect(people.filter((a) => !a.full)).toHaveLength(4);
+  const person = (id: string) => people.find((a) => a.id === id);
+  expect(person("@you")?.full).toBe(true);
+  expect(person("code")?.asset?.id).toBe("variant");
+  expect(person("review")?.z).toBe(person("code")?.z);
+  expect(person("review")?.x).not.toBe(person("code")?.x);
+  expect(person("queue")?.state.state).toBe("waiting_lock");
+  expect(person("queue")?.z).not.toBe(person("writer")?.z);
+  expect(desks.find((d) => d.kind === "studio")?.locked).toBe(true);
+  expect(people.filter((a) => a.id === "one")).toHaveLength(1);
+});
+
+it("末尾のデスクを外しても残る座標を維持し、追加フォルダの待機者を二重表示しない", () => {
+  const input = { ...snapshot(), onSelectRoom: vi.fn(), onSelectAgent: vi.fn() };
+  const room = input.floor.rooms[0],
+    studio = room?.folderStudios[0],
+    desk = room?.worktreeDesks[0];
+  if (!room || !studio || !desk) throw Error("room");
+  room.worktreeDesks.push({ ...desk, index: 10, threadId: "tail", reviewers: [] });
+  studio.lock = { held: true, waitingThreadIds: ["queue", "code"] };
+  const before = layoutSpaceOffice(input);
+  room.worktreeDesks.pop();
+  const after = layoutSpaceOffice(input, before.rowCounts);
+  expect(after.desks).toEqual(before.desks.filter((d) => d.id !== "p:11"));
+  const [code, ...rest] = after.people.filter((a) => a.id === "code");
+  expect(rest).toHaveLength(0);
+  expect(code?.deskId).toBe(after.desks.find((d) => d.kind === "studio")?.id);
+  expect(code?.state.state).toBe("waiting_lock");
+});
+
+const chrome = [
+  process.env.CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+].find((path) => path && existsSync(path));
+const fixture = `
+import {render} from "solid-js/web";
+import {createSignal} from "solid-js";
+import {SpaceAvatarSettingsDialog} from "./components/space/SpaceAvatarSettingsDialog";
+import {Space3DStage} from "./components/space/Space3DStage";
+import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
+import "./styles.css";
+const initial=${JSON.stringify(snapshot())};
+const [local,setLocal]=createSignal(false), [open,setOpen]=createSignal(false);
+const [saved,setSaved]=createSignal(null), [host,setHost]=createSignal("a");
+const target={url:"http://localhost/api/space/avatars",headers:{Authorization:"fixture"}};
+const get=s=>document.querySelector(s);
+function assert(ok,msg){if(!ok) throw Error(msg)}
+const wait=async (ok,reason)=>{
+  for(let i=0;i<300;i++){
+    if(ok())return;
+    await new Promise(r=>setTimeout(r,10));
+  }
+  throw Error(reason);
+};
+const changes=[], calls=[];
+let selected="",fallback="",renders=0,deletes=0;
+const api=WebGL2RenderingContext.prototype;
+for (const key of ["drawElements","deleteBuffer"]) {
+  const original=api[key];
+  api[key]=function(...args){
+    if(key==="drawElements") renders++;else deletes++;
+    return original.apply(this,args);
+  }
+}
+const dispose=render(()=><>
+  <Space3DStage {...initial} hostId={host()} onWebGlFallback={r=>fallback=r}
+    onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>selected=t}/>
+  <SpaceAvatarSettingsDialog locale="en" open={open()} onClose={()=>setOpen(false)}
+    authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
+    onStateChange={s=>{changes.push(s);setSaved(s)}}/>
+</>,get("#root"));
+async function run(){
+  await wait(()=>renders>=24 || fallback,"VRM render");
+  assert(!fallback,"fallback "+fallback);
+  const canvas=get("canvas"),gl=canvas.getContext("webgl2");
+  assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
+  assert(!/Approve|Deny/.test(document.body.innerText),"approval");
+  get('[data-space-thread-id="review"]').click();
+  assert(selected==="review","agent");
+  get('[data-space-project-id="p"]').click();
+  assert(selected==="p","room");
+  if(location.hash==="#stage")return;
+  const previous=renders;
+  setHost("b");
+  await wait(()=>renders>previous && deletes>0,"host switch");
+  const before=deletes;
+  const lost=new Event("webglcontextlost",{cancelable:true});
+  canvas.dispatchEvent(lost);
+  assert(lost.defaultPrevented && fallback==="webglcontextlost" && deletes>before,"context disposal");
+  let db={assets:[],slots:{},variants:{}};
+  window.fetch=async(url,opts)=>{
+    const u=new URL(url);
+    assert(u.pathname==="/api/space/avatars" && opts.headers.get("Authorization")==="fixture","target");
+    calls.push(opts.method);
+    const q=u.searchParams;
+    if(opts.method==="GET")return Response.json({ok:true,...db});
+    if(opts.method==="POST"){
+      const id=q.get("slot");
+      assert(opts.body instanceof ArrayBuffer && q.get("name")==="demo.vrm","raw file");
+      db.assets.push({id,name:id+".vrm",byteLength:opts.body.byteLength,vrmVersion:"1.0"});
+      db.slots[id]=id;
+    }else if(opts.method==="PUT"){
+      const {slot,modelId,assetId}=JSON.parse(opts.body);
+      const record=slot?db.slots:db.variants;
+      if(assetId===null)delete record[slot??modelId];else record[slot??modelId]=assetId;
+    }else if(opts.method==="DELETE"){
+      const id=q.get("id");
+      db.assets=db.assets.filter(a=>a.id!==id);
+      for (const record of [db.variants,db.slots])for(const k of Object.keys(record))if(record[k]===id)delete record[k];
+    }
+    return Response.json({ok:true,state:db});
+  };
+  setOpen(true);
+  assert(get("dialog").open && !get("dialog input") && !calls.length && get("dialog").innerText.includes("host computer"),"remote");
+  setLocal(true);
+  await wait(()=>saved(),"GET");
+  assert(document.querySelectorAll("[data-space-slot]").length===5,"slots");
+  const slot=s=>get('[data-space-slot="'+s+'"]');
+  const transfer=bytes=>{
+    const dataTransfer=new DataTransfer();
+    dataTransfer.items.add(new File([bytes],"demo.vrm"));
+    return dataTransfer;
+  };
+  const drop=bytes=>slot("openai").dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer:transfer(bytes)}));
+  drop("bad glb");
+  await wait(()=>get("dialog [role=alert]"),"invalid");
+  assert(calls.length===1,"invalid uploaded");
+  drop(getBundledVrmBinary("openai"));
+  await wait(()=>saved().slots.openai,"drop");
+  const file=slot("google").querySelector("input");
+  file.files=transfer(getBundledVrmBinary("google")).files;
+  file.dispatchEvent(new Event("change",{bubbles:true}));
+  await wait(()=>saved().slots.google,"file");
+  function change(el,value,type="change"){
+    el.value=value;el.dispatchEvent(new Event(type,{bubbles:true}));
+  }
+  change(slot("xai").querySelector("select"),"openai");
+  await wait(()=>saved().slots.xai==="openai","reuse");
+  change(get("dialog input[maxlength]"),"codex-dev","input");
+  change(get("dialog select[aria-label='Avatar for model']"),"google");
+  get("dialog button[data-variant=primary]").click();
+  await wait(()=>saved().variants["codex-dev"]==="google","model");
+  if(location.hash==="#dialog")return;
+  get("[data-space-variant] button").click();
+  await wait(()=>!saved().variants["codex-dev"],"remove model");
+  slot("google").querySelector("button").click();
+  await wait(()=>!saved().slots.google,"reset");
+  get("[data-space-asset=openai] button").click();
+  get("[data-space-asset=openai] button[data-variant=danger]").click();
+  await wait(()=>!saved().slots.xai && saved().assets.length===1,"delete");
+  assert(changes.length===8 && calls.join()==="GET,POST,POST,PUT,PUT,PUT,PUT,DELETE","requests");
+  setLocal(false);
+  assert(!get("dialog input") && !get("dialog").innerText.includes("google.vrm"),"remote after local");
+  dispose();
+  document.body.textContent="space passed";
+}
+run().catch(e=>document.body.textContent=e.stack||e);
+`;
+
+it.skipIf(!chrome)(
+  "file:// の遅延チャンクを Chrome で描画し、GPU 解放とアバター設定を実操作する",
+  async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "space-stage-"));
+    onTestFinished(() => rm(tmp, { recursive: true, force: true, maxRetries: 3 }));
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    const input = join(root, "src/space-stage-fixture.tsx");
+    const result = await build({
+      root,
+      base: "./",
+      logLevel: "error",
+      publicDir: false,
+      plugins: [
+        {
+          name: "stage-test",
+          resolveId(id) {
+            if (id === input) return id;
+          },
+          load(id) {
+            if (id === input) return fixture;
+          },
+        },
+      ],
+      build: { outDir: join(tmp, "dist"), sourcemap: false, rollupOptions: { input } },
+    });
+    if (Array.isArray(result) || !("output" in result)) throw Error("bundle");
+    const entry = result.output.find((c) => c.type === "chunk" && c.isEntry);
+    if (entry?.type !== "chunk") throw Error("entry");
+    const eager = new Set([entry.fileName]);
+    for (const fileName of eager) {
+      const chunk = result.output.find((c) => c.fileName === fileName);
+      if (chunk?.type !== "chunk") throw Error("chunk");
+      for (const name of chunk.imports) eager.add(name);
+      expect(chunk.moduleIds.filter((id) => /\/(three|@pixiv)\//.test(id))).toEqual([]);
+    }
+    expect(entry.dynamicImports.length).toBeGreaterThan(0);
+    const html = join(tmp, "dist/index.html");
+    const css = result.output
+      .filter((c) => c.fileName.endsWith(".css"))
+      .map((c) => `<link rel="stylesheet" href="./${c.fileName}">`)
+      .join("");
+    await writeFile(
+      html,
+      `<!doctype html><meta charset=utf-8>${css}<div id="root"></div><script>window.onerror=m=>document.body.textContent=m</script><script type="module" src="./${entry.fileName}"></script>`,
+    );
+    const args = [
+      "--headless",
+      "--no-first-run",
+      "--disable-background-networking",
+      "--allow-file-access-from-files",
+      "--enable-unsafe-swiftshader",
+      "--use-angle=swiftshader",
+      "--window-size=1280,900",
+      "--virtual-time-budget=9000",
+      `--user-data-dir=${join(tmp, "profile")}`,
+    ];
+    const run = promisify(execFile);
+    const url = pathToFileURL(html).href;
+    const { stdout } = await run(chrome ?? "", [...args, "--dump-dom", url], { timeout: 35000 });
+    expect(stdout.slice(stdout.indexOf("<body"), stdout.indexOf("<body") + 500)).toContain(
+      "<body>space passed</body>",
+    );
+    if (process.env.SPACE_SCREENSHOTS)
+      for (const name of ["stage", "dialog"]) {
+        await run(
+          chrome ?? "",
+          [
+            ...args,
+            `--screenshot=${join(process.env.SPACE_SCREENSHOTS, `${name}.png`)}`,
+            `${url}#${name}`,
+          ],
+          { timeout: 30000 },
+        );
+      }
+  },
+  100000,
+);
