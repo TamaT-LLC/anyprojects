@@ -1,4 +1,10 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   buildSpaceFloorViewModel,
   type ProjectThreadSummary,
@@ -8,7 +14,7 @@ import {
 import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solidPlugin from "vite-plugin-solid";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { deriveSpaceAgentState } from "../src/components/space/space-meta.js";
 import { getBundledVrmaBinary, getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
 
@@ -195,3 +201,122 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
     await server.close();
   }
 });
+
+const chrome = [
+  process.env.CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+].find((path) => path && existsSync(path));
+
+function snapshot(selectedThreadId: string | null, failed = false) {
+  const threads = [
+    worker("code", { status: failed ? "failed" : "running" }),
+    worker("review", { reviewOfThreadId: "code" }),
+    worker("writer", { repoId: "folder" }),
+    worker("queue", { repoId: "folder" }),
+    worker("candidate"),
+  ];
+  return {
+    selectedThreadId,
+    focusedProjectId: "p",
+    locale: "en",
+    summariesById: Object.fromEntries(threads.map((t) => [t.id, t])),
+    floor: buildSpaceFloorViewModel({
+      projects: [{ id: "p", name: failed ? "Updated" : "Alpha" }],
+      threadSummaries: threads,
+      repositorySummaries: [{ id: "folder", kind: "folder", projectId: "p" }],
+      arenaSummaries: [
+        { id: "arena", projectId: "p", status: "running", candidateThreadIds: ["candidate"] },
+      ],
+      folderLocksByRepoId: locks,
+      focusedProjectId: "p",
+      selectedThreadId,
+      maxFullAvatars: 2,
+    }),
+  };
+}
+const fixture = `
+import {render} from "solid-js/web"
+import {createSignal} from "solid-js"
+import {Space2DFloor} from "./components/space/Space2DFloor"
+const [props,setProps]=createSignal(${JSON.stringify(snapshot("review"))})
+render(()=><Space2DFloor {...props()} onSelectAgent={()=>setProps(${JSON.stringify(snapshot("code"))})}/>,document.getElementById("root"))
+const buttons=()=>Array.from(document.querySelectorAll("[data-space-thread-id]"))
+const before=buttons()
+const code=document.querySelector('[data-space-thread-id="code"]')
+function check(){
+if(document.activeElement!==code)throw Error("focus lost")
+if(before.length!==5||buttons().length!==5||buttons().some((el,i)=>before[i]!==el))throw Error("node replaced")
+}
+if(code.dataset.spaceLod!=="orb")throw Error("initial LOD")
+code.focus()
+code.click()
+check()
+if(code.dataset.spaceLod!=="full"||code.getAttribute("aria-pressed")!=="true")throw Error("selection stale")
+setProps(${JSON.stringify(snapshot("code", true))})
+check()
+if(code.dataset.spaceState!=="error"||document.querySelector("section").ariaLabel!=="Updated")throw Error("state stale")
+setProps({...props(),floor:{rooms:[],you:null}})
+if(buttons().length)throw Error("room not removed")
+document.body.textContent="focus preserved"
+`;
+async function runSpaceFixture() {
+  const temp = await mkdtemp(join(tmpdir(), "space-chrome-"));
+  onTestFinished(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    // 並行する SSR テストの依存再最適化で Chrome が読み込むファイルが消えないようにする。
+    cacheDir: join(temp, "vite"),
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
+    plugins: [
+      solidPlugin(),
+      {
+        name: "space-fixture",
+        resolveId(id) {
+          if (id === "/src/space-fixture.tsx")
+            return fileURLToPath(new URL("../src/space-fixture.tsx", import.meta.url));
+        },
+        load(id) {
+          if (id.endsWith("/src/space-fixture.tsx")) return fixture;
+        },
+        configureServer(server) {
+          server.middlewares.use("/fixture", (_req, res) => {
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            res.end(
+              '<div id="root"></div><script>window.onerror=(m,u,l,c,e)=>document.body.textContent=e?.stack??m</script><script type="module" src="/src/space-fixture.tsx"></script>',
+            );
+          });
+        },
+      },
+    ],
+  });
+  try {
+    await server.listen();
+    // 空のキャッシュからの依存変換を Chrome の起動制限時間に含めない。
+    await server.transformRequest("/src/space-fixture.tsx");
+    await server.waitForRequestsIdle();
+    const { stdout } = await promisify(execFile)(
+      chrome ?? "",
+      [
+        "--headless",
+        "--no-first-run",
+        "--disable-background-networking",
+        `--user-data-dir=${join(temp, "profile")}`,
+        "--dump-dom",
+        `${server.resolvedUrls?.local[0]}fixture`,
+      ],
+      { timeout: 30_000 },
+    );
+    expect(stdout.slice(stdout.indexOf("<body"))).toContain("<body>focus preserved</body>");
+  } finally {
+    await server.close();
+  }
+}
+
+it.skipIf(!chrome)(
+  "Chrome で選択と状態更新をまたいで各席の DOM とフォーカスを維持する",
+  runSpaceFixture,
+  60_000,
+);
