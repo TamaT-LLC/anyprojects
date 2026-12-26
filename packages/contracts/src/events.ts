@@ -82,7 +82,11 @@ export type ProjectCreatedEvent = DomainEventBase<
   }
 >;
 
-type RepositoryChange = "RepositoryAttached" | "RepositoryDetached" | "PrimaryRepositoryChanged";
+type RepositoryChange =
+  | "RepositoryAttached"
+  | "RepositoryDetached"
+  | "PrimaryRepositoryChanged"
+  | "FolderSharedWriteChanged";
 export type RepositoryChangedEvent = {
   [K in RepositoryChange]: DomainEventBase<
     K,

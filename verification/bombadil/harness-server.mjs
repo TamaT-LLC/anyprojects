@@ -3189,6 +3189,7 @@ export async function startHarnessServer(options = {}) {
         return refreshWorkspace(ws, commandId);
       }
       case "AttachRepository":
+      case "SetFolderSharedWrite":
       case "SetPrimaryRepository":
       case "DetachRepository": {
         const { projectId, repoId } = payload;
@@ -3201,7 +3202,7 @@ export async function startHarnessServer(options = {}) {
             ? !primary
             : payload.type === "SetPrimaryRepository"
               ? primary?.id !== repoId
-              : primary?.id === repoId;
+              : payload.type === "DetachRepository" && primary?.id === repoId;
         const running = new Set([...activeTurns.values()].map((turn) => turn.threadId));
         const threads = Object.values(state.threads).filter((th) => th.projectId === projectId);
         if (
@@ -3228,7 +3229,11 @@ export async function startHarnessServer(options = {}) {
         } else {
           const repo = repos.find((r) => r.id === repoId);
           if (!repo) return rejectRepository();
-          if (payload.type === "DetachRepository") {
+          if (payload.type === "SetFolderSharedWrite") {
+            if (repo.kind !== "folder" || typeof payload.sharedWrite !== "boolean")
+              return rejectRepository();
+            repo.sharedWrite = payload.sharedWrite;
+          } else if (payload.type === "DetachRepository") {
             const busy = threads.some(
               (th) =>
                 th.role === "worker" &&
@@ -3713,7 +3718,22 @@ export async function startHarnessServer(options = {}) {
                 countPendingPermissions() < MAX_PENDING_PERMISSIONS
               ) {
                 const permId = nextId("perm");
+                const folder =
+                  thread.role === "worker" && !thread.readOnly
+                    ? projectRepositories(thread.projectId).find(
+                        (r) => r.kind === "folder" && !r.sharedWrite && r.id !== thread.repoId,
+                      )
+                    : undefined;
                 const perm = {
+                  ...(folder
+                    ? {
+                        escalationReason: {
+                          code: "unassigned_local_folder",
+                          folderRepoId: folder.id,
+                          folderName: folder.rootPath.split("/").at(-1),
+                        },
+                      }
+                    : {}),
                   id: permId,
                   threadId: thread.id,
                   turnId,

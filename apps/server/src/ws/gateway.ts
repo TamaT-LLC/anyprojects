@@ -543,6 +543,14 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid review guide command");
       break;
+    case "SetFolderSharedWrite":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.repoId) ||
+        typeof payload.sharedWrite !== "boolean"
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid folder settings");
+      break;
     case "AttachRepository":
       if (
         !isNonEmptyString(payload.rootPath) ||
@@ -4636,6 +4644,21 @@ export class WsGateway {
         payload.decision !== "denied"
       ) {
         throw new CommandQueueError("INVALID_COMMAND", "Invalid permission decision");
+      }
+      if (
+        (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
+        payload.decision === "approved" &&
+        client.authContext.mode === "remote" &&
+        client.authContext.scope === "supervisor"
+      ) {
+        const ids =
+          payload.type === "ResolvePermission" ? [payload.permissionId] : payload.permissionIds;
+        const { permissions } = this.commandQueue.getState();
+        if (ids.some((id) => permissions[id]?.escalationReason?.code === "unassigned_local_folder"))
+          throw new CommandQueueError(
+            REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+            "Folder write access requires full scope",
+          );
       }
       if (payload.type === "ResolvePermission") {
         const state = this.commandQueue.getState();

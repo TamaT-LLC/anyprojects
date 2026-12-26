@@ -1548,7 +1548,15 @@ export class UdsMcpServer {
     if (repoId === null && baseBranch) throw new Error("A base branch requires a repository");
     const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const promptHash = sha256Hex(prompt);
-    const dedupIntentKey = buildNormalizedSpawnIntentKey({
+    const rawIds = args.additionalWriteRepoIds;
+    if (
+      rawIds !== undefined &&
+      (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== "string"))
+    )
+      throw new OrchestratorError("INVALID_INPUT", "Expected folder IDs");
+    const additionalWriteRepoIds =
+      rawIds === undefined ? undefined : [...new Set<string>(rawIds)].sort();
+    const baseIntent = buildNormalizedSpawnIntentKey({
       repoId,
       role,
       workClass,
@@ -1559,6 +1567,9 @@ export class UdsMcpServer {
       reviewOfThreadId: requestedReviewOf,
       retryOfThreadId,
     });
+    const dedupIntentKey = additionalWriteRepoIds
+      ? JSON.stringify([baseIntent, additionalWriteRepoIds])
+      : baseIntent;
     const dedupKey = buildSpawnDedupKey(
       grant.projectId,
       coordinatorTurnId,
@@ -1675,6 +1686,7 @@ export class UdsMcpServer {
           source: "external",
           command: {
             type: "SpawnWorkerFromMcp",
+            ...(additionalWriteRepoIds ? { additionalWriteRepoIds } : {}),
             repoId,
             projectId: grant.projectId,
             coordinatorThreadId: grant.threadId,

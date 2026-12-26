@@ -129,6 +129,7 @@ Isolation between processes with the same UID and complete erasure of JS strings
 #### Project repository bindings
 
 - `ProjectCreated` accepts v1 with an initial connection and v2 with `repository = null`. `RepositoryAttached`, `RepositoryDetached` and `PrimaryRepositoryChanged` store the connection, resulting primary ID and switching Coordinator ID.
+- DB v26 adds `shared_write` and `additional_write_repo_ids_json` in place. Each turn locks the unique canonical paths of its primary, additional and shared folders in lexicographic order after checking attachment and checkout identity. It releases all locks on completion or interruption. Mid-turn grants apply at the next request. Busy folders still require approval.
 - List only `project_repositories.attached = 1`. Exactly one primary exists if connected, otherwise none. On primary removal select the lowest remaining ID. Detached rows preserve Worktree, PR and history references.
 - At attachment hash real paths, device numbers, inodes and creation times for checkout and Git directory into `checkout_identity`. Reuse old IDs and reevaluate pending handoffs only when both real path and stored identity match within the Project. Keep legacy identities NULL without inferring history from current link targets.
 - Worker `ThreadCreated` v2 records the target ID in `thread.repoId` or `null` for Git-free work. Omit it for Coordinators. When adding `threads.repo_id` backfill existing Workers in that transaction from Worktree target then historical primary. Never overwrite Git-free Workers on later startups. Record `requires_worktree` where isolation is mandatory and stop execution if creation fails.
@@ -208,6 +209,7 @@ CREATE TABLE project_repositories (
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
   checkout_identity TEXT,
+  shared_write INTEGER NOT NULL DEFAULT 0,
   default_base_branch TEXT NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 1,
   attached INTEGER NOT NULL DEFAULT 1
@@ -234,6 +236,7 @@ CREATE TABLE threads (
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
+  additional_write_repo_ids_json TEXT,
   requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   routing_json TEXT,

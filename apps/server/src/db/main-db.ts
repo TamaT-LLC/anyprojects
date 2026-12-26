@@ -167,7 +167,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 25;
+const MAIN_DB_SCHEMA_VERSION = 26;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -521,6 +521,7 @@ interface RawRepoRow {
   id: string;
   project_id: string;
   root_path: string;
+  shared_write: number;
   checkout_identity: string | null;
   kind: string;
   default_base_branch: string;
@@ -548,6 +549,7 @@ interface RawThreadRow extends LibraryRow {
   requires_worktree: number;
   requires_detached_worktree?: number;
   routing_json?: string | null;
+  additional_write_repo_ids_json?: string | null;
   used_families_json?: string | null;
   remind_at: number | null;
   remind_note?: string | null;
@@ -962,6 +964,7 @@ function mapRepo(row: RawRepoRow): ProjectRepository {
     projectId: row.project_id,
     rootPath: row.root_path,
     kind: row.kind === "folder" ? "folder" : "git",
+    ...(row.shared_write ? { sharedWrite: true } : {}),
     ...(row.checkout_identity ? { checkoutIdentity: row.checkout_identity } : {}),
     defaultBaseBranch: row.default_base_branch,
     isPrimary: row.is_primary !== 0,
@@ -1031,6 +1034,9 @@ function mapThread(row: RawThreadRow): Thread {
     status: row.status,
     ...(row.role === "worker" ? { repoId: row.repo_id } : {}),
     permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
+    ...(row.additional_write_repo_ids_json
+      ? { additionalWriteRepoIds: parseStringArray(row.additional_write_repo_ids_json) }
+      : {}),
     ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
     ...(row.requires_worktree ? { requiresWorktree: true } : {}),
     ...(row.requires_detached_worktree !== undefined && row.requires_detached_worktree !== 0
@@ -1553,7 +1559,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 89 &&
+      ) === 91 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1598,6 +1604,7 @@ export class MainDb {
         ]);
         ensureColumns(this.writer, "project_repositories", [
           ["attached", "INTEGER NOT NULL DEFAULT 1"],
+          ["shared_write", "INTEGER NOT NULL DEFAULT 0"],
           ["checkout_identity", "TEXT"],
           ["kind", "TEXT NOT NULL DEFAULT 'git'"],
         ]);
@@ -1605,6 +1612,7 @@ export class MainDb {
           ...libraryEntries,
           ["repo_id", "TEXT REFERENCES project_repositories(id)"],
           ["requires_worktree", "INTEGER NOT NULL DEFAULT 0"],
+          ["additional_write_repo_ids_json", "TEXT"],
           ["read_only", "INTEGER NOT NULL DEFAULT 0"],
           ["requires_detached_worktree", "INTEGER NOT NULL DEFAULT 0"],
           ["remind_note", "TEXT"],

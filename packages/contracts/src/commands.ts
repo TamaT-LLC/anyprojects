@@ -165,7 +165,11 @@ export interface AttachRepositoryCommand {
 export type RepositorySelectionCommand = {
   readonly projectId: string;
   readonly repoId: string;
-} & ({ readonly type: "DetachRepository" } | { readonly type: "SetPrimaryRepository" });
+} & (
+  | { readonly type: "DetachRepository" }
+  | { readonly type: "SetPrimaryRepository" }
+  | { readonly type: "SetFolderSharedWrite"; readonly sharedWrite: boolean }
+);
 
 export interface CreateThreadCommand {
   readonly type: "CreateThread";
@@ -579,6 +583,7 @@ export interface PauseAutonomousLoopCommand {
 }
 
 export interface SpawnWorkerFromMcpCommand {
+  readonly additionalWriteRepoIds?: readonly string[];
   readonly type: "SpawnWorkerFromMcp";
   readonly repoId?: string | null;
   readonly projectId: string;

@@ -477,6 +477,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly subscriptionsById?: Readonly<Record<string, SubscriptionRecord>>;
   readonly canResolvePermissions: boolean;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onGrantFolder?: ((permissionId: string, repoId: string) => void) | undefined;
   readonly onApproveAndEnableAutoTrusted?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -3213,6 +3214,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <For each={pendingThreadPermissions()}>
                   {(perm) => (
                     <PermissionCard
+                      repositories={props.repositories}
+                      onGrantFolder={props.onGrantFolder}
                       permission={perm}
                       thread={props.thread}
                       project={props.project}

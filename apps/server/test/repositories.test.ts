@@ -73,6 +73,77 @@ const worker = {
 } as const;
 
 describe("プロジェクトのリポジトリと Worker の対象", () => {
+  it("フォルダ共通設定と Worker ごとの追加先を永続化する", async () => {
+    const { send, attach, queue, db } = open();
+    await send(project);
+    await attach("git");
+    for (const repoId of ["z", "a", "b"])
+      await send(
+        {
+          type: "AttachRepository",
+          projectId: "p",
+          repoId,
+          kind: "folder",
+          rootPath: `/${repoId}`,
+        },
+        `checkout-${repoId}`,
+      );
+    const update = {
+      type: "SetFolderSharedWrite",
+      projectId: "p",
+      repoId: "a",
+      sharedWrite: true,
+    } as const;
+    expect(isCommandAllowedForRemoteScope(update.type, "supervisor")).toBe(false);
+    await expect(send({ ...update, repoId: "git" })).rejects.toThrow();
+    await send(update);
+    expect(db.readOrchestratorState().repositories.a?.sharedWrite).toBe(true);
+    const spawn = (additionalWriteRepoIds: string[], readOnly = false) =>
+      queue.enqueue({
+        source: "external",
+        command: {
+          type: "SpawnWorkerFromMcp",
+          projectId: "p",
+          repoId: "b",
+          coordinatorThreadId: "main",
+          coordinatorTurnId: "t",
+          callerRole: "coordinator",
+          trustLevel: "trusted",
+          workerThreadId: "w",
+          taskId: "task",
+          initialTurnId: "turn",
+          initialUserMessageId: "msg",
+          taskTitle: "task",
+          prompt: "edit",
+          promptHash: "hash",
+          additionalWriteRepoIds,
+          readOnly,
+        },
+      });
+    await expect(spawn(["git"])).rejects.toThrow();
+    await expect(spawn(["unknown"])).rejects.toThrow();
+    await send({ ...project, projectId: "other", primaryThreadId: "other-main" });
+    await send(
+      {
+        type: "AttachRepository",
+        projectId: "other",
+        repoId: "foreign",
+        kind: "folder",
+        rootPath: "/other",
+      },
+      "checkout-other",
+    );
+    await expect(spawn(["foreign"])).rejects.toThrow();
+    await send({ type: "DetachRepository", projectId: "p", repoId: "z" });
+    await expect(spawn(["z"])).rejects.toThrow();
+    await send(
+      { type: "AttachRepository", projectId: "p", repoId: "z", kind: "folder", rootPath: "/z" },
+      "checkout-z",
+    );
+    await expect(spawn(["a"], true)).rejects.toThrow();
+    await spawn(["z", "a", "z", "b"]);
+    expect(db.readOrchestratorState().threads.w?.additionalWriteRepoIds).toEqual(["a", "z"]);
+  });
   it("リモートのフォルダ一覧は full 権限に限る", () => {
     const request = { t: "requestRepositoryDirectory", requestId: "1", path: "" } as const;
     const device = { mode: "remote", deviceName: "phone", deviceId: "1" } as const;

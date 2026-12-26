@@ -5,6 +5,7 @@ import {
   type PermissionDecision,
   type PermissionEscalationReason,
   type Project,
+  type ProjectRepository,
   type RemoteAuthContext,
   type Thread,
 } from "@anyprojects/contracts";
@@ -107,6 +108,8 @@ export function PermissionCard(props: {
   readonly canUpdateThreadPermissionMode: boolean | undefined;
   readonly onSelectThread?: (threadId: string) => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly repositories?: readonly ProjectRepository[] | undefined;
+  readonly onGrantFolder?: ((permissionId: string, repoId: string) => void) | undefined;
   readonly onApproveAndEnableAutoTrusted?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -123,6 +126,32 @@ export function PermissionCard(props: {
   );
   const category = () => (perm.privileged ? "execute" : compact().category);
   const wait = createMemo(() => permissionWait(perm.createdAt, props.nowMs ?? Date.now()));
+  const grantFolder = () => {
+    const reason = perm.escalationReason;
+    const thread = props.thread;
+    if (
+      !props.onGrantFolder ||
+      !props.authContext ||
+      supervisor() ||
+      untrusted ||
+      perm.privileged ||
+      perm.status !== "pending" ||
+      !thread ||
+      thread.id !== perm.threadId ||
+      thread.status === "archived" ||
+      thread.readOnly ||
+      thread.role === "coordinator" ||
+      reason?.code !== "unassigned_local_folder"
+    )
+      return;
+    return props.repositories?.find(
+      (repo) =>
+        repo.id === reason.folderRepoId &&
+        repo.projectId === thread.projectId &&
+        repo.kind === "folder" &&
+        !repo.sharedWrite,
+    );
+  };
   const canSwitch = () =>
     props.canUpdateThreadPermissionMode &&
     props.onApproveAndEnableAutoWorktree &&
@@ -203,7 +232,11 @@ export function PermissionCard(props: {
                 ? tr("Approve untrusted {p0}", { p0: perm.toolName })
                 : tr("Approve {p0}", { p0: perm.toolName })
             }
-            disabled={!props.canResolvePermissions || (perm.privileged && supervisor())}
+            disabled={
+              !props.canResolvePermissions ||
+              ((perm.privileged || perm.escalationReason?.code === "unassigned_local_folder") &&
+                supervisor())
+            }
             onClick={singleClick(() => props.onResolvePermission(perm.id, "approved"))}
             class="flex-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
           >
@@ -223,6 +256,21 @@ export function PermissionCard(props: {
             {tr("Deny")}
           </button>
         </div>
+        <Show when={grantFolder()}>
+          {(folder) => (
+            <button
+              type="button"
+              data-approve-folder-write={perm.id}
+              disabled={!props.canResolvePermissions}
+              onClick={singleClick(() => props.onGrantFolder?.(perm.id, folder().id))}
+              class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 disabled:opacity-50"
+            >
+              {tr("Approve & allow writes to {p0} in this project", {
+                p0: folder().rootPath.split(/[\\/]/).at(-1) ?? folder().id,
+              })}
+            </button>
+          )}
+        </Show>
         <Show when={canSwitch()}>
           <button
             type="button"

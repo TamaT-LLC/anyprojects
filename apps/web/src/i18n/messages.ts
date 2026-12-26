@@ -1711,6 +1711,10 @@ export const en = {
   "Select repositories or folders": "Select repositories or folders",
   "Select repository or folder": "Select repository or folder",
   "Cannot open folder: {p0}": "Cannot open folder: {p0}",
+  "Allow Workers and Chats in this project to write to this folder":
+    "Allow Workers and Chats in this project to write to this folder",
+  "Approve & allow writes to {p0} in this project":
+    "Approve & allow writes to {p0} in this project",
   "Local folder": "Local folder",
   "Local folder — files are edited directly in place (no Git diff or pull requests).":
     "Local folder — files are edited directly in place (no Git diff or pull requests).",
@@ -4200,6 +4204,10 @@ export const ja = {
   "Select repositories or folders": "リポジトリまたはフォルダを選択",
   "Select repository or folder": "リポジトリまたはフォルダを選択",
   "Cannot open folder: {p0}": "フォルダを開けません（{p0}）",
+  "Allow Workers and Chats in this project to write to this folder":
+    "このプロジェクトの Worker と Chat に書き込みを許可",
+  "Approve & allow writes to {p0} in this project":
+    "承認してこのプロジェクトでの {p0} への書き込みを許可",
   "Local folder": "ローカルフォルダ",
   "Local folder — files are edited directly in place (no Git diff or pull requests).":
     "ローカルフォルダ — フォルダ内のファイルを直接編集します（Git 差分やプルリクエストはありません）。",

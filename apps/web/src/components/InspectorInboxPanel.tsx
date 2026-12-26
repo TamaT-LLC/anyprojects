@@ -80,6 +80,7 @@ export interface InspectorInboxPanelProps {
   readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
   readonly verificationRuns?: Readonly<Record<string, VerificationRun>> | undefined;
   readonly reviewVerdicts?: Readonly<Record<string, ReviewVerdict>> | undefined;
+  readonly permissionRepositories?: readonly ProjectRepository[] | undefined;
   readonly repositories?: readonly ProjectRepository[] | undefined;
   readonly executionPlans?: Readonly<Record<string, ExecutionPlan>> | undefined;
   readonly executionPlanNodes?: Readonly<Record<string, readonly ExecutionPlanNode[]>> | undefined;
@@ -102,6 +103,7 @@ export interface InspectorInboxPanelProps {
   readonly onOpenTasksTab: () => void;
   readonly onToggleProposals: () => void;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
+  readonly onGrantFolder?: ((permissionId: string, repoId: string) => void) | undefined;
   readonly onApproveAndEnableAutoTrusted?:
     | ((permissionId: string, threadId: string) => void)
     | undefined;
@@ -290,6 +292,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
 
   const renderPermissionCard = (perm: Permission) => (
     <PermissionCard
+      repositories={props.permissionRepositories ?? props.repositories}
+      onGrantFolder={props.onGrantFolder}
       permission={perm}
       thread={props.threads[perm.threadId]}
       project={props.project}

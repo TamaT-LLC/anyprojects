@@ -1680,6 +1680,29 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     wsClient?.resolvePermission({ projectId, permissionId, decision });
   };
 
+  const grantingFolders = new Set<string>();
+  const grantFolder = (permissionId: string, repoId: string) => {
+    const projectId = store.state.projectId;
+    const permission = store.state.permissions[permissionId];
+    if (
+      !projectId ||
+      !permission ||
+      !isWorkspaceCurrent() ||
+      isRemoteSupervisor() ||
+      grantingFolders.has(permissionId)
+    )
+      return;
+    grantingFolders.add(permissionId);
+    handleRepositoryChange({ type: "SetFolderSharedWrite", repoId, sharedWrite: true }, (error) => {
+      grantingFolders.delete(permissionId);
+      if (
+        !error &&
+        store.state.projectId === projectId &&
+        store.state.permissions[permissionId]?.status === "pending"
+      )
+        handleResolvePermission(permissionId, "approved");
+    });
+  };
   const approveAndUpgrade =
     (permissionMode: "auto_worktree" | "auto_trusted") =>
     (permissionId: string, threadId: string) => {
@@ -2577,6 +2600,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
                       onResolvePermission={handleResolvePermission}
                       onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                      onGrantFolder={grantFolder}
                       onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
                       worktreeBranch={selectedWorktree()?.branchName ?? undefined}
                       thread={composerThread()}
@@ -2897,6 +2921,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               onOpenCoordinatorForTask={handleOpenCoordinatorForTask}
               onResolvePermission={handleResolvePermission}
               onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+              onGrantFolder={grantFolder}
               onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
               canUpdateThreadPermissionMode={store.isCommandAllowed("UpdateThreadPermissionMode")}
               worktreesByThread={store.state.worktrees}

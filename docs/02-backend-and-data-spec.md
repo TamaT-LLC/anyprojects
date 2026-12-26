@@ -129,6 +129,7 @@ DB v20 の `privileged_commands` には操作 ID ごとの要求と状態、上�
 #### Project とリポジトリの対応
 
 - `ProjectCreated` は最初の接続を含む従来の v1 と `repository = null` の v2 を受け付ける。`RepositoryAttached`、`RepositoryDetached`、`PrimaryRepositoryChanged` は接続先、変更後の既定 ID、作業先を切り替える Coordinator の ID を保存する。
+- DB v26 は既存のテーブルに `shared_write` と `additional_write_repo_ids_json` を追加する。各ターンは担当先、Worker の追加先、共通許可先のうち接続中で実体が一致するフォルダを対象とし、実パスを重複なく辞書順にロックする。中断時を含め終了時に全て解放する。途中の許可は次の要求から反映し、使用中のフォルダは自動許可しない。
 - `project_repositories.attached = 1` の行だけを接続一覧に含める。既定は接続があれば1件、なければ0件。既定を外した場合は残りの ID の昇順で先頭を選ぶ。切断した行は Worktree、PR、履歴との参照を保持する。
 - サーバーは接続時にチェックアウトと Git ディレクトリの実体パス、デバイス番号、inode、作成時刻をハッシュ化して `checkout_identity` に保存する。同じ Project 内で実体パスと登録済みの識別子がともに一致する場合だけ旧 ID を再利用し、保留中の引き継ぎを再評価する。旧データの識別子は NULL のままにし、現在のリンク先から過去の実体を推定しない。
 - Worker の `ThreadCreated` v2 は `thread.repoId` に対象の ID または Git なしを示す `null` を記録する。Coordinator ではこのフィールドを省略する。旧 DB に `threads.repo_id` を追加するトランザクションで、既存 Worker に Worktree の対象を優先し、なければ当時の既定を記入する。次の起動時に Git なしの Worker を上書きしない。隔離が必要な Worker には `requires_worktree` を記録し、Worktree を作れなければ実行を止める。
@@ -208,6 +209,7 @@ CREATE TABLE project_repositories (
   project_id TEXT NOT NULL REFERENCES projects(id),
   root_path TEXT NOT NULL,
   checkout_identity TEXT,
+  shared_write INTEGER NOT NULL DEFAULT 0,
   default_base_branch TEXT NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 1,
   attached INTEGER NOT NULL DEFAULT 1
@@ -234,6 +236,7 @@ CREATE TABLE threads (
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   read_only INTEGER NOT NULL DEFAULT 0,
+  additional_write_repo_ids_json TEXT,
   requires_worktree INTEGER NOT NULL DEFAULT 0,
   requires_detached_worktree INTEGER NOT NULL DEFAULT 0,
   routing_json TEXT,

@@ -16,6 +16,7 @@ import {
   allowsStagedAttachmentAccess,
   evaluatePermissionPolicy,
   evaluatePermissionPolicyDetailed,
+  FolderTurnLocks,
   privilegedInputSummary,
 } from "../src/runtime/session-manager.js";
 
@@ -143,6 +144,53 @@ describe("Permission Mode", () => {
     );
   });
 
+  it("逆順の重複フォルダを直列化し、独立したターンは並行できる", async () => {
+    const locks = new FolderTurnLocks();
+    const log: string[] = [];
+    const run = async (id: string, keys: string[]) => {
+      await locks.acquire(id, keys);
+      try {
+        log.push(id);
+        await Promise.resolve();
+        log.push(id);
+      } finally {
+        locks.release(id);
+      }
+    };
+    await Promise.all([
+      run("first", ["b", "a", "b"]),
+      run("second", ["a", "b", "c"]),
+      run("other", ["d"]),
+    ]);
+    expect(log).toEqual(["first", "other", "first", "other", "second", "second"]);
+  });
+  it("追加フォルダの実行と編集でも信頼境界を維持する", () => {
+    const worktreePath = fixture(),
+      folder = fixture();
+    const input = {
+      role: "worker",
+      trustLevel: "trusted",
+      permissionMode: "auto_worktree",
+      toolKind: "execute",
+      toolName: "bash",
+      worktreePath,
+      additionalWritableRoots: [folder],
+      rawInput: { command: "pnpm test", cwd: folder },
+    } as const;
+    expect(evaluatePermissionPolicy(input)).toBe("auto_allow");
+    expect(evaluatePermissionPolicy({ ...input, trustLevel: "untrusted" })).toBe("escalate");
+    const edit = {
+      ...input,
+      toolKind: "edit",
+      toolName: "edit",
+      rawInput: { path: join(folder, "file") },
+    };
+    expect(evaluatePermissionPolicy(edit)).toBe("auto_allow");
+    for (const target of [".git/config", "sub/escape/file"])
+      expect(evaluatePermissionPolicy({ ...edit, rawInput: { path: join(folder, target) } })).toBe(
+        "escalate",
+      );
+  });
   const policy = (rawInput: unknown, worktreePath = fixture(), toolName = "bash") =>
     evaluatePermissionPolicy({
       role: "worker",
@@ -587,7 +635,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
       expect(
         db.writer
           .prepare("SELECT * FROM pragma_table_info('permissions') WHERE name='privileged'")
@@ -645,7 +693,7 @@ describe("Permission Mode", () => {
       db.writer.pragma(`user_version = ${version}`);
       db.close();
       db = new MainDb(path);
-      expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+      expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
       expect(db.writer.pragma("foreign_key_check")).toEqual([]);
       const initial = db.readWorkspaceSnapshot("p").state;
       expect(initial.projects["p"]?.permissionMode).toBe("standard");
@@ -874,7 +922,7 @@ describe("承認を求めた理由", () => {
       db.close();
       for (let i = 0; i < 2; i++) {
         db = new MainDb(path);
-        expect(db.writer.pragma("user_version", { simple: true })).toBe(25);
+        expect(db.writer.pragma("user_version", { simple: true })).toBe(26);
         expect(columns()).toEqual([{ name: "escalation_reason_json" }]);
         expect(db.readOrchestratorState().permissions["old"]).toMatchObject({ status: "pending" });
         if (i === 0) db.close();
