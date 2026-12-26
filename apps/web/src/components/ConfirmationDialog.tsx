@@ -1,45 +1,45 @@
 import { X } from "lucide";
-import { createUniqueId, type JSX, onCleanup, onMount } from "solid-js";
+import { type JSX, onMount } from "solid-js";
 import { t as tr } from "../i18n/index.js";
-import "../confirm-dialog.css";
 import { Icon } from "./Icon.js";
+import { Button, Dialog } from "./ui/index.js";
 
 export function ConfirmationDialog(props: {
   title: string;
   children: JSX.Element;
   onOpen?: () => void;
+  sheetOnMobile?: boolean;
   onClose: () => void;
 }) {
   let dialog!: HTMLDialogElement;
-  const titleId = createUniqueId();
-  onMount(() => {
-    dialog.showModal();
-    props.onOpen?.();
-    onCleanup(() => dialog.close());
-  });
+  onMount(() =>
+    queueMicrotask(() => {
+      if (dialog.open) props.onOpen?.();
+    }),
+  );
   return (
-    <dialog
-      class="ap-confirm-dialog ap-scroll"
-      aria-labelledby={titleId}
+    <Dialog
       ref={dialog}
-      onCancel={(ev) => {
-        ev.preventDefault();
-        props.onClose();
-      }}
+      open
+      sheetOnMobile={props.sheetOnMobile ?? false}
+      closeOnBackdrop={false}
+      onClose={props.onClose}
+      title={<span class="block pr-10 wrap-anywhere">{props.title}</span>}
+      class="ap-scroll space-y-4 wrap-anywhere"
     >
-      <header>
-        <h2 id={titleId}>{props.title}</h2>
-        <button
-          type="button"
-          class="ap-icon"
-          aria-label={tr("Close dialog")}
-          onClick={props.onClose}
-        >
-          <Icon name={X} size={17} />
-        </button>
-      </header>
+      <Button
+        type="button"
+        size="icon"
+        variant="ghost"
+        class="absolute right-3 top-3"
+        aria-label={tr("Close dialog")}
+        onClick={props.onClose}
+      >
+        <Icon name={X} size={17} />
+      </Button>
+
       {props.children}
-    </dialog>
+    </Dialog>
   );
 }
 
@@ -54,13 +54,13 @@ export function ConfirmAction(props: {
   return (
     <ConfirmationDialog title={props.title} onClose={props.onClose}>
       <p>{props.description}</p>
-      <footer>
-        <button type="button" class="ap-compare-button" onClick={props.onClose}>
+      <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+        <Button type="button" onClick={props.onClose}>
           {tr("Cancel")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          class="ap-danger"
+          variant="danger"
           data-confirm-action="true"
           disabled={props.disabled}
           onClick={() => {
@@ -71,7 +71,7 @@ export function ConfirmAction(props: {
           }}
         >
           {props.action}
-        </button>
+        </Button>
       </footer>
     </ConfirmationDialog>
   );

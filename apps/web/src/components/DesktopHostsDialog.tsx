@@ -14,15 +14,7 @@ import {
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
 import { ChevronRight, Globe, Laptop, RefreshCw, Server, Terminal, X } from "lucide";
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  createUniqueId,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
 import {
   formatDesktopHostDisplayName,
   formatDesktopHostTransportLabel,
@@ -31,6 +23,7 @@ import type { HostSessionPool } from "../host-session-pool.js";
 import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import type { ConnectionStatus } from "../ws-client.js";
 import { Icon } from "./Icon.js";
+import { Badge, Button, Card, Dialog, FieldLabel, Input, Notice } from "./ui/index.js";
 
 export { formatDesktopHostDisplayName, formatDesktopHostTransportLabel };
 
@@ -264,20 +257,6 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     return props.snapshot.hosts.find((host) => host.id === id) ?? null;
   });
 
-  createEffect(() => {
-    if (!props.open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy()) {
-        event.preventDefault();
-        props.onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
-  });
-
   const patchDraft = (patch: Partial<DesktopHostFormDraft>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
     setErrorMessage(null);
@@ -333,8 +312,6 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     );
   const remoteCount = () =>
     props.snapshot.connections?.filter((c) => c.hostId !== "local").length ?? 0;
-  const controlClass =
-    "rounded-lg border border-white/10 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-white/10 disabled:opacity-45";
 
   const handleRemove = async (hostId: string) => {
     if (busy()) {
@@ -388,48 +365,30 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
     formatDesktopTunnelStatusLabel(props.snapshot.endpoint.tunnelState),
   );
 
-  const wsDotClass = () => {
-    switch (props.wsStatus) {
-      case "connected":
-        return "bg-emerald-400";
-      case "connecting":
-      case "reconnecting":
-        return "bg-amber-400 animate-pulse";
-      case "disconnected":
-        return "bg-rose-400";
-    }
-  };
-
-  const inputClass =
-    "w-full rounded-lg border border-white/[0.12] bg-[#16181c] px-3 py-2 text-[12.5px] text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-[#89baff]/60 focus:outline-none disabled:opacity-45";
-
   return (
     <Show when={props.open}>
-      <div
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      <Dialog
+        open
+        size="lg"
+        class="ap-scroll"
+        onClose={() => {
+          if (!busy()) props.onClose();
+        }}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         data-desktop-hosts-dialog="true"
-        onClick={(ev) => {
-          if (ev.target === ev.currentTarget && !busy()) {
-            props.onClose();
-          }
-        }}
-        onKeyDown={(ev) => {
-          if (ev.key === "Escape" && !busy()) {
-            ev.preventDefault();
-            props.onClose();
-          }
-        }}
       >
-        <div class="flex max-h-[88vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#141518] text-zinc-100 shadow-[0_24px_80px_rgba(0,0,0,0.65)]">
-          <header class="flex items-start justify-between gap-4 border-b border-white/[0.08] px-5 py-4">
+        <section class="space-y-4">
+          <header class="flex items-start justify-between gap-4">
             <div class="min-w-0">
-              <h2 id={titleId} class="text-[15px] font-semibold tracking-tight text-zinc-100">
+              <h2
+                id={titleId}
+                style={{ "font-size": "var(--text-lg)", "font-weight": "var(--weight-semibold)" }}
+              >
                 {tr("AnyProjects Hosts")}
                 <Show when={props.pool}>
-                  <span class="ml-3 text-xs font-normal tabular-nums text-zinc-400">
+                  <span class="ml-3">
                     {tr("Remote connections {p0} / {p1}", {
                       p0: remoteCount(),
                       p1: MAX_REMOTE_HOST_CONNECTIONS,
@@ -437,75 +396,62 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                   </span>
                 </Show>
               </h2>
-              <div
-                class="mt-2 text-xs text-zinc-200 [overflow-wrap:anywhere]"
-                title={desktopBuild()}
-              >
+              <div class="mt-2 wrap-anywhere" title={desktopBuild()}>
                 Desktop {releaseLabel(desktopVersion(), desktopBuild())} · WS {WS_PROTOCOL_VERSION}
               </div>
-              <p class="mt-1 text-[12px] leading-relaxed text-[#a4a7af]">
+              <p class="mt-1">
                 {tr(
                   "Switch between this Mac and remote AnyProjects hosts over SSH tunnel or Tailscale WebSocket.",
                 )}
               </p>
             </div>
-            <button
+            <Button
               type="button"
               aria-label={tr("Close hosts dialog")}
               disabled={busy()}
               onClick={() => props.onClose()}
-              class="ap-icon shrink-0 disabled:opacity-45"
+              size="icon"
+              variant="ghost"
+              class="shrink-0"
             >
               <Icon name={X} size={16} />
-            </button>
+            </Button>
           </header>
 
-          <div class="ap-scroll flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-4">
-            <Show when={errorMessage()}>
-              {(err) => (
-                <div
-                  role="alert"
-                  class="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
-                >
-                  {err()}
-                </div>
-              )}
-            </Show>
+          <div class="space-y-5">
+            <Show when={errorMessage()}>{(err) => <Notice tone="danger">{err()}</Notice>}</Show>
 
             <Show when={props.snapshot.endpoint.errorMessage}>
               {(tunnelErr) => (
-                <div
-                  role="status"
-                  class="flex items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100"
-                >
+                <Notice tone="caution" class="flex items-center justify-between gap-3">
                   <span class="min-w-0 break-words">{tunnelErr()}</span>
-                  <button
+                  <Button
                     type="button"
                     disabled={busy()}
                     onClick={() => void handleReconnect()}
-                    class="shrink-0 rounded-lg border border-amber-300/35 bg-amber-400/15 px-2.5 py-1 text-[11.5px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-45"
+                    size="sm"
+                    class="shrink-0 px-2.5 py-1"
                   >
                     {tr("Retry")}
-                  </button>
-                </div>
+                  </Button>
+                </Notice>
               )}
             </Show>
 
             {/* Registered Hosts */}
             <section class="space-y-2.5" aria-label={tr("Registered Hosts")}>
               <div class="flex items-center justify-between gap-2">
-                <h3 class="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#a4a7af]">
-                  {tr("Saved Hosts")}
-                </h3>
-                <button
+                <h3 style={{ "font-weight": "var(--weight-semibold)" }}>{tr("Saved Hosts")}</h3>
+                <Button
                   type="button"
                   disabled={busy()}
                   onClick={() => void handleReconnect()}
-                  class="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.09] hover:text-white disabled:opacity-45"
+                  size="sm"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1"
                 >
                   <Icon name={RefreshCw} size={12} />
                   <span>{tr("Reconnect Active")}</span>
-                </button>
+                </Button>
               </div>
 
               <div class="space-y-2">
@@ -532,242 +478,231 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                         () => tr("Failed to disconnect."),
                       );
                     return (
-                      <div
+                      <Card
+                        padding="sm"
                         data-desktop-host-item={host.id}
-                        class={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-3 transition-colors ${
-                          isActive()
-                            ? "border-[#89baff]/30 bg-[#89baff]/[0.07] ring-1 ring-inset ring-[#89baff]/15"
-                            : "border-white/[0.08] bg-white/[0.025] hover:border-white/[0.14] hover:bg-white/[0.04]"
-                        }`}
+                        style={{ "border-color": isActive() ? "var(--accent-border)" : undefined }}
                       >
-                        <div class="flex min-w-0 flex-1 basis-52 items-center gap-3 [overflow-wrap:anywhere]">
-                          <span
-                            class={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                              isActive()
-                                ? "border-[#89baff]/25 bg-[#89baff]/12 text-[#a2d5ff]"
-                                : "border-white/10 bg-white/[0.04] text-[#a4a7af]"
-                            }`}
-                          >
-                            <Icon name={host.isLocal ? Laptop : Server} size={15} />
-                          </span>
-                          <div class="min-w-0 flex-1">
-                            <div class="flex flex-wrap items-center gap-2">
-                              <span class="truncate text-[13px] font-semibold text-zinc-100">
-                                {displayName()}
-                              </span>
-                              <Show when={isActive()}>
-                                <span class="inline-flex items-center gap-1.5 rounded-full border border-[#89baff]/25 bg-[#89baff]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#cbe5ff]">
-                                  <span
-                                    class={`h-1.5 w-1.5 shrink-0 rounded-full ${wsDotClass()}`}
-                                  />
-                                  {tr("Active · {status}", { status: tr(props.wsStatus) })}
-                                </span>
-                              </Show>
-                              <Show when={isActive() && activeTunnelLabel()}>
-                                {(label) => (
-                                  <span
-                                    class={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
-                                      props.snapshot.endpoint.tunnelState === "connected"
-                                        ? "border-emerald-400/25 bg-emerald-500/10 text-emerald-300"
-                                        : props.snapshot.endpoint.tunnelState === "error"
-                                          ? "border-rose-400/30 bg-rose-500/12 text-rose-200"
-                                          : "border-amber-400/30 bg-amber-500/12 text-amber-200"
-                                    }`}
+                        <div class="flex flex-wrap items-center justify-between gap-3">
+                          <div class="flex min-w-0 flex-1 basis-52 items-center gap-3 wrap-anywhere">
+                            <span class="shrink-0">
+                              <Icon name={host.isLocal ? Laptop : Server} size={15} />
+                            </span>
+                            <div class="min-w-0 flex-1">
+                              <div class="flex flex-wrap items-center gap-2">
+                                <span class="truncate">{displayName()}</span>
+                                <Show when={isActive()}>
+                                  <Badge
+                                    tone={
+                                      props.wsStatus === "connected"
+                                        ? "success"
+                                        : props.wsStatus === "disconnected"
+                                          ? "danger"
+                                          : "privileged"
+                                    }
                                   >
-                                    {label()}
-                                  </span>
+                                    {tr("Active · {status}", { status: tr(props.wsStatus) })}
+                                  </Badge>
+                                </Show>
+                                <Show when={isActive() && activeTunnelLabel()}>
+                                  {(label) => (
+                                    <Badge
+                                      tone={
+                                        props.snapshot.endpoint.tunnelState === "connected"
+                                          ? "success"
+                                          : props.snapshot.endpoint.tunnelState === "error"
+                                            ? "danger"
+                                            : "privileged"
+                                      }
+                                    >
+                                      {label()}
+                                    </Badge>
+                                  )}
+                                </Show>
+                              </div>
+                              <Show when={props.pool}>
+                                {(pool) => (
+                                  <p
+                                    class="mt-1"
+                                    style={{
+                                      color:
+                                        connection()?.phase === "error" || duplicate()
+                                          ? "var(--privileged-fg)"
+                                          : undefined,
+                                    }}
+                                  >
+                                    {pool().status(host.id)}
+                                  </p>
                                 )}
                               </Show>
-                            </div>
-                            <Show when={props.pool}>
-                              {(pool) => (
-                                <p
-                                  class={
-                                    connection()?.phase === "error" || duplicate()
-                                      ? "mt-1 text-xs text-amber-200"
-                                      : "mt-1 text-xs text-zinc-300"
-                                  }
-                                >
-                                  {pool().status(host.id)}
-                                </p>
-                              )}
-                            </Show>
-                            <Show when={props.pool && isActive() && !host.isLocal}>
-                              <p class="mt-1 text-xs text-zinc-400">
-                                {tr("Disconnecting returns you to this Mac.")}
-                              </p>
-                            </Show>
-                            <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[#a4a7af]">
-                              <span class={host.transport.kind === "local" ? "" : "font-mono"}>
-                                {formatDesktopHostTransportLabel(host.transport)}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatDesktopHostAuthLabel(host)}</span>
+                              <Show when={props.pool && isActive() && !host.isLocal}>
+                                <p class="mt-1">{tr("Disconnecting returns you to this Mac.")}</p>
+                              </Show>
+                              <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span>{formatDesktopHostTransportLabel(host.transport)}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatDesktopHostAuthLabel(host)}</span>
+                              </div>
                             </div>
                           </div>
-                        </div>
 
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <Show when={!isActive() && !duplicate()}>
-                            <button
-                              type="button"
-                              disabled={busy()}
-                              onClick={() => void handleSelect(host.id)}
-                              class="rounded-lg border border-[#89baff]/30 bg-[#89baff]/14 px-2.5 py-1 text-[11.5px] font-medium text-[#cbe5ff] transition-colors hover:bg-[#89baff]/22 disabled:opacity-45"
-                            >
-                              {props.pool ? tr("Show") : tr("Connect")}
-                            </button>
-                          </Show>
-                          <Show
-                            when={
-                              props.pool &&
-                              (host.isLocal || connection()) &&
-                              (connection()?.phase !== "ready" ||
-                                duplicate() ||
-                                !props.pool.verified(host.id))
-                            }
-                          >
-                            <button
-                              type="button"
-                              disabled={busy()}
-                              class={controlClass}
-                              onClick={() => void handleReconnect(host.id)}
-                            >
-                              {tr("Retry")}
-                            </button>
-                          </Show>
-                          <Show when={!host.isLocal}>
-                            <Show when={props.pool && connection()}>
-                              <button
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <Show when={!isActive() && !duplicate()}>
+                              <Button
                                 type="button"
                                 disabled={busy()}
-                                class={controlClass}
-                                onClick={() => void disconnect()}
+                                onClick={() => void handleSelect(host.id)}
+                                variant="primary"
+                                class="px-2.5 py-1"
                               >
-                                {tr("Disconnect host")}
-                              </button>
+                                {props.pool ? tr("Show") : tr("Connect")}
+                              </Button>
                             </Show>
-                            <Show when={!connection() && props.onConnectHost}>
-                              {(connect) => (
-                                <button
+                            <Show
+                              when={
+                                props.pool &&
+                                (host.isLocal || connection()) &&
+                                (connection()?.phase !== "ready" ||
+                                  duplicate() ||
+                                  !props.pool.verified(host.id))
+                              }
+                            >
+                              <Button
+                                type="button"
+                                disabled={busy()}
+                                size="sm"
+                                onClick={() => void handleReconnect(host.id)}
+                              >
+                                {tr("Retry")}
+                              </Button>
+                            </Show>
+                            <Show when={!host.isLocal}>
+                              <Show when={props.pool && connection()}>
+                                <Button
                                   type="button"
                                   disabled={busy()}
-                                  class={controlClass}
-                                  onClick={() =>
-                                    void act(
-                                      () => connect()(host.id),
-                                      () => tr("Connection failed"),
-                                    )
-                                  }
+                                  size="sm"
+                                  onClick={() => void disconnect()}
                                 >
-                                  {tr("Connect")}
-                                </button>
-                              )}
-                            </Show>
-                            <button
-                              type="button"
-                              disabled={busy()}
-                              onClick={() => {
-                                setDraft(createDraftFromHostSummary(host));
-                                setShowAdvancedSsh(
-                                  host.transport.kind === "ssh" &&
-                                    (host.transport.sshPort !== undefined ||
-                                      Boolean(host.transport.identityFile)),
-                                );
-                                setErrorMessage(null);
-                              }}
-                              class="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.09] hover:text-white disabled:opacity-45"
-                            >
-                              {tr("Edit")}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy()}
-                              onClick={() => void handleRemove(host.id)}
-                              class="rounded-lg border border-rose-400/20 bg-rose-500/[0.08] px-2.5 py-1 text-[11.5px] font-medium text-rose-200 transition-colors hover:border-rose-400/35 hover:bg-rose-500/[0.16] disabled:opacity-45"
-                            >
-                              {tr("Remove")}
-                            </button>
-                          </Show>
-                        </div>
-                        <Show when={!host.isLocal}>
-                          <div class="w-full space-y-1.5 border-t border-white/10 pt-2.5 text-xs leading-relaxed text-zinc-300 [overflow-wrap:anywhere]">
-                            <div class="flex flex-wrap items-center gap-2">
-                              <span
-                                class="mr-auto text-zinc-100"
-                                title={diagnostic().remoteBuildId}
-                              >
-                                {tr("Remote server")}{" "}
-                                {releaseLabel(
-                                  diagnostic().remoteVersion,
-                                  diagnostic().remoteBuildId,
-                                )}{" "}
-                                · WS {diagnostic().remoteWsProtocolVersion ?? "—"}
-                              </span>
-                              <span
-                                class="rounded-full px-2 py-0.5 font-medium"
-                                classList={{
-                                  "bg-emerald-400/10 text-emerald-200":
-                                    diagnostic().status === "compatible",
-                                  "bg-rose-400/10 text-rose-200":
-                                    diagnostic().status === "incompatible",
-                                  "bg-white/10 text-zinc-200": diagnostic().status === "unknown",
-                                }}
-                              >
-                                {diagnostic().status === "compatible"
-                                  ? tr("Compatible")
-                                  : diagnostic().status === "incompatible"
-                                    ? tr("Incompatible")
-                                    : tr("Unknown")}
-                              </span>
-                              <Show
-                                when={
-                                  diagnostic().buildMismatch ||
-                                  diagnostic().versionRelation.endsWith("_older")
-                                }
-                              >
-                                <span class="rounded-full bg-amber-400/10 px-2 py-0.5 text-amber-200">
-                                  {diagnostic().buildMismatch
-                                    ? tr("Different commits")
-                                    : diagnostic().versionRelation === "remote_older"
-                                      ? tr("Remote is older")
-                                      : tr("Desktop is older")}
-                                </span>
+                                  {tr("Disconnect host")}
+                                </Button>
                               </Show>
-                            </div>
-                            <For each={diagnostic().affectedFeatures}>
-                              {(feature) => (
-                                <p>
-                                  {feature === "privileged_commands"
-                                    ? tr("Privileged commands are unavailable.")
-                                    : diagnostic().remoteWsProtocolVersion === undefined
-                                      ? diagnostic().versionRelation === "remote_older"
-                                        ? tr(
-                                            "This older server does not report its WebSocket protocol version.",
-                                          )
-                                        : tr("WebSocket protocol version not reported.")
-                                      : tr("WebSocket features may not work.")}
-                                </p>
-                              )}
-                            </For>
-                            <Show when={diagnostic().updateTarget === "remote"}>
-                              <p class="text-amber-100">
-                                {tr("Update the AnyProjects server manually on the remote host.")}
-                              </p>
-                            </Show>
-                            <Show when={diagnostic().updateTarget === "desktop"}>
-                              <p class="text-amber-100">
-                                {tr("Update AnyProjects Desktop manually on this Mac.")}
-                              </p>
-                            </Show>
-                            <Show when={diagnostic().updateTarget === "either"}>
-                              <p class="text-amber-100">
-                                {tr("These builds come from different Git commits.")}
-                              </p>
+                              <Show when={!connection() && props.onConnectHost}>
+                                {(connect) => (
+                                  <Button
+                                    type="button"
+                                    disabled={busy()}
+                                    size="sm"
+                                    onClick={() =>
+                                      void act(
+                                        () => connect()(host.id),
+                                        () => tr("Connection failed"),
+                                      )
+                                    }
+                                  >
+                                    {tr("Connect")}
+                                  </Button>
+                                )}
+                              </Show>
+                              <Button
+                                type="button"
+                                disabled={busy()}
+                                onClick={() => {
+                                  setDraft(createDraftFromHostSummary(host));
+                                  setShowAdvancedSsh(
+                                    host.transport.kind === "ssh" &&
+                                      (host.transport.sshPort !== undefined ||
+                                        Boolean(host.transport.identityFile)),
+                                  );
+                                  setErrorMessage(null);
+                                }}
+                                size="sm"
+                                class="px-2.5 py-1"
+                              >
+                                {tr("Edit")}
+                              </Button>
+                              <Button
+                                type="button"
+                                disabled={busy()}
+                                onClick={() => void handleRemove(host.id)}
+                                variant="danger"
+                                class="px-2.5 py-1"
+                              >
+                                {tr("Remove")}
+                              </Button>
                             </Show>
                           </div>
-                        </Show>
-                      </div>
+                          <Show when={!host.isLocal}>
+                            <div class="w-full space-y-1.5 pt-2.5 wrap-anywhere">
+                              <div class="flex flex-wrap items-center gap-2">
+                                <span class="mr-auto" title={diagnostic().remoteBuildId}>
+                                  {tr("Remote server")}{" "}
+                                  {releaseLabel(
+                                    diagnostic().remoteVersion,
+                                    diagnostic().remoteBuildId,
+                                  )}{" "}
+                                  · WS {diagnostic().remoteWsProtocolVersion ?? "—"}
+                                </span>
+                                <Badge
+                                  tone={
+                                    diagnostic().status === "compatible"
+                                      ? "success"
+                                      : diagnostic().status === "incompatible"
+                                        ? "danger"
+                                        : "neutral"
+                                  }
+                                >
+                                  {diagnostic().status === "compatible"
+                                    ? tr("Compatible")
+                                    : diagnostic().status === "incompatible"
+                                      ? tr("Incompatible")
+                                      : tr("Unknown")}
+                                </Badge>
+                                <Show
+                                  when={
+                                    diagnostic().buildMismatch ||
+                                    diagnostic().versionRelation.endsWith("_older")
+                                  }
+                                >
+                                  <Badge tone="privileged">
+                                    {diagnostic().buildMismatch
+                                      ? tr("Different commits")
+                                      : diagnostic().versionRelation === "remote_older"
+                                        ? tr("Remote is older")
+                                        : tr("Desktop is older")}
+                                  </Badge>
+                                </Show>
+                              </div>
+                              <For each={diagnostic().affectedFeatures}>
+                                {(feature) => (
+                                  <p>
+                                    {feature === "privileged_commands"
+                                      ? tr("Privileged commands are unavailable.")
+                                      : diagnostic().remoteWsProtocolVersion === undefined
+                                        ? diagnostic().versionRelation === "remote_older"
+                                          ? tr(
+                                              "This older server does not report its WebSocket protocol version.",
+                                            )
+                                          : tr("WebSocket protocol version not reported.")
+                                        : tr("WebSocket features may not work.")}
+                                  </p>
+                                )}
+                              </For>
+                              <Show when={diagnostic().updateTarget === "remote"}>
+                                <p>
+                                  {tr("Update the AnyProjects server manually on the remote host.")}
+                                </p>
+                              </Show>
+                              <Show when={diagnostic().updateTarget === "desktop"}>
+                                <p>{tr("Update AnyProjects Desktop manually on this Mac.")}</p>
+                              </Show>
+                              <Show when={diagnostic().updateTarget === "either"}>
+                                <p>{tr("These builds come from different Git commits.")}</p>
+                              </Show>
+                            </div>
+                          </Show>
+                        </div>
+                      </Card>
                     );
                   }}
                 </For>
@@ -775,62 +710,48 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
             </section>
 
             {/* Add / Edit Remote Host Form */}
-            <section
-              aria-label={tr("Remote Host Form")}
-              class="space-y-3.5 rounded-xl border border-white/[0.08] bg-[#101114] p-4"
-            >
+            <section aria-label={tr("Remote Host Form")} class="space-y-3.5">
               <div class="flex items-center justify-between gap-2">
-                <h3 class="text-[13px] font-semibold text-zinc-100">
+                <h3 style={{ "font-weight": "var(--weight-semibold)" }}>
                   {draft().editingId ? tr("Edit Remote Host") : tr("Add Remote Host")}
                 </h3>
                 <Show when={draft().editingId}>
-                  <button
-                    type="button"
-                    disabled={busy()}
-                    onClick={() => resetForm("ssh")}
-                    class="text-[11.5px] text-[#a4a7af] transition-colors hover:text-zinc-100"
-                  >
+                  <Button type="button" disabled={busy()} onClick={() => resetForm("ssh")}>
                     {tr("Cancel edit")}
-                  </button>
+                  </Button>
                 </Show>
               </div>
 
               {/* Transport Mode Selector */}
               <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <button
+                <Button
                   type="button"
                   onClick={() => patchDraft({ mode: "ssh" })}
-                  class={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                    draft().mode === "ssh"
-                      ? "border-[#89baff]/35 bg-[#89baff]/[0.09] text-[#e4f2ff] ring-1 ring-inset ring-[#89baff]/15"
-                      : "border-white/[0.08] bg-white/[0.02] text-[#a4a7af] hover:border-white/[0.15] hover:bg-white/[0.04] hover:text-zinc-200"
-                  }`}
+                  class="block h-auto min-w-0 py-3 text-left whitespace-normal wrap-anywhere"
+                  variant={draft().mode === "ssh" ? "primary" : "secondary"}
                 >
-                  <div class="flex items-center gap-1.5 font-semibold">
+                  <div class="flex items-center gap-1.5">
                     <Icon name={Terminal} size={14} />
                     <span>{tr("SSH Tunnel (Recommended)")}</span>
                   </div>
-                  <div class="mt-1 text-[11px] leading-snug opacity-80">
+                  <div class="mt-1">
                     {tr("Forwards remote 43120 via ~/.ssh/config over Tailnet/LAN")}
                   </div>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   onClick={() => patchDraft({ mode: "ws" })}
-                  class={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors ${
-                    draft().mode === "ws"
-                      ? "border-[#89baff]/35 bg-[#89baff]/[0.09] text-[#e4f2ff] ring-1 ring-inset ring-[#89baff]/15"
-                      : "border-white/[0.08] bg-white/[0.02] text-[#a4a7af] hover:border-white/[0.15] hover:bg-white/[0.04] hover:text-zinc-200"
-                  }`}
+                  class="block h-auto min-w-0 py-3 text-left whitespace-normal wrap-anywhere"
+                  variant={draft().mode === "ws" ? "primary" : "secondary"}
                 >
-                  <div class="flex items-center gap-1.5 font-semibold">
+                  <div class="flex items-center gap-1.5">
                     <Icon name={Globe} size={14} />
                     <span>{tr("WebSocket URL")}</span>
                   </div>
-                  <div class="mt-1 text-[11px] leading-snug opacity-80">
+                  <div class="mt-1">
                     {tr("Tailscale Serve (wss://*.ts.net/ws) or custom URL + token")}
                   </div>
-                </button>
+                </Button>
               </div>
 
               <form
@@ -840,75 +761,67 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                   void saveDraft(true);
                 }}
               >
-                <label class="block space-y-1.5">
-                  <span class="text-[11.5px] font-medium text-zinc-300">{tr("Display name")}</span>
-                  <input
+                <FieldLabel class="block space-y-1.5">
+                  <strong>{tr("Display name")}</strong>
+                  <Input
                     type="text"
                     placeholder={tr("e.g. Studio Mac mini")}
                     value={draft().name}
                     onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
-                    class={inputClass}
+                    class="w-full"
                   />
-                </label>
+                </FieldLabel>
 
                 <Show when={draft().mode === "ssh"}>
                   <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <label class="block space-y-1.5 sm:col-span-2">
-                      <span class="text-[11.5px] font-medium text-zinc-300">
-                        {tr("SSH host or alias")}
-                      </span>
-                      <input
+                    <FieldLabel class="block space-y-1.5 sm:col-span-2">
+                      <strong>{tr("SSH host or alias")}</strong>
+                      <Input
                         type="text"
                         placeholder={tr("my-mac-mini or user@100.x.y.z")}
                         value={draft().sshTarget}
                         onInput={(ev) => patchDraft({ sshTarget: ev.currentTarget.value })}
-                        class={`${inputClass} font-mono`}
+                        class="w-full"
                       />
-                    </label>
-                    <label class="block space-y-1.5">
-                      <span class="text-[11.5px] font-medium text-zinc-300">
-                        {tr("Remote port")}
-                      </span>
-                      <input
+                    </FieldLabel>
+                    <FieldLabel class="block space-y-1.5">
+                      <strong>{tr("Remote port")}</strong>
+                      <Input
                         type="text"
                         inputMode="numeric"
                         placeholder="43120"
                         value={draft().remotePort}
                         onInput={(ev) => patchDraft({ remotePort: ev.currentTarget.value })}
-                        class={`${inputClass} font-mono`}
+                        class="w-full"
                       />
-                    </label>
+                    </FieldLabel>
                   </div>
 
-                  <label class="flex items-start gap-2.5 text-[12px] leading-relaxed text-zinc-300">
+                  <FieldLabel class="flex items-start gap-2.5">
                     <input
                       type="checkbox"
                       checked={draft().fetchRemoteLocalToken}
                       onChange={(ev) =>
                         patchDraft({ fetchRemoteLocalToken: ev.currentTarget.checked })
                       }
-                      class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-white/20 bg-[#16181c] accent-[#a2d5ff]"
+                      class="mt-0.5 h-3.5 w-3.5 shrink-0"
                     />
                     <span>
                       {tParts(
                         "Auto-fetch remote {file} over SSH when no token is stored (Full access)",
                         {
-                          file: (
-                            <code class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-zinc-200">
-                              local-ws.token
-                            </code>
-                          ),
+                          file: <code class="px-1 py-0.5">local-ws.token</code>,
                         },
                       )}
                     </span>
-                  </label>
+                  </FieldLabel>
 
                   <div>
-                    <button
+                    <Button
                       type="button"
                       aria-expanded={showAdvancedSsh()}
                       onClick={() => setShowAdvancedSsh((v) => !v)}
-                      class="inline-flex items-center gap-1.5 rounded-md py-1 text-[11.5px] font-medium text-[#a4a7af] transition-colors hover:text-zinc-100"
+                      class="inline-flex items-center gap-1.5 py-1"
                     >
                       <Icon
                         name={ChevronRight}
@@ -920,61 +833,55 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                           ? tr("Hide advanced SSH options")
                           : tr("Advanced SSH options")}
                       </span>
-                    </button>
+                    </Button>
                     <Show when={showAdvancedSsh()}>
                       <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <label class="block space-y-1.5">
-                          <span class="text-[11.5px] font-medium text-zinc-300">
-                            {tr("SSH port")}
-                          </span>
-                          <input
+                        <FieldLabel class="block space-y-1.5">
+                          <strong>{tr("SSH port")}</strong>
+                          <Input
                             type="text"
                             inputMode="numeric"
                             placeholder="22"
                             value={draft().sshPort}
                             onInput={(ev) => patchDraft({ sshPort: ev.currentTarget.value })}
-                            class={`${inputClass} font-mono`}
+                            class="w-full"
                           />
-                        </label>
-                        <label class="block space-y-1.5 sm:col-span-2">
-                          <span class="text-[11.5px] font-medium text-zinc-300">
-                            {tr("Identity file (optional)")}
-                          </span>
-                          <input
+                        </FieldLabel>
+                        <FieldLabel class="block space-y-1.5 sm:col-span-2">
+                          <strong>{tr("Identity file (optional)")}</strong>
+                          <Input
                             type="text"
                             placeholder="~/.ssh/id_rsa"
                             value={draft().identityFile}
                             onInput={(ev) => patchDraft({ identityFile: ev.currentTarget.value })}
-                            class={`${inputClass} font-mono`}
+                            class="w-full"
                           />
-                        </label>
+                        </FieldLabel>
                       </div>
                     </Show>
                   </div>
                 </Show>
 
                 <Show when={draft().mode === "ws"}>
-                  <label class="block space-y-1.5">
-                    <span class="text-[11.5px] font-medium text-zinc-300">
-                      {tr("Server URL (paste quick-connect URL or wss:// endpoint)")}
-                    </span>
-                    <input
+                  <FieldLabel class="block space-y-1.5">
+                    <span>{tr("Server URL (paste quick-connect URL or wss:// endpoint)")}</span>
+                    <Input
                       type="text"
                       placeholder="wss://my-mac.tailnet.ts.net/ws"
                       value={draft().wsUrl}
                       onInput={(ev) => handleWsUrlInput(ev.currentTarget.value)}
-                      class={`${inputClass} font-mono`}
+                      class="w-full"
                     />
-                  </label>
+                  </FieldLabel>
                 </Show>
 
-                <label class="block space-y-1.5">
-                  <span class="text-[11.5px] font-medium text-zinc-300">
+                <FieldLabel class="block space-y-1.5">
+                  <span>
                     {draft().mode === "ssh"
                       ? tr("Pairing or local token (optional — overrides auto-fetch)")
                       : tr("Pairing token (apd_...)")}
                   </span>
-                  <input
+                  <Input
                     type="password"
                     autocomplete="off"
                     placeholder={
@@ -985,12 +892,12 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                     value={draft().token}
                     disabled={draft().clearStoredToken}
                     onInput={(ev) => patchDraft({ token: ev.currentTarget.value })}
-                    class={`${inputClass} font-mono`}
+                    class="w-full"
                   />
-                </label>
+                </FieldLabel>
 
                 <Show when={editingHost()?.hasStoredToken}>
-                  <label class="flex items-center gap-2 text-[12px] text-zinc-300">
+                  <FieldLabel class="flex items-center gap-2">
                     <input
                       type="checkbox"
                       checked={draft().clearStoredToken}
@@ -1000,35 +907,37 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                           ...(ev.currentTarget.checked ? { token: "" } : {}),
                         })
                       }
-                      class="h-3.5 w-3.5 rounded border-white/20 bg-[#16181c] accent-[#a2d5ff]"
+                      class="h-3.5 w-3.5"
                     />
                     <span>{tr("Clear stored token")}</span>
-                  </label>
+                  </FieldLabel>
                 </Show>
 
-                <div class="flex items-center justify-end gap-2 border-t border-white/[0.06] pt-3.5">
-                  <button
+                <div class="flex items-center justify-end gap-2 pt-3.5">
+                  <Button
                     type="button"
                     disabled={busy()}
                     onClick={() => void saveDraft(false)}
-                    class="rounded-lg border border-white/12 bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-45"
+                    size="sm"
+                    data-save-host="true"
                   >
                     {tr("Save")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="submit"
                     hidden={!!draft().editingId}
                     disabled={busy()}
-                    class="rounded-lg bg-[#a2d5ff] px-4 py-1.5 text-xs font-semibold text-[#102538] transition-colors hover:bg-[#c2e5ff] disabled:opacity-45"
+                    variant="primary"
+                    class="px-4 py-1.5"
                   >
                     {tr("Save & Connect")}
-                  </button>
+                  </Button>
                 </div>
               </form>
             </section>
           </div>
-        </div>
-      </div>
+        </section>
+      </Dialog>
     </Show>
   );
 }

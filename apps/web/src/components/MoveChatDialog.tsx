@@ -6,6 +6,7 @@ import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import type { MovableChat } from "./chat-move.js";
 import { Icon } from "./Icon.js";
+import { Button, FieldLabel, Input, Notice } from "./ui/index.js";
 
 export { chatDraftKey, chatMoveBlockedReason, type MovableChat } from "./chat-move.js";
 
@@ -42,15 +43,17 @@ export function MoveChatDialog(props: {
   };
   return (
     <ConfirmationDialog
+      sheetOnMobile
       title={standalone ? tr("Add to project") : tr("Move chat")}
       onClose={props.onClose}
     >
-      <form class="ap-move-chat" onSubmit={submit}>
-        <p class="truncate font-medium text-zinc-200" title={props.source.title}>
+      <form class="ap-move-chat space-y-3" onSubmit={submit}>
+        <p class="truncate" title={props.source.title}>
           {props.source.title}
         </p>
         <div class="ap-destinations ap-scroll">
-          <button
+          <Button
+            class="justify-start text-left"
             type="button"
             aria-pressed={selected() === null}
             onClick={() => setSelected(null)}
@@ -60,10 +63,11 @@ export function MoveChatDialog(props: {
             <Show when={selected() === null}>
               <Icon name={Check} size={16} class="ml-auto" />
             </Show>
-          </button>
+          </Button>
           <For each={targets()}>
             {(p) => (
-              <button
+              <Button
+                class="justify-start text-left"
                 type="button"
                 aria-pressed={selected() === p.id}
                 title={p.name}
@@ -74,11 +78,12 @@ export function MoveChatDialog(props: {
                 <Show when={selected() === p.id}>
                   <Icon name={Check} size={16} class="ml-auto" />
                 </Show>
-              </button>
+              </Button>
             )}
           </For>
           <Show when={!standalone}>
-            <button
+            <Button
+              class="justify-start text-left"
               type="button"
               aria-pressed={selected() === CHAT_SCOPE}
               onClick={() => setSelected(CHAT_SCOPE)}
@@ -88,21 +93,21 @@ export function MoveChatDialog(props: {
               <Show when={selected() === CHAT_SCOPE}>
                 <Icon name={Check} size={16} class="ml-auto" />
               </Show>
-            </button>
+            </Button>
           </Show>
         </div>
         <Show when={selected() === null}>
-          <label>
+          <FieldLabel>
             {tr("Project name")}
-            <input
-              class="ap-input"
+            <Input
+              class="w-full"
               required
               value={name()}
               onInput={(e) => setName(e.currentTarget.value)}
             />
-          </label>
+          </FieldLabel>
         </Show>
-        <p class="text-xs leading-relaxed text-zinc-400">
+        <p>
           {standalone
             ? tr(
                 "Your chat keeps its history and files. New messages can use the project’s shared context.",
@@ -112,20 +117,13 @@ export function MoveChatDialog(props: {
               )}
         </p>
         <Show when={props.error}>
-          <p role="alert" class="text-sm text-rose-300">
-            {props.error}
-          </p>
+          <Notice tone="danger">{props.error}</Notice>
         </Show>
-        <footer>
-          <button
-            class="ap-compare-button"
-            type="button"
-            disabled={props.busy}
-            onClick={props.onClose}
-          >
+        <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" disabled={props.busy} onClick={props.onClose}>
             {tr("Cancel")}
-          </button>
-          <button class="ap-primary" type="submit" disabled={disabled()}>
+          </Button>
+          <Button variant="primary" type="submit" disabled={disabled()}>
             {props.busy
               ? tr("Moving…")
               : selected() === null
@@ -135,7 +133,7 @@ export function MoveChatDialog(props: {
                   : standalone
                     ? tr("Add chat")
                     : tr("Move chat")}
-          </button>
+          </Button>
         </footer>
       </form>
     </ConfirmationDialog>

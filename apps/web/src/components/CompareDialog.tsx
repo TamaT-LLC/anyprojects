@@ -9,6 +9,7 @@ import { ENGINE_META } from "./EngineBadge.js";
 import { permissionModeDescriptions } from "./inspector-helpers.js";
 import { RepositorySelect } from "./RepositoryControls.js";
 import { resolveEffectiveCircuitState } from "./RightInspector.js";
+import { Button, FieldLabel, Notice, Select, Textarea } from "./ui/index.js";
 
 const engines = Object.keys(ENGINE_META) as EngineId[];
 
@@ -54,6 +55,7 @@ export function CompareDialog(props: {
   return (
     <ConfirmationDialog title={tr("Compare approaches")} onClose={props.onClose}>
       <form
+        class="space-y-4"
         onSubmit={(ev) => {
           ev.preventDefault();
           if (disabled()) return;
@@ -86,9 +88,9 @@ export function CompareDialog(props: {
           disabled={props.pending}
           onChange={(id) => setRepoId(id ?? "")}
         />
-        <label>
+        <FieldLabel>
           {tr("Permission mode")}
-          <select
+          <Select
             disabled={props.pending}
             aria-label={tr("Permission mode")}
             value={mode() ?? ""}
@@ -101,16 +103,16 @@ export function CompareDialog(props: {
             <option value="auto_worktree">{tr("Auto: local commands")}</option>
             <option value="standard">{tr("Standard: ask as needed")}</option>
             <option value="">{tr("Project default")}</option>
-          </select>
-          <small>
+          </Select>
+          <small class="block mt-1">
             {mode()
               ? permissionModeDescriptions[mode() ?? "standard"]
               : tr("Use the project’s permission mode.")}
           </small>
-        </label>
-        <label>
+        </FieldLabel>
+        <FieldLabel>
           {tr("What should they work on?")}
-          <textarea
+          <Textarea
             disabled={props.pending}
             name="comparison-prompt"
             rows={3}
@@ -120,15 +122,15 @@ export function CompareDialog(props: {
             onInput={(ev) => setPrompt(ev.currentTarget.value)}
             ref={(field) => queueMicrotask(() => field.focus())}
           />
-        </label>
-        <fieldset class="ap-compare-engines" disabled={props.pending}>
-          <legend>
+        </FieldLabel>
+        <fieldset class="grid min-w-0 gap-3 sm:grid-cols-2" disabled={props.pending}>
+          <legend class="mb-2">
             {tr("Engines")}
-            <span>{tr("Choose 2 to 4")}</span>
+            <span class="ml-2">{tr("Choose 2 to 4")}</span>
           </legend>
           <For each={engines}>
             {(id) => (
-              <label>
+              <FieldLabel class="flex items-center gap-2">
                 <input
                   type="checkbox"
                   checked={selected().includes(id)}
@@ -142,14 +144,16 @@ export function CompareDialog(props: {
                 <span>
                   {ENGINE_META[id].label}
                   <Show when={state(id) !== "closed"}>
-                    <small>{state(id) === "open" ? tr("Usage limit") : tr("Ready to retry")}</small>
+                    <small class="block mt-1">
+                      {state(id) === "open" ? tr("Usage limit") : tr("Ready to retry")}
+                    </small>
                   </Show>
                 </span>
-              </label>
+              </FieldLabel>
             )}
           </For>
         </fieldset>
-        <label class="ap-request-preview">
+        <FieldLabel class="flex items-start gap-2">
           <input
             type="checkbox"
             disabled={props.pending}
@@ -158,22 +162,24 @@ export function CompareDialog(props: {
           />
           <span>
             {tr("Request a preview for web changes")}
-            <small>{tr("Ask for a static build or screenshot and a summary of checks.")}</small>
+            <small class="block mt-1">
+              {tr("Ask for a static build or screenshot and a summary of checks.")}
+            </small>
           </span>
-        </label>
+        </FieldLabel>
         <Show when={failed()}>
-          <p role="alert">
+          <Notice tone="danger">
             {props.error ||
               tr("Couldn’t confirm the comparison. Check the list before trying again.")}
-          </p>
+          </Notice>
         </Show>
-        <footer>
-          <button type="button" class="ap-compare-button" onClick={props.onClose}>
+        <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" onClick={props.onClose}>
             {props.pending ? tr("Close") : tr("Cancel")}
-          </button>
-          <button type="submit" class="ap-choose" disabled={disabled()}>
+          </Button>
+          <Button type="submit" variant="primary" disabled={disabled()}>
             {props.pending ? tr("Starting…") : tr("Start comparison")}
-          </button>
+          </Button>
         </footer>
       </form>
     </ConfirmationDialog>

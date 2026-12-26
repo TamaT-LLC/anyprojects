@@ -3,6 +3,7 @@ import { Archive, FolderInput, Pencil, Trash2 } from "lucide";
 import { onCleanup, onMount, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
+import { Button, Dialog, Notice } from "./ui/index.js";
 
 export function LibraryMenu(props: {
   anchor: HTMLButtonElement;
@@ -17,6 +18,11 @@ export function LibraryMenu(props: {
 }) {
   let dialog!: HTMLDialogElement;
   const position = () => {
+    if (window.innerWidth < 640) {
+      dialog.style.removeProperty("left");
+      dialog.style.removeProperty("top");
+      return;
+    }
     const rect = props.anchor.getBoundingClientRect();
     const { offsetWidth: width, offsetHeight: height } = dialog;
     const top =
@@ -25,7 +31,6 @@ export function LibraryMenu(props: {
     dialog.style.top = `${Math.max(8, top)}px`;
   };
   onMount(() => {
-    dialog.showModal();
     position();
     const observer = new ResizeObserver(position);
     observer.observe(dialog);
@@ -33,7 +38,6 @@ export function LibraryMenu(props: {
     onCleanup(() => {
       observer.disconnect();
       window.removeEventListener("resize", position);
-      dialog.close();
     });
   });
 
@@ -54,76 +58,75 @@ export function LibraryMenu(props: {
   };
 
   return (
-    <dialog
+    <Dialog
+      open
+      size="sm"
+      sheetOnMobile
+      onClose={props.onClose}
       ref={dialog}
-      class="ap-library-menu ap-scroll"
+      data-library-menu="true"
+      class="ap-scroll sm:inset-auto sm:m-0 sm:max-w-56 sm:p-2"
       aria-label={tr("Actions for {p0}", { p0: props.name })}
-      onCancel={(event) => {
-        event.preventDefault();
-        props.onClose();
-      }}
       onKeyDown={navigate}
-      onPointerDown={(event) => {
-        if (event.target !== dialog) return;
-        const rect = dialog.getBoundingClientRect();
-        if (
-          event.clientX < rect.left ||
-          event.clientX > rect.right ||
-          event.clientY < rect.top ||
-          event.clientY > rect.bottom
-        ) {
-          event.preventDefault();
-          props.onClose();
-        }
-      }}
     >
-      <div role="menu" aria-label={props.chat ? tr("Chat actions") : tr("Project actions")}>
-        <button
+      <div
+        class="grid gap-1"
+        role="menu"
+        aria-label={props.chat ? tr("Chat actions") : tr("Project actions")}
+      >
+        <Button
           type="button"
           role="menuitem"
+          class="w-full justify-start"
+          variant="ghost"
           disabled={props.disabled}
           onClick={() => props.onSelect("rename")}
         >
           <Icon name={Pencil} size={15} />
           {tr("Rename")}
-        </button>
+        </Button>
         <Show when={props.chat}>
-          <button
+          <Button
             type="button"
             role="menuitem"
+            class="w-full justify-start"
+            variant="ghost"
             disabled={props.disabled || props.blocked}
             onClick={() => props.onSelect("move")}
           >
             <Icon name={FolderInput} size={15} />
             {props.projectId === CHAT_SCOPE ? tr("Add to project") : tr("Move chat")}
-          </button>
+          </Button>
         </Show>
-        <button
+        <Button
           type="button"
           role="menuitem"
+          class="w-full justify-start"
+          variant="ghost"
           disabled={props.disabled || props.blocked}
           onClick={() => props.onSelect("archive")}
         >
           <Icon name={Archive} size={15} />
           {tr("Archive")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           role="menuitem"
-          class="ap-library-delete"
+          class="ap-library-delete w-full justify-start"
+          variant="danger"
           disabled={props.disabled || props.blocked}
           onClick={() => props.onSelect("trash")}
         >
           <Icon name={Trash2} size={15} />
           {tr("Move to trash")}
-        </button>
+        </Button>
       </div>
       <Show when={props.blocked}>
         <p>{tr("Finish running work and resolve pending requests first.")}</p>
       </Show>
       <Show when={props.error}>
-        <p role="alert">{props.error}</p>
+        <Notice tone="danger">{props.error}</Notice>
       </Show>
-    </dialog>
+    </Dialog>
   );
 }

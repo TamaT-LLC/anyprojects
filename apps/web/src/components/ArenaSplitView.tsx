@@ -53,6 +53,7 @@ import {
 import { t as tr } from "../i18n/index.js";
 import { partitionPendingPermissionsByTrust } from "./inspector-helpers.js";
 import { PermissionCard, singleClick } from "./PermissionCard.js";
+import { Button, Notice } from "./ui/index.js";
 import "../arena.css";
 import type { ObservePreviews, PreviewMode } from "../arena-preview.js";
 import { isLocalPreviewConnection, recordedChecks } from "../arena-preview.js";
@@ -383,7 +384,11 @@ function CandidateSummary(props: {
       <h3>{tr("What changed")}</h3>
       <p>{outcome(props.entry)}</p>
       <For each={reviewCautions(props.entry, props.checks)}>
-        {(item) => <p class="ap-caution mt-2 text-[13px]">{item.detail}</p>}
+        {(item) => (
+          <Notice tone="caution" class="mt-2">
+            {item.detail}
+          </Notice>
+        )}
       </For>
       <Show when={props.entry.thread?.finishNextSteps}>
         <h3>{tr("Next step")}</h3>
@@ -407,7 +412,9 @@ function CandidateSummary(props: {
           {(check) => (
             <div class="ap-check-line">
               <code>{check.inputSummary}</code>
-              <span classList={{ "ap-caution": check.status === "failed" }}>
+              <span
+                style={{ color: check.status === "failed" ? "var(--privileged-fg)" : undefined }}
+              >
                 {check.status === "completed" ? tr("Ran") : tr(check.status)}
               </span>
             </div>
@@ -1063,9 +1070,9 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
       <Show when={reviewable() && isAnswerOnlyComparison()}>
         <div class="flex flex-wrap items-center justify-between gap-2 bg-sky-950/30 px-4 py-2 text-sm text-zinc-300">
           {tr("No file changes in this comparison — review the answers and close when done")}
-          <button type="button" class="ap-choose" onClick={() => setDecision("close")}>
+          <Button type="button" variant="primary" onClick={() => setDecision("close")}>
             {tr("Done · Close comparison")}
-          </button>
+          </Button>
         </div>
       </Show>
       <Show when={!hasSite() && !isFinalized() && view() === "summary" && sources()}>
@@ -1374,14 +1381,16 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                     <footer class="ap-version-footer">
                       <div>
                         <Show when={view() !== "summary" && warnings()[0]}>
-                          <button
+                          <Button
                             type="button"
-                            class="ap-caution"
+                            variant="ghost"
+                            size="sm"
+                            style={{ color: "var(--privileged-fg)" }}
                             onClick={() => setView("summary")}
                           >
                             {warnings()[0]?.label}
                             {warnings().length > 1 ? ` +${warnings().length - 1}` : ""}
-                          </button>
+                          </Button>
                         </Show>
                         <Show when={view() === "preview"}>
                           <button
@@ -1429,10 +1438,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                         </Show>
                       </div>
                       <Show when={!isFinalized() && props.canManage}>
-                        <button
+                        <Button
                           type="button"
                           data-arena-adopt={workerId}
-                          class="ap-choose"
+                          variant="primary"
                           disabled={locked(entry())}
                           aria-label={
                             workspace()
@@ -1447,7 +1456,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           {workspace()
                             ? tr("Select this result")
                             : tr("Choose {p0}", { p0: letter(index()) })}
-                        </button>
+                        </Button>
                       </Show>
                     </footer>
                   </article>

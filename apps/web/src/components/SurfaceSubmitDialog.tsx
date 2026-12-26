@@ -2,6 +2,7 @@ import type { ElicitationFormSchema, ElicitationResponseContent } from "@anyproj
 import { For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
+import { Button, Notice } from "./ui/index.js";
 
 export function SurfaceSubmitDialog(props: {
   title: string;
@@ -45,15 +46,15 @@ export function SurfaceSubmitDialog(props: {
         </For>
       </dl>
       <Show when={props.reason}>
-        <p role="alert">{props.reason}</p>
+        <Notice tone="danger">{props.reason}</Notice>
       </Show>
       <footer>
-        <button type="button" class="ap-compare-button" onClick={props.onClose}>
+        <Button type="button" variant="secondary" onClick={props.onClose}>
           {tr("Cancel")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          class="ap-choose"
+          variant="primary"
           data-surface-submit
           disabled={!!props.reason}
           onClick={() => {
@@ -61,7 +62,7 @@ export function SurfaceSubmitDialog(props: {
           }}
         >
           {tr("Submit")}
-        </button>
+        </Button>
       </footer>
     </ConfirmationDialog>
   );

@@ -1047,7 +1047,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         for (const button of switches) {
           expect(button.props["class"]).toContain("shrink-0");
           expect(button.props["class"]).toContain("whitespace-nowrap");
-          expect(button.props["class"]).toContain("min-w-[3.25rem]");
+          expect(button.props["class"]).toContain("min-w-13");
           expect(button.parent?.children[0]?.props["class"]).toContain("min-w-0");
         }
         const banner = () =>

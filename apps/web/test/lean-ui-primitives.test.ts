@@ -243,3 +243,30 @@ it("入力、状態、通知とログの構造", () => {
   expect(node.children[0]?.tag).toBe("code");
   expect(getText(node)).toBe("log");
 });
+
+it("処理中に Escape 連打で強制的に閉じても open が維持されれば再表示する", () => {
+  const onClose = vi.fn();
+  const { node, setOpen, dispose } = render("Dialog", {
+    open: false,
+    onClose,
+    ref: (el: HTMLDialogElement) =>
+      Object.assign(el, {
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+      }),
+  });
+  setOpen(true);
+  const dialog = node as TestNode & { open: boolean };
+  (node.props.onCancel as (e: unknown) => void)({ target: node, preventDefault: vi.fn() });
+  dialog.open = false;
+  (node.props.onClose as (e: unknown) => void)({ target: node });
+  expect(onClose).toHaveBeenCalledTimes(2);
+  expect(dialog.open).toBe(true);
+  setOpen(false);
+  expect(dialog.open).toBe(false);
+  dispose();
+});

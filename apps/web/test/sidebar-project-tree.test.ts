@@ -979,7 +979,7 @@ import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/Le
       const click = (n: { props: Record<string, unknown> } | undefined) => {
         const fn = n?.props.onClick;
         if (typeof fn !== "function") throw new Error("クリックできません");
-        fn();
+        fn(new Event("click", { cancelable: true }));
       };
       click(pastSummary);
       const button = (key: string) => mounted.nodes().find((n) => n.props[key]);
@@ -1029,12 +1029,13 @@ import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/Le
           expect(dialog.text()).toContain(
             lang === "ja" ? "anyprojects · 比較" : "anyprojects · Comparison",
           );
-          const find = (cls: string) => dialog.nodes().find((n) => n.props["class"] === cls);
-          click(find("ap-small"));
+          const find = (action: string) =>
+            dialog.nodes().find((n) => n.props["data-library-action"] === action);
+          click(find("restore"));
           expect(sent.at(-1)).toMatchObject({ target, action: { kind: "restore" } });
           settle();
-          click(find("ap-icon ap-library-delete"));
-          click(find("ap-danger"));
+          click(find("delete"));
+          click(find("confirm-delete"));
           expect(sent.at(-1)).toMatchObject({ target, action: { kind: "delete" } });
           settle();
         } finally {

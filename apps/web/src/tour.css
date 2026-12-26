@@ -206,11 +206,11 @@
     transform: scaleX(0);
   }
 }
-@media (max-width: 400px) {
-  .ap-confirm-dialog .tour-story p {
+@media (width < 640px) {
+  .ap-ui-dialog .tour-story p {
     font-size: 13px;
   }
-  .ap-confirm-dialog:has(.tour-story) {
+  .ap-ui-dialog:has(.tour-story) {
     padding: 12px 14px;
   }
   .tour-stage {
@@ -223,7 +223,7 @@
   .tour-compare span {
     padding-inline: 3px;
   }
-  .ap-confirm-dialog .tour-story footer {
+  .ap-ui-dialog .tour-story footer {
     margin-top: 12px;
   }
 }

@@ -4,15 +4,7 @@ import {
   type PushSubscriptionFilter,
 } from "@anyprojects/contracts";
 import { Fingerprint, QrCode, RefreshCw, Route, Server, ShieldCheck, Trash2, X } from "lucide";
-import {
-  createEffect,
-  createMemo,
-  createSelector,
-  createSignal,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createMemo, createSelector, createSignal, For, onCleanup, Show } from "solid-js";
 import { locale, t as tr } from "../i18n/index.js";
 import {
   DEMO_HOST_ID,
@@ -22,6 +14,7 @@ import {
 } from "../mobile-bridge.js";
 import { dismissSheet } from "../motion.js";
 import { Icon } from "./Icon.js";
+import { Badge, Button, Card, Dialog, FieldLabel, Notice, Textarea } from "./ui/index.js";
 
 export const PUSH_FILTER_ITEMS: readonly {
   readonly key: keyof PushSubscriptionFilter;
@@ -330,8 +323,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
   );
   const pushLoading = createMemo(() => props.pushSettings === null);
   const privacyMode = createMemo(() => resolvePushPrivacyMode(props.pushSettings));
-  const switchClass = () =>
-    `min-w-[3.25rem] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 text-center text-xs font-medium ${pushLoading() ? "w-24" : ""}`;
+  const switchClass = () => `min-w-13 shrink-0 whitespace-nowrap ${pushLoading() ? "w-24" : ""}`;
   const selectPrivacyMode = (mode: PushPrivacyMode) => {
     const host = activeHost();
     if (host && privacyMode() !== mode) {
@@ -344,34 +336,24 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
     <Show when={props.open}>
       {(() => {
         let dialogRef: HTMLDialogElement | undefined;
-        let closeBtnRef: HTMLButtonElement | undefined;
+
         const dismiss = (event: MouseEvent) =>
           event.detail ? dismissSheet(dialogRef, props.onClose) : props.onClose();
         const previousFocused =
           typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
 
-        createEffect(() => {
-          const dialog = dialogRef;
-          if (!dialog) {
-            return;
-          }
-          if (!dialog.open) {
-            dialog.showModal?.();
-          }
-          closeBtnRef?.focus?.();
-        });
-
         onCleanup(() => {
-          if (dialogRef?.open) {
-            dialogRef.close?.();
-          }
           if (previousFocused?.isConnected) {
             previousFocused.focus?.();
           }
         });
 
         return (
-          <dialog
+          <Dialog
+            open
+            sheetOnMobile
+            onClose={props.onClose}
+            closeOnBackdrop={false}
             ref={(el) => {
               dialogRef = el;
             }}
@@ -379,24 +361,24 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
             aria-modal="true"
             class="ap-mobile-hosts-sheet"
             data-mobile-hosts-sheet="true"
-            onCancel={(ev) => {
-              ev.preventDefault();
-              props.onClose();
-            }}
           >
             <div class="ap-mobile-hosts-backdrop" onClick={dismiss} aria-hidden="true" />
             <div class="ap-mobile-hosts-panel ap-scroll">
-              <header class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+              <header class="flex items-center justify-between gap-2 pb-3">
                 <div class="flex items-center gap-2">
-                  <Icon name={Server} size={18} class="text-sky-300" />
+                  <Icon name={Server} size={18} />
                   <div>
-                    <h2 class="text-sm font-semibold text-zinc-100">{tr("Paired Macs")}</h2>
+                    <h2
+                      style={{
+                        "font-size": "var(--text-lg)",
+                        "font-weight": "var(--weight-semibold)",
+                      }}
+                    >
+                      {tr("Paired Macs")}
+                    </h2>
                     <Show when={props.activeRouteLabel}>
                       {(label) => (
-                        <p
-                          class="font-mono text-[11px] text-emerald-300"
-                          data-active-route-label="true"
-                        >
+                        <p data-active-route-label="true">
                           {props.activeHostId === DEMO_HOST_ID ? tr("Offline Demo") : label()}
                         </p>
                       )}
@@ -405,27 +387,31 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 </div>
                 <div class="flex items-center gap-1.5">
                   <Show when={props.onReconnectNow}>
-                    <button
+                    <Button
                       type="button"
                       aria-label={tr("Reconnect now")}
                       onClick={() => props.onReconnectNow?.()}
-                      class="ap-icon"
+                      size="icon"
+                      variant="ghost"
                       title={tr("Reconnect now")}
                     >
                       <Icon name={RefreshCw} size={16} />
-                    </button>
+                    </Button>
                   </Show>
-                  <button
+                  <Button
                     ref={(el) => {
-                      closeBtnRef = el;
+                      queueMicrotask(() => {
+                        if (el.isConnected) el.focus();
+                      });
                     }}
                     type="button"
                     aria-label={tr("Close Paired Macs")}
                     onClick={dismiss}
-                    class="ap-icon"
+                    size="icon"
+                    variant="ghost"
                   >
                     <Icon name={X} size={17} />
-                  </button>
+                  </Button>
                 </div>
               </header>
 
@@ -433,28 +419,30 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 <Show
                   when={props.activeHostId !== DEMO_HOST_ID}
                   fallback={
-                    <button
+                    <Button
                       type="button"
-                      class="w-full rounded-xl bg-sky-600 p-3 font-semibold text-white"
+                      variant="primary"
+                      class="w-full p-3"
                       onClick={() => props.onExitDemo?.()}
                     >
                       {tr("Exit Demo")}
-                    </button>
+                    </Button>
                   }
                 >
-                  <button
+                  <Button
                     type="button"
                     aria-label={tr("Scan Pairing QR")}
                     disabled={props.scanningQr === true}
                     onClick={() => props.onScanPairingQr()}
-                    class="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                    variant="primary"
+                    class="flex w-full items-center justify-center gap-2 px-3 py-2.5"
                   >
                     <Icon name={QrCode} size={17} />
                     <span>{props.scanningQr ? tr("Opening camera…") : tr("Scan Pairing QR")}</span>
-                  </button>
+                  </Button>
 
                   <Show when={props.onPairWithInput}>
-                    <details class="rounded-xl border border-zinc-700 p-3 text-sm">
+                    <details class="p-3">
                       <summary class="cursor-pointer">{tr("Paste pairing link or code")}</summary>
                       <form
                         class="mt-3 space-y-2"
@@ -464,53 +452,44 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                           if (field) await submitPairingInput(field, props.onPairWithInput);
                         }}
                       >
-                        <textarea
+                        <Textarea
                           required
                           autocomplete="off"
                           spellcheck={false}
                           autocapitalize="off"
                           aria-label={tr("Paste pairing link or code")}
-                          class="w-full rounded-lg bg-zinc-950 p-2 text-base text-white"
+                          class="w-full p-2"
                         />
-                        <button type="submit" class="w-full rounded-lg bg-sky-700 p-2 text-white">
+                        <Button type="submit" variant="primary" class="w-full p-2">
                           {tr("Pair Mac")}
-                        </button>
+                        </Button>
                       </form>
                     </details>
                   </Show>
                   <Show when={props.onStartDemo}>
-                    <button
+                    <Button
                       type="button"
                       disabled={props.scanningQr}
-                      class="w-full rounded-xl border border-sky-400/60 bg-sky-500/15 p-3 text-sm font-semibold text-sky-200"
+                      class="w-full p-3"
                       onClick={() => props.onStartDemo?.()}
                     >
                       {tr("Try Demo Workspace")}
-                    </button>
+                    </Button>
                   </Show>
                 </Show>
                 <Show when={props.scanError}>
-                  {(err) => (
-                    <p
-                      role="alert"
-                      class="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
-                    >
-                      {err()}
-                    </p>
-                  )}
+                  {(err) => <Notice tone="danger">{err()}</Notice>}
                 </Show>
 
                 <Show when={props.activeHostId === DEMO_HOST_ID}>
-                  <p class="text-center text-sm text-zinc-300">
-                    Demo Mac Studio · {tr("Offline Demo")}
-                  </p>
+                  <p class="text-center">Demo Mac Studio · {tr("Offline Demo")}</p>
                 </Show>
                 <Show when={props.activeHostId !== DEMO_HOST_ID}>
                   {/* Paired hosts list */}
                   <Show
                     when={props.hosts.length > 0}
                     fallback={
-                      <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 px-4 py-5 text-center text-xs text-zinc-400">
+                      <div class="px-4 py-5 text-center">
                         {tr(
                           "No Macs paired yet. Open Remote Access on your desktop, enable LAN Direct, Tailscale, or Cloudflare Tunnel, click “Pair Mobile App (QR)”, and scan it using “Scan Pairing QR” above.",
                         )}
@@ -532,65 +511,62 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                 <li
                                   data-mobile-host-id={hostId}
                                   data-active-host={isActive() ? "true" : "false"}
-                                  class={`rounded-xl border p-3 ${
-                                    isActive()
-                                      ? "border-sky-500/50 bg-sky-500/10"
-                                      : "border-zinc-800 bg-zinc-900/60"
-                                  }`}
                                 >
-                                  <div class="flex items-start justify-between gap-2">
-                                    <button
-                                      type="button"
-                                      class="min-w-0 flex-1 text-left"
-                                      aria-current={isActive() ? "true" : undefined}
-                                      onClick={() => props.onSelectHost(hostId)}
-                                    >
-                                      <div class="flex items-center gap-2">
-                                        <span class="truncate text-sm font-semibold text-zinc-100">
-                                          {current().hostName}
-                                        </span>
-                                        <Show when={(current().pendingAttentionCount ?? 0) > 0}>
-                                          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                                            {current().pendingAttentionCount}
-                                          </span>
-                                        </Show>
-                                      </div>
-                                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                                        <span
-                                          data-host-route-badge={routeBadge()}
-                                          class={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                                            current().connected
-                                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                                              : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                                          }`}
-                                        >
-                                          {routeBadge()}
-                                        </span>
-                                        <Show when={current().scope}>
-                                          {(scope) => (
-                                            <span class="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
-                                              {scope()}
+                                  <Card
+                                    padding="sm"
+                                    style={{
+                                      "border-color": isActive()
+                                        ? "var(--accent-border)"
+                                        : undefined,
+                                    }}
+                                  >
+                                    <div class="flex items-start justify-between gap-2">
+                                      <Button
+                                        variant="ghost"
+                                        class="block h-auto min-w-0 flex-1 p-0 text-left"
+                                        aria-current={isActive() ? "true" : undefined}
+                                        onClick={() => props.onSelectHost(hostId)}
+                                      >
+                                        <div class="flex items-center gap-2">
+                                          <span class="truncate">{current().hostName}</span>
+                                          <Show when={(current().pendingAttentionCount ?? 0) > 0}>
+                                            <span class="px-1.5 py-0.5">
+                                              {current().pendingAttentionCount}
                                             </span>
-                                          )}
-                                        </Show>
-                                      </div>
-                                      <p class="mt-1 truncate font-mono text-[10px] text-zinc-400">
-                                        {tr("Key:")} {current().hostKeyFingerprint}
-                                      </p>
-                                    </button>
+                                          </Show>
+                                        </div>
+                                        <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                                          <Badge
+                                            data-host-route-badge={routeBadge()}
+                                            tone={current().connected ? "success" : "neutral"}
+                                          >
+                                            {routeBadge()}
+                                          </Badge>
+                                          <Show when={current().scope}>
+                                            {(scope) => (
+                                              <span class="px-1.5 py-0.5">{scope()}</span>
+                                            )}
+                                          </Show>
+                                        </div>
+                                        <p class="mt-1 truncate">
+                                          {tr("Key:")} {current().hostKeyFingerprint}
+                                        </p>
+                                      </Button>
 
-                                    <button
-                                      type="button"
-                                      aria-label={tr("Remove host {p0}", {
-                                        p0: current().hostName,
-                                      })}
-                                      onClick={() => props.onRemoveHost(hostId)}
-                                      class="ap-icon text-zinc-400 hover:text-rose-300"
-                                      title={tr("Remove host")}
-                                    >
-                                      <Icon name={Trash2} size={15} />
-                                    </button>
-                                  </div>
+                                      <Button
+                                        type="button"
+                                        aria-label={tr("Remove host {p0}", {
+                                          p0: current().hostName,
+                                        })}
+                                        onClick={() => props.onRemoveHost(hostId)}
+                                        size="icon"
+                                        variant="ghost"
+                                        title={tr("Remove host")}
+                                      >
+                                        <Icon name={Trash2} size={15} />
+                                      </Button>
+                                    </div>
+                                  </Card>
                                 </li>
                               )}
                             </Show>
@@ -603,26 +579,22 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 {/* Active host route, security & push preferences */}
                 <Show when={props.activeHostId !== DEMO_HOST_ID && activeHost()}>
                   {(host) => (
-                    <div class="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div class="space-y-3 p-3">
                       <section aria-label={tr("Connection Routes")} class="space-y-2">
                         <div class="flex items-center gap-2">
-                          <Icon name={Route} size={16} class="text-sky-300" />
+                          <Icon name={Route} size={16} />
                           <div>
-                            <div class="text-xs font-medium text-zinc-100">
-                              {tr("Connection Routes")}
-                            </div>
-                            <div class="text-[11px] text-zinc-400">
-                              {tr("Auto prefers LAN on Wi-Fi and Tailscale on cellular")}
-                            </div>
+                            <strong>{tr("Connection Routes")}</strong>
+                            <div>{tr("Auto prefers LAN on Wi-Fi and Tailscale on cellular")}</div>
                           </div>
                         </div>
 
                         <Show when={props.onSelectPreferredTransport}>
-                          <fieldset class="m-0 flex flex-wrap gap-1.5 border-0 p-0">
+                          <fieldset class="m-0 flex flex-wrap gap-1.5 p-0">
                             <legend class="sr-only">{tr("Preferred Route")}</legend>
                             <For each={activeTransportOptions()}>
                               {(opt) => (
-                                <button
+                                <Button
                                   type="button"
                                   aria-pressed={activeSelectedTransport() === opt.value}
                                   data-preferred-transport-option={opt.value}
@@ -632,14 +604,14 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                     }
                                     props.onSelectPreferredTransport?.(host().hostId, opt.value);
                                   }}
-                                  class={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                                  variant={
                                     activeSelectedTransport() === opt.value
-                                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                                      : "border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
-                                  }`}
+                                      ? "primary"
+                                      : "secondary"
+                                  }
                                 >
                                   {opt.label}
-                                </button>
+                                </Button>
                               )}
                             </For>
                           </fieldset>
@@ -648,7 +620,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                         <Show
                           when={activeRouteEntries().length > 0}
                           fallback={
-                            <p class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] text-zinc-400">
+                            <p class="px-2.5 py-2">
                               {tr(
                                 "No routes saved yet. Enable a route on your Mac and scan a new QR code.",
                               )}
@@ -661,28 +633,18 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                 <li
                                   data-saved-route-transport={entry.transport}
                                   data-saved-route-active={entry.active ? "true" : "false"}
-                                  class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5"
+                                  class="flex items-center justify-between gap-2 px-2.5 py-1.5"
                                 >
                                   <div class="min-w-0 flex-1">
                                     <div class="flex items-center gap-1.5">
-                                      <span class="text-[11px] font-medium text-zinc-200">
-                                        {entry.label}
-                                      </span>
+                                      <strong>{entry.label}</strong>
                                       <Show when={entry.active}>
-                                        <span
-                                          class={`rounded border px-1 py-0.5 font-mono text-[9px] uppercase ${
-                                            host().connected
-                                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                                              : "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                                          }`}
-                                        >
+                                        <Badge tone={host().connected ? "success" : "privileged"}>
                                           {host().connected ? tr("Active") : tr("Selected")}
-                                        </span>
+                                        </Badge>
                                       </Show>
                                     </div>
-                                    <p class="truncate font-mono text-[10px] text-zinc-400">
-                                      {entry.wsUrl}
-                                    </p>
+                                    <p class="truncate">{entry.wsUrl}</p>
                                   </div>
                                 </li>
                               )}
@@ -691,19 +653,15 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                         </Show>
                       </section>
 
-                      <div class="flex items-center justify-between gap-2 border-t border-zinc-800 pt-3">
+                      <div class="flex items-center justify-between gap-2 pt-3">
                         <div class="flex min-w-0 flex-1 items-center gap-2">
-                          <Icon name={Fingerprint} size={16} class="text-sky-300" />
+                          <Icon name={Fingerprint} size={16} />
                           <div class="min-w-0">
-                            <div class="text-xs font-medium text-zinc-100">
-                              {tr("Biometric Lock")}
-                            </div>
-                            <div class="text-[11px] text-zinc-400">
-                              {tr("Require Face ID / Touch ID / Biometrics on unlock")}
-                            </div>
+                            <strong>{tr("Biometric Lock")}</strong>
+                            <div>{tr("Require Face ID / Touch ID / Biometrics on unlock")}</div>
                           </div>
                         </div>
-                        <button
+                        <Button
                           type="button"
                           role="switch"
                           aria-label={tr("Toggle Biometric Lock")}
@@ -714,30 +672,25 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                               host().biometricsEnabled !== true,
                             )
                           }
-                          class={`${switchClass()} ${
-                            host().biometricsEnabled === true
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                              : "border-zinc-700 bg-zinc-800 text-zinc-300"
-                          }`}
+                          class={switchClass()}
+                          variant={host().biometricsEnabled === true ? "primary" : "secondary"}
                         >
                           {host().biometricsEnabled === true ? tr("On") : tr("Off")}
-                        </button>
+                        </Button>
                       </div>
 
-                      <div class="border-t border-zinc-800 pt-3 space-y-2.5">
+                      <div class="pt-3 space-y-2.5">
                         <Show when={pushLoading()}>
-                          <p class="text-[11px] text-zinc-400" data-push-settings-loading="true">
+                          <p data-push-settings-loading="true">
                             {tr("Loading notification preferences…")}
                           </p>
                         </Show>
                         <div class="flex items-center justify-between gap-2">
                           <div class="flex min-w-0 flex-1 items-center gap-2">
-                            <Icon name={ShieldCheck} size={16} class="text-emerald-300" />
-                            <span class="min-w-0 text-xs font-medium text-zinc-100">
-                              {tr("Push Notifications")}
-                            </span>
+                            <Icon name={ShieldCheck} size={16} />
+                            <span class="min-w-0">{tr("Push Notifications")}</span>
                           </div>
-                          <button
+                          <Button
                             type="button"
                             role="switch"
                             aria-label={tr("Toggle Push Notifications")}
@@ -748,18 +701,15 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                 enabled: props.pushSettings?.enabled === false,
                               })
                             }
-                            class={`${switchClass()} disabled:opacity-50 ${
-                              props.pushSettings?.enabled === true
-                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                                : "border-zinc-700 bg-zinc-800 text-zinc-300"
-                            }`}
+                            class={switchClass()}
+                            variant={props.pushSettings?.enabled === true ? "primary" : "secondary"}
                           >
                             {pushLoading()
                               ? tr("Loading…")
                               : props.pushSettings?.enabled === true
                                 ? tr("On")
                                 : tr("Off")}
-                          </button>
+                          </Button>
                         </div>
 
                         <Show
@@ -769,78 +719,67 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                             props.pushSettings.osPermission !== "granted"
                           }
                         >
-                          <p
+                          <Notice
+                            tone="caution"
                             role="status"
                             data-push-os-permission={props.pushSettings?.osPermission}
-                            class="rounded-md border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-200"
+                            class="px-2.5 py-1.5"
                           >
                             {tr(
                               "Notifications are disabled in OS Settings. Enable notifications for AnyProjects in system settings to receive alerts.",
                             )}
                             <Show when={props.onOpenNotificationSettings}>
                               {(open) => (
-                                <button
+                                <Button
                                   type="button"
-                                  class="block text-sm font-semibold underline"
+                                  class="block"
                                   onClick={() => {
                                     setSettingsFailed(false);
                                     void open()().catch(() => setSettingsFailed(true));
                                   }}
                                 >
                                   {tr("Open notification settings")}
-                                </button>
+                                </Button>
                               )}
                             </Show>
                             <Show when={settingsFailed()}>
                               {tr("Open Settings → Apps → AnyProjects → Notifications.")}
                             </Show>
-                          </p>
+                          </Notice>
                         </Show>
 
                         <div class="space-y-1">
-                          <span class="block text-[11px] font-medium text-zinc-300">
-                            {tr("Notification Privacy Mode")}
-                          </span>
+                          <span class="block">{tr("Notification Privacy Mode")}</span>
                           <div class="grid grid-cols-2 gap-1.5">
-                            <button
+                            <Button
                               type="button"
                               aria-pressed={privacyMode() === "summary"}
                               disabled={pushLoading()}
                               onClick={() => selectPrivacyMode("summary")}
-                              class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-                                privacyMode() === "summary"
-                                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                                  : "border-zinc-700 bg-zinc-950 text-zinc-400"
-                              }`}
+                              variant={privacyMode() === "summary" ? "primary" : "secondary"}
                             >
                               {tr("Summary")}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
                               type="button"
                               aria-pressed={privacyMode() === "redacted"}
                               disabled={pushLoading()}
                               onClick={() => selectPrivacyMode("redacted")}
-                              class={`rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-                                privacyMode() === "redacted"
-                                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                                  : "border-zinc-700 bg-zinc-950 text-zinc-400"
-                              }`}
+                              variant={privacyMode() === "redacted" ? "primary" : "secondary"}
                             >
                               {tr("Redacted")}
-                            </button>
+                            </Button>
                           </div>
                         </div>
 
                         <div class="space-y-1.5">
-                          <span class="block text-[11px] font-medium text-zinc-300">
-                            {tr("Notification Events")}
-                          </span>
+                          <span class="block">{tr("Notification Events")}</span>
                           <div class="space-y-1">
                             <For each={PUSH_FILTER_ITEMS}>
                               {(item) => {
                                 const checked = () => pushFilter()[item.key];
                                 return (
-                                  <label class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-xs text-zinc-200">
+                                  <FieldLabel class="flex items-center justify-between gap-2 px-2.5 py-1.5">
                                     <span>{item.label}</span>
                                     <input
                                       type="checkbox"
@@ -858,9 +797,8 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                           },
                                         });
                                       }}
-                                      class="accent-sky-500 disabled:opacity-50"
                                     />
-                                  </label>
+                                  </FieldLabel>
                                 );
                               }}
                             </For>
@@ -871,7 +809,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                   )}
                 </Show>
                 <a
-                  class="block py-2 text-center text-xs text-sky-300 underline underline-offset-4"
+                  class="block py-2 text-center"
                   href={
                     locale() === "ja"
                       ? "https://tamat-llc.github.io/anyprojects/privacy/"
@@ -884,7 +822,7 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                 </a>
               </div>
             </div>
-          </dialog>
+          </Dialog>
         );
       })()}
     </Show>
