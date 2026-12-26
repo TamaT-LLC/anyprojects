@@ -37,6 +37,8 @@ import {
   buildContextEntryDraftKey,
   type ContextEntryDraftState,
   type GoalDraftState,
+  isRuleDraftDirty,
+  type RuleDraftState,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
   shouldClearContextEntryDraftOnAck,
@@ -414,6 +416,7 @@ function arePersistedUiSnapshotsEqual(
     a.archNewByProject === b.archNewByProject &&
     a.archEditByProject === b.archEditByProject &&
     a.entryDraftsByKey === b.entryDraftsByKey &&
+    a.ruleDraftsByProject === b.ruleDraftsByProject &&
     a.setupScriptDraftsByProject === b.setupScriptDraftsByProject &&
     a.modelDraftsByKey === b.modelDraftsByKey &&
     a.appliedConfigByKey === b.appliedConfigByKey
@@ -504,6 +507,11 @@ type PendingDraftSettlement =
       readonly kind: "contextEntry";
       readonly key: string;
       readonly submitted: ContextEntryDraftState;
+    }
+  | {
+      readonly kind: "rule";
+      readonly projectId: string;
+      readonly submitted: RuleDraftState;
     }
   | {
       readonly kind: "setupScript";
@@ -642,6 +650,21 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const [entryDraftsByKey, setEntryDraftsByKey] = createSignal<
     Record<string, ContextEntryDraftState>
   >(initialSession.entryDraftsByKey ?? {});
+  const [ruleDraftsByProject, setRuleDraftsByProject] = createSignal<
+    Record<string, RuleDraftState>
+  >(initialSession.ruleDraftsByProject ?? {});
+  // Mobile の下書きは端末に保存しないため、ホストを切り替える間は RAM に退避する。
+  const mobileRuleDraftsByHost = new Map<string, Record<string, RuleDraftState>>();
+  const dirtyRuleDrafts = () =>
+    Object.fromEntries(
+      Object.entries(ruleDraftsByProject()).filter(([, draft]) => isRuleDraftDirty(draft)),
+    );
+  const stashMobileRuleDrafts = (hostId: string) => {
+    const drafts = dirtyRuleDrafts();
+    if (Object.keys(drafts).length > 0) mobileRuleDraftsByHost.set(hostId, drafts);
+    else mobileRuleDraftsByHost.delete(hostId);
+  };
+  const [savingRuleProjects, setSavingRuleProjects] = createSignal<ReadonlySet<string>>(new Set());
   const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>(
     initialSession.prDraftsByKey ?? {},
   );
@@ -825,6 +848,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           }
           return { ...prev, [settlement.key]: cur - 1 };
         });
+      } else if (settlement.kind === "rule") {
+        setRuleSaving(settlement.projectId, false);
       } else if (settlement.kind === "setupScript") {
         setPendingSetupScriptCountsByProject((prev) => {
           const cur = prev[settlement.projectId] ?? 0;
@@ -888,6 +913,10 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           delete copy[settlement.key];
           return copy;
         });
+      } else if (settlement.kind === "rule") {
+        // 保存中に追記された下書きは、送信した内容と別のオブジェクトになるため残る。
+        if (ruleDraftsByProject()[settlement.projectId] === settlement.submitted)
+          handleRuleDraftChange(settlement.projectId, null);
       } else if (settlement.kind === "setupScript") {
         setSetupScriptDraftsByProject((prev) => {
           if (
@@ -1069,6 +1098,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     requestedStaleBodyByThread.clear();
     verificationHarnessTracker.clear();
     mediaRestoreListeners.clear();
+    mobileRuleDraftsByHost.clear();
     unregisterMediaLifecycle();
     mediaSession.disposeAll();
     wsClient?.dispose();
@@ -1102,6 +1132,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     setArchNewByProject({});
     setArchEditByProject({});
     setEntryDraftsByKey({});
+    setRuleDraftsByProject({});
+    setSavingRuleProjects(new Set<string>());
     setPrDraftsByKey({});
     setSetupScriptDraftsByProject({});
     setModelDraftsByKey({});
@@ -1118,6 +1150,30 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       onCleanup(() => document.removeEventListener("visibilitychange", refreshPermission));
     });
     let receivedHostStateEvent = false;
+    const initialHostId = mobileBridge.getActiveHostId();
+    /** 起動時のホストが分かる前に切り替わった下書き。判明した時点でそのホストに戻す。 */
+    let heldRuleDrafts: {
+      readonly drafts: Record<string, RuleDraftState>;
+      readonly switchedTo: string | null;
+      /** 保留してから一覧に残り続けたホスト。デモの一覧しか届いていない間は `null`。 */
+      registered: ReadonlySet<string> | null;
+    } | null = null;
+    const returnHeldRuleDrafts = (hostId: string | null) => {
+      const held = heldRuleDrafts;
+      heldRuleDrafts = null;
+      // 切り替え先と同じ ID は切り替え後の値なので、起動時のホストとはみなさない。
+      if (disposed || !held || !hostId || hostId === held.switchedTo) return;
+      // 登録を解除したホストには、同じ ID で登録し直した後も戻さない。
+      if (held.registered && !held.registered.has(hostId)) return;
+      if (hostId === mobileActiveHostId()) {
+        setRuleDraftsByProject({ ...held.drafts, ...dirtyRuleDrafts() });
+      } else {
+        mobileRuleDraftsByHost.set(hostId, {
+          ...held.drafts,
+          ...mobileRuleDraftsByHost.get(hostId),
+        });
+      }
+    };
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
       if (!hostId || hostId === DEMO_HOST_ID) {
@@ -1137,7 +1193,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
 
     Promise.all([
       Promise.resolve(mobileBridge.getHosts()),
-      Promise.resolve(mobileBridge.getActiveHostId()),
+      Promise.resolve(initialHostId),
       Promise.resolve(mobileBridge.getActiveRouteLabel()),
       Promise.resolve(mobileBridge.getActiveWsUrl?.() ?? null),
     ])
@@ -1175,8 +1231,32 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       });
 
     const unsubHostState = mobileBridge.onHostStateChanged((snapshot) => {
+      const firstEvent = !receivedHostStateEvent;
       receivedHostStateEvent = true;
       const previousHostId = mobileActiveHostId();
+      // 初期値の反映より先に最初の通知が届いても、入力済みの下書きの持ち主を特定する。
+      let draftHostId = previousHostId;
+      if (!draftHostId && firstEvent) {
+        if (typeof initialHostId === "string") {
+          draftHostId = initialHostId;
+        } else if (!snapshot.hostSwitched) {
+          draftHostId = snapshot.activeHostId;
+        } else if (initialHostId) {
+          const drafts = dirtyRuleDrafts();
+          if (Object.keys(drafts).length > 0) {
+            heldRuleDrafts = { drafts, switchedTo: snapshot.activeHostId, registered: null };
+            // 起動時のホストを特定できない下書きは、別のホストに混ぜずに捨てる。
+            void initialHostId.then(returnHeldRuleDrafts, () => returnHeldRuleDrafts(null));
+          }
+        }
+      }
+      if (heldRuleDrafts && snapshot.activeHostId !== DEMO_HOST_ID) {
+        const { registered } = heldRuleDrafts;
+        const hostIds = snapshot.hosts.map((host) => host.hostId);
+        heldRuleDrafts.registered = new Set(
+          registered ? hostIds.filter((hostId) => registered.has(hostId)) : hostIds,
+        );
+      }
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
       const hostPrefs =
@@ -1196,7 +1276,17 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           setRecentModels(hostPrefs?.recentModels ?? []);
           setMobilePushSettings(null);
 
+          if (draftHostId) stashMobileRuleDrafts(draftHostId);
           resetForHostSwitch();
+          if (snapshot.activeHostId)
+            setRuleDraftsByProject(mobileRuleDraftsByHost.get(snapshot.activeHostId) ?? {});
+        }
+        // 登録を解除したホストの下書きは残さない。デモ中の一覧には、登録済みのホストが含まれない。
+        if (snapshot.activeHostId !== DEMO_HOST_ID) {
+          for (const hostId of mobileRuleDraftsByHost.keys()) {
+            if (!snapshot.hosts.some((host) => host.hostId === hostId))
+              mobileRuleDraftsByHost.delete(hostId);
+          }
         }
       });
       if (hostChanged) {
@@ -1259,6 +1349,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     });
 
     onCleanup(() => {
+      heldRuleDrafts = null;
       unsubHostState();
       unsubReconnect?.();
     });
@@ -1280,6 +1371,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       setArchNewByProject(restored.archNewByProject ?? {});
       setArchEditByProject(restored.archEditByProject ?? {});
       setEntryDraftsByKey(restored.entryDraftsByKey ?? {});
+      setRuleDraftsByProject(restored.ruleDraftsByProject ?? {});
       setPrDraftsByKey(restored.prDraftsByKey ?? {});
       setSetupScriptDraftsByProject(restored.setupScriptDraftsByProject ?? {});
       setModelDraftsByKey(restored.modelDraftsByKey ?? {});
@@ -1436,11 +1528,16 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           view?.showProjectError(tr("Connection lost. Check the project list after reconnecting."));
           pendingDraftSettlements.delete(cmdId);
         }
-        if (settlement.kind === "contextEntry" || settlement.kind === "setupScript") {
+        if (
+          settlement.kind === "contextEntry" ||
+          settlement.kind === "rule" ||
+          settlement.kind === "setupScript"
+        ) {
           pendingDraftSettlements.delete(cmdId);
         }
       }
       setPendingEntryCountsByKey({});
+      setSavingRuleProjects(new Set<string>());
       setPendingSetupScriptCountsByProject({});
     }
   });
@@ -1611,6 +1708,26 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       return { ...prev, [key]: next };
     });
   };
+
+  const currentRuleDraft = () => ruleDraftsByProject()[store.state.projectId];
+
+  function handleRuleDraftChange(projectId: string, next: RuleDraftState | null) {
+    if (!projectId) return;
+    setRuleDraftsByProject((prev) => {
+      if (next) return { ...prev, [projectId]: next };
+      const { [projectId]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }
+
+  function setRuleSaving(projectId: string, saving: boolean) {
+    setSavingRuleProjects((prev) => {
+      const next = new Set(prev);
+      if (saving) next.add(projectId);
+      else next.delete(projectId);
+      return next;
+    });
+  }
 
   const handleSetupScriptDraftChange = (projectId: string, next: string | null) => {
     if (!projectId) {
@@ -1821,6 +1938,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       archNewByProject: archNewByProject(),
       archEditByProject: archEditByProject(),
       entryDraftsByKey: entryDraftsByKey(),
+      ruleDraftsByProject: ruleDraftsByProject(),
       setupScriptDraftsByProject: setupScriptDraftsByProject(),
       modelDraftsByKey: modelDraftsByKey(),
       appliedConfigByKey: appliedConfigByKey(),
@@ -2063,6 +2181,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       });
   };
 
+  const hasRuleDraft = () => Object.values(ruleDraftsByProject()).some(isRuleDraftDirty);
   return {
     hostId,
     store,
@@ -2071,13 +2190,14 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     setForeground,
     updateEndpoint,
     restoredSavedSelection,
-    hasVolatileInput,
+    // 端末に保存できない環境では、切断や削除でルールの下書きも失われる。
+    hasVolatileInput: () => hasVolatileInput() || (!desktopDraftsPersisted() && hasRuleDraft()),
     hasSurfaceDraft,
     setViewDirty,
     hasUnsaved: () =>
       hasVolatileInput() ||
       (!desktopDraftsPersisted() &&
-        (viewDirty() || Object.values(draftsByThread()).some((d) => d.trim()))),
+        (viewDirty() || hasRuleDraft() || Object.values(draftsByThread()).some((d) => d.trim()))),
     attachView,
     dispose,
     isConnected,
@@ -2103,8 +2223,13 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       archNewByProject,
       archEditByProject,
       entryDraftsByKey,
+      ruleDraftsByProject,
       prDraftsByKey,
       setupScriptDraftsByProject,
+      currentRuleDraft,
+      handleRuleDraftChange,
+      savingRuleProjects,
+      setRuleSaving,
       currentThreadDraft,
       currentGoalDraft,
       currentArchNewDraft,

@@ -319,7 +319,7 @@ export function assertSafeGitRefArg(label: string, value: string): void {
   }
 }
 
-function localFolderIdentity(info: { dev: bigint; ino: bigint }) {
+export function localFolderIdentity(info: { dev: bigint; ino: bigint }) {
   return createHash("sha256").update(`folder:${info.dev}:${info.ino}`).digest("hex");
 }
 

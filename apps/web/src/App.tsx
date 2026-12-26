@@ -5,6 +5,7 @@ import {
   canDaemonAcceptNewTurns,
   type EngineId,
   type HtmlArtifactSummary,
+  type MessageItem,
   newConversation,
   type PermissionDecision,
   type SharedContextSection,
@@ -65,7 +66,10 @@ import {
   isArchNewSectionDraftDirty,
   isContextEntryDraftDirty,
   isGoalDraftDirty,
+  isRuleDraftDirty,
+  mergeRuleDraft,
   type ReplaceContextSectionInput,
+  resolveRuleSubmission,
 } from "./components/shared-context-drafts.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
@@ -95,6 +99,7 @@ import {
   isRemoteSupervisorContext,
   type RemoteAuthState,
 } from "./remote-auth.js";
+import { canPromoteMessage, hasUntrustedWorkerTurn } from "./rule-promotion.js";
 import { isLiveTurn } from "./running-turn.js";
 import { releaseSharedShikiResources } from "./shiki-client.js";
 import type { createWorkspaceStore } from "./store.js";
@@ -401,9 +406,14 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       archNewByProject,
       archEditByProject,
       entryDraftsByKey,
+      ruleDraftsByProject,
       prDraftsByKey,
       setupScriptDraftsByProject,
       currentThreadDraft,
+      currentRuleDraft,
+      handleRuleDraftChange,
+      savingRuleProjects,
+      setRuleSaving,
       currentGoalDraft,
       currentArchNewDraft,
       currentArchEditDraft,
@@ -604,6 +614,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     ) {
       return true;
     }
+    if (isRuleDraftDirty(currentRuleDraft())) return true;
     const entries = currentEntryDraftsByDoc();
     return (
       isContextEntryDraftDirty(entries.decisions) || isContextEntryDraftDirty(entries.discoveries)
@@ -802,6 +813,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
         return true;
       }
     }
+    if (Object.values(ruleDraftsByProject()).some(isRuleDraftDirty)) return true;
     const reviewThreadId = reviewThread()?.id;
     const currentPrKey =
       activeProjectId && reviewThreadId
@@ -2113,6 +2125,60 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     }
   };
 
+  const [focusRuleDraft, setFocusRuleDraft] = createSignal(false);
+  const canEditContext = () =>
+    store.isCommandAllowed("AppendContextEntry") && store.isCommandAllowed("ReplaceContextSection");
+  const untrustedWorker = createMemo(() =>
+    hasUntrustedWorkerTurn(selectedThread(), store.state.turns),
+  );
+  const canPromoteRule = (message: MessageItem) =>
+    canEditContext() &&
+    canPromoteMessage({
+      message,
+      turn: store.state.turns[message.turnId],
+      thread: store.state.threads[message.threadId],
+      project: activeProject(),
+      untrustedWorker: untrustedWorker(),
+      bodyIncomplete: store.isMessageBodyIncomplete(message.id),
+    });
+  const promoteRule = (message: MessageItem) => {
+    const projectId = activeProject()?.id;
+    if (!projectId || !canPromoteRule(message)) return;
+    // 保存中の下書きに追記すると、完了時に保存済みの本文まで残ってしまう。
+    if (!savingRuleProjects().has(projectId))
+      handleRuleDraftChange(projectId, mergeRuleDraft(currentRuleDraft(), message));
+    setFocusRuleDraft(true);
+    openPanel("context");
+  };
+  const saveRule = (projectId: string): boolean => {
+    const draft = currentRuleDraft();
+    if (projectId !== store.state.projectId || !draft || savingRuleProjects().has(projectId))
+      return false;
+    const input = resolveRuleSubmission(draft, projectContext().docs.architecture);
+    if (!input) return false;
+    const res =
+      input.kind === "entry"
+        ? wsClient?.appendContextEntry({
+            projectId,
+            docName: "decisions",
+            title: input.title,
+            body: input.body,
+            sourceThreadId: draft.sourceThreadId,
+          })
+        : wsClient?.replaceContextSection({
+            projectId,
+            docName: "architecture",
+            sectionId: input.sectionId,
+            heading: input.heading,
+            body: input.body,
+            expectedVersion: input.expectedVersion,
+          });
+    if (!res?.sent) return false;
+    pendingDraftSettlements.set(res.commandId, { kind: "rule", projectId, submitted: draft });
+    setRuleSaving(projectId, true);
+    return true;
+  };
+
   const handleReviewContextProposal = (proposalId: string, decision: "accept" | "reject") => {
     const projectId = store.state.projectId;
     if (!projectId) {
@@ -2578,6 +2644,8 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                         if (engine && next.model)
                           setRecentModels((prev) => rememberModel(prev, { engine, ...next }));
                       }}
+                      canPromoteRule={canPromoteRule}
+                      onPromoteRule={promoteRule}
                       onSendPrompt={handleSendPrompt}
                       transfer={wsClient?.transferAttachment}
                       uploadThreadId={uploadThreadId()}
@@ -2710,6 +2778,27 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               reviewGuides={wsClient.reviewGuides}
               requestVerification={wsClient.requestVerification}
               requestRoutingOutcomes={wsClient.requestRoutingOutcomes}
+              requestInstructions={
+                isRemoteSupervisor() ? undefined : wsClient.requestProjectInstructions
+              }
+              rule={
+                canEditContext()
+                  ? {
+                      get draft() {
+                        return currentRuleDraft();
+                      },
+                      get saving() {
+                        return savingRuleProjects().has(store.state.projectId);
+                      },
+                      get focus() {
+                        return focusRuleDraft();
+                      },
+                      onFocused: () => setFocusRuleDraft(false),
+                      onChange: handleRuleDraftChange,
+                      onSave: saveRule,
+                    }
+                  : undefined
+              }
               onStartVerificationOnboarding={onStartVerificationOnboarding}
               verificationOnboardingDisabledReason={verificationOnboardingDisabledReason()}
               onHarnessDetected={() => {

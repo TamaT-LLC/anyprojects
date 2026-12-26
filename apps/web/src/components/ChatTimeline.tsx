@@ -35,6 +35,7 @@ import {
 import {
   ArrowUp,
   Blocks,
+  BookmarkPlus,
   ChevronDown,
   CodeXml,
   FolderGit2,
@@ -518,6 +519,9 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly transfer?: Transfer | undefined;
   readonly uploadThreadId?: string | undefined;
   readonly onPendingAttachmentsChange?: ((hasPending: boolean) => void) | undefined;
+  /** 会話のメッセージを Project のルールにする操作。権限と信頼度の判定は呼び出し側で行う。 */
+  readonly canPromoteRule?: ((message: MessageItem) => boolean) | undefined;
+  readonly onPromoteRule?: ((message: MessageItem) => void) | undefined;
   readonly onSendPrompt: (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
@@ -573,6 +577,8 @@ function MessageCard(props: {
   resolveMediaArtifact?: ((src: string) => MediaArtifact | undefined) | undefined;
   mediaSession?: MediaSessionManager | undefined;
   mediaDeliveryMode?: MediaDeliveryMode | undefined;
+  canPromoteRule?: ((message: MessageItem) => boolean) | undefined;
+  onPromoteRule?: ((message: MessageItem) => void) | undefined;
 }) {
   const isUser = () => props.item.role === "user";
   const isThought = () => props.item.role === "thought";
@@ -643,6 +649,18 @@ function MessageCard(props: {
               <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                 {tr("interrupted")}
               </span>
+            </Show>
+            <Show when={!props.isPendingAck && props.canPromoteRule?.(props.item)}>
+              <button
+                type="button"
+                data-promote-context-rule
+                class="ap-promote-rule"
+                aria-label={tr("Save as project rule")}
+                title={tr("Save as project rule")}
+                onClick={() => props.onPromoteRule?.(props.item)}
+              >
+                <Icon name={BookmarkPlus} size={15} />
+              </button>
             </Show>
           </div>
 
@@ -2865,6 +2883,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             }
                             mediaSession={effectiveMediaSession()}
                             mediaDeliveryMode={effectiveDeliveryMode()}
+                            canPromoteRule={props.canPromoteRule}
+                            onPromoteRule={props.onPromoteRule}
                           />
                         );
                       }

@@ -15,6 +15,11 @@ export const CHAT_SCOPE = "@chats";
 /** 全プロジェクトを横断する表示用の名前。projects の行は持たない。 */
 export const GLOBAL_SCOPE = "@global";
 
+/** Project だけを対象にする処理では、`projects` を引く前に予約名を除外する。 */
+export function isReservedScope(projectId: string): boolean {
+  return projectId === CHAT_SCOPE || projectId === GLOBAL_SCOPE;
+}
+
 export const DEFAULT_MAX_AUTONOMOUS_TURNS = 0;
 export const MIN_FINITE_MAX_AUTONOMOUS_TURNS = 1;
 export const MAX_AUTONOMOUS_TURNS_LIMIT = 100;

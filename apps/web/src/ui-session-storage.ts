@@ -11,6 +11,7 @@ import type {
   ArchNewSectionDraftState,
   ContextEntryDraftState,
   GoalDraftState,
+  RuleDraftState,
 } from "./components/SharedContextPanel.js";
 import type { TaskBoardViewMode } from "./components/TaskBoard.js";
 import { isMobileShell } from "./mobile-bridge.js";
@@ -34,6 +35,7 @@ export interface PersistedUiSessionState {
   readonly archNewByProject?: Record<string, ArchNewSectionDraftState>;
   readonly archEditByProject?: Record<string, ArchEditSectionDraftState>;
   readonly entryDraftsByKey?: Record<string, ContextEntryDraftState>;
+  readonly ruleDraftsByProject?: Record<string, RuleDraftState>;
   readonly setupScriptDraftsByProject?: Record<string, string>;
   readonly modelDraftsByKey?: Record<string, EngineModelDraft>;
   readonly appliedConfigByKey?: Record<string, AppliedEngineConfig>;
@@ -131,6 +133,17 @@ function isArchEditSectionDraftState(value: unknown): value is ArchEditSectionDr
 function isContextEntryDraftState(value: unknown): value is ContextEntryDraftState {
   return (
     isPlainRecord(value) && typeof value["title"] === "string" && typeof value["body"] === "string"
+  );
+}
+
+function isRuleDraftState(value: unknown): value is RuleDraftState {
+  return (
+    isPlainRecord(value) &&
+    (value["destination"] === "decisions" || value["destination"] === "architecture") &&
+    typeof value["sectionId"] === "string" &&
+    typeof value["title"] === "string" &&
+    typeof value["body"] === "string" &&
+    (value["sourceThreadId"] === null || typeof value["sourceThreadId"] === "string")
   );
 }
 
@@ -341,6 +354,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       isArchEditSectionDraftState,
     );
     const entryDraftsByKey = filterRecord(parsed["entryDraftsByKey"], isContextEntryDraftState);
+    const ruleDraftsByProject = filterRecord(parsed["ruleDraftsByProject"], isRuleDraftState);
     const setupScriptDraftsByProject = filterRecord(parsed["setupScriptDraftsByProject"], isString);
     const recentModels = recentChoices(parsed["recentModels"]);
     const modelDraftsByKey = filterRecord(parsed["modelDraftsByKey"], isEngineModelDraft);
@@ -373,6 +387,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       ...(archNewByProject !== undefined ? { archNewByProject } : {}),
       ...(archEditByProject !== undefined ? { archEditByProject } : {}),
       ...(entryDraftsByKey !== undefined ? { entryDraftsByKey } : {}),
+      ...(ruleDraftsByProject !== undefined ? { ruleDraftsByProject } : {}),
       ...(setupScriptDraftsByProject !== undefined ? { setupScriptDraftsByProject } : {}),
       ...(recentModels ? { recentModels } : {}),
       ...(modelDraftsByKey !== undefined ? { modelDraftsByKey } : {}),

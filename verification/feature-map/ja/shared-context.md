@@ -13,6 +13,8 @@
 - `context-goal-editor` は利用者が管理する正本の `goal` 文書と `"Edit Goal"` → `"Save Goal"` のインラインフォーム（`textbox` の `"Goal Heading"`、`textbox` の `"Goal Document Body"`）を表示し、`UpdateGoalDocument` を送る。
 - `context-architecture-sections` は構造化した `architecture` の各節を表示し、バージョンを使って楽観的に競合を検出する（`expectedVersion`）。その場で `"Edit"` → `"Save Section"` と編集するか、`"+ Section"` で追加する。どちらも `ReplaceContextSection` を使う。
 - `context-append-logs` は `decisions` と `discoveries` を追記専用の時系列ログとして表示する。各項目には `authorRole`、`sourceThreadId`、`versionAdded` がある。インラインフォーム（`textbox` の `"Context Entry Title"`、`textbox` の `"Context Entry Body"`、`"Append Entry"`）は `AppendContextEntry` を送る。
+- `context-rule-promotion`: 信頼済みのユーザーのメッセージと完了した返信にある「案件ルールに追加」（`button[data-promote-context-rule]`）で `[data-rule-draft]` を開く。`[data-rule-destination="decisions" | "architecture"]` で保存先を選び、必要なら `[data-rule-section]` でセクションを選ぶ。`[data-rule-title]` と `[data-rule-body]` を編集し、`[data-save-rule]` で保存する。別のメッセージを追加すると、開いている下書きの末尾に追記する。`supervisor`、未所属のチャット、外部起因のターン、受信中のメッセージ、全文を確認できていないメッセージには表示しない。
+- `context-instruction-files`: 「ルールファイル・Skills 適用状況」（`details[data-instruction-files]`）を開くと `requestProjectInstructions` を送る。各行は `[data-instruction-repo]`、`[data-instruction-file]`、`[data-skill-root]` で特定する。エンジンのバッジは `[data-engine]` と `data-support="native" | "conditional" | "none"` を持つ。`conditional` は、`CLAUDE.md` か未確認のリンクのため、読み込まれないことがあるもの。`[data-refresh-instructions]` で再確認する。開いたまま再接続したときは自動で確認し直す。`supervisor` には表示しない。
 - `coordinator-inbox-and-autonomous-guard` は `inboxPendingCount` のバッジを Coordinator の会話と中央のヘッダーに表示する。`"Autonomous Loop Paused"` バナー（`div[role="status"][aria-label="Autonomous Loop Paused"]`）と `"Resume Autonomous Loop"` ボタン（`ResumeAutonomousLoop`）は `autonomousPaused === true` のときに表示する。
 
 ## 利用者の操作手順
@@ -35,6 +37,10 @@
   1. `"Decisions"` または `"Discoveries"` を `fieldset[aria-label="Context Document Selector"]` 内で押す。文書を特定する属性は `[data-context-doc]`。
   2. `input[aria-label="Context Entry Title"]` と `textarea[aria-label="Context Entry Body"]` を入力して `"Append Entry"` を押す。
   3. `harness-server.mjs` が `context_entries_appended` を増やして `context.entryAppended` を配信し、新しい `article[data-context-entry-id]` が表示されることを確認する。項目を特定する属性は `[data-context-entry-id]`。
+- シナリオ3: メッセージを案件ルールとして保存する
+  1. 完了したメッセージの `[data-promote-context-rule]` を押す。「Context」が開き、`[data-rule-draft]` にフォーカスが移る。
+  2. 「決定事項」を選んだまま `[data-save-rule]` を押す。
+  3. `harness-server.mjs` が `context_entries_appended` を増やし、新しい `article[data-context-entry-id]` が表示されて下書きが閉じることを確認する。
 
 ## 不変条件と注意点
 

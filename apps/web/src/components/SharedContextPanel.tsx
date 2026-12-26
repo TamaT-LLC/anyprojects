@@ -1,4 +1,5 @@
 import type {
+  ProjectRepository,
   SharedContextDocName,
   SharedContextEntry,
   SharedContextEntryDocName,
@@ -21,6 +22,8 @@ import {
 } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
+import { InstructionFilesPanel, type RequestProjectInstructions } from "./InstructionFilesPanel.js";
+import { type RuleDraftActions, RuleDraftCard } from "./RuleDraftCard.js";
 import {
   type AppendContextEntryInput,
   type ArchEditSectionDraftState,
@@ -36,6 +39,7 @@ import {
   isGoalDraftDirty,
   type ReplaceContextSectionInput,
   resolveGoalDraftForProject,
+  unusedSectionId,
 } from "./shared-context-drafts.js";
 
 export {
@@ -52,6 +56,7 @@ export {
   isContextEntryDraftDirty,
   isGoalDraftDirty,
   type ReplaceContextSectionInput,
+  type RuleDraftState,
   resolveGoalDraftForProject,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
@@ -60,8 +65,6 @@ export {
 } from "./shared-context-drafts.js";
 
 const WHITESPACE_RUN_RE = /\s+/g;
-const SLUG_NON_ALNUM_RE = /[^a-z0-9]+/g;
-const SLUG_TRIM_HYPHEN_RE = /^-|-$/g;
 
 export const SHARED_CONTEXT_DOC_NAMES: readonly SharedContextDocName[] = [
   "goal",
@@ -166,6 +169,9 @@ export interface CurationActions {
 }
 export interface SharedContextPanelProps {
   readonly curation?: CurationActions | undefined;
+  readonly rule?: RuleDraftActions | undefined;
+  readonly repositories?: readonly ProjectRepository[] | undefined;
+  readonly requestInstructions?: RequestProjectInstructions | undefined;
   readonly projectId?: string | undefined;
   readonly projectName?: string | undefined;
   readonly sharedContext: SharedContextState;
@@ -209,15 +215,6 @@ export interface SharedContextPanelProps {
   readonly onReplaceContextSection: (input: ReplaceContextSectionInput) => void;
   readonly onAppendContextEntry: (input: AppendContextEntryInput) => void;
   readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
-}
-
-function slugifySectionId(heading: string): string {
-  const slug = heading
-    .toLowerCase()
-    .replace(SLUG_NON_ALNUM_RE, "-")
-    .replace(SLUG_TRIM_HYPHEN_RE, "")
-    .slice(0, 32);
-  return slug.length > 0 ? slug : "section";
 }
 
 function proposalStatusClass(status: SharedContextProposal["status"]): string {
@@ -314,6 +311,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   const newSectionIdDraft = () => currentArchNewDraft().sectionId;
   const newSectionHeadingDraft = () => currentArchNewDraft().heading;
   const newSectionBodyDraft = () => currentArchNewDraft().body;
+  // 保存は同じ ID のセクションを置き換えるため、新規作成では使用中の ID を受け付けない。
+  const newSectionIdTaken = () => {
+    const id = newSectionIdDraft().trim();
+    return id !== "" && (archDoc()?.sections ?? []).some((section) => section.sectionId === id);
+  };
 
   const updateArchNewDraft = (next: ArchNewSectionDraftState | null) => {
     const pid = activeProjectKey();
@@ -456,6 +458,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     }
   };
 
+  // 追記の反映前に編集を始めると、古い本文の保存で追記を消してしまう。
+  const savingRuleTo = (sectionId: string) =>
+    props.rule?.saving === true &&
+    props.rule.draft?.destination === "architecture" &&
+    props.rule.draft.sectionId === sectionId;
+
   const startEditArchSection = (section: SharedContextSection) => {
     if (addingArchSection()) {
       updateArchNewDraft({ ...currentArchNewDraft(), open: false });
@@ -493,10 +501,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     ev.preventDefault();
     const heading = newSectionHeadingDraft().trim();
     const body = newSectionBodyDraft().trim();
-    if (!props.isConnected || !heading) {
+    if (!props.isConnected || !heading || newSectionIdTaken()) {
       return;
     }
-    const sectionId = newSectionIdDraft().trim() || slugifySectionId(heading);
+    const sectionId =
+      newSectionIdDraft().trim() || unusedSectionId(heading, archDoc()?.sections ?? []);
     const expectedVersion = archDoc()?.version ?? 0;
     props.onReplaceContextSection({
       docName: "architecture",
@@ -555,6 +564,27 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   };
   return (
     <section aria-label={tr("Shared Context")} class="space-y-3.5" ref={panel}>
+      <Show when={props.projectId && props.rule?.draft ? props.projectId : undefined} keyed>
+        {(projectId) => (
+          <Show when={props.rule}>
+            {(rule) => (
+              <Show when={rule().draft}>
+                {(draft) => (
+                  <RuleDraftCard
+                    projectId={projectId}
+                    draft={draft()}
+                    actions={rule()}
+                    architecture={archDoc()}
+                    editingSectionId={editingSectionId()}
+                    isConnected={props.isConnected}
+                    onSaved={setSelectedDoc}
+                  />
+                )}
+              </Show>
+            )}
+          </Show>
+        )}
+      </Show>
       <div class="ap-context-search">
         <p title={props.projectName}>
           {tr("Goals and notes shared across project conversations.")}
@@ -1049,9 +1079,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         })
                       }
                       disabled={!props.isConnected}
+                      aria-invalid={newSectionIdTaken()}
                       class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 placeholder-zinc-400 outline-none focus:border-sky-500"
                     />
                   </details>
+                  <Show when={newSectionIdTaken()}>
+                    <p role="alert" class="text-xs text-amber-200">
+                      {tr("This section ID is already used. Enter another one or leave it blank.")}
+                    </p>
+                  </Show>
                   <textarea
                     rows={3}
                     aria-label={tr("New Section Body")}
@@ -1069,7 +1105,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   />
                   <button
                     type="submit"
-                    disabled={!props.isConnected || newSectionHeadingDraft().trim().length === 0}
+                    disabled={
+                      !props.isConnected ||
+                      newSectionHeadingDraft().trim().length === 0 ||
+                      newSectionIdTaken()
+                    }
                     class="w-full rounded-lg bg-sky-600 px-3 py-1 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                   >
                     {tr("Save section")}
@@ -1112,7 +1152,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   <button
                                     type="button"
                                     aria-label={tr("Edit Section {p0}", { p0: section.heading })}
-                                    disabled={!props.isConnected}
+                                    disabled={!props.isConnected || savingRuleTo(section.sectionId)}
                                     onClick={() => startEditArchSection(section)}
                                     class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                                   >
@@ -1361,6 +1401,20 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             })()}
           </Match>
         </Switch>
+        <Show when={props.requestInstructions}>
+          {(request) => (
+            <Show when={props.projectId}>
+              {(projectId) => (
+                <InstructionFilesPanel
+                  projectId={projectId()}
+                  repositories={props.repositories ?? []}
+                  isConnected={props.isConnected}
+                  request={request()}
+                />
+              )}
+            </Show>
+          )}
+        </Show>
       </Show>
     </section>
   );

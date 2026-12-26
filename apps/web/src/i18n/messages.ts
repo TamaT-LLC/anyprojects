@@ -83,8 +83,8 @@ export const en = {
   "Connection error. Check the SSH tunnel.": "Connection error. Check the SSH tunnel.",
   "Discard unsent attachments on {p0} and open another conversation?":
     "Discard unsent attachments on {p0} and open another conversation?",
-  "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?":
-    "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?",
+  "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?":
+    "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?",
   "Failed to load hosts.": "Failed to load hosts.",
   "This host has been removed.": "This host has been removed.",
   "This host is not connected.": "This host is not connected.",
@@ -423,6 +423,62 @@ export const en = {
   "Edit Goal": "Edit Goal",
   "+ Section": "+ Section",
   "Save note": "Save note",
+  "Save as project rule": "Save as project rule",
+  "New project rule": "New project rule",
+  "Edit the message into a rule. Every engine receives it from its next turn.":
+    "Edit the message into a rule. Every engine receives it from its next turn.",
+  "Save rule to": "Save rule to",
+  "Adds one rule or decision": "Adds one rule or decision",
+  "Adds to a lasting section": "Adds to a lasting section",
+  Section: "Section",
+  "Create a new section": "Create a new section",
+  "Removed section": "Removed section",
+  "This section no longer exists. Choose another one.":
+    "This section no longer exists. Choose another one.",
+  "You are editing this section below. Save or cancel that edit first.":
+    "You are editing this section below. Save or cancel that edit first.",
+  "The rule is added to the end of this section.": "The rule is added to the end of this section.",
+  "Rule title": "Rule title",
+  "Rule text": "Rule text",
+  "Discard draft": "Discard draft",
+  "Save rule": "Save rule",
+  "Instruction Files & Skills": "Instruction Files & Skills",
+  "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
+    "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
+  "{p0} reads this": "{p0} reads this",
+  "{p0} reads {p1} instead of this file": "{p0} reads {p1} instead of this file",
+  "{p0} may read {p1} instead of this file. The link wasn't checked.":
+    "{p0} may read {p1} instead of this file. The link wasn't checked.",
+  "{p0} may read this. The link wasn't checked.": "{p0} may read this. The link wasn't checked.",
+  "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.":
+    "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.",
+  "{p0} does not read this automatically": "{p0} does not read this automatically",
+  "This folder couldn't be checked. Check its location, then refresh.":
+    "This folder couldn't be checked. Check its location, then refresh.",
+  "Offline. Files are checked again after you reconnect.":
+    "Offline. Files are checked again after you reconnect.",
+  "Claude Code skips AGENTS.md because this repository has {p0}.":
+    "Claude Code skips AGENTS.md because this repository has {p0}.",
+  "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.":
+    "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.",
+  "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
+    "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.",
+  "This section ID is already used. Enter another one or leave it blank.":
+    "This section ID is already used. Enter another one or leave it blank.",
+  "No instruction files or Skills found.": "No instruction files or Skills found.",
+  "Link \u00b7 contents not checked": "Link \u00b7 contents not checked",
+  "{count} Skill": "{count} Skill",
+  "{count} Skills": "{count} Skills",
+  "+{count} more": "+{count} more",
+  "Only some Skills are listed because this repository has many.":
+    "Only some Skills are listed because this repository has many.",
+  "Connect a repository or folder to check its files.":
+    "Connect a repository or folder to check its files.",
+  "Couldn't check the files. Refresh to try again.":
+    "Couldn't check the files. Refresh to try again.",
+  "Checking files\u2026": "Checking files\u2026",
+  "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.":
+    "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.",
   Architecture: "Architecture",
   "Project Goal": "Project Goal",
   "Goal Heading": "Goal Heading",
@@ -2497,8 +2553,8 @@ export const ja = {
   "Connection error. Check the SSH tunnel.": "接続エラーです。SSH トンネルを確認してください。",
   "Discard unsent attachments on {p0} and open another conversation?":
     "{p0} の未送信の添付ファイルを破棄して、別の会話を開きますか？",
-  "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?":
-    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、操作画面の変更、質問への回答の下書きを破棄しますか？",
+  "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?":
+    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、操作画面の変更、質問への回答とルールの下書きを破棄しますか？",
   "Failed to load hosts.": "ホスト一覧を読み込めませんでした。",
   "This host has been removed.": "このホストは削除されています。",
   "This host is not connected.": "このホストは未接続です。",
@@ -2839,6 +2895,63 @@ export const ja = {
   "Edit Goal": "目標を編集",
   "+ Section": "＋ セクション",
   "Save note": "メモを保存",
+  "Save as project rule": "案件ルールに追加",
+  "New project rule": "案件ルールの下書き",
+  "Edit the message into a rule. Every engine receives it from its next turn.":
+    "メッセージをルールの文面に整えて保存します。全エンジンに次のターンから共有されます。",
+  "Save rule to": "ルールの保存先",
+  "Adds one rule or decision": "ルールや決定を1件追加",
+  "Adds to a lasting section": "長く使うセクションに追加",
+  Section: "セクション",
+  "Create a new section": "新しいセクションを作成",
+  "Removed section": "削除されたセクション",
+  "This section no longer exists. Choose another one.":
+    "このセクションはなくなりました。別の保存先を選んでください。",
+  "You are editing this section below. Save or cancel that edit first.":
+    "このセクションは下で編集中です。先に保存するか、キャンセルしてください。",
+  "The rule is added to the end of this section.": "このセクションの末尾に追記します。",
+  "Rule title": "ルールのタイトル",
+  "Rule text": "ルールの内容",
+  "Discard draft": "下書きを破棄",
+  "Save rule": "ルールを保存",
+  "Instruction Files & Skills": "ルールファイル・Skills 適用状況",
+  "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
+    "Shared Context に保存したルールは4つのエンジンすべてに届きます。リポジトリ内のファイルは、一部のエンジンにしか届かない場合があります。",
+  "{p0} reads this": "{p0} が読み込みます",
+  "{p0} reads {p1} instead of this file": "{p0} は {p1} を優先し、このファイルは読みません",
+  "{p0} may read {p1} instead of this file. The link wasn't checked.":
+    "{p0} は {p1} を優先し、このファイルを読まない可能性があります（リンクは未確認）",
+  "{p0} may read this. The link wasn't checked.":
+    "{p0} が読み込む可能性があります（リンクは未確認）",
+  "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.":
+    "{p0} はリンクで、リンク先を確認していません。Claude Code は AGENTS.md を読まない可能性があります。",
+  "{p0} does not read this automatically": "{p0} は自動では読み込みません",
+  "This folder couldn't be checked. Check its location, then refresh.":
+    "このフォルダを確認できませんでした。場所を確かめてから更新してください。",
+  "Offline. Files are checked again after you reconnect.":
+    "オフラインです。再接続すると、もう一度確認します。",
+  "Claude Code skips AGENTS.md because this repository has {p0}.":
+    "このリポジトリには {p0} があるため、Claude Code は AGENTS.md を読みません。",
+  "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.":
+    "CLAUDE.md、.claude/CLAUDE.md、CLAUDE.local.md のいずれかを追加すると、Claude Code はこのファイルを読まなくなります。",
+  "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
+    "Antigravity が読む .gemini はホームフォルダのものだけです。リポジトリでは GEMINI.md か .agents/skills を使ってください。",
+  "This section ID is already used. Enter another one or leave it blank.":
+    "この ID は使われています。別の ID を入力するか、空欄にしてください。",
+  "No instruction files or Skills found.": "ルールファイルと Skills は見つかりませんでした。",
+  "Link \u00b7 contents not checked": "リンク · 内容は未確認",
+  "{count} Skill": "{count} 件の Skill",
+  "{count} Skills": "{count} 件の Skills",
+  "+{count} more": "ほか {count} 件",
+  "Only some Skills are listed because this repository has many.":
+    "件数が多いため、Skills の一部だけを表示しています。",
+  "Connect a repository or folder to check its files.":
+    "リポジトリかフォルダを接続すると、ファイルを確認できます。",
+  "Couldn't check the files. Refresh to try again.":
+    "ファイルを確認できませんでした。更新してやり直してください。",
+  "Checking files\u2026": "ファイルを確認中…",
+  "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.":
+    "✓ 読み込む · △ CLAUDE.md やリンクのため、読まないことがある · – 自動では読まない（既定設定の場合）",
   Architecture: "アーキテクチャ",
   "Project Goal": "プロジェクトの目標",
   "Goal Heading": "目標の見出し",

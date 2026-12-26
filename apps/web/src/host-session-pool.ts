@@ -455,7 +455,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
         !runtimes.get(id)?.hasVolatileInput() ||
         window.confirm(
           tr(
-            "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?",
+            "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?",
             {
               p0: label(id),
             },

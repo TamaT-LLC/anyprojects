@@ -8,7 +8,11 @@ import {
   type HostRuntime,
 } from "../src/host-runtime.js";
 import { disposeAllRegisteredMediaSessions } from "../src/media-session.js";
-import type { MobileHostStateSnapshot, MobilePlatformBridge } from "../src/mobile-bridge.js";
+import {
+  DEMO_HOST_ID,
+  type MobileHostStateSnapshot,
+  type MobilePlatformBridge,
+} from "../src/mobile-bridge.js";
 import { loadDesktopModelPreferences } from "../src/ui-session-storage.js";
 
 // Node 版では createEffect が動かないため、実際のブラウザ用 root と signal で検証する。
@@ -297,11 +301,10 @@ it("画面の解除後も ACK は送信時と同じ下書きだけを消し、�
   expect(focus).not.toHaveBeenCalled();
 });
 
-it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホスト切替時だけ状態を消す", () => {
-  let receive!: (snapshot: MobileHostStateSnapshot) => void;
-  const unsubscribe = vi.fn();
-  const unsubReconnect = vi.fn();
-  const bridge: MobilePlatformBridge = {
+function mobileBridge(
+  onHostStateChanged: MobilePlatformBridge["onHostStateChanged"],
+): MobilePlatformBridge {
+  return {
     platform: "ios",
     getHosts: () => [],
     getActiveHostId: () => null,
@@ -314,13 +317,22 @@ it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホ
     updateHostSettings: vi.fn(),
     haptic: vi.fn(),
     onDeepLink: vi.fn(),
-    onHostStateChanged(cb) {
-      receive = cb;
-      return unsubscribe;
-    },
-    onReconnectRequested: () => unsubReconnect,
+    onHostStateChanged,
     getPushSettings: vi.fn(),
     updatePushSettings: vi.fn(),
+  };
+}
+
+it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホスト切替時だけ状態を消す", () => {
+  let receive!: (snapshot: MobileHostStateSnapshot) => void;
+  const unsubscribe = vi.fn();
+  const unsubReconnect = vi.fn();
+  const bridge: MobilePlatformBridge = {
+    ...mobileBridge((cb) => {
+      receive = cb;
+      return unsubscribe;
+    }),
+    onReconnectRequested: () => unsubReconnect,
   };
   vi.stubGlobal("window", Object.assign(new EventTarget(), { __ANYPROJECTS_MOBILE__: bridge }));
   vi.stubGlobal("document", new EventTarget());
@@ -364,4 +376,215 @@ it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホ
   runtime.dispose();
   expect(unsubscribe).toHaveBeenCalledOnce();
   expect(unsubReconnect).toHaveBeenCalledOnce();
+});
+
+function mobileRules(getActiveHostId: MobilePlatformBridge["getActiveHostId"] = () => null) {
+  let receive!: (snapshot: MobileHostStateSnapshot) => void;
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  };
+  const bridge = {
+    ...mobileBridge((cb) => {
+      receive = cb;
+      return vi.fn();
+    }),
+    getActiveHostId,
+  };
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      __ANYPROJECTS_MOBILE__: bridge,
+      localStorage: storage,
+      sessionStorage: storage,
+    }),
+  );
+  vi.stubGlobal("document", new EventTarget());
+  vi.stubGlobal("localStorage", storage);
+  vi.stubGlobal("sessionStorage", storage);
+  const { drafts, dispose } = start();
+  const host = (hostId: string) => ({ hostId, hostName: hostId });
+  const switchTo = (activeHostId: string, hosts = ["a", "b"], hostSwitched = false) =>
+    receive({
+      hosts: hosts.map(host),
+      activeHostId,
+      activeRouteLabel: null,
+      activeWsUrl: `ws://127.0.0.1/${activeHostId}`,
+      ...(hostSwitched && { hostSwitched }),
+    } as unknown as MobileHostStateSnapshot);
+  const draft = (body: string) => ({
+    destination: "decisions" as const,
+    sectionId: "",
+    title: "ルール",
+    body,
+    sourceThreadId: null,
+  });
+  return { drafts, dispose, switchTo, draft, values };
+}
+
+it("Mobile でホストを切り替えても、ルールの下書きをホストごとに RAM に残す", () => {
+  const { drafts, switchTo, draft, values } = mobileRules();
+  switchTo("a");
+  drafts.handleRuleDraftChange("p", draft("a の下書き"));
+  switchTo("b");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  drafts.handleRuleDraftChange("p", draft("b の下書き"));
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("a の下書き") });
+  switchTo("b");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("b の下書き") });
+  switchTo("b", ["b"]);
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  expect([...values.values()].join()).not.toContain("の下書き");
+});
+
+it("Mobile の最初の通知より前に入力したルールの下書きを、元のホストに残す", () => {
+  // 最初の通知が、起動時のホストを知らせるだけの場合。
+  for (const initial of ["a", null, Promise.resolve("a")]) {
+    const { drafts, dispose, switchTo, draft } = mobileRules(() => initial);
+    drafts.handleRuleDraftChange("p", draft("起動直後"));
+    switchTo("a");
+    expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("起動直後") });
+    switchTo("b");
+    expect(drafts.ruleDraftsByProject()).toEqual({});
+    switchTo("a");
+    expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("起動直後") });
+    dispose();
+  }
+  // 最初の通知が、別のホストへの切り替えの場合。
+  const { drafts, switchTo, draft } = mobileRules(() => "a");
+  drafts.handleRuleDraftChange("p", draft("a の下書き"));
+  switchTo("b", undefined, true);
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  switchTo("a", undefined, true);
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("a の下書き") });
+});
+
+it("Mobile の起動時のホストが後から判明しても、切り替え前の下書きをそのホストに戻す", async () => {
+  const launch = async (
+    initialHostId: string | null,
+    beforeResolved: (env: ReturnType<typeof mobileRules>) => void,
+  ) => {
+    let resolve: (hostId: string | null) => void = () => {};
+    const initial = new Promise<string | null>((done) => {
+      resolve = done;
+    });
+    const env = mobileRules(() => initial);
+    env.drafts.handleRuleDraftChange("p", env.draft("起動直後"));
+    env.switchTo("b", undefined, true);
+    expect(env.drafts.ruleDraftsByProject()).toEqual({});
+    beforeResolved(env);
+    resolve(initialHostId);
+    await new Promise((done) => setImmediate(done));
+    return env;
+  };
+  const rules = (env: ReturnType<typeof mobileRules>) => env.drafts.ruleDraftsByProject();
+
+  // 判明した時点で別のホストを表示中なら、戻ったときに復元する。
+  const away = await launch("a", () => {});
+  expect(rules(away)).toEqual({});
+  away.switchTo("a", undefined, true);
+  expect(rules(away)).toEqual({ p: away.draft("起動直後") });
+
+  // すでに戻っていれば、その場で復元する。
+  const back = await launch("a", ({ switchTo, drafts, draft }) => {
+    switchTo("a", undefined, true);
+    drafts.handleRuleDraftChange("q", draft("別の案件"));
+  });
+  expect(rules(back)).toEqual({ p: back.draft("起動直後"), q: back.draft("別の案件") });
+
+  // 新しい下書きは、表示中でも退避中でも上書きしない。
+  const write = ({ switchTo, drafts, draft }: ReturnType<typeof mobileRules>) => {
+    switchTo("a", undefined, true);
+    drafts.handleRuleDraftChange("p", draft("新しい下書き"));
+  };
+  const newer = await launch("a", write);
+  expect(rules(newer)).toEqual({ p: newer.draft("新しい下書き") });
+  const stashed = await launch("a", (env) => {
+    write(env);
+    env.switchTo("b", undefined, true);
+  });
+  stashed.switchTo("a", undefined, true);
+  expect(rules(stashed)).toEqual({ p: stashed.draft("新しい下書き") });
+
+  // 登録を解除したホスト、切り替え先と同じ ID、破棄した後には戻さない。
+  const removed = await launch("a", ({ switchTo }) => switchTo("b", ["b"]));
+  removed.switchTo("a", undefined, true);
+  expect(rules(removed)).toEqual({});
+  // 判明する前に同じ ID で登録し直しても、解除前の下書きは戻さない。
+  const readded = await launch("a", ({ switchTo }) => {
+    switchTo("b", ["b"]);
+    switchTo("b");
+  });
+  readded.switchTo("a", undefined, true);
+  expect(rules(readded)).toEqual({});
+  const reopened = await launch("a", ({ switchTo }) => {
+    switchTo("b", ["b"]);
+    switchTo("a", undefined, true);
+  });
+  expect(rules(reopened)).toEqual({});
+  // デモの一覧に登録済みのホストがないことは、登録の解除とはみなさない。
+  const demo = await launch("a", ({ switchTo }) => switchTo(DEMO_HOST_ID, [DEMO_HOST_ID], true));
+  demo.switchTo("a", undefined, true);
+  expect(rules(demo)).toEqual({ p: demo.draft("起動直後") });
+  expect(rules(await launch("b", () => {}))).toEqual({});
+  const disposed = await launch("a", ({ dispose }) => dispose());
+  disposed.switchTo("a", undefined, true);
+  expect(rules(disposed)).toEqual({});
+});
+
+it("Mobile の空の下書きは退避せず、デモの間は残し、破棄したら消す", () => {
+  const { drafts, dispose, switchTo, draft } = mobileRules();
+  const blank = { ...draft(" "), title: "" };
+  switchTo("a");
+  drafts.handleRuleDraftChange("p", draft("残す"));
+  drafts.handleRuleDraftChange("q", blank);
+  switchTo("b");
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("残す") });
+  // 空に戻した下書きは、前に退避した内容も消す。
+  drafts.handleRuleDraftChange("p", blank);
+  switchTo("b");
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+
+  drafts.handleRuleDraftChange("p", draft("デモの前"));
+  switchTo(DEMO_HOST_ID, [DEMO_HOST_ID]);
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("デモの前") });
+
+  switchTo("b");
+  dispose();
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+});
+
+it("保存できない Desktop では、ルールの下書きを破棄前の確認対象にする", () => {
+  const env = desktop();
+  const runtime = start();
+  const draft = {
+    destination: "decisions",
+    sectionId: "",
+    title: "",
+    body: "未保存",
+    sourceThreadId: null,
+  } as const;
+  runtime.drafts.handleRuleDraftChange("p", draft);
+  env.window.dispatchEvent(new Event("pagehide"));
+  expect(runtime.persistence.desktopDraftsPersisted()).toBe(true);
+  expect(runtime.hasVolatileInput()).toBe(false);
+  env.window.localStorage.setItem = () => {
+    throw new Error("quota");
+  };
+  runtime.drafts.handleRuleDraftChange("p", { ...draft, body: "保存に失敗" });
+  env.window.dispatchEvent(new Event("pagehide"));
+  expect(runtime.persistence.desktopDraftsPersisted()).toBe(false);
+  expect(runtime.hasVolatileInput()).toBe(true);
+  expect(runtime.hasUnsaved()).toBe(true);
+  runtime.drafts.handleRuleDraftChange("p", null);
+  expect(runtime.hasVolatileInput()).toBe(false);
 });

@@ -392,6 +392,7 @@ export type ServerFrame =
   | PrivilegedSessionFrame
   | import("./surface.js").SurfaceDraftReply
   | import("./review-guide.js").ReviewGuideFrame
+  | import("./project-instructions.js").ProjectInstructionsReply
   | ({ readonly t: "engineAuth.result"; readonly requestId: string } & EngineAuthResult)
   | { readonly t: "engineAuth.session"; readonly session: EngineLoginView }
   | VerificationReply
@@ -589,6 +590,7 @@ export type ClientFrame =
   | PrivilegedRequestFrame
   | import("./surface.js").SurfaceDraftRequest
   | import("./review-guide.js").ReviewGuideRequest
+  | import("./project-instructions.js").ProjectInstructionsRequest
   | {
       readonly t: "engineAuth.request";
       readonly requestId: string;
