@@ -1,4 +1,6 @@
+@import "./tokens.css";
 @import "tailwindcss" source("./");
+@import "./components/ui/ui.css";
 @import "./inspector.css";
 @import "./context-rules.css";
 @import "./markdown.css";
@@ -7,6 +9,17 @@
 @import "./engine-usage.css";
 @import "./motion.css";
 @source "../index.html";
+
+/* 移行前のユーティリティは同名の Lean UI 変数を参照せず、従来の寸法を保つ。 */
+@theme inline {
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --radius-sm: 0.25rem;
+  --radius-md: 0.375rem;
+  --radius-lg: 0.5rem;
+}
 
 @layer base {
   :root {

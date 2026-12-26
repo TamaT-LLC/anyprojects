@@ -1,0 +1,152 @@
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { beforeAll, expect, it, vi } from "vitest";
+import { getText, type TestNode, universalRendererSource } from "./universal-renderer.js";
+
+let render: (
+  name: string,
+  props?: Record<string, unknown>,
+) => { node: TestNode; setOpen: (value: boolean) => void };
+beforeAll(async () => {
+  const entry = "virtual:lean-entry";
+  const renderer = "virtual:lean-renderer";
+  const result = await build({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    configFile: false,
+    logLevel: "silent",
+    resolve: { conditions: ["browser"] },
+    plugins: [
+      {
+        name: "lean-harness",
+        enforce: "pre",
+        resolveId(id) {
+          if (id.endsWith(entry)) return `\0${entry}`;
+          if (id.endsWith(renderer)) return `\0${renderer}`;
+          return null;
+        },
+        load(id) {
+          if (id === `\0${renderer}`) return universalRendererSource;
+          if (id === `\0${entry}`)
+            return `
+import * as ui from "/src/components/ui/index.ts";
+import {createRoot,createSignal,createComponent} from "solid-js";
+export function render(name,props={}) {
+return createRoot(()=>{
+const [open,setOpen]=createSignal(props.open);
+const node=createComponent(ui[name],name==="Dialog"?{...props,get open(){return open()}}:props);
+return {node,setOpen};
+});
+}`;
+          return null;
+        },
+      },
+      solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
+    ],
+    build: { write: false, lib: { entry, formats: ["es"], fileName: "lean" } },
+  });
+  const output = Array.isArray(result) ? result[0] : result;
+  const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
+  if (chunk?.type !== "chunk") throw new Error("テスト用バンドルがありません");
+  ({ render } = await import(
+    `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+  ));
+});
+
+it("Button は明示時のみ送信し、処理中は再入を防ぐ", async () => {
+  let resolve!: () => void;
+  const pending = new Promise<void>((done) => {
+    resolve = done;
+  });
+  const onClick = vi.fn(() => pending);
+  const { node } = render("Button", {
+    singleClick: true,
+    onClick,
+    id: "save",
+    class: "flex",
+    "data-test": "save",
+  });
+  expect(node.props).toMatchObject({
+    type: "button",
+    id: "save",
+    class: "ap-ui-button flex",
+    "data-test": "save",
+  });
+  const click = node.props.onClick as () => Promise<void>;
+  const first = click();
+  await click();
+  expect(onClick).toHaveBeenCalledTimes(1);
+  expect(node.props.disabled).toBe(true);
+  resolve();
+  await first;
+  expect(node.props.disabled).toBe(false);
+  expect(render("Button", { type: "submit" }).node.props.type).toBe("submit");
+});
+
+it("Card は特権と出所を本文の外側に分離する", () => {
+  for (const tone of ["default", "privileged", "untrusted"]) {
+    expect(render("Card", { tone }).node.props).toMatchObject({
+      "data-privileged": tone === "privileged",
+      "data-untrusted": tone === "untrusted",
+    });
+  }
+  const { node } = render("Card", {
+    privileged: true,
+    untrusted: true,
+    privilegedHeader: "root",
+    provenanceLabel: "external",
+    children: "body",
+  });
+  expect(node.props).toMatchObject({ "data-privileged": true, "data-untrusted": true });
+  expect(node.children.filter((n) => n.tag).map((n) => [n.tag, getText(n)])).toEqual([
+    ["header", "root"],
+    ["header", "external"],
+    ["div", "body"],
+  ]);
+});
+
+it("Dialog の開閉、Escape と背景クリック", () => {
+  const onClose = vi.fn();
+  const { node, setOpen } = render("Dialog", {
+    open: false,
+    onClose,
+    ref: (el: HTMLDialogElement) =>
+      Object.assign(el, {
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+        getBoundingClientRect: () => ({ left: 10, right: 20, top: 10, bottom: 20 }),
+      }),
+  });
+  setOpen(true);
+  expect(node).toHaveProperty("open", true);
+  const cancel = vi.fn();
+  (node.props.onCancel as (e: unknown) => void)({ preventDefault: cancel });
+  expect(cancel).toHaveBeenCalledOnce();
+  const click = node.props["on:click"] as (e: unknown) => void;
+  click({ target: node, clientX: 15, clientY: 15 });
+  expect(onClose).toHaveBeenCalledOnce();
+  click({ target: node, clientX: 0, clientY: 0 });
+  expect(onClose).toHaveBeenCalledTimes(2);
+  setOpen(false);
+  expect(node).toHaveProperty("open", false);
+});
+
+it("入力、状態、通知とログの構造", () => {
+  for (const name of ["Input", "Select", "Textarea"]) {
+    const { node } = render(name, { "aria-invalid": "true" });
+    expect(node.tag).toBe(name.toLowerCase());
+    expect(node.props["aria-invalid"]).toBe("true");
+  }
+  expect(render("Badge", { tone: "success" }).node.props["data-tone"]).toBe("success");
+  expect(render("Notice").node.props.role).toBe("status");
+  expect(render("Notice", { tone: "danger" }).node.props.role).toBe("alert");
+  expect(render("Notice", { tone: "danger", role: "note" }).node.props.role).toBe("note");
+  const { node } = render("CodeWell", { children: "log" });
+  expect(node.tag).toBe("pre");
+  expect(node.children[0]?.tag).toBe("code");
+  expect(getText(node)).toBe("log");
+});

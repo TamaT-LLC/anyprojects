@@ -54,3 +54,9 @@ Formal specs, theorem proofs, property-based UI exploration, and user-facing fea
 - `verification/lean/` — Layer 3 standalone Lean 4 proofs (`StreamSyncInvariants.lean`, `TurnContractAndSafety.lean`, `CircuitBreakerAndArena.lean`) and audited artifacts (`out/*/{lemmas.mmd,proof.mmd,report.md}`).
 - `verification/bombadil/` — Layer 4 zero-modification local stub harness & Bombadil temporal UI properties (`web.spec.ts`).
 - `verification/feature-map/` — User-facing screen & ARIA selector ledger for `apps/web`.
+
+## Lean UI
+
+- ボタン、カード、ダイアログ、入力欄、バッジ、通知、コード表示には `apps/web/src/components/ui/` の共通部品を使う。
+- Tailwind は配置とレイアウトに限り、標準パレット色と角括弧による任意サイズを使わない。
+- 機能別 CSS は追加しない。幅条件は範囲構文で viewport は 640 / 1060px、`@container workspace` は 400 / 600 / 800px に限る。

@@ -185,3 +185,9 @@ Verify は検出件数が 0 件の層も選択できる。リポジトリ表示�
 ## 添付付き下書き
 
 新規チャットはアップロード前にスレッド ID を確保し、StartChat でも同じ ID を使う。送信先変更時は待機中の添付を破棄する。プレビュー URL は削除、送信、アンマウント時に解放する。テキストと画像の両方がクリップボードにあればテキストを貼り付ける。転送に失敗したファイルはエラーを表示して待機リストから取り除き、残りを送信できる。送信済み画像の読み込みは表示領域に近づいたときに開始する。送信済みの添付は MessageItem の attachments から描画し、本文の差分ストリームには含めない。
+
+## Lean UI の基盤
+
+Web の色・角丸・文字は `apps/web/src/tokens.css` に集約し、`components/ui/` の Button、Card、Dialog、Field、Badge、Notice、CodeWell で共有する。特権と外部入力が重なるカードはアンバーの実線と内側の破線を併用し、出所を本文の外に表示する。緑は検証合格と正常接続に限る。
+
+`pnpm verify` は色、任意値クラス、幅条件、CSS ファイルの追加を検査する。`tools/ui-style-baseline.json` にないファイルの許容件数はゼロ。既存の違反を減らした後は `node tools/check-ui-style.mjs --write-baseline` で上限を下げる。

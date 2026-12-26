@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { check, violations } from "./check-ui-style.mjs";
+
+test("生の色、標準色、任意値と理由付き例外", () => {
+  const colors = "#abc #abcd #abcdef #abcdef01 rgb( rgba( hsl( hsla( oklch(";
+  for (const file of ["a.css","b.ts","c.tsx"]) assert.equal(violations(file,colors).length,9);
+  assert.deepEqual(violations("tokens.css",colors),[]);
+  assert.equal(violations("a.tsx","hover:bg-zinc-100 text-red-600 min-w-[8px] p-[4px]").length,4);
+  assert.deepEqual(violations("a.ts","// ap-ui-ignore: 互換性\n#abc\n#abc // ap-ui-ignore: 外部形式"),[]);
+  assert.equal(violations("a.css","/* ap-ui-ignore: */\n#abc /* ap-ui-ignore: */").length,1);
+  assert.equal(violations("a.ts","// ap-ui-ignore: 理由\n#abc\n#fff").length,1);
+});
+
+test("幅の閾値はクエリごとに区別する",()=>{
+  assert.deepEqual(violations("a.css","@media (640px <= width < 1060px) {} @container workspace (400px < width < 600px) or (width >= 800px) {}"),[]);
+  assert.equal(violations("a.css","@media\n(max-width:400px){} @container workspace (width < 640px){} @media (width > 45em){}").length,3);
+});
+
+test("既存上限の削減、新規ファイルと未登録 CSS の拒否", t=>{
+  const root = mkdtempSync(join(tmpdir(),"lean-ui-"));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const put = (file,text)=>writeFileSync(join(root,file),text);
+  put("old.css","#abc #fff");
+  const initial = check(root,null,true).ledger;
+  put("old.css","#abc");
+  const lower = check(root,initial);
+  assert.deepEqual(lower.errors,[]);
+  assert.equal(lower.ledger.counts["old.css"],1);
+  put("old.css","#abc\n#fff");
+  put("new.ts","bg-blue-100");
+  put("new.css","");
+  const result = check(root,lower.ledger);
+  assert.equal(result.errors.length,3);
+  assert.ok(result.errors.some(error=>error.includes("old.css:2:")));
+  assert.deepEqual(result.ledger,lower.ledger);
+});
