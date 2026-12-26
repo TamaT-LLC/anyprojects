@@ -40,6 +40,7 @@ export interface Space2DFloorProps {
   arenaTitlesById?: Readonly<Record<string, string>>;
   recentCompletedUntilByThreadId?: Readonly<Record<string, number>>;
   nowMs?: number;
+  live?: boolean;
   locale: UiLocale;
   selectedThreadId: string | null;
   focusedProjectId: string | null;
@@ -107,7 +108,15 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 variant="secondary"
                 onClick={() => p.onSelectAgent(id, a().threadId)}
               >
-                <span aria-hidden="true">{a().lod === "orb" ? "●" : "◆"}</span>
+                <span
+                  aria-hidden="true"
+                  classList={{
+                    "animate-pulse":
+                      !!p.live && (state().state === "running" || state().state === "needs_human"),
+                  }}
+                >
+                  {a().lod === "orb" ? "●" : "◆"}
+                </span>
                 <strong>{formatSpaceSlotLabel(a().slot, p.locale)}</strong>
                 <span>
                   {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)} ·{" "}

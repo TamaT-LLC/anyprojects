@@ -1,6 +1,7 @@
 import type { SharedContextSection, Thread } from "@anyprojects/contracts";
 import {
   ArrowLeft,
+  Blocks,
   BookOpen,
   FolderInput,
   Gauge,
@@ -17,9 +18,11 @@ import { batch, createSignal, For, onCleanup, Show, useContext } from "solid-js"
 import type { EngineUsageFooterSummary } from "../engine-usage.js";
 import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
+import type { SpaceController } from "../space/controller.js";
 import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
+import { Badge, Button } from "./ui/index.js";
 
 export function createWorkspacePanels() {
   const compact = window.matchMedia("(width < 1060px)");
@@ -137,6 +140,10 @@ const shortcuts = [
 ] as const;
 
 export function WorkspaceHeader(props: {
+  space: SpaceController;
+  focusedProjectName: string | undefined;
+  onFocusInSpace: () => void;
+  onExitSpace: () => void;
   hasFormalVerification?: boolean;
   canEdit: boolean;
   movingChat: boolean;
@@ -161,6 +168,7 @@ export function WorkspaceHeader(props: {
   onOpenUsage?: (anchor: HTMLElement) => void;
 }) {
   const hostLabel = useContext(HostLabelContext);
+  const inSpace = () => props.space.open();
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
   const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
   const label = () =>
@@ -169,7 +177,11 @@ export function WorkspaceHeader(props: {
   const toggle = (tab: RightPaneTab) =>
     selected(tab) ? props.panels.close() : props.onOpenPanel(tab);
   return (
-    <header class="ap-header" data-chat={chat()}>
+    <header
+      class="ap-header"
+      classList={{ "flex-wrap": inSpace() }}
+      data-chat={!inSpace() && chat()}
+    >
       <Show when={hostLabel()}>
         {(host) => (
           <span class="ap-host-label" data-host-id={host().id} title={host().name}>
@@ -189,7 +201,7 @@ export function WorkspaceHeader(props: {
       >
         <Icon name={PanelLeft} size={17} />
       </button>
-      <Show when={!props.panels.left() && props.onOpenUsage}>
+      <Show when={!inSpace() && !props.panels.left() && props.onOpenUsage}>
         {(openUsage) => (
           <button
             type="button"
@@ -214,127 +226,183 @@ export function WorkspaceHeader(props: {
           </button>
         )}
       </Show>
-      <Show when={(worker() || chat()) && props.coordinator}>
-        {(coord) => (
-          <button
-            type="button"
-            class="ap-icon"
-            aria-label={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
-            onClick={() => props.onSelectThread(coord().id)}
-            title={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
-          >
-            <Icon name={ArrowLeft} size={17} />
-          </button>
-        )}
+      <Show when={inSpace()}>
+        <div class="min-w-0 flex-1">
+          <h1 class="text-sm font-semibold">{tr("Space")}</h1>
+          <Show when={props.focusedProjectName}>
+            {(name) => (
+              <Badge class="max-w-full">
+                <span class="truncate">{name()}</span>
+              </Badge>
+            )}
+          </Show>
+        </div>
+        <fieldset class="flex items-center gap-1" aria-label={tr("Motion")}>
+          <For each={["live", "eco"] as const}>
+            {(mode) => (
+              <Button
+                size="sm"
+                variant={props.space.motion() === mode ? "secondary" : "ghost"}
+                data-space-motion-mode={mode}
+                aria-pressed={props.space.motion() === mode}
+                onClick={() => props.space.changeMotion(mode)}
+              >
+                {mode === "live" ? tr("Live") : tr("Eco")}
+              </Button>
+            )}
+          </For>
+        </fieldset>
+        <Button
+          data-exit-space="true"
+          size="sm"
+          variant="ghost"
+          aria-label={tr("Back to chat")}
+          title={tr("Back to chat")}
+          onClick={props.onExitSpace}
+        >
+          <Icon name={ArrowLeft} size={16} />
+          {tr("Back to chat")}
+        </Button>
       </Show>
-      <div class="min-w-0 flex-1">
-        <Show when={worker() || (chat() && props.projectName) || props.arenaTitle}>
-          <div class="truncate text-xs ap-ink-muted">{props.projectName}</div>
+      <Show when={!inSpace()}>
+        <Show when={(worker() || chat()) && props.coordinator}>
+          {(coord) => (
+            <button
+              type="button"
+              class="ap-icon"
+              aria-label={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
+              onClick={() => props.onSelectThread(coord().id)}
+              title={chat() ? tr("Open Coordinator") : tr("Back to main chat")}
+            >
+              <Icon name={ArrowLeft} size={17} />
+            </button>
+          )}
         </Show>
-        <h1 class="truncate text-sm font-semibold" title={label()}>
-          {label() ?? tr("Workspace")}
-        </h1>
-        <Show when={!worker() && !chat() && !props.arenaTitle && props.projectName}>
-          <button
-            type="button"
-            class="ap-goal"
-            title={props.projectGoal?.body || tr("View the project goal in shared context")}
-            onClick={props.onOpenGoal}
-          >
-            <Icon name={Target} size={12} />
-            <span class="truncate">{props.projectGoal?.heading || tr("Project goal")}</span>
-          </button>
-        </Show>
-      </div>
+        <div class="min-w-0 flex-1">
+          <Show when={worker() || (chat() && props.projectName) || props.arenaTitle}>
+            <div class="truncate text-xs ap-ink-muted">{props.projectName}</div>
+          </Show>
+          <h1 class="truncate text-sm font-semibold" title={label()}>
+            {label() ?? tr("Workspace")}
+          </h1>
+          <Show when={!worker() && !chat() && !props.arenaTitle && props.projectName}>
+            <button
+              type="button"
+              class="ap-goal"
+              title={props.projectGoal?.body || tr("View the project goal in shared context")}
+              onClick={props.onOpenGoal}
+            >
+              <Icon name={Target} size={12} />
+              <span class="truncate">{props.projectGoal?.heading || tr("Project goal")}</span>
+            </button>
+          </Show>
+        </div>
+      </Show>
       <Show when={!props.connected}>
         <span role="status" class="text-xs ap-ink-privileged">
           {tr("Offline")}
         </span>
       </Show>
       <nav aria-label={tr("Project tools")}>
-        <Show when={props.canEdit && !props.panels.left()}>
-          <button
-            class="ap-icon"
-            type="button"
-            title={tr("New chat")}
-            aria-label={tr("New chat")}
-            onClick={() => props.onNewChat()}
-          >
-            <Icon name={SquarePen} size={17} />
-          </button>
-        </Show>
-        <Show when={props.canEdit && chat() && props.onMoveChat}>
-          <button
-            type="button"
-            class="ap-shortcut ap-move-trigger"
-            aria-haspopup="dialog"
-            disabled={
-              !props.connected || props.movingChat || !!chatMoveBlockedReason(props.thread?.status)
-            }
-            onClick={() => props.onMoveChat?.()}
-            title={
-              chatMoveBlockedReason(props.thread?.status) ??
-              (props.projectName ? tr("Move chat") : tr("Add to project"))
-            }
-            aria-label={props.projectName ? tr("Move chat") : tr("Add to project")}
-          >
-            <Icon name={FolderInput} size={16} />
-            <span>{props.projectName ? tr("Move") : tr("Add to project")}</span>
-          </button>
-        </Show>
-        <Show when={props.projectName}>
-          <For
-            each={shortcuts.filter((tool) =>
-              tool.id === "verify"
-                ? props.hasFormalVerification
-                : tool.id !== "diff" || (!props.arenaTitle && !chat()),
-            )}
-          >
-            {(tool) => (
-              <button
-                type="button"
-                aria-label={tool.label}
-                title={tool.label}
-                aria-pressed={selected(tool.id)}
-                onClick={() => toggle(tool.id)}
-                class="ap-shortcut"
-              >
-                <Icon name={tool.icon} size={16} />
-                <span>{tool.label}</span>
-                <Show
-                  when={
-                    (tool.id === "context" && props.unsavedContext) ||
-                    (tool.id === "diff" && props.unsavedPr)
-                  }
-                >
-                  <span class="ap-unsaved" title={tr("Unsaved draft")} />
-                </Show>
-                <Show when={tool.id === "diff" && props.conflicts}>
-                  <span
-                    class="ap-unsaved"
-                    style={{ background: "var(--danger-fg)" }}
-                    title={tr("Worktree conflicts")}
-                  />
-                </Show>
-              </button>
-            )}
-          </For>
-        </Show>
-        <button
-          type="button"
-          data-open-inbox="true"
-          class="ap-inbox"
-          aria-label={tr("Inbox, {p0} pending", { p0: props.attention })}
-          aria-pressed={selected("inspector")}
-          title={tr("Inbox")}
-          onClick={() => toggle("inspector")}
-        >
-          <Icon name={Inbox} size={17} />
-          <span>{tr("Inbox")}</span>
-          <Show when={props.attention}>
-            <strong aria-live="polite">{props.attention}</strong>
+        <Show when={!inSpace()}>
+          <Show when={props.projectName !== undefined}>
+            <Button
+              size="icon"
+              variant="ghost"
+              data-focus-in-space="true"
+              aria-label={tr("Focus in Space")}
+              title={tr("Focus in Space")}
+              onClick={props.onFocusInSpace}
+            >
+              <Icon name={Blocks} size={17} />
+            </Button>
           </Show>
-        </button>
+          <Show when={props.canEdit && !props.panels.left()}>
+            <button
+              class="ap-icon"
+              type="button"
+              title={tr("New chat")}
+              aria-label={tr("New chat")}
+              onClick={() => props.onNewChat()}
+            >
+              <Icon name={SquarePen} size={17} />
+            </button>
+          </Show>
+          <Show when={props.canEdit && chat() && props.onMoveChat}>
+            <button
+              type="button"
+              class="ap-shortcut ap-move-trigger"
+              aria-haspopup="dialog"
+              disabled={
+                !props.connected ||
+                props.movingChat ||
+                !!chatMoveBlockedReason(props.thread?.status)
+              }
+              onClick={() => props.onMoveChat?.()}
+              title={
+                chatMoveBlockedReason(props.thread?.status) ??
+                (props.projectName ? tr("Move chat") : tr("Add to project"))
+              }
+              aria-label={props.projectName ? tr("Move chat") : tr("Add to project")}
+            >
+              <Icon name={FolderInput} size={16} />
+              <span>{props.projectName ? tr("Move") : tr("Add to project")}</span>
+            </button>
+          </Show>
+          <Show when={props.projectName}>
+            <For
+              each={shortcuts.filter((tool) =>
+                tool.id === "verify"
+                  ? props.hasFormalVerification
+                  : tool.id !== "diff" || (!props.arenaTitle && !chat()),
+              )}
+            >
+              {(tool) => (
+                <button
+                  type="button"
+                  aria-label={tool.label}
+                  title={tool.label}
+                  aria-pressed={selected(tool.id)}
+                  onClick={() => toggle(tool.id)}
+                  class="ap-shortcut"
+                >
+                  <Icon name={tool.icon} size={16} />
+                  <span>{tool.label}</span>
+                  <Show
+                    when={
+                      (tool.id === "context" && props.unsavedContext) ||
+                      (tool.id === "diff" && props.unsavedPr)
+                    }
+                  >
+                    <span class="ap-unsaved" title={tr("Unsaved draft")} />
+                  </Show>
+                  <Show when={tool.id === "diff" && props.conflicts}>
+                    <span
+                      class="ap-unsaved"
+                      style={{ background: "var(--danger-fg)" }}
+                      title={tr("Worktree conflicts")}
+                    />
+                  </Show>
+                </button>
+              )}
+            </For>
+          </Show>
+          <button
+            type="button"
+            data-open-inbox="true"
+            class="ap-inbox"
+            aria-label={tr("Inbox, {p0} pending", { p0: props.attention })}
+            aria-pressed={selected("inspector")}
+            title={tr("Inbox")}
+            onClick={() => toggle("inspector")}
+          >
+            <Icon name={Inbox} size={17} />
+            <span>{tr("Inbox")}</span>
+            <Show when={props.attention}>
+              <strong aria-live="polite">{props.attention}</strong>
+            </Show>
+          </button>
+        </Show>
         <button
           type="button"
           class="ap-icon"

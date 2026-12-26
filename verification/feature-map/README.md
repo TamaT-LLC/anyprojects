@@ -11,6 +11,7 @@ At `/` the chat is the main workspace. Both side panels stay mounted so their st
 | Region | Accessible landmark or control | Purpose |
 | --- | --- | --- |
 | Project navigation | `aside#ap-left`, **Toggle projects**, **Close projects** | Unfiled chats, Coordinator, chats and Workers by project, comparisons, reminders, subscriptions, settings and connection status |
+| Space | `main[data-space-view="true"]`, `#ap-right #tab-thread` | All active projects and the selected agent’s conversation |
 | Workspace | `main[data-thread-id]`, **Project chat** or **Arena Split Comparison** | Project goal, conversation, progress, composer and comparison view |
 | Project details | `aside#ap-right:not([hidden])`, **Toggle project details**, **Close details** | Inbox, Tasks, Context, Changes and Verify. Settings has a separate tab group. |
 | Chat organization | **New chat**, **Add to project**, **Move chat**, `[data-chat-item="true"]` | Create a draft, move a chat or remove it from a project |
@@ -84,6 +85,7 @@ For manual checks, open `http://127.0.0.1:43199/?ws=ws://127.0.0.1:43199/ws`.
 
 ## 4. Feature Catalog
 
+- [Space floor and Thread drawer](./space-view.md)
 - [Workspace Chat & Streaming Timeline](./workspace-chat.md)
 - [Permission Approval Tray & Daemon Telemetry](./permission-tray.md)
 - [Engine Switching & Thread Orchestration](./engine-switching.md)
@@ -119,6 +121,8 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 | Navigation | Reminders | Find a deferred Worker in the sidebar | [data-reminder-thread] | btw-and-reminders.md | exercisesReminders |
 | Navigation | Subscriptions | Choose Subscriptions in Settings | #ap-right[data-panel="subs"] | subscriptions-and-remote.md | exercisesSubscriptionsPanel |
 | Navigation | Remote access | Open Remote access in Settings | [data-remote-access-panel] | subscriptions-and-remote.md | exercisesRemotePairingAndDrain |
+| Workspace | Space | Choose Space in the sidebar or Focus in Space in a project | main[data-space-view="true"] | space-view.md | exercisesSpaceView |
+| Project details | Thread | Select an agent in Space | #ap-right [data-space-thread-drawer] | space-view.md | spaceShellAndDrawerIntegrity |
 | Workspace | Chat | Select a conversation in a project | main[data-thread-id] | workspace-chat.md | exercisesPromptAndStreaming |
 | Workspace | Composer | Focus the input below the conversation | main textarea | workspace-chat.md | exercisesPromptAndStreaming |
 | Workspace | Choose model | Click the model name in the composer | dialog.ap-model-dialog | engine-switching.md | exercisesEngineOrThreadInteraction |
@@ -135,6 +139,11 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 
 | From | Action | To |
 | --- | --- | --- |
+| Projects | Space | Space |
+| Chat | Focus in Space | Space |
+| Space | Select an agent | Thread |
+| Thread | Open full thread | Chat |
+| Space | Back to chat | Chat |
 | Projects | Expand a project | Workers |
 | Projects | Select a conversation | Chat |
 | Chat | Project details → Settings & status | Settings |

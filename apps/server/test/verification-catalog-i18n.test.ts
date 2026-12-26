@@ -4,10 +4,10 @@ import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { readArtifact, scanCatalog } from "../src/verification/catalog.js";
 
-it("機能一覧の12文書を日本語版と対応付ける", async () => {
+it("機能一覧の13文書を日本語版と対応付ける", async () => {
   const { ui } = await scanCatalog({ root: resolve(import.meta.dirname, "../../.."), repoId: "r" });
   const maps = ui.filter((m) => m.id.startsWith("verification/feature-map/"));
-  expect(maps).toHaveLength(12);
+  expect(maps).toHaveLength(13);
   for (const m of maps) {
     expect(m.reportJaPath).toBe(m.id.replace("feature-map/", "feature-map/ja/"));
     expect(m.titleJa).toBeTruthy();

@@ -8,6 +8,8 @@ import {
   scroll,
 } from "@antithesishq/bombadil/browser/defaults/actions";
 
+import { inspectSpace, spaceControls, spaceStep } from "./space-view.ts";
+
 export {
   noConsoleErrors,
   noHttpErrorCodes,
@@ -24,6 +26,8 @@ type PageSnapshot = {
   readonly activeProjectId: string;
   readonly activeThreadId: string;
   readonly hasActiveThread: boolean;
+  readonly hasSpaceView: boolean;
+  readonly space: ReturnType<typeof inspectSpace>;
   readonly composingChat: boolean;
   readonly soloChat: boolean;
   readonly projectChat: boolean;
@@ -152,6 +156,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const asides = Array.from(doc.querySelectorAll("aside"));
   const mainEl = doc.querySelector("main");
   const hasThreePanes = asides.length === 2 && mainEl !== null;
+  const hasSpaceView = mainEl?.getAttribute("data-space-view") === "true";
 
   const connectionStatus =
     doc.querySelector("[data-connection-status]")?.getAttribute("data-connection-status") ??
@@ -774,6 +779,8 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     activeProjectId,
     activeThreadId,
     hasActiveThread,
+    hasSpaceView,
+    space: inspectSpace(doc),
     composingChat,
     soloChat,
     projectChat,
@@ -1984,6 +1991,7 @@ const explorationActions = weighted([
   [38, cancelDrainActions],
   [12, createThreadActions],
   [10, cancelTurnActions],
+  [8, spaceControls],
   [12, clicks],
   [4, scroll],
   [2, reload],
@@ -1992,11 +2000,16 @@ const explorationActions = weighted([
   [1, "Wait"],
 ]);
 
-export const workspaceActions = actions(() =>
-  pageSnapshot.current.startingFirstChat
-    ? firstChatActions.generate()
-    : explorationActions.generate(),
-);
+export const workspaceActions = actions(() => {
+  const page = pageSnapshot.current;
+  if (page.startingFirstChat) return firstChatActions.generate();
+  if (page.isConnected && !page.space.returned && (page.filedChatMatches || page.hasSpaceView))
+    return spaceStep(page.space.next).generate();
+  return explorationActions.generate();
+});
+
+export const spaceShellAndDrawerIntegrity = always(() => pageSnapshot.current.space.valid);
+export const exercisesSpaceView = eventually(() => pageSnapshot.current.space.returned);
 
 // --- Standard + Resource Health Properties ---
 
@@ -2064,12 +2077,16 @@ export const connectionConvergesToConnected = always(
     () =>
       pageSnapshot.current.hasMountedRoot &&
       (!pageSnapshot.current.isConnected ||
-        (!pageSnapshot.current.hasActiveThread && !pageSnapshot.current.composingChat)),
+        (!pageSnapshot.current.hasActiveThread &&
+          !pageSnapshot.current.composingChat &&
+          !pageSnapshot.current.hasSpaceView)),
   ).implies(
     eventually(
       () =>
         pageSnapshot.current.isConnected &&
-        (pageSnapshot.current.hasActiveThread || pageSnapshot.current.composingChat),
+        (pageSnapshot.current.hasActiveThread ||
+          pageSnapshot.current.composingChat ||
+          pageSnapshot.current.hasSpaceView),
     ).within(5, "seconds"),
   ),
 );

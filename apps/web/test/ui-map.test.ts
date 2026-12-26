@@ -20,8 +20,19 @@ const items = [
 describe("verification UI map", () => {
   it("resolves the documented screens, transitions and property references", () => {
     const map = buildUiMap(source, items);
-    expect(map.screens.size).toBe(16);
-    expect(map.transitions).toHaveLength(19);
+    expect(map.screens.size).toBe(18);
+    expect(map.transitions).toHaveLength(24);
+    expect(map.screens.get("Space")?.property).toBe("exercisesSpaceView");
+    expect(map.screens.get("Thread")?.property).toBe("spaceShellAndDrawerIntegrity");
+    expect(map.transitions).toContainEqual({
+      from: "Thread",
+      action: "Open full thread",
+      to: "Chat",
+    });
+    const ja = buildUiMap(read("verification/feature-map/ja/README.md"), items);
+    expect(ja.screens.size).toBe(map.screens.size);
+    expect(ja.transitions).toHaveLength(map.transitions.length);
+    expect(ja.screens.get("スレッド")?.property).toBe("spaceShellAndDrawerIntegrity");
     expect(map.transitions).toContainEqual({ from: "Tasks", action: "Conversation", to: "Chat" });
     for (const screen of map.screens.values()) {
       expect(screen.document, screen.name).toBeDefined();
@@ -39,7 +50,7 @@ describe("verification UI map", () => {
     expect(map.screens.get("Tasks")?.document).toBeUndefined();
     expect(map.screens.get("Tasks")?.property).toBeUndefined();
     expect(map.transitions.some((t) => t.to === "Unknown")).toBe(false);
-    expect(map.transitions.length).toBe(18);
+    expect(map.transitions.length).toBe(23);
   });
   it("does not infer screens from unrelated Markdown", () => {
     expect(buildUiMap("# Old README\n| From | Action | To |", items).screens.size).toBe(0);

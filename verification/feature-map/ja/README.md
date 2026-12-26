@@ -11,6 +11,7 @@
 | 領域 | ランドマークまたは操作部品 | 用途 |
 | --- | --- | --- |
 | プロジェクト一覧 | `aside#ap-left`、「プロジェクトの切り替え」、「プロジェクトを閉じる」 | 未所属のチャット、プロジェクトごとの Coordinator・チャット・Worker、比較、リマインダー、自動トリガー、設定、接続状態 |
+| Space | `main[data-space-view="true"]`、`#ap-right #tab-thread` | アクティブな全プロジェクトと選択したエージェントの会話 |
 | 作業領域 | `main[data-thread-id]`、「プロジェクトのチャット」または「Arena の分割比較」 | 目標、会話、進捗、入力欄、比較画面 |
 | プロジェクト詳細 | `aside#ap-right:not([hidden])`、「プロジェクト詳細の切り替え」、「詳細を閉じる」 | 受信トレイ、Tasks、Context、変更、検証。設定は別のタブ群を使う |
 | チャットの整理 | 「新規チャット」、「プロジェクトに追加」、「チャットを移動」、`[data-chat-item="true"]` | 下書きの作成、移動、プロジェクトからの取り外し |
@@ -84,6 +85,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 
 ## 4. 機能別ガイド
 
+- [Space のフロアとスレッドドロワー](./space-view.md)
 - [チャットとストリーミング履歴](./workspace-chat.md)
 - [承認トレイとデーモンの稼働情報](./permission-tray.md)
 - [エンジンの切り替えとスレッド管理](./engine-switching.md)
@@ -119,6 +121,8 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | ナビゲーション | リマインダー | 延期した Worker をサイドバーから探す | [data-reminder-thread] | btw-and-reminders.md | exercisesReminders |
 | ナビゲーション | 自動トリガー | 設定から自動トリガーを開く | #ap-right[data-panel="subs"] | subscriptions-and-remote.md | exercisesSubscriptionsPanel |
 | ナビゲーション | リモート接続 | 設定からリモート接続を開く | [data-remote-access-panel] | subscriptions-and-remote.md | exercisesRemotePairingAndDrain |
+| 作業領域 | Space | サイドバーで Space、またはプロジェクトで「Space で表示」を選ぶ | main[data-space-view="true"] | space-view.md | exercisesSpaceView |
+| プロジェクト詳細 | スレッド | Space でエージェントを選ぶ | #ap-right [data-space-thread-drawer] | space-view.md | spaceShellAndDrawerIntegrity |
 | 作業領域 | チャット | プロジェクトから会話を選ぶ | main[data-thread-id] | workspace-chat.md | exercisesPromptAndStreaming |
 | 作業領域 | 入力欄 | 会話の下の入力欄を選ぶ | main textarea | workspace-chat.md | exercisesPromptAndStreaming |
 | 作業領域 | モデル選択 | 入力欄のモデル名を押す | dialog.ap-model-dialog | engine-switching.md | exercisesEngineOrThreadInteraction |
@@ -135,6 +139,11 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 
 | 移動元 | 操作 | 移動先 |
 | --- | --- | --- |
+| プロジェクト | Space | Space |
+| チャット | Space で表示 | Space |
+| Space | エージェントを選択 | スレッド |
+| スレッド | スレッドを全画面で開く | チャット |
+| Space | チャットに戻る | チャット |
 | プロジェクト | プロジェクトを展開 | Worker |
 | プロジェクト | 会話を選択 | チャット |
 | チャット | プロジェクト詳細から設定を開く | 設定 |

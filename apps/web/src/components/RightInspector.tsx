@@ -161,6 +161,16 @@ const EMPTY_VERIFICATION_RUNS: readonly VerificationRun[] = [];
 const EMPTY_REVIEW_VERDICTS: readonly ReviewVerdict[] = [];
 const EMPTY_WORKSPACE_VERIFICATION_RUNS: readonly WorkspaceVerificationRun[] = [];
 
+const THREAD_TAB = {
+  id: "thread",
+  get label() {
+    return tr("Thread");
+  },
+  get name() {
+    return tr("Thread");
+  },
+} as const;
+
 const PROJECT_TABS = [
   {
     id: "inspector",
@@ -244,6 +254,7 @@ const SETTINGS_TABS = [
 const CHAT_SETTINGS_TABS = [SETTINGS_TABS[0], SETTINGS_TABS[2]] as const;
 
 export type RightPaneTab =
+  | "thread"
   | "inspector"
   | "tasks"
   | "context"
@@ -254,6 +265,8 @@ export type RightPaneTab =
   | "settings";
 
 export interface RightInspectorProps {
+  readonly spaceActive?: boolean;
+  readonly spaceThreadDrawer?: () => import("solid-js").JSX.Element;
   readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly reviewGuides?: ReviewGuides;
   readonly requestVerification?: VerificationRequest;
@@ -701,19 +714,16 @@ export function RightInspector(props: RightInspectorProps) {
   });
 
   const inSettings = () => SETTINGS_TABS.some((tab) => tab.id === activeTab());
-  const tabs = (): readonly ((typeof PROJECT_TABS)[number] | (typeof SETTINGS_TABS)[number])[] =>
-    inSettings()
-      ? props.activeProject
-        ? SETTINGS_TABS
-        : CHAT_SETTINGS_TABS
-      : props.activeProject
-        ? PROJECT_TABS
-        : CHAT_ONLY_TABS;
+  const tabs = () => {
+    if (inSettings()) return props.activeProject ? SETTINGS_TABS : CHAT_SETTINGS_TABS;
+    const project = props.activeProject ? PROJECT_TABS : CHAT_ONLY_TABS;
+    return props.spaceActive ? [THREAD_TAB, ...project] : project;
+  };
   // A newly opened inspector already has a panel entrance. Only slide between visible tabs.
   createEffect((previous: RightPaneTab | undefined) => {
     const next = props.visible ? activeTab() : undefined;
     if (previous && next && previous !== next && next !== keyboardTab) {
-      const order = [...PROJECT_TABS, ...SETTINGS_TABS];
+      const order = [THREAD_TAB, ...PROJECT_TABS, ...SETTINGS_TABS];
       const position = (tab: RightPaneTab) => order.findIndex((item) => item.id === tab);
       const cancel = animateNavigation(scrollPane, position(next) - position(previous));
       if (cancel) onCleanup(cancel);
@@ -732,6 +742,7 @@ export function RightInspector(props: RightInspectorProps) {
   let previousProjectTab: RightPaneTab = "inspector";
   createEffect(() => {
     if (!inSettings()) previousProjectTab = activeTab();
+    if (!props.spaceActive && previousProjectTab === "thread") previousProjectTab = "inspector";
   });
   const toggleSettings = () =>
     setActiveTab(
@@ -824,6 +835,11 @@ export function RightInspector(props: RightInspectorProps) {
         role="tablist"
         aria-label={tr("Right Inspector Tabs")}
         class="ap-panel-tabs"
+        style={
+          props.spaceActive && !inSettings()
+            ? { "grid-template-columns": "repeat(3,minmax(0,1fr))" }
+            : undefined
+        }
         data-settings={inSettings()}
       >
         <For each={tabs()}>
@@ -886,6 +902,9 @@ export function RightInspector(props: RightInspectorProps) {
       >
         <Show when={hasBeenOpened()}>
           <Switch>
+            <Match when={props.spaceActive && props.visible && activeTab() === "thread"}>
+              {props.spaceThreadDrawer?.()}
+            </Match>
             <Match when={activeTab() === "tasks"}>
               <LazyPanelBoundary label={tr("Loading tasks…")}>
                 <TaskBoard

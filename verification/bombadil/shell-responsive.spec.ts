@@ -2,6 +2,8 @@ import { always, eventually } from "@antithesishq/bombadil";
 import { actions, extract, registerCustomAction, weighted } from "@antithesishq/bombadil/browser";
 import { clicks, scroll } from "@antithesishq/bombadil/browser/defaults/actions";
 
+import { inspectSpace, spaceStep } from "./space-view.ts";
+
 export {
   noConsoleErrors,
   noUncaughtExceptions,
@@ -26,6 +28,7 @@ const shell = extract((state) => {
     main?.hasAttribute("inert") === overlay &&
     !(compact && leftOpen && rightOpen);
   return {
+    space: inspectSpace(doc),
     mounted: !!doc.querySelector("#root > *"),
     hasThreePanes: !!main && !!left && !!right && doc.querySelectorAll("aside").length === 2,
     accessiblePanels,
@@ -74,8 +77,15 @@ const panelActions = actions(() => [
     activate("[data-mobile-tab]", index),
   ]),
 ]);
-export const workspaceActions = weighted([
+const exploration = weighted([
   [12, panelActions],
   [3, clicks],
   [1, scroll],
 ]);
+export const workspaceActions = actions(() =>
+  shell.current.space.returned
+    ? exploration.generate()
+    : spaceStep(shell.current.space.next).generate(),
+);
+export const spaceShellAndDrawerIntegrity = always(() => shell.current.space.valid);
+export const exercisesSpaceView = eventually(() => shell.current.space.returned);

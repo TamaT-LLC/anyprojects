@@ -577,6 +577,19 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       if (view === next) view = undefined;
     };
   }
+  function navigateToConversation(projectId: string, threadId: string | null) {
+    // 同じ会話への通知でも、Space やモバイルのオーバーレイから本文へ戻す。
+    batch(() => {
+      view?.closePanels();
+      if (threadId) {
+        // 未読込時の既定スレッドへの一時的な切り替えを避ける。
+        if (projectId === store.state.projectId && threadId === store.state.selectedThreadId)
+          store.selectThread(threadId);
+        else store.selectProjectThread(projectId, threadId);
+        view?.focusThread(threadId);
+      } else if (projectId !== store.state.projectId) store.selectProject(projectId);
+    });
+  }
   let wsClient: WorkspaceWsClient | null = null;
   const isConnected = () => wsClient?.status() === "connected" && wsClient.workspaceVerified();
   const mobileBridge = getMobileBridge();
@@ -1922,7 +1935,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     const snapshot: PersistedUiSessionState = {
       ...(pid ? { selectedProjectId: pid } : {}),
       ...(tid ? { selectedThreadId: tid } : {}),
-      rightTab: rightTab(),
+      rightTab: rightTab() === "thread" ? "inspector" : rightTab(),
       selectedContextDoc: selectedContextDoc(),
       taskViewMode: taskViewMode(),
       taskShowCancelled: taskShowCancelled(),
@@ -2008,7 +2021,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   createEffect(() => {
     if (
       store.state.projectId === CHAT_SCOPE &&
-      !["inspector", "settings", "remote"].includes(rightTab())
+      !["inspector", "settings", "remote", "thread"].includes(rightTab())
     )
       setRightTab("inspector");
   });
@@ -2199,6 +2212,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       (!desktopDraftsPersisted() &&
         (viewDirty() || hasRuleDraft() || Object.values(draftsByThread()).some((d) => d.trim()))),
     attachView,
+    navigateToConversation,
     dispose,
     isConnected,
     disconnectedForMissingUrl: () => disconnectedForMissingUrl,

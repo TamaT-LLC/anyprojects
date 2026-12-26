@@ -444,12 +444,7 @@ export function createHostSessionPool(bridge: DesktopHostsBridge) {
         !confirmDiscard()
       )
         return;
-      if (project && threadId) {
-        // 同じ会話の再選択で、未読込時の既定スレッドに一時的に切り替えない。
-        if (project === store.state.projectId && threadId === store.state.selectedThreadId)
-          store.selectThread(threadId);
-        else store.selectProjectThread(project, threadId);
-      } else if (project && project !== store.state.projectId) store.selectProject(project);
+      if (project) target.navigateToConversation(project, threadId);
       setManagerOpen(false);
     });
 

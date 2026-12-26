@@ -22,15 +22,15 @@ it("両言語の全画面・遷移・文書・検査項目が一致する", () =
       properties: Array.from(read(spec).matchAll(/^export const (\w+)/gm), (m) => m[1] ?? ""),
     },
   ];
-  expect(items).toHaveLength(12);
+  expect(items).toHaveLength(13);
   for (const { id, reportPath } of items) {
     expect(read(reportPath).startsWith(`English | [日本語](./ja/${id})`)).toBe(true);
     expect(read(`${folder}ja/${id}`).startsWith(`[English](../${id}) | 日本語`)).toBe(true);
   }
   function snapshot(file: string) {
     const map = buildUiMap(read(file), catalog);
-    expect(map.screens.size).toBe(16);
-    expect(map.transitions).toHaveLength(19);
+    expect(map.screens.size).toBe(18);
+    expect(map.transitions).toHaveLength(24);
     const screens = Array.from(map.screens.values());
     for (const s of screens) {
       expect(s.document).toBeDefined();
