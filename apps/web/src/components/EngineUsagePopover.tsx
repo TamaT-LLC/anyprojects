@@ -439,7 +439,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
 
   onMount(() => {
     const place = () => {
-      const mobile = window.matchMedia("(max-width: 767px)").matches;
+      const mobile = window.matchMedia("(width < 640px)").matches;
       if (mobile || !props.anchor || !props.anchor.isConnected) {
         dialog.style.removeProperty("--usage-left");
         dialog.style.removeProperty("--usage-top");

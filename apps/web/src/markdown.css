@@ -593,9 +593,6 @@
   .ap-fill-accent-surface {
     background-color: var(--accent-surface);
   }
-  .ap-fill-danger {
-    background-color: var(--danger-fg);
-  }
   .ap-fill-danger-surface {
     background-color: var(--danger-surface);
   }

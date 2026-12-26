@@ -310,7 +310,11 @@ export function WorkspaceHeader(props: {
                   <span class="ap-unsaved" title={tr("Unsaved draft")} />
                 </Show>
                 <Show when={tool.id === "diff" && props.conflicts}>
-                  <span class="ap-unsaved ap-fill-danger" title={tr("Worktree conflicts")} />
+                  <span
+                    class="ap-unsaved"
+                    style={{ background: "var(--danger-fg)" }}
+                    title={tr("Worktree conflicts")}
+                  />
                 </Show>
               </button>
             )}

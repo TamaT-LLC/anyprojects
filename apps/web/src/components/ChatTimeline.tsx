@@ -2575,7 +2575,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
   return (
     <div class="ap-chat relative" data-welcome={welcome()} {...attachments.drag}>
       <Show when={attachments.over()}>
-        <div class="pointer-events-none absolute inset-2 z-50 grid place-items-center rounded-xl border-2 border-dashed ap-line-accent ap-fill-accent-surface ap-ink-default">
+        <div
+          class="pointer-events-none absolute inset-2 z-50 grid place-items-center rounded-xl border-2 border-dashed ap-line-accent ap-ink-accent"
+          style={{ background: "color-mix(in srgb, var(--bg-well) 82%, transparent)" }}
+        >
           {tr("Drop here to attach")}
         </div>
       </Show>
