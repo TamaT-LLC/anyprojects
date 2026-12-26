@@ -835,18 +835,22 @@
   align-items: center;
   justify-items: center;
   position: relative;
-  grid-template-columns: auto minmax(0, 1fr);
+  width: 36px;
   min-height: 36px;
   border-radius: 10px;
 }
 .ap-permission-select:focus-within {
   outline: 2px solid var(--blue);
 }
+.ap-permission-select:has(:disabled) {
+  opacity: 0.55;
+}
+.ap-permission-select:hover:not(:has(:disabled)) {
+  background: color-mix(in srgb, var(--fg-default) 6%, transparent);
+}
 .ap-permission-field {
   flex: none;
-  width: 12rem;
   min-width: 0;
-  max-width: 13rem;
 }
 .ap-permission-label,
 .ap-permission-hint,
@@ -854,6 +858,9 @@
   display: none;
 }
 .ap-permission-mode {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
   cursor: pointer;
   height: 100%;
   min-width: 0;
@@ -869,10 +876,10 @@
 .ap-permission-mode:is(:hover, :focus-visible) {
   border-color: var(--muted);
 }
-.ap-controls:has(.ap-permission-field) {
-  flex-wrap: wrap;
-}
 @media (width < 640px), (pointer: coarse) {
+  .ap-controls:has(.ap-permission-field) {
+    flex-wrap: wrap;
+  }
   .ap-controls:has(.ap-permission-field) .ap-model-picker {
     flex: 1 1 0;
   }
@@ -881,6 +888,7 @@
     display: grid;
     gap: 8px;
     flex-basis: 100%;
+    width: 100%;
     max-width: 100%;
     padding-block: 8px 6px;
     padding-inline: 12px;
@@ -902,12 +910,17 @@
     width: 100%;
     min-width: 0;
   }
+  .ap-permission-select:hover:not(:has(:disabled)) {
+    background: transparent;
+  }
   .ap-permission-select .ap-permission-icon {
     position: absolute;
     top: 7px;
     left: 7px;
   }
   .ap-permission-mode {
+    position: relative;
+    opacity: 1;
     display: block;
     appearance: none;
     min-height: 44px;
@@ -927,9 +940,6 @@
     color: var(--muted);
     line-height: 1.5;
   }
-}
-.ap-permission-select:has(:disabled) {
-  opacity: 0.55;
 }
 .ap-controls .ap-icon {
   color: var(--fg-muted);
@@ -1101,11 +1111,16 @@
   .ap-shortcut {
     padding: 0 8px;
   }
+  .ap-config {
+    display: none;
+  }
+  .ap-controls .ap-actions {
+    flex-shrink: 0;
+  }
 }
 @container workspace (width < 600px) {
   .ap-header[data-chat="true"] .ap-inbox > span,
-  .ap-shortcut,
-  .ap-config {
+  .ap-shortcut {
     display: none;
   }
   .ap-greeting {
@@ -1120,7 +1135,6 @@
     padding: 5px 8px 9px;
   }
   .ap-controls .ap-actions {
-    flex-shrink: 0;
     gap: 4px;
   }
   .ap-work-row,
@@ -1355,24 +1369,6 @@
 }
 @container workspace (width < 400px) {
   .ap-inbox > span {
-    display: none;
-  }
-}
-@container workspace (400px <= width < 600px) {
-  .ap-icon.ap-open-compare {
-    width: auto;
-    padding-inline: 6px;
-  }
-  .ap-open-compare .ap-command-label {
-    display: inline;
-  }
-}
-@container workspace (width < 400px) {
-  .ap-controls:has(.ap-stop) .ap-open-compare {
-    width: 38px;
-    padding: 0;
-  }
-  .ap-controls:has(.ap-stop) .ap-command-label {
     display: none;
   }
 }
@@ -1929,6 +1925,11 @@ dialog.ap-mobile-hosts-sheet::backdrop {
   }
   .ap-controls .ap-open-compare {
     grid-area: 2 / 4 / 3 / 6;
+    width: auto;
+    padding-inline: 9px;
+  }
+  .ap-controls .ap-command-toggle.ap-open-compare .ap-command-label {
+    display: inline;
   }
   .ap-controls .ap-permission-field {
     grid-area: 3 / 1 / 4 / -1;

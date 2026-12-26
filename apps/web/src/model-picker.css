@@ -29,7 +29,7 @@
   color: var(--fg-muted);
 }
 .ap-effort-trigger {
-  flex: none;
+  flex: 0 0.25 auto;
   max-width: 145px;
   color: var(--fg-muted);
   font-weight: var(--weight-normal);
@@ -231,6 +231,9 @@
   .ap-model-trigger {
     max-width: 48cqi;
   }
+  .ap-effort-trigger svg:first-child {
+    display: none;
+  }
 }
 @container workspace (width < 600px) {
   .ap-model-trigger,
@@ -238,9 +241,6 @@
     padding-inline: 6px;
     font-size: var(--text-xs);
     gap: 5px;
-  }
-  .ap-effort-trigger svg:first-child {
-    display: none;
   }
   .ap-controls:has(.ap-command-toggle) .ap-model-trigger {
     max-width: none;
@@ -334,8 +334,10 @@
     display: inline;
   }
 }
-@container workspace (400px <= width < 600px) {
-  .ap-controls .ap-model-trigger .ap-model-detail:last-of-type {
-    display: inline;
+@media (width < 640px) {
+  @container workspace (400px <= width < 600px) {
+    .ap-controls .ap-model-trigger .ap-model-detail:last-of-type {
+      display: inline;
+    }
   }
 }
