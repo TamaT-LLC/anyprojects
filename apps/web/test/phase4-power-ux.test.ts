@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type {
   ArenaGroup,
   BtwChipItem,
@@ -11,6 +12,9 @@ import type {
   Turn,
   WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
+import { renderToString } from "solid-js/web";
+import { createServer } from "vite";
+import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
 import { matchesArenaDraft, reviewCautions } from "../src/arena-review.js";
 import {
@@ -27,6 +31,7 @@ import {
   formatCircuitStateLabel,
   reconcileSetupScriptSync,
   resolveEffectiveCircuitState,
+  reviewWorkspacePath,
 } from "../src/components/RightInspector.js";
 import {
   normalizeEngineToken,
@@ -1408,4 +1413,96 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     );
     expect(orderedArenaEntries[0]?.latestTurn?.id).toBe("turn-t2");
   });
+});
+
+it("隔離 Compare と通常の Worker で実行先のパスを区別する", () => {
+  const reviewThread = makeThread("w", "候補", "worker", { origin: "arena", repoId: null });
+  const input = { reviewThread, localProjectsPath: "/data/projects", localChatsPath: null };
+  expect(reviewWorkspacePath(input)).toBe("/data/workspaces/proj-1/w");
+  expect(reviewWorkspacePath({ ...input, localProjectsPath: "C:\\data\\projects" })).toBe(
+    "C:\\data\\workspaces\\proj-1\\w",
+  );
+  expect(reviewWorkspacePath({ ...input, localProjectsPath: null })).toBeUndefined();
+  expect(
+    reviewWorkspacePath({ ...input, reviewThread: { ...reviewThread, origin: "spawned" } }),
+  ).toBe("/data/projects/proj-1/workers/w");
+});
+
+it("隔離 Compare の結果と採用ボタンの表示・読み上げが日英で一致する", async () => {
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
+    plugins: [
+      {
+        name: "stub-icons",
+        enforce: "pre",
+        resolveId(id) {
+          if (id.endsWith("/Icon.js")) return "\0icon";
+        },
+        load(id) {
+          if (id === "\0icon") return "export function Icon(){return null}";
+        },
+      },
+      solidPlugin({ ssr: true }),
+    ],
+  });
+  try {
+    const { ArenaSplitView } = await server.ssrLoadModule("/src/components/ArenaSplitView.tsx");
+    const { setLocalePreference } = await server.ssrLoadModule("/src/i18n/index.ts");
+    const workerThreadIds = ["a", "b"];
+    const threads = Object.fromEntries(
+      workerThreadIds.map((id) => [
+        id,
+        makeThread(id, id, "worker", {
+          origin: "arena",
+          repoId: null,
+          arenaGroupId: "compare",
+          status: "completed",
+          finishSummary: `回答${id}`,
+        }),
+      ]),
+    );
+    for (const [locale, badge, label] of [
+      ["ja", "隔離ワークスペース", "この結果を採用"],
+      ["en", "Isolated Workspace", "Select this result"],
+    ] as const) {
+      setLocalePreference(locale);
+      const html = renderToString(() =>
+        ArenaSplitView({
+          arena: {
+            id: "compare",
+            repoId: null,
+            baseCommit: "",
+            workerThreadIds,
+            engines: ["claude", "codex"],
+            status: "ready",
+            prompt: "Compare",
+            contextVersion: 1,
+          },
+          threads,
+          repositories: [],
+          items: {},
+          turns: {},
+          diffs: {},
+          diffLoading: {},
+          safeMode: { active: false },
+          isConnected: true,
+          canManage: true,
+          canPreview: false,
+        }),
+      );
+      expect(html).toContain(badge);
+      for (const id of workerThreadIds) {
+        expect(html).toContain(`回答${id}`);
+        const button = html.match(
+          new RegExp(`<button[^>]*data-arena-adopt="${id}"[^>]*>.*?</button>`, "s"),
+        )?.[0];
+        expect(button).toContain(`aria-label="${label}"`);
+        expect(button?.replace(/<[^>]+>/g, "").trim()).toBe(label);
+      }
+    }
+  } finally {
+    await server.close();
+  }
 });

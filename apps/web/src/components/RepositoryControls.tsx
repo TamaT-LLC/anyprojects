@@ -33,6 +33,7 @@ export function RepositorySelect(props: {
   value: string | null | undefined;
   onChange: (id: string | null) => void;
   gitOnly?: boolean;
+  workspaceLabel?: string;
   disabled?: boolean;
   label: string;
 }) {
@@ -58,7 +59,7 @@ export function RepositorySelect(props: {
         </For>
         <Show when={!props.gitOnly}>
           <option value="" selected={!selected()}>
-            {tr("Workspace · No Git")}
+            {props.workspaceLabel ?? tr("Workspace · No Git")}
           </option>
         </Show>
         <Show when={selected() && !props.repositories.some((r) => r.id === selected())}>

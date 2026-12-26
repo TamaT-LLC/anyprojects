@@ -212,6 +212,76 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     expect(btwQueued.outboxEffects.some((o) => o.effectType === "START_TURN")).toBe(false);
   });
 
+  it("Workspace Compare は完了した候補だけを採用し Git 操作を行わない", () => {
+    let state = decide(
+      seedProjectState(2000),
+      {
+        type: "StartArena",
+        repoId: null,
+        projectId: "proj-1",
+        arenaGroupId: "a",
+        sourceThreadId: "coord-1",
+        sourceSeq: 1,
+        title: "比較",
+        prompt: "提案",
+        baseCommit: "",
+        contextVersion: 1,
+        engines: ["claude", "codex"],
+        workerThreadIds: ["w1", "w2"],
+        initialTurnIds: ["t1", "t2"],
+        initialUserMessageIds: ["m1", "m2"],
+      },
+      makeCtx("start", 2100),
+    ).nextState;
+    const adopt = {
+      type: "AdoptArenaWinner",
+      projectId: "proj-1",
+      arenaGroupId: "a",
+      winnerThreadId: "w1",
+    } as const;
+    expect(() => decide(state, adopt, makeCtx("early", 2150))).toThrow(/active/);
+    for (const n of [1, 2]) {
+      const threadId = `w${n}`,
+        turnId = `t${n}`,
+        projectId = "proj-1";
+      state = decide(
+        state,
+        { type: "DispatchTurn", projectId, threadId, turnId, engineSessionId: `s${n}` },
+        makeCtx(`dispatch${n}`, 2200),
+      ).nextState;
+      state = decide(
+        state,
+        {
+          type: "RecordWorkerFinished",
+          projectId,
+          workerThreadId: threadId,
+          status: "done",
+          summary: `回答${n}`,
+        },
+        makeCtx(`finish${n}`, 2300),
+      ).nextState;
+      state = decide(
+        state,
+        { type: "CompleteTurn", projectId, threadId, turnId },
+        makeCtx(`complete${n}`, 2400),
+      ).nextState;
+    }
+    expect(() => decide(state, { ...adopt, strategy: "pr" }, makeCtx("pr", 2500))).toThrow(
+      /workspace/,
+    );
+    const result = decide(state, adopt, makeCtx("select", 2600));
+    expect(result.outboxEffects).toEqual([]);
+    expect(result.nextState.arenas.a).toMatchObject({
+      status: "adopted",
+      winnerThreadId: "w1",
+      repoId: null,
+    });
+    expect(result.nextState.threads.w1).toMatchObject({
+      status: "completed",
+      finishSummary: "回答1",
+    });
+    expect(result.nextState.threads.w2?.status).toBe("archived");
+  });
   it("ForkThread & StartArena share identical snapshot metadata, enforce unique winner on AdoptArenaWinner, archive & clean losers, and reject double adoption", () => {
     let state = seedProjectState(2_000);
 
@@ -841,7 +911,10 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     expect(brief.packet).toContain("## 7. Base Commit & Completion Contract");
   });
 
-  async function createPowerUxTestHarness(initialClock = 50_000): Promise<{
+  async function createPowerUxTestHarness(
+    initialClock = 50_000,
+    rootPath = "/tmp/repo-cr",
+  ): Promise<{
     readonly dir: string;
     readonly db: MainDb;
     readonly sink: EventSink;
@@ -863,7 +936,7 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
         repoId: "repo-cr",
         primaryThreadId: "coord-cr",
         name: "CR-Test",
-        rootPath: "/tmp/repo-cr",
+        rootPath,
         defaultBaseBranch: "main",
         defaultCoordinatorEngine: "claude",
         defaultWorkerEngine: "codex",
@@ -6146,7 +6219,26 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
     });
 
     it("covers Run-16 regressions: client receipt order, historic fork repo alignment, trimmed refs/heads/, task-cancel permission guard, and interrupt handover ordinal", async () => {
-      const h = await createPowerUxTestHarness(90_000);
+      const root = makeTempDir("anyprojects-r16-base-");
+      const env = createIsolatedGitEnv();
+      execFileSync("git", ["init", "-b", "main", root], { env });
+      execFileSync(
+        "git",
+        [
+          "-C",
+          root,
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "init",
+        ],
+        { env },
+      );
+      const h = await createPowerUxTestHarness(90_000, root);
       try {
         await h.queue.enqueue({
           source: "external",
@@ -6639,6 +6731,25 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           });
           expect(secondForkRes.deduplicated).toBe(true);
           expect(secondForkRes.arenaGroupId).toBe(firstForkRes.arenaGroupId);
+          const workspace = await callForkArena({
+            workspace: true,
+            taskTitle: "Trimmed ref arena",
+            prompt: "Compare",
+            engines: ["codex", "claude"],
+          });
+          expect(h.queue.getState().arenas[workspace.arenaGroupId]).toMatchObject({
+            repoId: null,
+            baseCommit: "",
+          });
+          await expect(
+            callForkArena({
+              workspace: true,
+              repoId: "repo-cr",
+              taskTitle: "Invalid",
+              prompt: "Compare",
+              engines: ["codex", "claude"],
+            }),
+          ).rejects.toThrow(/either workspace or repoId/);
         } finally {
           await mcpTrimSock.close();
         }

@@ -2941,7 +2941,10 @@ export class WsGateway {
 
     if (this.previewClients.size > 0) {
       for (const client of this.previewClients) {
-        if (client.preview && !client.preview.isCurrent(result.state, client.projectId)) {
+        if (
+          client.preview &&
+          !client.preview.isCurrent(result.state, client.projectId, this.dataDir)
+        ) {
           this.releasePreview(client);
         }
       }
@@ -4116,7 +4119,12 @@ export class WsGateway {
   ): Promise<void> {
     if (!client.subscribed) return;
     this.releasePreview(client);
-    const candidates = previewCandidates(this.commandQueue.getState(), client.projectId, arenaId);
+    const candidates = previewCandidates(
+      this.commandQueue.getState(),
+      client.projectId,
+      arenaId,
+      this.dataDir,
+    );
     const session = new ArenaPreviewSession(requestId, arenaId, candidates);
     client.preview = session;
     this.previewClients.add(client);

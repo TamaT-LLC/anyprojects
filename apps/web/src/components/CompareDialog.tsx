@@ -36,13 +36,18 @@ export function CompareDialog(props: {
       ? parsed.engines
       : [...available, ...engines.filter((id) => !available.includes(id))].slice(0, 2),
   );
-  const [repoId, setRepoId] = createSignal(props.initialRepoId ?? "");
+  const [repoId, setRepoId] = createSignal(
+    props.initialRepoId ??
+      props.repositories.find((r) => r.isPrimary)?.id ??
+      props.repositories[0]?.id ??
+      "",
+  );
   const [failed, setFailed] = createSignal(false);
   const [preview, setPreview] = createSignal(true);
   const disabled = createMemo(
     () =>
       props.blocked ||
-      !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId()) ||
+      (!!repoId() && !props.repositories.some((r) => r.kind !== "folder" && r.id === repoId())) ||
       !prompt().trim() ||
       selected().length < 2,
   );
@@ -55,7 +60,7 @@ export function CompareDialog(props: {
           setFailed(false);
           props.onStart(
             {
-              repoId: repoId(),
+              repoId: repoId() || null,
               engines: selected(),
               permissionMode: mode(),
               prompt: prompt().trim(),
@@ -77,7 +82,7 @@ export function CompareDialog(props: {
           repositories={props.repositories}
           value={repoId()}
           label={tr("Comparison repository")}
-          gitOnly
+          workspaceLabel={tr("Isolated Workspace (Non-Git)")}
           disabled={props.pending}
           onChange={(id) => setRepoId(id ?? "")}
         />

@@ -8,6 +8,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,8 @@ import {
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
+
+import { buildInlineArenaPreviews, previewCandidates } from "../src/ws/arena-preview.js";
 
 const dirs: string[] = [];
 const databases: MainDb[] = [];
@@ -365,6 +368,39 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect(restarted.db.reader.pragma("foreign_key_check")).toEqual([]);
   });
 
+  it("Git 接続の有無にかかわらず候補ごとに別の Workspace を保持する", async () => {
+    const { send, dir, db, attach } = open();
+    await send(project);
+    const input = {
+      type: "StartArena",
+      projectId: "p",
+      sourceThreadId: "main",
+      title: "Compare",
+      prompt: "compare",
+      engines: ["claude", "codex"],
+    } as const;
+    const first = await send(input);
+    expect(first.outboxEffects.some((e) => e.effectType === "CREATE_WORKTREE")).toBe(false);
+    await attach("a");
+    const second = await send({ ...input, repoId: null });
+    const paths = new Set<string>();
+    for (const arena of db.listArenas("p")) {
+      expect(arena).toMatchObject({ repoId: null, baseCommit: "" });
+      for (const id of arena.workerThreadIds) {
+        const thread = second.state.threads[id];
+        if (!thread) throw new Error("候補なし");
+        expect(thread).toMatchObject({ repoId: null, requiresWorktree: false });
+        const path = await ensureWorkspace(dir, thread);
+        expect(path).toBe(join(dir, "workspaces", "p", id));
+        paths.add(path);
+        writeFileSync(join(path, "preview.html"), `<p>${id}</p>`);
+      }
+      const candidates = previewCandidates(second.state, "p", arena.id, dir);
+      const previews = await buildInlineArenaPreviews(candidates);
+      expect(previews.map((item) => item.kind)).toEqual(["site", "site"]);
+    }
+    expect(paths.size).toBe(4);
+  });
   it("同一 Project に限定し、実行中の Main chat の対象をすり替えない", async () => {
     const { send, attach, queue } = open();
     await send(project);
@@ -376,16 +412,6 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       rootPath: "/repo/q",
     });
     await expect(send({ ...worker, repoId: "q-repo" })).rejects.toThrow(/not connected/);
-    await expect(
-      send({
-        type: "StartArena",
-        projectId: "p",
-        sourceThreadId: "main",
-        title: "Test",
-        prompt: "compare",
-        engines: ["claude", "codex"],
-      }),
-    ).rejects.toThrow(/repository/);
     await attach("a");
     await attach("b");
     for (const repoId of ["a", "b", null]) {
@@ -494,7 +520,7 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     ).rejects.toThrow(/source repository/);
   });
 
-  it("切断した Worker から明示した別のリポジトリでのみ Arena を開始できる", async () => {
+  it("切断した Worker からは明示した対象でのみ Arena を開始できる", async () => {
     const { send, attach, queue } = open();
     await send(project);
     await attach("a");
@@ -524,9 +550,14 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       prompt: "compare",
       engines: ["codex", "claude"],
     } as const;
-    await expect(send(compare)).rejects.toThrow(/not connected/);
+    await expect(send(compare)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    const detach = { type: "DetachRepository", projectId: "p", repoId: "b" } as const;
+    await send(detach);
+    await expect(send(compare)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    expect(queue.getState().arenas).toEqual({});
+    await attach("b");
     await expect(send({ ...compare, repoId: "a" })).rejects.toThrow(/not connected/);
-    await expect(send({ ...compare, repoId: null })).rejects.toThrow(/Connect a repository/);
+    await expect(send({ ...compare, repoId: null, fromSeq: seq })).rejects.toThrow(/checkpoint/);
     await expect(send({ ...compare, repoId: "b", fromSeq: seq })).rejects.toThrow(
       /source repository/,
     );
@@ -542,6 +573,10 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       expect(effect.payload).toMatchObject({ repoId: "b", baseBranch: "base-b" });
       expect(effect.payload.fromCommit).toBeUndefined();
     }
+    const workspace = await send({ ...compare, repoId: null });
+    expect(Object.values(workspace.state.arenas)).toContainEqual(
+      expect.objectContaining({ repoId: null, baseCommit: "" }),
+    );
   });
 
   it("Workspace の /btw を許可し、Git の履歴が必要な --from は拒否する", async () => {

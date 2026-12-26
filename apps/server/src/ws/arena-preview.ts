@@ -68,6 +68,7 @@ export function previewCandidates(
   state: OrchestratorState,
   projectId: string,
   arenaId: string,
+  dataDir?: string,
 ): Candidate[] {
   const arena = state.arenas[arenaId];
   if (
@@ -81,11 +82,29 @@ export function previewCandidates(
   return arena.workerThreadIds.map((threadId) => {
     const thread = state.threads[threadId];
     const tree = state.worktrees[threadId];
-    const valid =
+    const participant =
       thread?.role === "worker" &&
       thread.origin === "arena" &&
       thread.projectId === projectId &&
-      thread.arenaGroupId === arenaId &&
+      thread.arenaGroupId === arenaId;
+    if (arena.repoId === null) {
+      const safe = (id: string) =>
+        !!id && id !== "." && id !== ".." && basename(id) === id && !id.includes("\\");
+      return {
+        threadId,
+        worktreePath:
+          participant &&
+          thread.repoId === null &&
+          !thread.requiresWorktree &&
+          dataDir &&
+          safe(projectId) &&
+          safe(threadId)
+            ? resolve(dataDir, "workspaces", projectId, threadId)
+            : null,
+      };
+    }
+    const valid =
+      participant &&
       tree?.threadId === threadId &&
       tree.branchName &&
       state.repositories[tree.repoId]?.projectId === projectId &&
@@ -529,8 +548,8 @@ export class ArenaPreviewSession {
     return addr && typeof addr !== "string" ? addr.port : null;
   }
 
-  isCurrent(state: OrchestratorState, projectId: string): boolean {
-    const next = previewCandidates(state, projectId, this.arenaId);
+  isCurrent(state: OrchestratorState, projectId: string, dataDir?: string): boolean {
+    const next = previewCandidates(state, projectId, this.arenaId, dataDir);
     return (
       next.length > 0 &&
       next.length === this.candidates.length &&

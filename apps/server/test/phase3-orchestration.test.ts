@@ -1424,6 +1424,65 @@ describe("Phase 3 Pure Orchestrator & SQLite Hydration", () => {
 });
 
 describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbox Scheduler", () => {
+  it("Git なしで Compare の各 ACP を隔離し、結果だけを採用する", async () => {
+    const dir = makeTempDir("anyprojects-workspace-compare-");
+    const dataDir = join(dir, "data");
+    const logPath = join(dir, "compare.log");
+    const mockScript = writePhase3MockAcp(dir, logPath);
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      scanThreadMarkersOnStartup: false,
+      enableWorkerFinishNudge: false,
+      engineSpecs: {
+        claude: { engine: "claude", command: process.execPath, args: [mockScript] },
+        codex: { engine: "codex", command: process.execPath, args: [mockScript] },
+      },
+    });
+    activeServers.push(server);
+    const projectId = "project";
+    await server.commandQueue.enqueueClientCommand("project", {
+      type: "CreateProject",
+      projectId,
+      primaryThreadId: "main",
+      name: "Compare",
+    });
+    const result = await server.sessionManager.startArena("compare", {
+      type: "StartArena",
+      projectId,
+      sourceThreadId: "main",
+      title: "Compare",
+      prompt: "SCENARIO:WORKER_INSIDE_EDIT",
+      permissionMode: "auto_trusted",
+      engines: ["claude", "codex"],
+    });
+    const arena = Object.values(result.state.arenas)[0];
+    if (!arena) throw new Error("候補なし");
+    await expect
+      .poll(() => server.commandQueue.getState().arenas[arena.id]?.status, { timeout: 12000 })
+      .toBe("ready");
+    const paths = readJsonlLog(logPath)
+      .filter((e) => e["event"] === "session_prompt")
+      .map((e) => e["cwd"]);
+    for (const id of arena.workerThreadIds) {
+      expect(paths).toContain(realpathSync(join(dataDir, "workspaces", projectId, id)));
+      expect(server.mainDb.getThreadWorktree(id)).toBeNull();
+    }
+    const [winnerThreadId, loser] = arena.workerThreadIds;
+    if (!winnerThreadId || !loser) throw new Error("候補不足");
+    const command = {
+      type: "AdoptArenaWinner",
+      projectId,
+      arenaGroupId: arena.id,
+      winnerThreadId,
+    } as const;
+    const selection = await server.sessionManager.adoptArenaWinner("choose", command);
+    expect(selection.state.threads[winnerThreadId]?.finishSummary).toContain("Inside edit");
+    expect(selection.state.threads[loser]?.status).toBe("archived");
+    expect(selection.outboxEffects).toEqual([]);
+    expect((await server.sessionManager.adoptArenaWinner("choose", command)).duplicate).toBe(true);
+  }, 20000);
+
   it("Git なしからの接続、既定変更、再起動のあとも各 Worker の実行先を維持する", async () => {
     const dir = makeTempDir("anyprojects-target-cwd-");
     const first = createTempGitRepo(join(dir, "first"));
