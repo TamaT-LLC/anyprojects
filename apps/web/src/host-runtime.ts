@@ -655,9 +655,13 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   >(initialSession.ruleDraftsByProject ?? {});
   // Mobile の下書きは端末に保存しないため、ホストを切り替える間は RAM に退避する。
   const mobileRuleDraftsByHost = new Map<string, Record<string, RuleDraftState>>();
+  const dirtyRuleDrafts = () =>
+    Object.fromEntries(
+      Object.entries(ruleDraftsByProject()).filter(([, draft]) => isRuleDraftDirty(draft)),
+    );
   const stashMobileRuleDrafts = (hostId: string) => {
-    const dirty = Object.entries(ruleDraftsByProject()).filter(([, d]) => isRuleDraftDirty(d));
-    if (dirty.length > 0) mobileRuleDraftsByHost.set(hostId, Object.fromEntries(dirty));
+    const drafts = dirtyRuleDrafts();
+    if (Object.keys(drafts).length > 0) mobileRuleDraftsByHost.set(hostId, drafts);
     else mobileRuleDraftsByHost.delete(hostId);
   };
   const [savingRuleProjects, setSavingRuleProjects] = createSignal<ReadonlySet<string>>(new Set());
@@ -1147,6 +1151,24 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     });
     let receivedHostStateEvent = false;
     const initialHostId = mobileBridge.getActiveHostId();
+    /** 起動時のホストが分かる前に切り替わった下書きを、判明した時点でそのホストに戻す。 */
+    const returnHeldRuleDrafts = (
+      hostId: string | null,
+      held: Record<string, RuleDraftState>,
+      switchedTo: string | null,
+    ) => {
+      // 切り替え先と同じ ID は切り替え後の値なので、起動時のホストとはみなさない。
+      if (disposed || !hostId || hostId === switchedTo) return;
+      const activeHostId = mobileActiveHostId();
+      if (hostId === activeHostId) {
+        setRuleDraftsByProject({ ...held, ...dirtyRuleDrafts() });
+      } else if (
+        activeHostId === DEMO_HOST_ID ||
+        mobileHosts().some((host) => host.hostId === hostId)
+      ) {
+        mobileRuleDraftsByHost.set(hostId, { ...held, ...mobileRuleDraftsByHost.get(hostId) });
+      }
+    };
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
       if (!hostId || hostId === DEMO_HOST_ID) {
@@ -1208,15 +1230,22 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       receivedHostStateEvent = true;
       const previousHostId = mobileActiveHostId();
       // 初期値の反映より先に最初の通知が届いても、入力済みの下書きの持ち主を特定する。
-      const draftHostId =
-        previousHostId ??
-        (firstEvent
-          ? typeof initialHostId === "string"
-            ? initialHostId
-            : snapshot.hostSwitched
-              ? null
-              : snapshot.activeHostId
-          : null);
+      let draftHostId = previousHostId;
+      if (!draftHostId && firstEvent) {
+        if (typeof initialHostId === "string") {
+          draftHostId = initialHostId;
+        } else if (!snapshot.hostSwitched) {
+          draftHostId = snapshot.activeHostId;
+        } else if (initialHostId) {
+          const held = dirtyRuleDrafts();
+          if (Object.keys(held).length > 0)
+            void initialHostId
+              .then((hostId) => returnHeldRuleDrafts(hostId, held, snapshot.activeHostId))
+              .catch(() => {
+                // 起動時のホストを特定できない下書きは、別のホストに混ぜずに捨てる。
+              });
+        }
+      }
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
       const hostPrefs =

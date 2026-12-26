@@ -197,7 +197,7 @@ const whenAborted = (signal: AbortSignal) =>
 interface ActiveScan {
   /** OS の呼び出しがすべて戻ると決まる。 */
   readonly running: Promise<RootScan | null>;
-  /** 期限を過ぎると `null` に決まる。 */
+  /** 走査を始めた要求の期限を過ぎると `null` に決まり、後の要求を待たせない。 */
   readonly outcome: Promise<RootScan | null>;
 }
 
@@ -210,15 +210,19 @@ const activeScans = new Map<string, ActiveScan>();
 function sharedRootScan(
   rootPath: string,
   dataDir: string | undefined,
-  timeoutMs: number,
+  signal: AbortSignal,
+  deadline: Promise<null>,
 ): Promise<RootScan | null> {
   const path = resolve(rootPath);
   const keyOf = (root: string) => JSON.stringify([root, dataDir]);
   const active = activeScans.get(keyOf(path));
   if (active) return active.outcome;
 
-  const signal = AbortSignal.timeout(timeoutMs);
   const keys = new Set([keyOf(path)]);
+  let join: (outcome: Promise<RootScan | null>) => void = () => {};
+  const joined = new Promise<RootScan | null>((done) => {
+    join = done;
+  });
   const run = async () => {
     const verified = await verifiedRoot(path);
     if (!verified) return null;
@@ -226,7 +230,11 @@ function sharedRootScan(
     // Windows では表記の違うパスが同じルートを指すため、実体のパスでも照合する。
     const key = keyOf(verified.root);
     const other = activeScans.get(key);
-    if (other && other !== entry) return other.running;
+    if (other && other !== entry) {
+      // 合流先がすでに期限切れなら、こちらも待たずに終える。
+      join(other.outcome);
+      return other.running;
+    }
     activeScans.set(key, entry);
     keys.add(key);
     return scanRoot(verified, dataDir, signal);
@@ -236,7 +244,7 @@ function sharedRootScan(
     .finally(() => {
       for (const key of keys) activeScans.delete(key);
     });
-  const entry: ActiveScan = { running, outcome: Promise.race([running, whenAborted(signal)]) };
+  const entry: ActiveScan = { running, outcome: Promise.race([running, joined, deadline]) };
   activeScans.set(keyOf(path), entry);
   return entry.outcome;
 }
@@ -259,7 +267,7 @@ export async function scanProjectInstructions(
   await runWithConcurrency(repositories, REPOSITORY_SCAN_CONCURRENCY, async (repo) => {
     const scan = signal.aborted
       ? null
-      : await Promise.race([sharedRootScan(repo.rootPath, dataDir, timeoutMs), deadline]);
+      : await Promise.race([sharedRootScan(repo.rootPath, dataDir, signal, deadline), deadline]);
     results.set(repo.id, describeRepository(repo, scan));
   });
   return repositories.flatMap((repo) => results.get(repo.id) ?? []);

@@ -463,6 +463,63 @@ it("Mobile の最初の通知より前に入力したルールの下書きを、
   expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("a の下書き") });
 });
 
+it("Mobile の起動時のホストが後から判明しても、切り替え前の下書きをそのホストに戻す", async () => {
+  const launch = async (
+    initialHostId: string | null,
+    beforeResolved: (env: ReturnType<typeof mobileRules>) => void,
+  ) => {
+    let resolve: (hostId: string | null) => void = () => {};
+    const initial = new Promise<string | null>((done) => {
+      resolve = done;
+    });
+    const env = mobileRules(() => initial);
+    env.drafts.handleRuleDraftChange("p", env.draft("起動直後"));
+    env.switchTo("b", undefined, true);
+    expect(env.drafts.ruleDraftsByProject()).toEqual({});
+    beforeResolved(env);
+    resolve(initialHostId);
+    await new Promise((done) => setImmediate(done));
+    return env;
+  };
+  const rules = (env: ReturnType<typeof mobileRules>) => env.drafts.ruleDraftsByProject();
+
+  // 判明した時点で別のホストを表示中なら、戻ったときに復元する。
+  const away = await launch("a", () => {});
+  expect(rules(away)).toEqual({});
+  away.switchTo("a", undefined, true);
+  expect(rules(away)).toEqual({ p: away.draft("起動直後") });
+
+  // すでに戻っていれば、その場で復元する。
+  const back = await launch("a", ({ switchTo, drafts, draft }) => {
+    switchTo("a", undefined, true);
+    drafts.handleRuleDraftChange("q", draft("別の案件"));
+  });
+  expect(rules(back)).toEqual({ p: back.draft("起動直後"), q: back.draft("別の案件") });
+
+  // 新しい下書きは、表示中でも退避中でも上書きしない。
+  const write = ({ switchTo, drafts, draft }: ReturnType<typeof mobileRules>) => {
+    switchTo("a", undefined, true);
+    drafts.handleRuleDraftChange("p", draft("新しい下書き"));
+  };
+  const newer = await launch("a", write);
+  expect(rules(newer)).toEqual({ p: newer.draft("新しい下書き") });
+  const stashed = await launch("a", (env) => {
+    write(env);
+    env.switchTo("b", undefined, true);
+  });
+  stashed.switchTo("a", undefined, true);
+  expect(rules(stashed)).toEqual({ p: stashed.draft("新しい下書き") });
+
+  // 登録を解除したホスト、切り替え先と同じ ID、破棄した後には戻さない。
+  const removed = await launch("a", ({ switchTo }) => switchTo("b", ["b"]));
+  removed.switchTo("a", undefined, true);
+  expect(rules(removed)).toEqual({});
+  expect(rules(await launch("b", () => {}))).toEqual({});
+  const disposed = await launch("a", ({ dispose }) => dispose());
+  disposed.switchTo("a", undefined, true);
+  expect(rules(disposed)).toEqual({});
+});
+
 it("Mobile の空の下書きは退避せず、デモの間は残し、破棄したら消す", () => {
   const { drafts, dispose, switchTo, draft } = mobileRules();
   const blank = { ...draft(" "), title: "" };

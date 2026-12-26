@@ -37,7 +37,15 @@ const hooks = vi.hoisted(() => ({
   opendir: undefined as undefined | ((path: string) => Promise<void>),
   open: undefined as undefined | ((path: string) => Promise<void>),
   lstat: undefined as undefined | ((path: string) => void),
+  relative: undefined as undefined | (() => string),
 }));
+vi.mock("node:path", async (original) => {
+  const actual = await original<typeof import("node:path")>();
+  return {
+    ...actual,
+    relative: (from: string, to: string) => hooks.relative?.() ?? actual.relative(from, to),
+  };
+});
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
@@ -67,7 +75,13 @@ beforeEach(async () => {
   await mkdir(root);
 });
 afterEach(async () => {
-  Object.assign(hooks, { opendir: undefined, open: undefined, lstat: undefined });
+  Object.assign(hooks, {
+    opendir: undefined,
+    open: undefined,
+    lstat: undefined,
+    relative: undefined,
+  });
+  vi.restoreAllMocks();
   await rm(base, { recursive: true, force: true });
 });
 
@@ -94,6 +108,21 @@ function barrier() {
   });
   return { promise, release };
 }
+
+/** 期限を時計ではなくテストから切る。`abort(n)` は n 番目に作られた期限を過ぎさせる。 */
+function controlDeadlines() {
+  const controllers: AbortController[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
+  return (index: number) => controllers[index]?.abort();
+}
+
+/** タイマーや I/O を待たずに決まることを確かめる。 */
+const immediately = <T>(value: Promise<T>) =>
+  Promise.race([value, new Promise((done) => setImmediate(done, "待たされた"))]);
 
 /** 範囲外に、名前とサイズが分かるルールファイルと Skill を用意する。 */
 async function outsideRepository() {
@@ -402,6 +431,68 @@ describe("ルールファイルと Skills の走査", () => {
     expect(opened).toHaveBeenCalledTimes(1);
 
     release();
+    await vi.waitFor(async () =>
+      expect(await scan()).toMatchObject({ available: true, skills: [{ names: ["slow"] }] }),
+    );
+  });
+
+  it("5件目以降に始めた走査も要求の期限で打ち切り、直後の再要求を待たせない", async () => {
+    const abort = controlDeadlines();
+    const roots = ["a", "b", "c", "d", "hung"].map((name) => join(base, name));
+    for (const path of roots) await mkdir(join(path, ".agents/skills"), { recursive: true });
+    const slow = barrier();
+    const hung = barrier();
+    const opened = vi.fn();
+    hooks.opendir = async (path) => {
+      opened(path);
+      await (path.startsWith(join(base, "hung")) ? hung.promise : slow.promise);
+    };
+    const targets = roots.map((rootPath) => ({ ...repo(), id: rootPath, rootPath }));
+    const first = scanProjectInstructions(targets);
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(4));
+    slow.release();
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(5));
+    abort(0);
+    expect((await first).map((item) => item.available)).toEqual([true, true, true, true, false]);
+
+    const touched = vi.fn();
+    hooks.lstat = touched;
+    const last = targets.slice(-1);
+    expect(await immediately(scanProjectInstructions(last))).toMatchObject([{ available: false }]);
+    expect(touched).not.toHaveBeenCalled();
+    hung.release();
+    await vi.waitFor(async () =>
+      expect(await scanProjectInstructions(last)).toMatchObject([{ available: true }]),
+    );
+  });
+
+  it("別表記の登録が期限切れの走査に合流しても、待たせず走査も増やさない", async () => {
+    const abort = controlDeadlines();
+    await put(".agents/skills/slow/SKILL.md");
+    await symlink(base, join(base, "link"));
+    // Windows のように、表記の違うパスが同じルートとして受け付けられる状態にする。
+    hooks.relative = () => "";
+    const { promise: gate, release } = barrier();
+    const opened = vi.fn();
+    hooks.opendir = async (path) => {
+      opened(path);
+      await gate;
+    };
+    const first = scanProjectInstructions([repo()]);
+    await vi.waitFor(() => expect(opened).toHaveBeenCalled());
+    abort(0);
+    expect(await first).toMatchObject([{ available: false }]);
+
+    const alias = { ...repo(), id: "alias", rootPath: join(base, "link", "repo") };
+    const unavailable = [{ repoId: "alias", available: false, ...nothing }];
+    expect(await scanProjectInstructions([alias])).toEqual(unavailable);
+    const touched = vi.fn();
+    hooks.lstat = touched;
+    expect(await immediately(scanProjectInstructions([alias]))).toEqual(unavailable);
+    expect(touched).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledTimes(1);
+    release();
+    hooks.relative = undefined;
     await vi.waitFor(async () =>
       expect(await scan()).toMatchObject({ available: true, skills: [{ names: ["slow"] }] }),
     );
