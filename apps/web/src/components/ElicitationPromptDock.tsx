@@ -33,6 +33,7 @@ import {
 } from "../elicitation-form.js";
 import { Icon } from "./Icon.js";
 import { UntrustedBadge } from "./subscription-meta.js";
+import { Button, CodeWell, FieldLabel, Input } from "./ui/index.js";
 
 export interface ResolveElicitationDockInput {
   readonly elicitationId: string;
@@ -306,8 +307,8 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                   }}
                   class={`flex w-full flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
                     isSelected()
-                      ? "border-sky-500/70 bg-sky-500/15 text-zinc-100"
-                      : "border-zinc-800 bg-zinc-950/70 text-zinc-200 hover:border-zinc-700 hover:bg-zinc-900/80"
+                      ? "ap-line-accent ap-fill-accent-surface ap-ink-default"
+                      : "ap-line-subtle ap-fill-well ap-ink-default ap-hover-line-strong ap-hover-fill-panel"
                   }`}
                 >
                   <div class="flex items-center gap-2">
@@ -315,29 +316,27 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       aria-hidden="true"
                       class={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                         isSelected()
-                          ? "border-sky-400 bg-sky-500 text-zinc-950"
-                          : "border-zinc-600 bg-zinc-900"
+                          ? "ap-line-accent ap-fill-accent ap-ink-well"
+                          : "ap-line-strong ap-fill-panel"
                       }`}
                     >
                       <Show when={isSelected()}>
-                        <span class="h-1.5 w-1.5 rounded-full bg-white" />
+                        <span class="h-1.5 w-1.5 rounded-full ap-fill-well" />
                       </Show>
                     </span>
-                    <span class="text-[12.5px] font-medium">{opt.title}</span>
+                    <span class="text-sm font-medium">{opt.title}</span>
                   </div>
                   <Show when={opt.description}>
-                    {(desc) => (
-                      <span class="pl-6 text-[11.5px] leading-snug text-zinc-400">{desc()}</span>
-                    )}
+                    {(desc) => <span class="pl-6 text-xs leading-snug ap-ink-muted">{desc()}</span>}
                   </Show>
                   <Show when={opt.preview}>
                     {(preview) => (
-                      <pre
+                      <CodeWell
                         data-elicitation-preview="true"
-                        class="ap-scroll mt-1 ml-6 max-h-36 overflow-auto rounded border border-zinc-800/90 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300"
+                        class="mt-1 ml-6 max-h-36 overflow-auto rounded border ap-line-subtle ap-fill-well px-2.5 py-1.5 font-mono text-xs ap-ink-default"
                       >
                         {preview()}
-                      </pre>
+                      </CodeWell>
                     )}
                   </Show>
                 </button>
@@ -350,8 +349,8 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               <div
                 class={`rounded-lg border px-3 py-2 transition-colors ${
                   usingCustom()
-                    ? "border-sky-500/70 bg-sky-500/15"
-                    : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
+                    ? "ap-line-accent ap-fill-accent-surface"
+                    : "ap-line-subtle ap-fill-well ap-hover-line-strong"
                 }`}
               >
                 <button
@@ -371,19 +370,19 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                     aria-hidden="true"
                     class={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                       usingCustom()
-                        ? "border-sky-400 bg-sky-500 text-zinc-950"
-                        : "border-zinc-600 bg-zinc-900"
+                        ? "ap-line-accent ap-fill-accent ap-ink-well"
+                        : "ap-line-strong ap-fill-panel"
                     }`}
                   >
                     <Show when={usingCustom()}>
-                      <span class="h-1.5 w-1.5 rounded-full bg-white" />
+                      <span class="h-1.5 w-1.5 rounded-full ap-fill-well" />
                     </Show>
                   </span>
-                  <span class="text-[12.5px] font-medium text-zinc-100">{comp().label}…</span>
+                  <span class="text-sm font-medium ap-ink-default">{comp().label}…</span>
                 </button>
                 <Show when={usingCustom()}>
                   <div class="mt-2 pl-6">
-                    <input
+                    <Input
                       type="text"
                       aria-label={comp().label}
                       data-elicitation-custom-input={step.key}
@@ -398,7 +397,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                           companionTextByKey: { ...prev.companionTextByKey, [step.key]: val },
                         }));
                       }}
-                      class="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                      class="w-full rounded border ap-line-strong ap-fill-well px-2.5 py-1.5 text-sm ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
                     />
                   </div>
                 </Show>
@@ -410,12 +409,12 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
         <Show when={step.companion?.role === "user_note" && step.companion}>
           {(comp) => (
             <div class="pt-1">
-              <label class="block space-y-1">
-                <span class="block text-[11px] font-medium text-zinc-400">
+              <FieldLabel class="block space-y-1">
+                <span class="block text-xs font-medium ap-ink-muted">
                   {comp().label}
                   {comp().required ? " *" : " (optional)"}
                 </span>
-                <input
+                <Input
                   type="text"
                   aria-label={comp().label}
                   data-elicitation-note-input={step.key}
@@ -430,9 +429,9 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       companionTextByKey: { ...prev.companionTextByKey, [step.key]: val },
                     }));
                   }}
-                  class="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                  class="w-full rounded border ap-line-subtle ap-fill-well px-2.5 py-1.5 text-xs ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
                 />
-              </label>
+              </FieldLabel>
             </div>
           )}
         </Show>
@@ -476,8 +475,8 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                   }}
                   class={`flex w-full flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
                     isChecked()
-                      ? "border-sky-500/70 bg-sky-500/15 text-zinc-100"
-                      : "border-zinc-800 bg-zinc-950/70 text-zinc-200 hover:border-zinc-700 hover:bg-zinc-900/80"
+                      ? "ap-line-accent ap-fill-accent-surface ap-ink-default"
+                      : "ap-line-subtle ap-fill-well ap-ink-default ap-hover-line-strong ap-hover-fill-panel"
                   }`}
                 >
                   <div class="flex items-center gap-2">
@@ -485,29 +484,27 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       aria-hidden="true"
                       class={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                         isChecked()
-                          ? "border-sky-400 bg-sky-500 text-white"
-                          : "border-zinc-600 bg-zinc-900"
+                          ? "ap-line-accent ap-fill-accent ap-ink-well"
+                          : "ap-line-strong ap-fill-panel"
                       }`}
                     >
                       <Show when={isChecked()}>
                         <Icon name={Check} size={11} />
                       </Show>
                     </span>
-                    <span class="text-[12.5px] font-medium">{opt.title}</span>
+                    <span class="text-sm font-medium">{opt.title}</span>
                   </div>
                   <Show when={opt.description}>
-                    {(desc) => (
-                      <span class="pl-6 text-[11.5px] leading-snug text-zinc-400">{desc()}</span>
-                    )}
+                    {(desc) => <span class="pl-6 text-xs leading-snug ap-ink-muted">{desc()}</span>}
                   </Show>
                   <Show when={opt.preview}>
                     {(preview) => (
-                      <pre
+                      <CodeWell
                         data-elicitation-preview="true"
-                        class="ap-scroll mt-1 ml-6 max-h-36 overflow-auto rounded border border-zinc-800/90 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300"
+                        class="mt-1 ml-6 max-h-36 overflow-auto rounded border ap-line-subtle ap-fill-well px-2.5 py-1.5 font-mono text-xs ap-ink-default"
                       >
                         {preview()}
-                      </pre>
+                      </CodeWell>
                     )}
                   </Show>
                 </button>
@@ -520,8 +517,8 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               <div
                 class={`rounded-lg border px-3 py-2 transition-colors ${
                   usingCustom()
-                    ? "border-sky-500/70 bg-sky-500/15"
-                    : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
+                    ? "ap-line-accent ap-fill-accent-surface"
+                    : "ap-line-subtle ap-fill-well ap-hover-line-strong"
                 }`}
               >
                 <button
@@ -544,19 +541,19 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                     aria-hidden="true"
                     class={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                       usingCustom()
-                        ? "border-sky-400 bg-sky-500 text-white"
-                        : "border-zinc-600 bg-zinc-900"
+                        ? "ap-line-accent ap-fill-accent ap-ink-well"
+                        : "ap-line-strong ap-fill-panel"
                     }`}
                   >
                     <Show when={usingCustom()}>
                       <Icon name={Check} size={11} />
                     </Show>
                   </span>
-                  <span class="text-[12.5px] font-medium text-zinc-100">{comp().label}…</span>
+                  <span class="text-sm font-medium ap-ink-default">{comp().label}…</span>
                 </button>
                 <Show when={usingCustom()}>
                   <div class="mt-2 pl-6">
-                    <input
+                    <Input
                       type="text"
                       aria-label={comp().label}
                       data-elicitation-custom-input={step.key}
@@ -571,7 +568,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                           companionTextByKey: { ...prev.companionTextByKey, [step.key]: val },
                         }));
                       }}
-                      class="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                      class="w-full rounded border ap-line-strong ap-fill-well px-2.5 py-1.5 text-sm ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
                     />
                   </div>
                 </Show>
@@ -582,12 +579,12 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
 
         <Show when={step.companion?.role === "user_note" && step.companion}>
           {(comp) => (
-            <label class="block space-y-1 pt-1">
-              <span class="block text-[11px] font-medium text-zinc-400">
+            <FieldLabel class="block space-y-1 pt-1">
+              <span class="block text-xs font-medium ap-ink-muted">
                 {comp().label}
                 {comp().required ? " *" : " (optional)"}
               </span>
-              <input
+              <Input
                 type="text"
                 aria-label={comp().label}
                 data-elicitation-note-input={step.key}
@@ -602,9 +599,9 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                     companionTextByKey: { ...prev.companionTextByKey, [step.key]: val },
                   }));
                 }}
-                class="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+                class="w-full rounded border ap-line-subtle ap-fill-well px-2.5 py-1.5 text-xs ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
               />
-            </label>
+            </FieldLabel>
           )}
         </Show>
       </div>
@@ -620,7 +617,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
     return (
       <div class="space-y-1.5">
         <div class="relative flex items-center gap-1.5">
-          <input
+          <Input
             type={inputType()}
             aria-label={step.label}
             data-elicitation-input={step.key}
@@ -644,7 +641,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                 textByKey: { ...prev.textByKey, [step.key]: nextVal },
               }));
             }}
-            class="w-full rounded-lg border border-zinc-700/90 bg-zinc-950 px-3 py-2 text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+            class="w-full rounded-lg border ap-line-strong ap-fill-well px-3 py-2 text-sm ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
           />
           <Show when={step.isSecret}>
             <button
@@ -654,7 +651,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               onClick={() =>
                 setRevealedSecrets((prev) => ({ ...prev, [step.key]: !prev[step.key] }))
               }
-              class="shrink-0 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-2 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              class="shrink-0 rounded-lg border ap-line-strong ap-fill-panel px-2.5 py-2 ap-ink-default ap-hover-fill-raised disabled:opacity-50"
             >
               <Show when={isRevealed()} fallback={<Icon name={Eye} size={15} />}>
                 <Icon name={EyeOff} size={15} />
@@ -663,7 +660,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
           </Show>
         </div>
         <Show when={step.isSecret}>
-          <p class="text-[11px] text-amber-300/90">
+          <p class="text-xs ap-ink-privileged">
             Sent once in memory to the active agent process and stored only as [REDACTED].
           </p>
         </Show>
@@ -678,7 +675,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
       return (
         <div class="space-y-1.5">
           <div class="relative flex items-center gap-1.5">
-            <input
+            <Input
               type={isRevealed() ? "text" : "password"}
               inputMode={step.integer ? "numeric" : "decimal"}
               aria-label={step.label}
@@ -700,7 +697,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                   numberByKey: { ...prev.numberByKey, [step.key]: nextVal },
                 }));
               }}
-              class="w-full rounded-lg border border-zinc-700/90 bg-zinc-950 px-3 py-2 text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+              class="w-full rounded-lg border ap-line-strong ap-fill-well px-3 py-2 text-sm ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
             />
             <button
               type="button"
@@ -709,21 +706,21 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               onClick={() =>
                 setRevealedSecrets((prev) => ({ ...prev, [step.key]: !prev[step.key] }))
               }
-              class="shrink-0 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-2 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              class="shrink-0 rounded-lg border ap-line-strong ap-fill-panel px-2.5 py-2 ap-ink-default ap-hover-fill-raised disabled:opacity-50"
             >
               <Show when={isRevealed()} fallback={<Icon name={Eye} size={15} />}>
                 <Icon name={EyeOff} size={15} />
               </Show>
             </button>
           </div>
-          <p class="text-[11px] text-amber-300/90">
+          <p class="text-xs ap-ink-privileged">
             Sent once in memory to the active agent process and stored only as [REDACTED].
           </p>
         </div>
       );
     }
     return (
-      <input
+      <Input
         type="number"
         aria-label={step.label}
         data-elicitation-input={step.key}
@@ -740,7 +737,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             numberByKey: { ...prev.numberByKey, [step.key]: nextVal },
           }));
         }}
-        class="w-full rounded-lg border border-zinc-700/90 bg-zinc-950 px-3 py-2 text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
+        class="w-full rounded-lg border ap-line-strong ap-fill-well px-3 py-2 text-sm ap-ink-default ap-hint-subtle outline-none ap-focus-line-accent disabled:opacity-50"
       />
     );
   };
@@ -748,7 +745,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
   const renderBooleanInput = (step: ElicitationBooleanStep) => {
     const checked = () => currentDraft()?.booleanByKey[step.key] ?? step.defaultValue;
     return (
-      <label class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2.5 text-[12.5px] text-zinc-100 select-none hover:border-zinc-700">
+      <label class="flex cursor-pointer items-center gap-2.5 rounded-lg border ap-line-subtle ap-fill-well px-3 py-2.5 text-sm ap-ink-default select-none ap-hover-line-strong">
         <input
           type="checkbox"
           aria-label={step.label}
@@ -762,7 +759,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               booleanByKey: { ...prev.booleanByKey, [step.key]: nextVal },
             }));
           }}
-          class="h-4 w-4 rounded border-zinc-600 bg-zinc-900 accent-sky-500"
+          class="h-4 w-4 rounded ap-line-strong ap-fill-panel ap-control-accent"
         />
         <span>{step.label}</span>
       </label>
@@ -779,19 +776,19 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
           data-elicitation-delivery={elicit().delivery}
           data-elicitation-trust={elicit().trustLevel}
           onKeyDown={handleDockKeyDown}
-          class="mx-auto mb-2.5 w-full max-w-3xl rounded-xl border border-sky-500/35 bg-zinc-900/95 p-3.5 shadow-lg space-y-3"
+          class="mx-auto mb-2.5 w-full max-w-3xl rounded-xl border ap-line-accent ap-fill-panel p-3.5 shadow-lg space-y-3"
         >
           {/* Header badges */}
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2 py-0.5 font-mono text-[10.5px] font-semibold uppercase text-sky-300">
+              <span class="inline-flex items-center gap-1.5 rounded-md ap-fill-accent-surface px-2 py-0.5 font-mono text-xs font-semibold uppercase ap-ink-accent">
                 <Icon name={MessageSquare} size={13} />
                 {sourceBadgeLabel(elicit().sourceKind)}
               </span>
               <Show when={elicit().delivery === "async"}>
                 <span
                   data-elicitation-async="true"
-                  class="rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] text-indigo-200"
+                  class="rounded-full border ap-line-accent ap-fill-accent-surface px-2 py-0.5 font-mono text-xs ap-ink-accent"
                 >
                   Non-blocking (async)
                 </span>
@@ -802,7 +799,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               <Show when={queueCount() > 1}>
                 <span
                   data-elicitation-queue-count={queueCount()}
-                  class="rounded-full border border-zinc-700 bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                  class="rounded-full border ap-line-strong ap-fill-raised px-2 py-0.5 font-mono text-xs ap-ink-default"
                 >
                   1 / {queueCount()} pending
                 </span>
@@ -812,7 +809,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
               {(remaining) => (
                 <span
                   data-elicitation-countdown="true"
-                  class="rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200"
+                  class="rounded-full border ap-line-privileged ap-fill-privileged-surface px-2 py-0.5 font-mono text-xs ap-ink-privileged"
                 >
                   Auto-resolves in {remaining()}
                 </span>
@@ -825,9 +822,14 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             <div
               role="note"
               data-elicitation-untrusted-warning="true"
-              class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/45 px-2.5 py-2 text-[11.5px] text-amber-100"
+              class="flex items-start gap-2 rounded-lg border border-dashed px-2.5 py-2 text-xs"
+              style={{
+                color: "var(--untrusted-fg)",
+                background: "var(--untrusted-surface)",
+                "border-color": "var(--untrusted-border)",
+              }}
             >
-              <Icon name={ShieldAlert} size={15} class="mt-0.5 shrink-0 text-amber-300" />
+              <Icon name={ShieldAlert} size={15} class="mt-0.5 shrink-0" />
               <span>
                 External untrusted turn — verify before answering. Free-form and secret requests are
                 automatically blocked on untrusted threads.
@@ -837,7 +839,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
 
           {/* Prompt message */}
           <Show when={elicit().message}>
-            <p class="text-[13.5px] font-semibold leading-snug text-zinc-100">{elicit().message}</p>
+            <p class="text-sm font-semibold leading-snug ap-ink-default">{elicit().message}</p>
           </Show>
 
           {/* Multi-question stepper tabs (2+ questions) */}
@@ -845,7 +847,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             <div
               role="tablist"
               aria-label="Question steps"
-              class="flex flex-wrap items-center gap-1.5 border-b border-zinc-800 pb-2"
+              class="flex flex-wrap items-center gap-1.5 border-b ap-line-subtle pb-2"
             >
               <For each={steps()}>
                 {(step, idx) => {
@@ -863,17 +865,17 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       aria-selected={isCurrent()}
                       data-elicitation-step-tab={step.key}
                       onClick={() => updateDraft((prev) => ({ ...prev, activeStepIndex: idx() }))}
-                      class={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      class={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                         isCurrent()
-                          ? "border-sky-500/60 bg-sky-500/20 text-sky-100"
+                          ? "ap-line-accent ap-fill-accent-surface ap-ink-accent"
                           : hasErr()
-                            ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-                            : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                            ? "ap-line-danger ap-fill-danger-surface ap-ink-danger"
+                            : "ap-line-subtle ap-fill-well ap-ink-muted ap-hover-ink-default"
                       }`}
                     >
                       <span>{step.label}</span>
                       <Show when={answered()}>
-                        <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                        <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full ap-fill-success" />
                       </Show>
                     </button>
                   );
@@ -886,9 +888,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
           <Show
             when={currentStep()}
             keyed
-            fallback={
-              <p class="text-xs text-zinc-400">Confirm to continue or skip this request.</p>
-            }
+            fallback={<p class="text-xs ap-ink-muted">Confirm to continue or skip this request.</p>}
           >
             {(step) => (
               <div class="space-y-2" data-elicitation-step={step.key}>
@@ -899,16 +899,16 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                   }
                 >
                   <div>
-                    <div class="flex items-center gap-1.5 text-[12.5px] font-semibold text-zinc-100">
+                    <div class="flex items-center gap-1.5 text-sm font-semibold ap-ink-default">
                       <span>{step.label}</span>
                       <Show when={step.required}>
-                        <span class="text-amber-300" aria-hidden="true">
+                        <span class="ap-ink-privileged" aria-hidden="true">
                           *
                         </span>
                       </Show>
                     </div>
                     <Show when={step.description}>
-                      {(desc) => <p class="mt-0.5 text-[11.5px] text-zinc-400">{desc()}</p>}
+                      {(desc) => <p class="mt-0.5 text-xs ap-ink-muted">{desc()}</p>}
                     </Show>
                   </div>
                 </Show>
@@ -933,7 +933,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
 
                 <Show when={showValidation() && builtPayload()?.errorsByStepKey[step.key]}>
                   {(err) => (
-                    <p role="alert" data-elicitation-error={step.key} class="text-xs text-rose-300">
+                    <p role="alert" data-elicitation-error={step.key} class="text-xs ap-ink-danger">
                       {err()}
                     </p>
                   )}
@@ -950,7 +950,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             }
           >
             {(err) => (
-              <p role="alert" class="text-xs text-rose-300">
+              <p role="alert" class="text-xs ap-ink-danger">
                 {err()}
               </p>
             )}
@@ -961,14 +961,14 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             <p
               role="note"
               data-elicitation-supervisor-blocked="true"
-              class="text-[11.5px] text-amber-300"
+              class="text-xs ap-ink-privileged"
             >
               {!acceptAuth().allowed ? (acceptAuth() as { reason: string }).reason : ""}
             </p>
           </Show>
 
           {/* Footer actions */}
-          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t ap-line-subtle pt-2.5">
             <div class="flex items-center gap-1.5">
               <Show when={steps().length > 1}>
                 <button
@@ -981,7 +981,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       activeStepIndex: Math.max(0, activeStepIndex() - 1),
                     }))
                   }
-                  class="inline-flex items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                  class="inline-flex items-center gap-1 rounded-lg border ap-line-strong ap-fill-well px-2.5 py-1 text-xs ap-ink-default ap-hover-fill-raised disabled:opacity-40"
                 >
                   <Icon name={ChevronLeft} size={14} /> Prev
                 </button>
@@ -995,7 +995,7 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
                       activeStepIndex: Math.min(steps().length - 1, activeStepIndex() + 1),
                     }))
                   }
-                  class="inline-flex items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                  class="inline-flex items-center gap-1 rounded-lg border ap-line-strong ap-fill-well px-2.5 py-1 text-xs ap-ink-default ap-hover-fill-raised disabled:opacity-40"
                 >
                   Next <Icon name={ChevronRight} size={14} />
                 </button>
@@ -1003,37 +1003,38 @@ export function ElicitationPromptDock(props: ElicitationPromptDockProps) {
             </div>
 
             <div class="flex items-center gap-2">
-              <button
+              <Button
+                size="sm"
                 type="button"
                 data-elicitation-action="cancel"
                 disabled={
                   !props.isConnected || Boolean(props.isSubmitting) || !declineAuth().allowed
                 }
                 onClick={handleCancel}
-                class="rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-800 disabled:opacity-50"
               >
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
+                size="sm"
                 type="button"
                 data-elicitation-action="decline"
                 disabled={
                   !props.isConnected || Boolean(props.isSubmitting) || !declineAuth().allowed
                 }
                 onClick={handleDecline}
-                class="rounded-lg border border-zinc-700 bg-zinc-800/90 px-3 py-1.5 text-xs font-semibold text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
               >
                 Skip
-              </button>
-              <button
+              </Button>
+              <Button
+                size="sm"
                 type="button"
+                variant="primary"
                 data-elicitation-action="accept"
                 disabled={controlsLocked()}
                 onClick={handleAccept}
-                class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
               >
                 {props.isSubmitting ? "Submitting…" : "Submit"}
-              </button>
+              </Button>
             </div>
           </div>
         </section>

@@ -383,7 +383,7 @@ export function App() {
 
 function HostLoading(props: { failed: boolean }) {
   return (
-    <div role="status" class="p-4 text-sm text-zinc-300">
+    <div role="status" class="p-4 text-sm ap-ink-default">
       {props.failed ? tr("Failed to load hosts.") : tr("Loading…")}
     </div>
   );
@@ -2296,13 +2296,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       >
         <div
           data-pending-failover-ids={projectPendingFailoverIds()}
-          class="ap-root flex w-full flex-col overflow-hidden text-zinc-100"
+          class="ap-root flex w-full flex-col overflow-hidden ap-ink-default"
         >
           <Show when={pool?.problem()}>
             {(reason) => (
               <div
                 role="alert"
-                class="flex items-center gap-3 bg-amber-950 px-4 py-2 text-sm text-amber-100"
+                class="flex items-center gap-3 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
               >
                 {reason() === "missing"
                   ? tr("This host has been removed.")
@@ -2331,7 +2331,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
             {(owner) => (
               <div
                 role="alert"
-                class="flex items-center gap-3 bg-amber-950 px-4 py-2 text-sm text-amber-100"
+                class="flex items-center gap-3 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
               >
                 {tr("Connected to the same AnyProjects as {p1}.", {
                   p1: pool?.label(owner()) ?? owner(),
@@ -2352,7 +2352,10 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
             )}
           </Show>
           <Show when={textOnlyPreview()}>
-            <div role="alert" class="shrink-0 bg-amber-950 px-4 py-2 text-sm text-amber-100">
+            <div
+              role="alert"
+              class="shrink-0 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
+            >
               {tr(
                 "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",
               )}

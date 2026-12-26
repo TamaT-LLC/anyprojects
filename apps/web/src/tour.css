@@ -18,17 +18,17 @@
 }
 .tour-progress {
   font-size: 12px;
-  color: #9ed7ff;
+  color: var(--accent-fg);
   font-variant-numeric: tabular-nums;
 }
 .tour-progress :where(span) + span {
   height: 3px;
   flex: 1;
-  background: #ffffff20;
+  background: color-mix(in srgb, var(--fg-default) 12.5%, transparent);
   border-radius: 4px;
 }
 .tour-progress .filled {
-  background: #94d5ff;
+  background: var(--accent-fg);
 }
 .tour-stage {
   position: relative;
@@ -38,23 +38,32 @@
   padding: 26px 12px 16px;
   margin-bottom: 14px;
   border-radius: 14px;
-  border: 1px solid #c3d6e7;
+  border: 1px solid color-mix(in srgb, var(--fg-default), var(--accent-fg) 50%);
   background:
-    radial-gradient(#608db42b 0.8px, transparent 1px) 0 0 / 14px 14px,
-    linear-gradient(#f7fbff, #e5eff8);
+    radial-gradient(
+      color-mix(
+          in srgb,
+          color-mix(in srgb, var(--bg-well), var(--accent-fg) 65%) 16.9%,
+          transparent
+        )
+        0.8px,
+      transparent 1px
+    )
+    0 0 / 14px 14px,
+    linear-gradient(var(--fg-default), color-mix(in srgb, var(--fg-default), var(--accent-fg) 16%));
   font-size: 13px;
   font-weight: 500;
-  color: #172e42;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 21%);
 }
 .tour-stage small {
   position: absolute;
   right: 10px;
   top: 6px;
-  color: #48627a;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 45%);
   font-size: 11px;
 }
 .tour-stage svg {
-  color: #17649c;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 46%);
   flex-shrink: 0;
 }
 .tour-stage > div:where(:not(.tour-phone)) {
@@ -65,9 +74,10 @@
 .tour-team > div:where(:first-child),
 .tour-stack > div,
 .tour-phone {
-  background: #fff;
-  border: 1px solid #c4d7e7;
-  box-shadow: 0 2px 5px #173a5310;
+  background: var(--fg-default);
+  border: 1px solid color-mix(in srgb, var(--fg-default), var(--accent-fg) 49%);
+  box-shadow: 0 2px 5px
+    color-mix(in srgb, color-mix(in srgb, var(--bg-well), var(--accent-fg) 26%) 6.3%, transparent);
   border-radius: 10px;
   padding: 9px;
 }
@@ -90,13 +100,13 @@
   width: 152px;
   margin: auto;
   background: var(--blue);
-  border-color: #69ace0;
+  border-color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 80%);
 }
 .tour-branches {
   width: 68%;
   margin: 16px auto 0;
   height: 17px;
-  border: 1px solid #487da5;
+  border: 1px solid color-mix(in srgb, var(--bg-well), var(--accent-fg) 58%);
   border-bottom: 0;
   border-radius: 6px 6px 0 0;
   position: relative;
@@ -105,7 +115,7 @@
   content: "";
   position: absolute;
   width: 1px;
-  background: #487da5;
+  background: color-mix(in srgb, var(--bg-well), var(--accent-fg) 58%);
   left: 50%;
   top: -17px;
   bottom: 0;
@@ -116,27 +126,27 @@
 }
 .tour-stack strong {
   font-weight: 500;
-  color: #134f7e;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 36%);
   text-align: center;
 }
 .tour-stack span {
   margin-left: auto;
-  color: #08634f;
+  color: color-mix(in srgb, var(--bg-well), var(--success-fg) 46%);
   text-align: right;
 }
 .tour-stack time {
-  color: #48627a;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 45%);
   font-variant-numeric: tabular-nums;
 }
 .tour-stack .tour-meter {
   width: 30%;
   height: 7px;
-  background: #d9e6ef;
+  background: color-mix(in srgb, var(--fg-default), var(--accent-fg) 28%);
   border-radius: 8px;
 }
 .tour-meter span {
   display: block;
-  background: #11856c;
+  background: color-mix(in srgb, var(--bg-well), var(--success-fg) 61%);
   height: 100%;
   margin: 0;
   border-radius: 8px;
@@ -145,32 +155,33 @@
 .tour-compare span,
 .tour-phone b {
   background: var(--blue);
-  color: #102538;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 17%);
   border-radius: 6px;
   padding: 4px 6px;
   font-size: 12px;
 }
 .tour-compare > div:nth-child(2) {
-  background: #dfedff;
-  border-color: #4386bd;
+  background: color-mix(in srgb, var(--fg-default), var(--accent-fg) 22%);
+  border-color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 62%);
 }
 .tour-compare > :where(div:first-child) span {
   background: transparent;
-  color: #155886;
+  color: color-mix(in srgb, var(--bg-well), var(--accent-fg) 40%);
 }
 .tour-compare > :where(div:last-child) span {
   border-radius: 20px;
-  background: #a6ecd1;
+  background: var(--success-fg);
 }
 .tour-phone {
   padding: 14px;
   border-radius: 18px;
   display: grid;
   gap: 10px;
-  box-shadow: 0 8px 22px #173a5326;
+  box-shadow: 0 8px 22px
+    color-mix(in srgb, color-mix(in srgb, var(--bg-well), var(--accent-fg) 26%) 14.9%, transparent);
 }
 .tour-phone > span {
-  color: #08634f;
+  color: color-mix(in srgb, var(--bg-well), var(--success-fg) 46%);
 }
 .tour-phone > div:last-child {
   justify-content: space-between;

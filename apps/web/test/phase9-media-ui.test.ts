@@ -1783,7 +1783,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     );
     expect(coordAlerts).toHaveLength(1);
     expect(coordAlerts[0]?.props["role"]).toBe("alert");
-    expect(coordAlerts[0]?.props["class"]).toContain("max-w-[var(--measure)]");
+    expect(coordAlerts[0]?.props["class"]).toContain("ap-chat-measure");
     expect(collectText(coordAlerts[0] as TestNode)).toContain("timed out after 120000ms");
     expect(collectText(coordAlerts[0] as TestNode)).toContain("Couldn’t get a response.");
     coordTimeline.dispose();

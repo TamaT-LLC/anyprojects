@@ -408,13 +408,13 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
                     {(item) => (
                       <button
                         type="button"
-                        class="flex items-center gap-3 rounded-xl border border-white/10 bg-black/20 p-3 text-left hover:border-sky-300/50"
+                        class="flex items-center gap-3 rounded-xl border ap-line-subtle ap-fill-well-soft p-3 text-left ap-hover-line-accent"
                         onClick={() => navigate(item)}
                       >
-                        <Icon name={item.icon} class="shrink-0 text-sky-300" size={19} />
+                        <Icon name={item.icon} class="shrink-0 ap-ink-accent" size={19} />
                         <span>
                           <strong class="block font-medium">{item.title}</strong>
-                          <span class="mt-1 block text-xs leading-relaxed text-zinc-400">
+                          <span class="mt-1 block text-xs leading-relaxed ap-ink-muted">
                             {item.hint}
                           </span>
                         </span>
@@ -429,26 +429,26 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
             }
           >
             <div aria-live="polite" aria-atomic="true">
-              <div class="mt-3 flex items-center gap-3 text-xs text-sky-300">
+              <div class="mt-3 flex items-center gap-3 text-xs ap-ink-accent">
                 {index() + 1} / {steps().length}
-                <div class="h-1 flex-1 overflow-hidden rounded-full bg-white/10">
+                <div class="h-1 flex-1 overflow-hidden rounded-full ap-fill-raised">
                   <div
-                    class="h-full bg-sky-300"
+                    class="h-full ap-fill-accent"
                     style={{ width: `${(100 * (index() + 1)) / steps().length}%` }}
                   />
                 </div>
               </div>
 
               <p>{step().body}</p>
-              <div class="rounded-xl border border-white/10 bg-black/20 p-4">
-                <div class="mb-3 flex items-center gap-2 text-xs text-sky-300">
+              <div class="rounded-xl border ap-line-subtle ap-fill-well-soft p-4">
+                <div class="mb-3 flex items-center gap-2 text-xs ap-ink-accent">
                   <Show when={step()} keyed>
                     {(current) => <Icon name={current.icon} size={16} />}
                   </Show>
                   {step().label}
-                  <span class="ml-auto text-zinc-400">{tr("Example")}</span>
+                  <span class="ml-auto ap-ink-muted">{tr("Example")}</span>
                 </div>
-                <div class="whitespace-pre-line rounded-lg bg-white/5 p-3 text-sm">
+                <div class="whitespace-pre-line rounded-lg ap-fill-raised p-3 text-sm">
                   {step().example}
                 </div>
               </div>

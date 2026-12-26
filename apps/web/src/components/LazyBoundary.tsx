@@ -3,7 +3,7 @@ import { t as tr } from "../i18n/index.js";
 
 export function PanelLoadingFallback(props: { readonly label: string }) {
   return (
-    <p role="status" class="py-4 text-center text-xs text-zinc-400">
+    <p role="status" class="py-4 text-center text-xs ap-ink-muted">
       {props.label}
     </p>
   );
@@ -33,12 +33,12 @@ export function PanelErrorBoundary(props: {
             role="alert"
             class={
               props.modal
-                ? "w-full max-w-md space-y-2.5 rounded-2xl border border-rose-500/40 bg-zinc-950 p-4 text-xs text-rose-200 shadow-2xl"
-                : "space-y-2 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200"
+                ? "w-full max-w-md space-y-2.5 rounded-2xl border ap-line-danger ap-fill-well p-4 text-xs ap-ink-danger shadow-2xl"
+                : "space-y-2 rounded-xl border ap-line-danger ap-fill-danger-surface p-3 text-xs ap-ink-danger"
             }
           >
             <p class="font-medium">{props.title ?? tr("Couldn't load this panel.")}</p>
-            <p class="break-words text-rose-300/90">{describePanelLoadError(err)}</p>
+            <p class="break-words ap-ink-danger">{describePanelLoadError(err)}</p>
             <div class="flex flex-wrap gap-2">
               <button type="button" class="ap-small" onClick={reset}>
                 {tr("Retry")}
@@ -59,7 +59,7 @@ export function PanelErrorBoundary(props: {
 
         if (props.modal) {
           return (
-            <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+            <div class="fixed inset-0 z-50 flex items-center justify-center ap-fill-well-dim p-4">
               {card}
             </div>
           );

@@ -15,25 +15,7 @@
     "tour.css"
   ],
   "counts": {
-    "App.tsx": 8,
-    "arena.css": 35,
-    "components/ArenaSplitView.tsx": 72,
-    "components/Attachments.tsx": 3,
-    "components/ChatTimeline.tsx": 253,
-    "components/ElicitationPromptDock.tsx": 199,
-    "components/LazyBoundary.tsx": 9,
-    "components/McpReadinessBanner.tsx": 9,
-    "components/RepositoryControls.tsx": 4,
-    "components/Tour.tsx": 13,
-    "components/WorkspaceHeader.tsx": 3,
     "components/formal-verification.css": 3,
-    "engine-usage.css": 2,
-    "html-artifact.css": 14,
-    "markdown.css": 84,
-    "mermaid-diagram.ts": 13,
-    "model-picker.css": 8,
-    "motion.css": 6,
-    "styles.css": 179,
-    "tour.css": 28
+    "styles.css": 179
   }
 }

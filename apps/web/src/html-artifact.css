@@ -46,7 +46,7 @@
 }
 .ap-surface-pane pre {
   padding: 14px;
-  background: #09090b;
+  background: var(--bg-well);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   border-radius: 10px;
@@ -63,7 +63,7 @@
   background: var(--panel);
   white-space: pre-wrap;
 }
-@media (max-width: 1059px) {
+@media (width < 1060px) {
   .ap-surface-pane {
     position: fixed;
     inset: 0;
@@ -80,10 +80,10 @@
   position: static;
   width: 100%;
   max-width: 100%;
-  border: 1px solid #3f3f46;
+  border: 1px solid var(--border-strong);
   border-radius: 0.875rem;
-  background: #18181b;
-  color: #fafafa;
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   font-size: 0.8125rem;
   overflow: hidden;
 }
@@ -92,7 +92,7 @@
   position: fixed;
   inset: 0;
   z-index: 49;
-  background: rgb(0 0 0 / 70%);
+  background: color-mix(in srgb, var(--bg-well) 70%, transparent);
 }
 .ap-html-card[aria-modal="true"] {
   position: fixed;
@@ -121,26 +121,26 @@
 .ap-html-card header span,
 .ap-html-card p {
   font-size: 0.75rem;
-  color: #a1a1aa;
+  color: var(--fg-muted);
 }
 .ap-html-card p {
   padding: 0 1rem 0.25rem;
-  color: #d4d4d8;
+  color: var(--fg-default);
 }
 .ap-html-card .ap-html-warning {
-  color: #fcd34d;
+  color: var(--privileged-fg);
 }
 .ap-html-card button {
   padding: 0.35rem 0.625rem;
-  border: 1px solid #52525b;
+  border: 1px solid var(--border-strong);
   border-radius: 0.5rem;
 }
 .ap-html-card button:hover {
-  background: #3f3f46;
+  background: var(--border-strong);
 }
 .ap-html-card button[data-html-start] {
-  color: #18181b;
-  background: #f4f4f5;
+  color: var(--bg-canvas);
+  background: var(--fg-default);
 }
 .ap-html-actions button:last-child {
   margin-left: auto;
@@ -159,7 +159,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow: auto;
-  background: #09090b;
+  background: var(--bg-well);
   font-size: 0.75rem;
 }
 .ap-html-card[aria-modal="true"] pre {
