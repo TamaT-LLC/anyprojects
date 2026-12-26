@@ -2102,6 +2102,16 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (!sendFrame(request)) finish();
     });
   }
+  function getSpaceAvatarsHttpTarget() {
+    if (store.state.authContext.mode !== "local") return null;
+    const target = getAttachmentHttpTarget();
+    return target
+      ? {
+          url: new URL("/api/space/avatars", target.endpointUrl).href,
+          headers: { ...target.headers },
+        }
+      : null;
+  }
   function getAttachmentHttpTarget(): AttachmentHttpTarget | null {
     if (
       !workspaceVerified() ||
@@ -4428,6 +4438,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     changeRepository,
     createThread,
     transferAttachment,
+    getSpaceAvatarsHttpTarget,
     getAttachmentHttpTarget,
     markAttachmentHttpUnavailable,
     sendPrompt,

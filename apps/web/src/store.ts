@@ -17,6 +17,7 @@ import {
   type HtmlArtifactSummary,
   type IntegrationTrain,
   type IssuedDeviceToken,
+  inferModelFamily,
   isCommandAllowedForAuthContext,
   isTrashExpired,
   type LibraryItem,
@@ -47,6 +48,9 @@ import {
   type SharedContextEntry,
   type SharedContextProposal,
   type SharedContextState,
+  type SpaceArenaSummary,
+  type SpaceFolderLockEntry,
+  type SpaceRepositorySummary,
   type SubscriptionConfig,
   type SubscriptionRecord,
   type SystemEvent,
@@ -166,6 +170,11 @@ export interface WorkspaceStoreState {
   projects: Record<string, Project>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
+  spaceRepositorySummaries: SpaceRepositorySummary[];
+  spaceArenaSummaries: SpaceArenaSummary[];
+  spaceFolderLocksEpoch: string | null;
+  spaceFolderLocksRevision: number;
+  spaceFolderLocksByRepoId: Record<string, SpaceFolderLockEntry>;
   threadSummaries: Record<string, ProjectThreadSummary>;
   libraryItems: LibraryItem[];
   turns: Record<string, Turn>;
@@ -917,6 +926,11 @@ function createInitialState(): WorkspaceStoreState {
     repositories: {},
     threads: {},
     threadSummaries: {},
+    spaceRepositorySummaries: [],
+    spaceArenaSummaries: [],
+    spaceFolderLocksEpoch: null,
+    spaceFolderLocksRevision: 0,
+    spaceFolderLocksByRepoId: {},
     libraryItems: [],
     turns: {},
     latestTurnIdByThread: {},
@@ -1488,11 +1502,13 @@ export function createWorkspaceStore(
     previous: ProjectThreadSummary | undefined,
     pendingInteractive: readonly HtmlArtifactSummary[],
     hasWorktreesSnapshot = true,
+    latest: Turn | null | undefined = state.turns[state.latestTurnIdByThread[thread.id] ?? ""],
   ): ProjectThreadSummary {
     const conflictCount =
       conflictsByThread[thread.id]?.length ??
       thread.conflictDetails?.length ??
       thread.conflictThreadIds.length;
+    const executionModel = latest?.executionModel ?? thread.routing?.model ?? thread.preferredModel;
     const rawBranch = worktreesByThread[thread.id]?.branchName;
     const worktreeBranch =
       rawBranch && rawBranch.length > 0
@@ -1512,6 +1528,15 @@ export function createWorkspaceStore(
       ...(thread.readOnly ? { readOnly: true } : {}),
       remindAt: thread.remindAt,
       worktreeBranch,
+      ...(thread.role === "worker" ? { repoId: thread.repoId } : {}),
+      ...(thread.additionalWriteRepoIds?.length
+        ? { additionalWriteRepoIds: thread.additionalWriteRepoIds }
+        : {}),
+      arenaGroupId: thread.arenaGroupId,
+      reviewOfThreadId: thread.routing?.reviewOfThreadId ?? null,
+      executionModel,
+      modelFamily:
+        thread.routing?.family ?? inferModelFamily(thread.preferredEngine, executionModel),
       ...(thread.status === "idle" && previous?.interruptedByRestart
         ? { interruptedByRestart: true }
         : {}),
@@ -2033,6 +2058,14 @@ export function createWorkspaceStore(
       }
 
       case "repositories.changed": {
+        setState("spaceRepositorySummaries", [
+          ...state.spaceRepositorySummaries.filter((r) => r.projectId !== op.projectId),
+          ...op.repositories.map(({ id, projectId, kind }) => ({
+            id,
+            projectId,
+            kind: kind ?? "git",
+          })),
+        ]);
         invalidateRepositoryDiffs(op.projectId, op.repositories, state.threads);
         setState(
           "repositories",
@@ -2088,6 +2121,7 @@ export function createWorkspaceStore(
             setState("latestTurnIdByThread", op.turn.threadId, op.turn.id);
           }
         }
+        syncActiveThreadSummary(op.turn.threadId);
         break;
       }
 
@@ -2275,6 +2309,14 @@ export function createWorkspaceStore(
       }
 
       case "arena.upserted": {
+        const { id, projectId, status, workerThreadIds, library } = op.arena;
+        const arenas = state.spaceArenaSummaries.filter((a) => a.id !== id);
+        if (
+          (status === "running" || status === "ready") &&
+          (!library || library.status === "active")
+        )
+          arenas.push({ id, projectId, status, candidateThreadIds: [...workerThreadIds] });
+        setState("spaceArenaSummaries", arenas);
         setState("arenas", op.arena.id, cloneArenaGroup(op.arena));
         break;
       }
@@ -2592,6 +2634,7 @@ export function createWorkspaceStore(
                 (nextTimeline[thread.id] ?? []).map((id) => nextItems[id]),
               )),
         hasWorktreesSnapshot,
+        nextTurns[nextLatestTurnIdByThread[thread.id] ?? ""] ?? null,
       );
     }
     const nextSubscriptions = cloneSubscriptionsRecord(snap.subscriptions);
@@ -2780,6 +2823,12 @@ export function createWorkspaceStore(
 
     batch(() => {
       setState("epoch", frame.epoch);
+      if (state.spaceFolderLocksEpoch !== frame.epoch)
+        setState({
+          spaceFolderLocksEpoch: frame.epoch,
+          spaceFolderLocksRevision: 0,
+          spaceFolderLocksByRepoId: {},
+        });
       setState("seq", frame.seq);
       setState("projectId", snap.projectId);
       setState("loadedProjectId", snap.projectId);
@@ -3589,7 +3638,13 @@ export function createWorkspaceStore(
       case "command.error":
         onCommandError(frame);
         break;
+      case "space.folderLocks":
+        onSpaceFolderLocks(frame);
+        break;
       case "threadSummaries":
+        if (frame.repositorySummaries)
+          setState("spaceRepositorySummaries", [...frame.repositorySummaries]);
+        if (frame.arenaSummaries) setState("spaceArenaSummaries", [...frame.arenaSummaries]);
         applyThreadSummaries(frame.summaries, frame.projects, frame.libraryItems);
         break;
       case "system":
@@ -3604,6 +3659,19 @@ export function createWorkspaceStore(
     }
   }
 
+  function onSpaceFolderLocks(frame: Extract<ServerFrame, { t: "space.folderLocks" }>) {
+    if (state.epoch !== null && state.epoch !== frame.epoch) return;
+    if (
+      state.spaceFolderLocksEpoch === frame.epoch &&
+      frame.revision <= state.spaceFolderLocksRevision
+    )
+      return;
+    setState({
+      spaceFolderLocksEpoch: frame.epoch,
+      spaceFolderLocksRevision: frame.revision,
+      spaceFolderLocksByRepoId: { ...frame.byRepoId },
+    });
+  }
   function applyThreadSummaries(
     summaries: readonly ProjectThreadSummary[],
     projects?: readonly Project[],
@@ -3967,6 +4035,7 @@ export function createWorkspaceStore(
     selectArena,
     selectProject,
     selectProjectThread,
+    onSpaceFolderLocks,
     applyThreadSummaries,
     setEngineUsage,
     onSystemEvent,

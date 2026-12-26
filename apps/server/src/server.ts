@@ -1161,6 +1161,7 @@ export async function startAnyProjectsServer(
           });
         }
 
+        wsGateway.bindFolderLocks(sessionManager.folderWriters);
         wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
         wsGateway.setCreatePullRequestHandler((commandId, payload, decisionResolution) =>
           commandQueue.withProjectOperation(payload.projectId, () =>

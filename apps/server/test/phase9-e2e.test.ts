@@ -783,6 +783,7 @@ describe("Phase 9 end-to-end Media Artifact integration", () => {
               frame.t === "delta" ||
               frame.t === "stream" ||
               frame.t === "threadSummaries" ||
+              frame.t === "space.folderLocks" ||
               frame.t === "system"
             ) {
               continue;

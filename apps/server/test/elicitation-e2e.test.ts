@@ -531,7 +531,7 @@ describe("ACP Form Elicitation Phase 2 Server & Persistence E2E", () => {
     const sink = new EventSink(upgraded);
     try {
       const version = Number(upgraded.writer.pragma("user_version", { simple: true }));
-      expect(version).toBe(26);
+      expect(version).toBe(27);
 
       // Start an unaffiliated @chats thread & turn and commit RequestElicitation (NULL project_id decision of kind='question')
       let state = createEmptyOrchestratorState();

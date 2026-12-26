@@ -852,7 +852,7 @@ describe("UX log-driven improvements (server)", () => {
     for (let i = 0; i < 2; i++) {
       const upgraded = new MainDb(path);
       try {
-        expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(26);
+        expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(27);
         expect(
           upgraded.writer
             .prepare("SELECT max_autonomous_turns FROM projects WHERE id = 'p1'")
@@ -884,7 +884,7 @@ describe("UX log-driven improvements (server)", () => {
     db.close();
     const upgraded = new MainDb(path);
     try {
-      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(26);
+      expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(27);
       expect(upgraded.listToolCallsForThread("coord")[0]).toMatchObject({
         id: "tc1",
         failureAttribution: null,

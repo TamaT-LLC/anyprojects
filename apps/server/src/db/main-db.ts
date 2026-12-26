@@ -93,6 +93,7 @@ import {
   DEFAULT_SNAPSHOT_TIMELINE_LIMIT,
   DEFAULT_TIMELINE_PAGE_LIMIT,
   type ElicitationFormSchema,
+  inferModelFamily,
   isHidden,
   isPermissionMode,
   isSurfaceValues,
@@ -167,7 +168,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
-const MAIN_DB_SCHEMA_VERSION = 26;
+const MAIN_DB_SCHEMA_VERSION = 27;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -568,6 +569,12 @@ interface RawThreadRow extends LibraryRow {
 }
 
 interface RawThreadSummaryRow extends LibraryRow {
+  repo_id: string | null;
+  additional_write_repo_ids_json: string | null;
+  arena_group_id: string | null;
+  preferred_model: string | null;
+  routing_json: string | null;
+  execution_model: string | null;
   id: string;
   project_id: string | null;
   role: Thread["role"];
@@ -1559,7 +1566,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 91 &&
+      ) === 93 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -3869,6 +3876,13 @@ export class MainDb {
     const out: ProjectThreadSummary[] = [];
     for (const row of rows) {
       const branch = worktreeBranches.get(row.id) ?? null;
+      const routing = row.routing_json
+        ? (parseJsonRecord(row.routing_json) as Partial<WorkerRoutingMetadata> | null)
+        : null;
+      const executionModel = row.execution_model ?? routing?.model ?? row.preferred_model;
+      const additional = row.additional_write_repo_ids_json
+        ? parseStringArray(row.additional_write_repo_ids_json)
+        : [];
       out.push({
         ...libraryFields(row),
         id: row.id,
@@ -3881,6 +3895,12 @@ export class MainDb {
         ...(row.read_only !== undefined && row.read_only !== 0 ? { readOnly: true } : {}),
         remindAt: row.remind_at,
         worktreeBranch: branch,
+        ...(row.role === "worker" ? { repoId: row.repo_id } : {}),
+        ...(additional.length ? { additionalWriteRepoIds: additional } : {}),
+        arenaGroupId: row.arena_group_id,
+        reviewOfThreadId: routing?.reviewOfThreadId ?? null,
+        modelFamily: routing?.family ?? inferModelFamily(row.preferred_engine, executionModel),
+        executionModel,
         pendingPrivilegedCount: pendingPrivileged.has(row.id) ? 1 : 0,
         pendingPermissionCount: pendingCounts.get(row.id) ?? 0,
         pendingInteractiveCount: surfaces.get(row.id)?.length ?? 0,
@@ -3904,7 +3924,7 @@ export class MainDb {
     const threadRows = (
       noHiddenProjects
         ? this.prepareRead(
-            `SELECT id, project_id, role, origin, title, preferred_engine, status,
+            `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=threads.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
                     read_only, remind_at, conflict_thread_ids_json, updated_at,
                     library_status, library_changed_at, library_version,
                     ${buildInterruptedByRestartSql("threads")}
@@ -3913,7 +3933,7 @@ export class MainDb {
              ORDER BY created_at ASC`,
           ).all()
         : this.prepareRead(
-            `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+            `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
                     th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                     th.library_status, th.library_changed_at, th.library_version,
                     ${buildInterruptedByRestartSql("th")}
@@ -3986,7 +4006,7 @@ export class MainDb {
     if (uniqueIds.length === 1) {
       const id = uniqueIds[0] as string;
       const singleThread = this.prepareRead(
-        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
                 ${buildInterruptedByRestartSql("th")}
@@ -4021,7 +4041,7 @@ export class MainDb {
     } else {
       const idsJson = JSON.stringify(uniqueIds);
       threadRows = this.prepareRead(
-        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
                 ${buildInterruptedByRestartSql("th")}
@@ -4297,6 +4317,30 @@ export class MainDb {
   }
 
   /** Lists attached repositories belonging to active (non-archived, non-trashed) projects. */
+  visibleSpaceThreadIds(ids: readonly string[]) {
+    const rows = this.prepareRead(`SELECT th.id FROM threads th ${VISIBLE_THREAD_JOIN}
+ WHERE ${VISIBLE_THREAD_WHERE} AND th.status <> 'archived' AND th.id IN (SELECT value FROM json_each(?))`).all(
+      JSON.stringify(ids),
+    ) as { id: string }[];
+    return new Set(rows.map((row) => row.id));
+  }
+  readSpaceCatalogSummaries(_noHiddenProjects = false) {
+    const repositorySummaries = this.listActiveProjectRepositories().map(
+      ({ id, projectId, kind }) => ({ id, projectId, kind: kind ?? ("git" as const) }),
+    );
+    const rows = this.prepareRead(
+      `SELECT a.id,a.project_id,a.status,a.worker_thread_ids_json FROM arenas a JOIN projects p ON p.id=a.project_id WHERE p.library_status='active' AND a.library_status='active' AND a.status IN ('running','ready')`,
+    ).all() as Pick<RawArenaRow, "id" | "project_id" | "status" | "worker_thread_ids_json">[];
+    return {
+      repositorySummaries,
+      arenaSummaries: rows.map((row) => ({
+        id: row.id,
+        projectId: row.project_id,
+        status: row.status,
+        candidateThreadIds: parseStringArray(row.worker_thread_ids_json),
+      })),
+    };
+  }
   listActiveProjectRepositories(): ProjectRepository[] {
     const rows = this.prepareRead(
       `SELECT r.*
