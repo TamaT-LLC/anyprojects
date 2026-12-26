@@ -1,0 +1,331 @@
+import type {
+  buildSpaceFloorViewModel,
+  ProjectThreadSummary,
+  UiLocale,
+} from "@anyprojects/contracts";
+import { type Accessor, createMemo, For, type JSX, Show } from "solid-js";
+import { Badge, Button, Card } from "../ui/index.js";
+import {
+  deriveSpaceAgentState,
+  formatSpaceRoleLabel,
+  formatSpaceSlotLabel,
+  formatSpaceStateLabel,
+} from "./space-meta.js";
+
+type Floor = ReturnType<typeof buildSpaceFloorViewModel>;
+type Room = Floor["rooms"][number];
+type Seat = Room["commandDesk"][number];
+type Agent = Seat["reviewers"][number];
+// 投影ごとに変わるオブジェクト参照と、DOM の寿命を決める ID を分離する。
+function ById<T extends object>(props: {
+  each: readonly T[];
+  by: (item: T) => string;
+  children: (item: Accessor<T>) => JSX.Element;
+  fallback?: JSX.Element;
+}) {
+  const items = createMemo(
+    () => new Map(props.each.map((item) => [props.by(item), item] as const)),
+  );
+  return (
+    <For each={[...items().keys()]} fallback={props.fallback}>
+      {(id) => <Show when={items().get(id)}>{(item) => props.children(item)}</Show>}
+    </For>
+  );
+}
+const threadKey = (a: Agent) => a.threadId;
+export interface Space2DFloorProps {
+  floor: Floor;
+  summariesById: Readonly<Record<string, ProjectThreadSummary>>;
+  repoNamesById?: Readonly<Record<string, string>>;
+  arenaTitlesById?: Readonly<Record<string, string>>;
+  recentCompletedUntilByThreadId?: Readonly<Record<string, number>>;
+  nowMs?: number;
+  locale: UiLocale;
+  selectedThreadId: string | null;
+  focusedProjectId: string | null;
+  onSelectRoom: (projectId: string) => void;
+  onSelectAgent: (projectId: string, threadId: string) => void;
+  onRequestNewWorker?: (projectId: string) => void;
+}
+const touch = {
+  "min-height": "44px",
+  "max-width": "100%",
+  "white-space": "normal",
+  "flex-wrap": "wrap",
+  height: "auto",
+} as const;
+function selectionStyle(selected: boolean) {
+  return {
+    ...touch,
+    background: "var(--bg-raised)",
+    border: selected ? "2px solid var(--accent-fg)" : "2px solid var(--border-strong)",
+  };
+}
+const row = "flex flex-wrap items-center gap-2 min-w-0";
+export function Space2DFloor(p: Space2DFloorProps) {
+  const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
+  const locks = createMemo(() =>
+    Object.fromEntries(
+      p.floor.rooms.flatMap((r) => r.folderStudios.map((s) => [s.repoId, s.lock] as const)),
+    ),
+  );
+  const rooms = createMemo(() => [...p.floor.rooms].sort((a, b) => a.index - b.index));
+  function project(room: Accessor<Room>) {
+    const id = room().projectId;
+    const agents = createMemo(() => {
+      const seats = [
+        ...room().commandDesk,
+        ...room().worktreeDesks,
+        ...room().folderStudios.flatMap((s) => s.agents),
+      ];
+      return [
+        ...seats.flatMap((s) => [s, ...s.reviewers]),
+        ...room().booths.flatMap((b) => b.candidates),
+      ];
+    });
+    function pill(a: Accessor<Agent>, review = false) {
+      return (
+        <Show when={p.summariesById[a().threadId]}>
+          {(summary) => {
+            const state = createMemo(() =>
+              deriveSpaceAgentState(
+                summary(),
+                locks(),
+                p.nowMs ?? Date.now(),
+                p.recentCompletedUntilByThreadId,
+              ),
+            );
+            return (
+              <Button
+                class="min-h-11 min-w-0 gap-2"
+                style={selectionStyle(p.selectedThreadId === a().threadId)}
+                data-space-thread-id={a().threadId}
+                data-space-model-family={summary().modelFamily ?? a().slot}
+                data-space-state={state().state}
+                data-space-lod={a().lod}
+                aria-pressed={p.selectedThreadId === a().threadId}
+                variant="secondary"
+                onClick={() => p.onSelectAgent(id, a().threadId)}
+              >
+                <span aria-hidden="true">{a().lod === "orb" ? "●" : "◆"}</span>
+                <strong>{formatSpaceSlotLabel(a().slot, p.locale)}</strong>
+                <span>
+                  {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)} ·{" "}
+                  {summary().title}
+                </span>
+                <Badge tone={state().tone}>{formatSpaceStateLabel(state().state, p.locale)}</Badge>
+                <Show when={p.floor.you?.threadId === a().threadId}>
+                  <Badge tone="accent">YOU</Badge>
+                </Show>
+              </Button>
+            );
+          }}
+        </Show>
+      );
+    }
+    function pair(s: Accessor<Seat>) {
+      return (
+        <div class={row}>
+          {pill(s)}
+          <Show when={s().reviewers.length}>
+            <div
+              class={row}
+              data-space-review-of={s().threadId}
+              style={{ "border-left": "2px solid var(--accent-fg)", "padding-left": "0.5rem" }}
+            >
+              <ById by={threadKey} each={s().reviewers}>
+                {(a) => pill(a, true)}
+              </ById>
+            </div>
+          </Show>
+        </div>
+      );
+    }
+    return (
+      <section
+        aria-label={room().name}
+        class="min-w-0"
+        data-space-project-id={id}
+        data-space-room-slot={room().index}
+        data-space-beacon={String(room().beacon)}
+      >
+        <Card
+          style={{
+            "border-top":
+              p.focusedProjectId === id
+                ? "3px solid var(--accent-fg)"
+                : "3px solid var(--border-strong)",
+          }}
+        >
+          <div class="grid min-w-0 gap-3">
+            <header class={row}>
+              <Button
+                class="min-h-11"
+                style={selectionStyle(p.focusedProjectId === id)}
+                aria-pressed={p.focusedProjectId === id}
+                onClick={() => p.onSelectRoom(id)}
+              >
+                <strong>
+                  {String(room().index + 1).padStart(2, "0")} · {room().name}
+                </strong>
+              </Button>
+              <Show when={room().beacon}>
+                <Badge tone="privileged">● {tr("Attention", "要対応")}</Badge>
+              </Show>
+              <Show when={p.floor.you?.projectId === id}>
+                <Badge tone="accent">YOU</Badge>
+              </Show>
+              <Show when={p.onRequestNewWorker}>
+                <Button
+                  class="min-h-11"
+                  style={touch}
+                  data-space-add-worker={id}
+                  onClick={() => p.onRequestNewWorker?.(id)}
+                >
+                  + Worker
+                </Button>
+              </Show>
+            </header>
+            <div data-space-zone="command-desk" class="grid min-w-0 gap-2">
+              <strong>{tr("Command Desk", "指揮デスク")}</strong>
+              <ById by={threadKey} each={room().commandDesk}>
+                {pair}
+              </ById>
+            </div>
+            <div data-space-zone="worktree-desks" class="grid min-w-0 gap-2">
+              <ById
+                by={threadKey}
+                each={[...room().worktreeDesks].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))}
+              >
+                {(desk) => (
+                  <Card padding="sm" tone="inset" data-space-desk-slot={desk().index}>
+                    <small>
+                      Worktree ·{" "}
+                      {(desk().repoId && p.repoNamesById?.[desk().repoId ?? ""]) ?? desk().index}
+                    </small>
+                    {pair(desk)}
+                  </Card>
+                )}
+              </ById>
+            </div>
+            <ById by={(s) => s.repoId} each={room().folderStudios}>
+              {(studio) => {
+                const waiting = (a: Agent) => studio().lock.waitingThreadIds?.includes(a.threadId);
+                return (
+                  <Card
+                    padding="sm"
+                    data-space-zone="folder-studio"
+                    data-space-repo-id={studio().repoId}
+                    data-space-desk-slot={studio().index}
+                  >
+                    <div class="grid min-w-0 gap-2">
+                      <div class={row}>
+                        <strong>
+                          {tr("Folder Studio", "フォルダスタジオ")} ·{" "}
+                          {p.repoNamesById?.[studio().repoId] ?? studio().repoId}
+                        </strong>
+                        <Badge
+                          data-space-folder-locked={String(studio().lock.held)}
+                          tone={studio().lock.held ? "privileged" : "success"}
+                        >
+                          ●{" "}
+                          {studio().lock.held
+                            ? tr("LOCKED (1 writer)", "ロック中（書き込み1人）")
+                            : tr("AVAILABLE", "利用可能")}
+                        </Badge>
+                      </div>
+                      <ById by={threadKey} each={studio().agents.filter((a) => !waiting(a))}>
+                        {pair}
+                      </ById>
+                      <ById
+                        by={threadKey}
+                        each={agents().filter(
+                          (a) =>
+                            a.threadId === studio().lock.ownerThreadId &&
+                            !studio().agents.some((s) => s.threadId === a.threadId),
+                        )}
+                      >
+                        {(a) => pill(a)}
+                      </ById>
+                      <div
+                        data-space-waiting-sofa="true"
+                        class="grid min-w-0 gap-2 p-2"
+                        style={{
+                          background: "var(--bg-well)",
+                          "border-bottom": "3px solid var(--border-strong)",
+                        }}
+                      >
+                        <small>{tr("Waiting Sofa", "待機ソファ")}</small>
+                        <ById
+                          by={threadKey}
+                          each={agents()
+                            .filter(waiting)
+                            .map(
+                              (agent) =>
+                                studio().agents.find((s) => s.threadId === agent.threadId) ?? {
+                                  ...agent,
+                                  reviewers: [],
+                                },
+                            )}
+                        >
+                          {pair}
+                        </ById>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              }}
+            </ById>
+            <ById by={(b) => b.id} each={room().booths}>
+              {(b) => (
+                <Card
+                  data-space-zone="compare-booth"
+                  data-space-arena-id={b().id}
+                  data-space-desk-slot={b().index}
+                  style={{
+                    background: "var(--accent-surface)",
+                    "border-color": "var(--accent-border)",
+                  }}
+                >
+                  <strong>
+                    {tr("Compare Booth", "Compare ブース")} ·{" "}
+                    {p.arenaTitlesById?.[b().id] ?? b().id}
+                  </strong>
+                  <div class={row}>
+                    <ById by={threadKey} each={b().candidates}>
+                      {(a) => <div class="min-w-0 flex-1">{pill(a)}</div>}
+                    </ById>
+                  </div>
+                </Card>
+              )}
+            </ById>
+          </div>
+        </Card>
+      </section>
+    );
+  }
+  return (
+    <div
+      data-space-floor="true"
+      data-space-renderer="2d"
+      class="grid min-w-0 items-start gap-4 p-3"
+      style={{
+        "grid-template-columns":
+          "repeat(auto-fill,minmax(min(100%,max(20rem,calc(25% - 0.75rem))),1fr))",
+        "overflow-wrap": "anywhere",
+        background:
+          "repeating-linear-gradient(30deg,var(--bg-canvas) 0 23px,var(--border-subtle) 23px 24px)",
+      }}
+    >
+      <ById
+        by={(r) => r.projectId}
+        each={rooms()}
+        fallback={
+          <Card>{tr("No active projects.", "アクティブなプロジェクトはありません。")}</Card>
+        }
+      >
+        {project}
+      </ById>
+    </div>
+  );
+}
