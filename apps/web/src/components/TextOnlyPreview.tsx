@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { t as tr } from "../i18n/index.js";
+import { Button } from "./ui/index.js";
 
 export function textOnlyPreview() {
   return (
@@ -14,9 +15,9 @@ export function TextOnlyPreview(props: { path: string }) {
   return (
     <div class="flex min-w-0 flex-wrap items-center gap-2 p-2 text-sm">
       <code class="select-text break-all">{props.path}</code>
-      <button
+      <Button
+        size="sm"
         type="button"
-        class="rounded border border-zinc-600 px-2 py-1"
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(props.path);
@@ -27,7 +28,7 @@ export function TextOnlyPreview(props: { path: string }) {
         }}
       >
         {tr("Copy path")}
-      </button>
+      </Button>
       {failed() && <span role="status">{tr("Select the path to copy it manually.")}</span>}
     </div>
   );

@@ -20,6 +20,7 @@ import {
 import { locale, type TranslationKey, t as tr } from "../i18n/index.js";
 import { createReviewGuideResult } from "../store.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
+import { Button } from "./ui/index.js";
 
 export type ReviewGuides = WorkspaceWsClient["reviewGuides"];
 type SavedGuide = NonNullable<ReviewGuideResult["guide"]>;
@@ -135,21 +136,23 @@ function SavedContent(props: PanelProps & { guide: SavedGuide }) {
                 <For each={step.refs}>
                   {(ref) => (
                     <div class="mt-1">
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
-                        class="ap-guide-ref"
+                        variant="ghost"
+                        class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-guide-ref"
                         data-guide-file={ref.path}
                         aria-expanded={selected() === ref}
                         disabled={!props.connected}
                         onClick={() => void toggle(ref)}
                       >
                         <code>{ref.path}</code>
-                        <span class="text-[11px]">{tr("PR diff at generation")}</span>
-                      </button>
+                        <span class="text-xs">{tr("PR diff at generation")}</span>
+                      </Button>
                       <p>{ref.note}</p>
                       <Show when={selected() === ref}>
                         <div
-                          class="mt-1 overflow-hidden rounded border border-zinc-700"
+                          class="mt-1 overflow-hidden rounded border border-(--border-strong)"
                           data-guide-patch={ref.path}
                         >
                           <Show
@@ -166,7 +169,7 @@ function SavedContent(props: PanelProps & { guide: SavedGuide }) {
                             {(patch) => (
                               <>
                                 <Show when={patch.truncated}>
-                                  <p class="text-amber-200">
+                                  <p class="text-(--privileged-fg)">
                                     {tr("Only part of the patch is available.")}
                                   </p>
                                 </Show>
@@ -344,7 +347,7 @@ export function ReviewGuidePanel(props: PanelProps) {
                   </p>
                 }
               >
-                <p data-guide-freshness="current" class="text-emerald-300">
+                <p data-guide-freshness="current" class="text-(--success-fg)">
                   {tr("Up to date")}
                 </p>
               </Show>
@@ -364,9 +367,11 @@ export function ReviewGuidePanel(props: PanelProps) {
           fallback={<p>{tr("Read only. Generation requires full access.")}</p>}
         >
           <Show when={result() && !busy()}>
-            <button
+            <Button
+              size="sm"
               type="button"
-              class="ap-guide-action"
+              variant="ghost"
+              class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-guide-action"
               data-generate-guide=""
               disabled={loading() || !props.connected}
               onClick={() => void generate()}
@@ -376,19 +381,21 @@ export function ReviewGuidePanel(props: PanelProps) {
                 : guide()
                   ? tr("Regenerate")
                   : tr("Generate review guide")}
-            </button>
+            </Button>
           </Show>
         </Show>
         <Show when={guide() || readFailed()}>
-          <button
+          <Button
+            size="sm"
             type="button"
             data-refresh-guide=""
-            class="ap-guide-action"
+            variant="ghost"
+            class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-guide-action"
             disabled={!props.connected || loading() || sending()}
             onClick={() => void load(true)}
           >
             {tr("Recheck PR")}
-          </button>
+          </Button>
         </Show>
       </div>
       <Show when={guide()} keyed>
@@ -411,8 +418,8 @@ export function ReviewGuidePanel(props: PanelProps) {
                 {(file) => (
                   <li>
                     <code>{file.path}</code> · {tr(kindText[file.kind])}{" "}
-                    <span class="text-emerald-300">+{file.additions}</span>{" "}
-                    <span class="text-rose-300">−{file.deletions}</span>
+                    <span class="text-(--success-fg)">+{file.additions}</span>{" "}
+                    <span class="text-(--danger-fg)">−{file.deletions}</span>
                   </li>
                 )}
               </For>
