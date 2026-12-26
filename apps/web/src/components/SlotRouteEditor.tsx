@@ -28,6 +28,7 @@ import {
   modelVariant,
 } from "../model-options.js";
 import { ENGINE_META } from "./EngineBadge.js";
+import { Button, Card, FieldLabel, Input, Notice, Select } from "./ui/index.js";
 
 /** Project Settings で使うモデル候補。開いた項目に必要なエンジンだけを取得する。 */
 export function createSlotModelCatalog(history: () => ModelHistory | undefined) {
@@ -74,10 +75,6 @@ interface RouteDraft {
 
 // サーバーは先頭がハイフンのモデル ID を受け付けないため、実在する ID と重ならない。
 const CUSTOM_MODEL = "-custom";
-const SELECT_CLASS =
-  "w-full min-w-0 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50";
-const BUTTON_CLASS =
-  "shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50";
 
 function sameRoute(
   a: { engine: EngineId; model: string | null; effort: string | null },
@@ -208,19 +205,19 @@ function SlotRouteForm(props: {
     <fieldset
       data-slot-route-form={props.slot}
       disabled={!props.editable}
-      class="mt-1.5 space-y-2 border-t border-zinc-800/80 pt-2"
+      class="mt-1.5 space-y-2 pt-2"
     >
       <legend class="sr-only">{tr("Pin a route for {p0}", { p0: props.slot })}</legend>
-      <div class="grid grid-cols-2 gap-2 text-[10.5px] text-zinc-300">
-        <label for={fieldId("engine")} class="min-w-0 space-y-0.5">
+      <div class="grid grid-cols-2 gap-2">
+        <FieldLabel for={fieldId("engine")} class="min-w-0 space-y-0.5">
           <span class="block">{tr("Engine")}</span>
-          <select
+          <Select
             id={fieldId("engine")}
             data-slot-route-engine={props.slot}
             value={engine()}
             disabled={!props.editable}
             onChange={(ev) => chooseEngine(ev.currentTarget.value)}
-            class={SELECT_CLASS}
+            class="w-full"
           >
             <For each={ALL_ENGINE_IDS}>
               {(id) => (
@@ -229,11 +226,11 @@ function SlotRouteForm(props: {
                 </option>
               )}
             </For>
-          </select>
-        </label>
-        <label for={fieldId("effort")} class="min-w-0 space-y-0.5">
+          </Select>
+        </FieldLabel>
+        <FieldLabel for={fieldId("effort")} class="min-w-0 space-y-0.5">
           <span class="block">{tr("Effort")}</span>
-          <select
+          <Select
             id={fieldId("effort")}
             data-slot-route-effort={props.slot}
             value={embeddedEffort() ? "" : (draft().effort ?? "")}
@@ -244,7 +241,7 @@ function SlotRouteForm(props: {
               const effort = ev.currentTarget.value || null;
               setDraft((prev) => ({ ...prev, effort }));
             }}
-            class={SELECT_CLASS}
+            class="w-full"
           >
             <option value="">
               {embeddedEffort() ? tr("Included in the model") : effortName(null)}
@@ -256,11 +253,11 @@ function SlotRouteForm(props: {
                 </option>
               )}
             </For>
-          </select>
-        </label>
-        <label for={fieldId("model")} class="col-span-2 min-w-0 space-y-0.5">
+          </Select>
+        </FieldLabel>
+        <FieldLabel for={fieldId("model")} class="col-span-2 min-w-0 space-y-0.5">
           <span class="block">{tr("Model")}</span>
-          <select
+          <Select
             id={fieldId("model")}
             data-slot-route-model={props.slot}
             value={draft().customModel ? CUSTOM_MODEL : (draft().model ?? "")}
@@ -270,7 +267,7 @@ function SlotRouteForm(props: {
               !draft().customModel && modelInvalid() ? fieldId("model-error") : undefined
             }
             onChange={(ev) => chooseModel(ev.currentTarget.value)}
-            class={SELECT_CLASS}
+            class="w-full"
           >
             <option value="">{defaultModelLabel(props.models.catalog(), engine())}</option>
             <For each={modelIds()}>
@@ -281,12 +278,12 @@ function SlotRouteForm(props: {
               )}
             </For>
             <option value={CUSTOM_MODEL}>{tr("Enter a model ID…")}</option>
-          </select>
-        </label>
+          </Select>
+        </FieldLabel>
         <Show when={draft().customModel}>
-          <label for={fieldId("custom-model")} class="col-span-2 min-w-0 space-y-0.5">
+          <FieldLabel for={fieldId("custom-model")} class="col-span-2 min-w-0 space-y-0.5">
             <span class="block">{tr("Model ID")}</span>
-            <input
+            <Input
               id={fieldId("custom-model")}
               data-slot-route-custom-model={props.slot}
               type="text"
@@ -301,13 +298,13 @@ function SlotRouteForm(props: {
                 const next = ev.currentTarget.value;
                 setDraft((prev) => ({ ...prev, model: next }));
               }}
-              class={`${SELECT_CLASS} font-mono`}
+              class="w-full"
             />
-          </label>
+          </FieldLabel>
         </Show>
-        <label for={fieldId("unavailable")} class="col-span-2 min-w-0 space-y-0.5">
+        <FieldLabel for={fieldId("unavailable")} class="col-span-2 min-w-0 space-y-0.5">
           <span class="block">{tr("If unavailable")}</span>
-          <select
+          <Select
             id={fieldId("unavailable")}
             data-slot-route-unavailable={props.slot}
             value={draft().onUnavailable}
@@ -316,67 +313,69 @@ function SlotRouteForm(props: {
               const onUnavailable = ev.currentTarget.value === "strict" ? "strict" : "fallback";
               setDraft((prev) => ({ ...prev, onUnavailable }));
             }}
-            class={SELECT_CLASS}
+            class="w-full"
           >
             <option value="fallback">{tr("Fall back to the preset")}</option>
             <option value="strict">{tr("Stop and report")}</option>
-          </select>
-        </label>
+          </Select>
+        </FieldLabel>
       </div>
       <Show when={modelInvalid()}>
-        <p
+        <Notice
+          tone="danger"
           id={fieldId("model-error")}
           role="alert"
           data-slot-route-error="model"
-          class="text-[10.5px] text-amber-300"
         >
           {tr(
             "This model ID cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
             { p0: MAX_SLOT_OVERRIDE_MODEL_LENGTH },
           )}
-        </p>
+        </Notice>
       </Show>
       <Show when={effortInvalid()}>
-        <p
+        <Notice
+          tone="danger"
           id={fieldId("effort-error")}
           role="alert"
           data-slot-route-error="effort"
-          class="text-[10.5px] text-amber-300"
         >
           {tr(
             "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
             { p0: MAX_SLOT_OVERRIDE_EFFORT_LENGTH },
           )}
-        </p>
+        </Notice>
       </Show>
       <Show when={loading() || failed()}>
-        <p role="status" class="text-[10.5px] text-zinc-400">
+        <p role="status">
           <Show when={!loading()} fallback={tr("Loading models…")}>
             {tr("Could not load models.")}{" "}
-            <button
+            <Button
+              size="sm"
               type="button"
               disabled={!props.connected}
               onClick={() => props.models.load(engine(), true)}
-              class="text-sky-300 underline disabled:opacity-50"
             >
               {tr("Retry")}
-            </button>
+            </Button>
           </Show>
         </p>
       </Show>
       <div class="flex justify-end gap-1.5">
-        <button type="button" onClick={() => props.onCancel()} class={BUTTON_CLASS}>
+        <Button size="sm" type="button" onClick={() => props.onCancel()}>
           {tr("Cancel")}
-        </button>
-        <button
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
           type="button"
           data-save-slot-route={props.slot}
           disabled={!canSave()}
           onClick={save}
-          class="shrink-0 rounded bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          class="shrink-0"
         >
           {tr("Save")}
-        </button>
+        </Button>
       </div>
     </fieldset>
   );
@@ -416,98 +415,89 @@ export function SlotRouteEditor(props: {
       class="space-y-1.5"
     >
       <div>
-        <h4 class="text-[10.5px] font-medium text-zinc-300">
-          {tr("Engine and model by task type")}
-        </h4>
-        <p class="text-[10px] text-zinc-400">
-          {tr("Pin a specific model for a task type. The rest follow the preset.")}
-        </p>
+        <h4>{tr("Engine and model by task type")}</h4>
+        <p>{tr("Pin a specific model for a task type. The rest follow the preset.")}</p>
       </div>
       <For each={ALL_ROUTING_SLOTS}>
         {(slot) => {
           const pin = createMemo(() => resolveSlotPin(slot, props.project));
           const initial = () => pin()?.profile ?? presetRoutes().get(slot) ?? null;
           return (
-            <div
-              data-slot-route-row={slot}
-              class="rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5 text-[11px]"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <div class="min-w-0">
-                  <div class="font-mono font-semibold text-zinc-200">{slot}</div>
-                  <Show
-                    when={pin()}
-                    fallback={
-                      <div class="break-words text-[10.5px] text-zinc-400">
-                        {tr("Preset")}
-                        <Show when={presetRoutes().get(slot)}>
-                          {(route) => (
-                            <span class="font-mono">{` · ${formatSlotRoute(route())}`}</span>
-                          )}
-                        </Show>
-                      </div>
-                    }
-                  >
-                    {(active) => (
-                      <div class="break-words text-[10.5px]">
-                        <span class="font-mono text-sky-300">
-                          {formatSlotRoute(active().profile)}
-                        </span>
-                        <Show when={active().onUnavailable === "strict"}>
-                          <span class="ml-1.5 text-amber-300">{tr("Stops if unavailable")}</span>
-                        </Show>
-                      </div>
-                    )}
-                  </Show>
-                </div>
-                <div class="flex shrink-0 gap-1">
-                  <button
-                    type="button"
-                    data-edit-slot-route={slot}
-                    aria-label={tr("Edit {p0} route", { p0: slot })}
-                    aria-expanded={editing() === slot}
-                    disabled={!props.editable}
-                    onClick={() => setEditing((prev) => (prev === slot ? null : slot))}
-                    class={BUTTON_CLASS}
-                  >
-                    {tr("Edit")}
-                  </button>
-                  <Show when={pin()}>
-                    <button
-                      type="button"
-                      data-reset-slot-route={slot}
-                      aria-label={tr("Reset {p0} to the preset", { p0: slot })}
-                      disabled={!props.editable}
-                      onClick={() => {
-                        if (!props.editable) return;
-                        setEditing((prev) => (prev === slot ? null : prev));
-                        props.onUpdate(slot, null);
-                      }}
-                      class={BUTTON_CLASS}
+            <Card padding="sm" tone="inset" data-slot-route-row={slot}>
+              <div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div>{slot}</div>
+                    <Show
+                      when={pin()}
+                      fallback={
+                        <div class="break-words">
+                          {tr("Preset")}
+                          <Show when={presetRoutes().get(slot)}>
+                            {(route) => <span>{` · ${formatSlotRoute(route())}`}</span>}
+                          </Show>
+                        </div>
+                      }
                     >
-                      {tr("Reset")}
-                    </button>
-                  </Show>
+                      {(active) => (
+                        <div class="break-words">
+                          <span>{formatSlotRoute(active().profile)}</span>
+                          <Show when={active().onUnavailable === "strict"}>
+                            <span class="ml-1.5">{tr("Stops if unavailable")}</span>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="flex shrink-0 gap-1">
+                    <Button
+                      size="sm"
+                      type="button"
+                      data-edit-slot-route={slot}
+                      aria-label={tr("Edit {p0} route", { p0: slot })}
+                      aria-expanded={editing() === slot}
+                      disabled={!props.editable}
+                      onClick={() => setEditing((prev) => (prev === slot ? null : slot))}
+                    >
+                      {tr("Edit")}
+                    </Button>
+                    <Show when={pin()}>
+                      <Button
+                        size="sm"
+                        type="button"
+                        data-reset-slot-route={slot}
+                        aria-label={tr("Reset {p0} to the preset", { p0: slot })}
+                        disabled={!props.editable}
+                        onClick={() => {
+                          if (!props.editable) return;
+                          setEditing((prev) => (prev === slot ? null : prev));
+                          props.onUpdate(slot, null);
+                        }}
+                      >
+                        {tr("Reset")}
+                      </Button>
+                    </Show>
+                  </div>
                 </div>
+                <Show when={editing() === slot && initial()}>
+                  <SlotRouteForm
+                    slot={slot}
+                    initial={initial() as ExecutionProfile}
+                    pinned={pin() !== null}
+                    initialPolicy={pin()?.onUnavailable ?? "fallback"}
+                    note={props.project.slotRouteOverrides?.[slot]?.note ?? null}
+                    editable={props.editable}
+                    connected={props.connected}
+                    models={props.models}
+                    onSave={(input) => {
+                      setEditing(null);
+                      props.onUpdate(slot, input);
+                    }}
+                    onCancel={() => setEditing(null)}
+                  />
+                </Show>
               </div>
-              <Show when={editing() === slot && initial()}>
-                <SlotRouteForm
-                  slot={slot}
-                  initial={initial() as ExecutionProfile}
-                  pinned={pin() !== null}
-                  initialPolicy={pin()?.onUnavailable ?? "fallback"}
-                  note={props.project.slotRouteOverrides?.[slot]?.note ?? null}
-                  editable={props.editable}
-                  connected={props.connected}
-                  models={props.models}
-                  onSave={(input) => {
-                    setEditing(null);
-                    props.onUpdate(slot, input);
-                  }}
-                  onCancel={() => setEditing(null)}
-                />
-              </Show>
-            </div>
+            </Card>
           );
         }}
       </For>

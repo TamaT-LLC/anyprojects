@@ -23,6 +23,7 @@ import {
   SubscriptionSourceBadge,
   UntrustedBadge,
 } from "./subscription-meta.js";
+import { Badge, Button, Card, FieldLabel, Input, Notice, Select, Textarea } from "./ui/index.js";
 
 export {
   type CreateSubscriptionInput,
@@ -228,9 +229,6 @@ export const STARTER_RECIPES = [
   },
 ] as const;
 
-const chipClass =
-  "max-w-full break-all rounded-full border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-sky-500 aria-pressed:border-sky-500 aria-pressed:text-sky-200";
-
 export type SubscriptionDraftResult =
   | { readonly ok: true; readonly name: string; readonly config: SubscriptionConfig }
   | { readonly ok: false; readonly error: string };
@@ -426,21 +424,18 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
     }
   };
 
-  const fieldClass =
-    "w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50";
-
   return (
     <section aria-label={tr("Subscriptions Panel")} class="space-y-3">
       <div class="flex items-center justify-between px-0.5">
         <div class="min-w-0">
-          <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
-            {tr("Subscriptions")}
-          </span>
-          <span class="ml-1.5 font-mono text-[10.5px] text-zinc-400">
+          <span>{tr("Subscriptions")}</span>
+          <span class="ml-1.5">
             {tr("{p0}/{p1} enabled", { p0: enabledCount(), p1: props.subscriptions.length })}
           </span>
         </div>
-        <button
+        <Button
+          size="sm"
+          variant="primary"
           type="button"
           aria-label={tr("Toggle Create Subscription Form")}
           aria-expanded={showForm()}
@@ -453,10 +448,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
               revealInline(ev, subscriptionFrame);
             }
           }}
-          class="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
         >
           {showForm() ? tr("Cancel") : tr("+ Subscription")}
-        </button>
+        </Button>
       </div>
 
       <p class="ap-help">
@@ -466,22 +460,21 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
         )}
       </p>
       <Show when={!props.canManage}>
-        <p class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-2.5 py-1.5 text-[11px] text-zinc-400">
+        <p class="px-2.5 py-1.5">
           {tr("You can manage subscriptions from the host or a device with full access.")}
         </p>
       </Show>
 
       <Show when={canEdit() && (showForm() || props.subscriptions.length === 0)}>
         <div class="space-y-1.5">
-          <p ref={recipeHeading} class="text-[11px] font-medium text-zinc-300">
-            {tr("Starter recipes · Select one to review before creating")}
-          </p>
+          <p ref={recipeHeading}>{tr("Starter recipes · Select one to review before creating")}</p>
           <div class="flex flex-wrap gap-1.5">
             <For each={STARTER_RECIPES}>
               {(recipe) => (
-                <button
+                <Button
+                  size="sm"
+                  variant="ghost"
                   type="button"
-                  class={chipClass}
                   data-cron-recipe={
                     recipe.draft.source === "cron" ? recipe.draft.schedule : undefined
                   }
@@ -495,7 +488,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   }}
                 >
                   {recipe.label}
-                </button>
+                </Button>
               )}
             </For>
           </div>
@@ -503,206 +496,206 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
       </Show>
 
       <Show when={showForm() && canEdit()}>
-        <form
-          aria-label={tr("Create Subscription")}
-          onSubmit={handleSubmit}
-          class="relative isolate space-y-2 rounded-xl border border-transparent p-3"
-        >
-          <span
-            aria-hidden="true"
-            ref={subscriptionFrame}
-            class="ap-form-frame border border-zinc-800/90 bg-zinc-900/60"
-          />
-          <div class="grid grid-cols-2 gap-2">
-            <label class="space-y-0.5 text-[10.5px] text-zinc-400">
-              <span>{tr("Source")}</span>
-              <select
-                aria-label={tr("Subscription Source")}
-                value={draft().source}
-                onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
-                class={fieldClass}
-              >
-                <For each={ALL_SUBSCRIPTION_SOURCES}>
-                  {(source) => (
-                    <option value={source}>{formatSubscriptionSourceLabel(source)}</option>
-                  )}
-                </For>
-              </select>
-            </label>
-            <label class="space-y-0.5 text-[10.5px] text-zinc-400">
-              <span>{tr("Name (optional)")}</span>
-              <input
-                type="text"
-                aria-label={tr("Subscription Name")}
-                placeholder={tr("Auto-named")}
-                value={draft().name}
-                onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
-                class={fieldClass}
-              />
-            </label>
-          </div>
-
-          <Show when={draftIsExternal()}>
-            <div class="flex items-start gap-1.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-2 py-1.5 text-[10.5px] text-rose-200">
-              <UntrustedBadge />
-              <span>
-                {tr(
-                  "Text from this source is authored outside this machine. Worker spawns and arena forks it triggers always wait for explicit human approval.",
-                )}
-              </span>
-            </div>
-          </Show>
-
-          <Show when={draft().source === "github_pr" || draft().source === "github_ci"}>
-            <Show when={repos().length > 1}>
-              <div class="flex flex-wrap gap-1">
-                <For each={repos()}>
-                  {(repo) => (
-                    <button
-                      type="button"
-                      class={chipClass}
-                      aria-pressed={draft().repo === repo}
-                      onClick={() => patchDraft({ repo })}
-                    >
-                      {repo}
-                    </button>
-                  )}
-                </For>
+        <form aria-label={tr("Create Subscription")} onSubmit={handleSubmit}>
+          <Card padding="sm">
+            <div class="relative isolate space-y-2">
+              <span aria-hidden="true" ref={subscriptionFrame} class="ap-form-frame" />
+              <div class="grid grid-cols-2 gap-2">
+                <FieldLabel class="space-y-0.5">
+                  <span>{tr("Source")}</span>
+                  <Select
+                    aria-label={tr("Subscription Source")}
+                    value={draft().source}
+                    onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
+                    class="w-full"
+                  >
+                    <For each={ALL_SUBSCRIPTION_SOURCES}>
+                      {(source) => (
+                        <option value={source}>{formatSubscriptionSourceLabel(source)}</option>
+                      )}
+                    </For>
+                  </Select>
+                </FieldLabel>
+                <FieldLabel class="space-y-0.5">
+                  <span>{tr("Name (optional)")}</span>
+                  <Input
+                    type="text"
+                    aria-label={tr("Subscription Name")}
+                    placeholder={tr("Auto-named")}
+                    value={draft().name}
+                    onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
+                    class="w-full"
+                  />
+                </FieldLabel>
               </div>
-            </Show>
-            <input
-              type="text"
-              aria-label={tr("GitHub Repository")}
-              placeholder="owner/name"
-              value={draft().repo}
-              onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
-              class={fieldClass}
-            />
-            <p class="ap-help">
-              {tr("Polls via local gh CLI every 60s · Only new events after creation trigger.")}
-            </p>
-          </Show>
-          <Switch>
-            <Match when={draft().source === "github_pr"}>
-              <fieldset aria-label={tr("GitHub PR Events")} class="flex flex-wrap gap-2.5">
-                <For each={GITHUB_PR_EVENT_OPTIONS}>
-                  {(option) => (
-                    <label class="flex items-center gap-1 text-[11px] text-zinc-300 select-none">
-                      <input
-                        type="checkbox"
-                        aria-label={tr("PR Event: {p0}", { p0: option.label })}
-                        checked={draft().prEvents.includes(option.value)}
-                        onChange={(ev) => togglePrEvent(option.value, ev.currentTarget.checked)}
-                        class="accent-sky-500"
-                      />
-                      {option.label}
-                    </label>
-                  )}
-                </For>
-              </fieldset>
-            </Match>
-            <Match when={draft().source === "github_ci"}>
-              <input
-                type="text"
-                aria-label={tr("CI Branch")}
-                placeholder={tr("Branch (optional, default branch)")}
-                value={draft().branch}
-                onInput={(ev) => patchDraft({ branch: ev.currentTarget.value })}
-                class={fieldClass}
-              />
-            </Match>
-            <Match when={draft().source === "slack"}>
-              <p class="ap-help break-words">
-                {tr(
-                  "For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the bottom of Slack channel details.",
-                )}
-              </p>
-              <input
-                type="text"
-                aria-label={tr("Slack Channel ID")}
-                placeholder="C0123456789"
-                value={draft().channelId}
-                onInput={(ev) => patchDraft({ channelId: ev.currentTarget.value })}
-                class={fieldClass}
-              />
-              <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
-                <input
-                  type="checkbox"
-                  aria-label={tr("Slack Mentions Only")}
-                  checked={draft().mentionOnly}
-                  onChange={(ev) => patchDraft({ mentionOnly: ev.currentTarget.checked })}
-                  class="accent-sky-500"
+
+              <Show when={draftIsExternal()}>
+                <Notice tone="danger" class="flex items-start gap-1.5">
+                  <UntrustedBadge />
+                  <span>
+                    {tr(
+                      "Text from this source is authored outside this machine. Worker spawns and arena forks it triggers always wait for explicit human approval.",
+                    )}
+                  </span>
+                </Notice>
+              </Show>
+
+              <Show when={draft().source === "github_pr" || draft().source === "github_ci"}>
+                <Show when={repos().length > 1}>
+                  <div class="flex flex-wrap gap-1">
+                    <For each={repos()}>
+                      {(repo) => (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          type="button"
+                          aria-pressed={draft().repo === repo}
+                          onClick={() => patchDraft({ repo })}
+                        >
+                          {repo}
+                        </Button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <Input
+                  type="text"
+                  aria-label={tr("GitHub Repository")}
+                  placeholder="owner/name"
+                  value={draft().repo}
+                  onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
+                  class="w-full"
                 />
-                {tr("Only messages that mention the bot")}
-              </label>
-            </Match>
-            <Match when={draft().source === "cron"}>
-              <div class="flex flex-wrap gap-1">
-                <For each={presets}>
-                  {([label, schedule]) => (
-                    <button
-                      type="button"
-                      class={chipClass}
-                      aria-pressed={draft().schedule === schedule}
-                      onClick={() => patchDraft({ schedule })}
-                    >
-                      {tr(label)}
-                    </button>
-                  )}
-                </For>
-              </div>
-              <input
-                type="text"
-                aria-label={tr("Cron Schedule")}
-                aria-invalid={!cronValid()}
-                placeholder={tr("min hour day-of-month month day-of-week")}
-                value={draft().schedule}
-                onInput={(ev) => patchDraft({ schedule: ev.currentTarget.value })}
-                class={`${fieldClass} font-mono`}
-              />
-              <span
-                data-cron-valid={cronValid() ? "true" : "false"}
-                class={`block font-mono text-[10.5px] ${cronValid() ? "text-emerald-300" : "text-amber-300"}`}
+                <p class="ap-help">
+                  {tr("Polls via local gh CLI every 60s · Only new events after creation trigger.")}
+                </p>
+              </Show>
+              <Switch>
+                <Match when={draft().source === "github_pr"}>
+                  <fieldset aria-label={tr("GitHub PR Events")} class="flex flex-wrap gap-2.5">
+                    <For each={GITHUB_PR_EVENT_OPTIONS}>
+                      {(option) => (
+                        <FieldLabel class="flex items-center gap-1 select-none">
+                          <Input
+                            type="checkbox"
+                            aria-label={tr("PR Event: {p0}", { p0: option.label })}
+                            checked={draft().prEvents.includes(option.value)}
+                            onChange={(ev) => togglePrEvent(option.value, ev.currentTarget.checked)}
+                          />
+                          {option.label}
+                        </FieldLabel>
+                      )}
+                    </For>
+                  </fieldset>
+                </Match>
+                <Match when={draft().source === "github_ci"}>
+                  <Input
+                    type="text"
+                    aria-label={tr("CI Branch")}
+                    placeholder={tr("Branch (optional, default branch)")}
+                    value={draft().branch}
+                    onInput={(ev) => patchDraft({ branch: ev.currentTarget.value })}
+                    class="w-full"
+                  />
+                </Match>
+                <Match when={draft().source === "slack"}>
+                  <p class="ap-help break-words">
+                    {tr(
+                      "For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the bottom of Slack channel details.",
+                    )}
+                  </p>
+                  <Input
+                    type="text"
+                    aria-label={tr("Slack Channel ID")}
+                    placeholder="C0123456789"
+                    value={draft().channelId}
+                    onInput={(ev) => patchDraft({ channelId: ev.currentTarget.value })}
+                    class="w-full"
+                  />
+                  <FieldLabel class="flex items-center gap-1.5 select-none">
+                    <Input
+                      type="checkbox"
+                      aria-label={tr("Slack Mentions Only")}
+                      checked={draft().mentionOnly}
+                      onChange={(ev) => patchDraft({ mentionOnly: ev.currentTarget.checked })}
+                    />
+                    {tr("Only messages that mention the bot")}
+                  </FieldLabel>
+                </Match>
+                <Match when={draft().source === "cron"}>
+                  <div class="flex flex-wrap gap-1">
+                    <For each={presets}>
+                      {([label, schedule]) => (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          type="button"
+                          aria-pressed={draft().schedule === schedule}
+                          onClick={() => patchDraft({ schedule })}
+                        >
+                          {tr(label)}
+                        </Button>
+                      )}
+                    </For>
+                  </div>
+                  <Input
+                    type="text"
+                    aria-label={tr("Cron Schedule")}
+                    aria-invalid={!cronValid()}
+                    placeholder={tr("min hour day-of-month month day-of-week")}
+                    value={draft().schedule}
+                    onInput={(ev) => patchDraft({ schedule: ev.currentTarget.value })}
+                    class="w-full"
+                  />
+                  <Badge
+                    tone={cronValid() ? "success" : "danger"}
+                    data-cron-valid={cronValid() ? "true" : "false"}
+                  >
+                    {cronValid()
+                      ? describeCronSchedule(draft().schedule)
+                      : tr("Invalid: use 5 numeric fields")}
+                  </Badge>
+                  <Textarea
+                    rows={2}
+                    aria-label={tr("Cron Prompt")}
+                    placeholder={tr("Prompt delivered to the Coordinator when the schedule fires")}
+                    value={draft().prompt}
+                    onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })}
+                    class="w-full resize-y"
+                  />
+                </Match>
+              </Switch>
+
+              <Show when={submitError()}>
+                {(err) => (
+                  <Notice tone="caution" data-subscription-form-error="true">
+                    {err()}
+                  </Notice>
+                )}
+              </Show>
+
+              <Button
+                size="sm"
+                variant="primary"
+                type="submit"
+                disabled={!canEdit() || !draftResult().ok}
+                class="w-full"
               >
-                {cronValid()
-                  ? describeCronSchedule(draft().schedule)
-                  : tr("Invalid: use 5 numeric fields")}
-              </span>
-              <textarea
-                rows={2}
-                aria-label={tr("Cron Prompt")}
-                placeholder={tr("Prompt delivered to the Coordinator when the schedule fires")}
-                value={draft().prompt}
-                onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })}
-                class={`${fieldClass} resize-y`}
-              />
-            </Match>
-          </Switch>
-
-          <Show when={submitError()}>
-            {(err) => (
-              <p data-subscription-form-error="true" class="text-[10.5px] text-amber-300">
-                {err()}
-              </p>
-            )}
-          </Show>
-
-          <button
-            type="submit"
-            disabled={!canEdit() || !draftResult().ok}
-            class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-          >
-            {tr("Create Subscription")}
-          </button>
+                {tr("Create Subscription")}
+              </Button>
+            </div>
+          </Card>
         </form>
       </Show>
 
       <Show
         when={props.subscriptions.length > 0}
         fallback={
-          <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-4 text-center text-[12px] text-zinc-500">
-            {tr("No subscriptions for {p0} yet", { p0: props.projectName ?? tr("this project") })}
-          </div>
+          <Card padding="sm" tone="inset">
+            <div class="text-center">
+              {tr("No subscriptions for {p0} yet", { p0: props.projectName ?? tr("this project") })}
+            </div>
+          </Card>
         }
       >
         <ul class="space-y-2">
@@ -733,104 +726,99 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 <li
                   data-subscription-id={sub.id}
                   data-subscription-enabled={sub.enabled ? "true" : "false"}
-                  class={`space-y-1.5 rounded-xl border p-2.5 ${
-                    sub.enabled
-                      ? "border-zinc-800/90 bg-zinc-900/60"
-                      : "border-zinc-800/60 bg-zinc-950/60 opacity-75"
-                  }`}
                 >
-                  <div class="flex items-center justify-between gap-2">
-                    <strong class="min-w-0 text-sm font-medium text-zinc-100">{sub.name}</strong>
-                    <label class="flex shrink-0 items-center gap-1 text-[10.5px] text-zinc-400 select-none">
-                      <input
-                        type="checkbox"
-                        aria-label={tr("Enable subscription {p0}", { p0: sub.name })}
-                        checked={sub.enabled}
-                        disabled={!canEdit() || cannotRestart()}
-                        onChange={(ev) => {
-                          const next = ev.currentTarget.checked;
-                          ev.currentTarget.checked = sub.enabled;
-                          props.onToggleEnabled(sub.id, next);
-                        }}
-                        class="accent-emerald-500"
-                      />
-                      {sub.enabled ? tr("On") : tr("Off")}
-                    </label>
-                  </div>
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <SubscriptionSourceBadge source={sub.source} />
-                    <Show when={watch()}>
-                      {(current) => (
-                        <PrWatchBadge
-                          prNumber={current().prNumber}
-                          status={getPrWatchStatus(sub) ?? "stopped"}
-                        />
-                      )}
-                    </Show>
-                    <Show when={isUntrustedSubscription(sub)}>
-                      <UntrustedBadge />
-                    </Show>
-                  </div>
-                  <div class="ap-help">{summarizeSubscriptionConfig(sub.config)}</div>
-                  <div class="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500">
-                    <span class="ap-help">
-                      {sub.lastTriggeredAt
-                        ? tr("Last triggered {p0}", {
-                            p0: formatSubscriptionTimestamp(sub.lastTriggeredAt),
-                          })
-                        : tr("No events yet")}
-                    </span>
-                  </div>
-                  <div role="status" class="text-[11px] text-sky-200 empty:hidden">
-                    {requested() &&
-                      (sub.source === "cron"
-                        ? tr("Requested run — check Coordinator")
-                        : tr("Polling requested…"))}
-                  </div>
-                  <Show when={sub.lastError}>
-                    {(err) => (
-                      <div
-                        data-subscription-error="true"
-                        class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words"
-                      >
-                        {err()}
+                  <Card padding="sm" tone={sub.enabled ? "default" : "inset"}>
+                    <div class="space-y-1.5">
+                      <div class="flex items-center justify-between gap-2">
+                        <strong class="min-w-0">{sub.name}</strong>
+                        <FieldLabel class="flex shrink-0 items-center gap-1 select-none">
+                          <Input
+                            type="checkbox"
+                            aria-label={tr("Enable subscription {p0}", { p0: sub.name })}
+                            checked={sub.enabled}
+                            disabled={!canEdit() || cannotRestart()}
+                            onChange={(ev) => {
+                              const next = ev.currentTarget.checked;
+                              ev.currentTarget.checked = sub.enabled;
+                              props.onToggleEnabled(sub.id, next);
+                            }}
+                          />
+                          {sub.enabled ? tr("On") : tr("Off")}
+                        </FieldLabel>
                       </div>
-                    )}
-                  </Show>
-                  <div class="flex items-center justify-end gap-1.5">
-                    <button
-                      type="button"
-                      data-subscription-poll={sub.id}
-                      aria-label={`${label()}: ${sub.name}`}
-                      disabled={!canEdit() || !sub.enabled || requested()}
-                      onClick={request}
-                      class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                    >
-                      {label()}
-                    </button>
-                    <button
-                      type="button"
-                      data-subscription-delete={sub.id}
-                      aria-label={tr("Delete subscription {p0}", { p0: sub.name })}
-                      disabled={!canEdit()}
-                      onClick={() => setDeleting(sub.id)}
-                      class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                    >
-                      {tr("Delete")}
-                    </button>
-                  </div>
-                  <Show when={deleting() === sub.id}>
-                    <ConfirmAction
-                      title={tr("Delete “{p0}”?", { p0: sub.name })}
-                      description={tr(
-                        "This removes the subscription. You can switch it off instead to keep its settings.",
-                      )}
-                      action={tr("Delete subscription")}
-                      disabled={!canEdit()}
-                      onClose={() => setDeleting(undefined)}
-                      onConfirm={() => props.onDelete(sub.id)}
-                    />
-                  </Show>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <SubscriptionSourceBadge source={sub.source} />
+                        <Show when={watch()}>
+                          {(current) => (
+                            <PrWatchBadge
+                              prNumber={current().prNumber}
+                              status={getPrWatchStatus(sub) ?? "stopped"}
+                            />
+                          )}
+                        </Show>
+                        <Show when={isUntrustedSubscription(sub)}>
+                          <UntrustedBadge />
+                        </Show>
+                      </div>
+                      <div class="ap-help">{summarizeSubscriptionConfig(sub.config)}</div>
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="ap-help">
+                          {sub.lastTriggeredAt
+                            ? tr("Last triggered {p0}", {
+                                p0: formatSubscriptionTimestamp(sub.lastTriggeredAt),
+                              })
+                            : tr("No events yet")}
+                        </span>
+                      </div>
+                      <div role="status" class="empty:hidden">
+                        {requested() &&
+                          (sub.source === "cron"
+                            ? tr("Requested run — check Coordinator")
+                            : tr("Polling requested…"))}
+                      </div>
+                      <Show when={sub.lastError}>
+                        {(err) => (
+                          <Notice tone="danger" data-subscription-error="true" class="break-words">
+                            {err()}
+                          </Notice>
+                        )}
+                      </Show>
+                      <div class="flex items-center justify-end gap-1.5">
+                        <Button
+                          size="sm"
+                          type="button"
+                          data-subscription-poll={sub.id}
+                          aria-label={`${label()}: ${sub.name}`}
+                          disabled={!canEdit() || !sub.enabled || requested()}
+                          onClick={request}
+                        >
+                          {label()}
+                        </Button>
+                        <Button
+                          size="sm"
+                          type="button"
+                          data-subscription-delete={sub.id}
+                          aria-label={tr("Delete subscription {p0}", { p0: sub.name })}
+                          disabled={!canEdit()}
+                          onClick={() => setDeleting(sub.id)}
+                        >
+                          {tr("Delete")}
+                        </Button>
+                      </div>
+                      <Show when={deleting() === sub.id}>
+                        <ConfirmAction
+                          title={tr("Delete “{p0}”?", { p0: sub.name })}
+                          description={tr(
+                            "This removes the subscription. You can switch it off instead to keep its settings.",
+                          )}
+                          action={tr("Delete subscription")}
+                          disabled={!canEdit()}
+                          onClose={() => setDeleting(undefined)}
+                          onConfirm={() => props.onDelete(sub.id)}
+                        />
+                      </Show>
+                    </div>
+                  </Card>
                 </li>
               );
             }}
