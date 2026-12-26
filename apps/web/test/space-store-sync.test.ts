@@ -1,3 +1,4 @@
+import { newConversation, type Turn } from "@anyprojects/contracts";
 import { expect, it, vi } from "vitest";
 import { createWorkspaceStore } from "../src/store.js";
 
@@ -104,5 +105,70 @@ it("単一 Project の再同期で横断カタログとロックを維持し、�
     spaceFolderLocksRevision: 0,
     spaceFolderLocksByRepoId: {},
   });
+  store.dispose();
+});
+
+it.each([
+  [10, 2],
+  [1, 2],
+  [10, 1],
+])("時刻 %i・順序 %i のターンを購読切替前後で一致させる", (startedAt, ordinal) => {
+  const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+  const thread = newConversation(
+    { id: "w", projectId: "a", preferredEngine: "codex", title: "w", role: "coordinator" },
+    1,
+  );
+  const old: Turn = {
+    id: "old",
+    threadId: "w",
+    engineSessionId: null,
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "completed",
+    ordinal: 1,
+    preambleBlobSha256: null,
+    startCheckpointRef: null,
+    endCheckpointRef: null,
+    errorKind: null,
+    errorDetail: null,
+    startedAt: 10,
+    endedAt: 10,
+    executionModel: "old",
+  };
+  const next = { ...old, id: "next", startedAt, ordinal, executionModel: "new" };
+  const snapshot = (projectId: string, turns: Record<string, Turn>) =>
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 1,
+      state: {
+        projectId,
+        projects: {},
+        repositories: {},
+        threads: projectId === "a" ? { w: thread } : {},
+        turns,
+        ...(turns.next && startedAt === 10 && ordinal === 1
+          ? { latestTurnTieBreaks: { w: "next" } }
+          : {}),
+        permissions: {},
+        timeline: {},
+        items: {},
+        safeMode: { active: false },
+      },
+    });
+  snapshot("a", { old });
+  store.onDelta({
+    t: "delta",
+    prevSeq: 1,
+    seq: 2,
+    ops: [
+      { op: "turn.upserted", turn: next },
+      { op: "turn.upserted", turn: old },
+    ],
+  });
+  expect(store.state.threadSummaries.w?.executionModel).toBe("new");
+  snapshot("b", {});
+  snapshot("a", { next, old });
+  expect(store.state.threadSummaries.w?.executionModel).toBe("new");
   store.dispose();
 });

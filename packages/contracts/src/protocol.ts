@@ -240,6 +240,8 @@ export interface WorkspaceProjectionSnapshot {
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
   readonly threads: Readonly<Record<string, Thread>>;
+  /** 順序番号と開始時刻が同じ場合に SQLite の挿入順で選んだ最新ターン。 */
+  readonly latestTurnTieBreaks?: Readonly<Record<string, string>>;
   readonly threadSummaries?: Readonly<Record<string, ProjectThreadSummary>>;
   readonly libraryItems?: readonly LibraryItem[];
   readonly turns: Readonly<Record<string, Turn>>;

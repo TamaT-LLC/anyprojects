@@ -1492,6 +1492,13 @@ export function createWorkspaceStore(
     }
   }
 
+  function newerTurn(candidate: Turn, current: Turn | undefined, preferTie = false) {
+    if (!current) return true;
+    const order =
+      (candidate.ordinal ?? -1) - (current.ordinal ?? -1) ||
+      candidate.startedAt - current.startedAt;
+    return order > 0 || (order === 0 && preferTie);
+  }
   function buildThreadSummaryFromState(
     thread: Thread,
     pendingPermissionCount: number,
@@ -2113,10 +2120,11 @@ export function createWorkspaceStore(
       }
 
       case "turn.upserted": {
+        const inserted = !state.turns[op.turn.id];
         setState("turns", op.turn.id, { ...op.turn });
         const existingId = state.latestTurnIdByThread[op.turn.threadId];
         const existingTurn = existingId ? state.turns[existingId] : undefined;
-        if (!existingTurn || op.turn.startedAt > existingTurn.startedAt) {
+        if (newerTurn(op.turn, existingTurn, inserted)) {
           if (existingId !== op.turn.id) {
             setState("latestTurnIdByThread", op.turn.threadId, op.turn.id);
           }
@@ -2525,7 +2533,8 @@ export function createWorkspaceStore(
     for (const turn of Object.values(nextTurns)) {
       const prevId = nextLatestTurnIdByThread[turn.threadId];
       const prevTurn = prevId ? nextTurns[prevId] : undefined;
-      if (!prevTurn || turn.startedAt > prevTurn.startedAt) {
+      const tieBreak = snap.latestTurnTieBreaks?.[turn.threadId];
+      if (newerTurn(turn, prevTurn, !tieBreak || tieBreak === turn.id)) {
         nextLatestTurnIdByThread[turn.threadId] = turn.id;
       }
     }
@@ -3219,14 +3228,14 @@ export function createWorkspaceStore(
         );
         let latest: Turn | undefined;
         for (const turn of Object.values(frame.turns)) {
-          if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+          if (turn.threadId === tid && newerTurn(turn, latest)) {
             latest = turn;
           }
         }
         if (latest) {
           const existingId = state.latestTurnIdByThread[tid];
           const existingTurn = existingId ? state.turns[existingId] : undefined;
-          if (!existingTurn || latest.startedAt > existingTurn.startedAt) {
+          if (newerTurn(latest, existingTurn)) {
             if (existingId !== latest.id) {
               setState("latestTurnIdByThread", tid, latest.id);
             }
@@ -3316,7 +3325,7 @@ export function createWorkspaceStore(
         if (!state.latestTurnIdByThread[tid]) {
           let latest: Turn | undefined;
           for (const turn of Object.values(frame.turns)) {
-            if (turn.threadId === tid && (!latest || turn.startedAt > latest.startedAt)) {
+            if (turn.threadId === tid && newerTurn(turn, latest)) {
               latest = turn;
             }
           }

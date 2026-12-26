@@ -10,7 +10,7 @@ import {
   MAX_VRM_ASSET_COUNT,
   MAX_VRM_TOTAL_QUOTA_BYTES,
   SPACE_AVATAR_SLOTS,
-  validateVrmGlbBinary,
+  validatedVrmVersion,
 } from "@anyprojects/contracts";
 import type { MainDb } from "../db/main-db.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
@@ -137,7 +137,8 @@ export class AvatarStore {
     }
   }
   private async save(bytes: Buffer, name: string, k: string | null) {
-    if (!validateVrmGlbBinary(bytes)) throw new Failure(400, "INVALID_VRM");
+    const vrmVersion = validatedVrmVersion(bytes);
+    if (!vrmVersion) throw new Failure(400, "INVALID_VRM");
     const sha256 = digest(bytes);
     const { assets, slots, variants } = this.state();
     const existing = assets.find((a) => a.sha256 === sha256);
@@ -171,11 +172,6 @@ export class AvatarStore {
       if (count >= MAX_VRM_ASSET_COUNT || total + bytes.length > MAX_VRM_TOTAL_QUOTA_BYTES)
         throw new Failure(409, "QUOTA_EXCEEDED");
     }
-    for (const victim of victims) await this.remove(victim);
-    const vrmVersion = JSON.parse(bytes.toString("utf8", 20, 20 + bytes.readUInt32LE(12)))
-      .extensions.VRMC_vrm
-      ? "1.0"
-      : "0.x";
     const asset = existing ?? {
       id: randomUUID(),
       sha256,
@@ -185,10 +181,14 @@ export class AvatarStore {
       createdAt: Date.now(),
     };
     const tmp = join(this.dir, `${randomUUID()}.tmp`);
+    let installed = false;
     try {
       await writeFile(tmp, bytes, { mode: 0o600, flag: "wx" });
       await rename(tmp, this.path(sha256));
+      installed = true;
       this.db.writer.transaction(() => {
+        for (const victim of victims)
+          this.db.writer.prepare("DELETE FROM avatar_assets WHERE id=?").run(victim.id);
         if (!existing)
           this.db.writer
             .prepare(
@@ -197,10 +197,21 @@ export class AvatarStore {
             .run(asset);
         if (k) this.assign(k, asset.id);
       })();
-    } finally {
-      await rm(tmp, { force: true });
+    } catch (error) {
+      if (!installed) await this.cleanup(tmp);
+      else if (!existing) await this.cleanup(this.path(sha256));
+      throw error;
     }
+    // コミット後の回収失敗は次回起動の sweep で再試行する。
+    for (const victim of victims) await this.cleanup(this.path(victim.sha256));
     return asset;
+  }
+  private async cleanup(path: string) {
+    try {
+      await rm(path, { force: true });
+    } catch (error) {
+      console.warn("未参照のアバターファイルを削除できませんでした", error);
+    }
   }
   async sweep() {
     await ensurePrivateDir(this.dir);

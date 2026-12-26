@@ -168,6 +168,7 @@ import {
   REQUIRED_SCHEMA_COUNT_SQL,
 } from "./schema.js";
 
+const LATEST_TURN_ORDER = "COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC";
 const MAIN_DB_SCHEMA_VERSION = 27;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
@@ -3397,6 +3398,7 @@ export class MainDb {
       }
     }
 
+    const latestTurnTieBreaks: Record<string, string> = Object.create(null);
     const turns: Record<string, Turn> = {};
     const permissions: Record<string, Permission> = {};
     const elicitations: Record<string, Elicitation> = {};
@@ -3645,7 +3647,7 @@ export class MainDb {
       }
 
       const latestTurnStmt = this.prepareRead(
-        `SELECT * FROM turns WHERE thread_id = ? ORDER BY COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC LIMIT 1`,
+        `SELECT * FROM turns WHERE thread_id = ? ORDER BY ${LATEST_TURN_ORDER} LIMIT 1`,
       );
       const latestTurnByThread = new Map<string, Turn>();
       for (const tid in threads) {
@@ -3713,6 +3715,16 @@ export class MainDb {
         }
       }
 
+      for (const turn of Object.values(turns)) {
+        const latest = latestTurnByThread.get(turn.threadId);
+        if (
+          latest &&
+          latest.id !== turn.id &&
+          latest.startedAt === turn.startedAt &&
+          (latest.ordinal ?? -1) === (turn.ordinal ?? -1)
+        )
+          latestTurnTieBreaks[turn.threadId] = latest.id;
+      }
       if (!isUnregisteredScope) {
         const wtRows = (
           projectId
@@ -3803,6 +3815,7 @@ export class MainDb {
       repositories,
       threads,
       threadSummaries,
+      ...(Object.keys(latestTurnTieBreaks).length ? { latestTurnTieBreaks } : {}),
       turns,
       permissions,
       elicitations,
@@ -3924,7 +3937,7 @@ export class MainDb {
     const threadRows = (
       noHiddenProjects
         ? this.prepareRead(
-            `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=threads.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
+            `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=threads.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                     read_only, remind_at, conflict_thread_ids_json, updated_at,
                     library_status, library_changed_at, library_version,
                     ${buildInterruptedByRestartSql("threads")}
@@ -3933,7 +3946,7 @@ export class MainDb {
              ORDER BY created_at ASC`,
           ).all()
         : this.prepareRead(
-            `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
+            `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                     th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                     th.library_status, th.library_changed_at, th.library_version,
                     ${buildInterruptedByRestartSql("th")}
@@ -4006,7 +4019,7 @@ export class MainDb {
     if (uniqueIds.length === 1) {
       const id = uniqueIds[0] as string;
       const singleThread = this.prepareRead(
-        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
                 ${buildInterruptedByRestartSql("th")}
@@ -4041,7 +4054,7 @@ export class MainDb {
     } else {
       const idsJson = JSON.stringify(uniqueIds);
       threadRows = this.prepareRead(
-        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY started_at DESC,rowid DESC LIMIT 1) AS execution_model,
+        `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
                 ${buildInterruptedByRestartSql("th")}

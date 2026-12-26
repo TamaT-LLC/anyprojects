@@ -2,6 +2,7 @@ import {
   existsSync,
   lstatSync,
   mkdtempSync,
+  readdirSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -42,8 +43,10 @@ const base = {
   accessors: [{ type: "VEC3", componentType: 5126, bufferView: 0, count: 1 }],
   meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
 };
-function glb(changes: Record<string, unknown> = {}, bin = new Uint8Array(12)) {
-  const json = new TextEncoder().encode(JSON.stringify({ ...base, ...changes }));
+function glb(changes: Record<string, unknown> = {}, bin = new Uint8Array(12), bom = false) {
+  const json = new TextEncoder().encode(
+    (bom ? "\uFEFF" : "") + JSON.stringify({ ...base, ...changes }),
+  );
   const size = Math.ceil(json.length / 4) * 4;
   const bytes = new Uint8Array(20 + size + (bin.length ? 8 + bin.length : 0));
   const view = new DataView(bytes.buffer);
@@ -97,7 +100,7 @@ async function harness() {
       .run(id, id);
   }
   previous.writer.exec(`INSERT INTO threads(id,project_id,repo_id,role,origin,title,preferred_engine,status,additional_write_repo_ids_json,routing_json,created_at,updated_at) VALUES('w','a','a','worker','spawned','worker','codex','idle','["b"]','{"reviewOfThreadId":"x","model":"planned"}',1,1);
- INSERT INTO turns(id,thread_id,trigger_kind,trust_level,status,started_at,execution_model) VALUES('t','w','user','trusted','completed',1,'executed')`);
+ INSERT INTO turns(id,thread_id,trigger_kind,trust_level,status,ordinal,started_at,execution_model) VALUES('older','w','user','trusted','completed',1,10,'old'),('t','w','user','trusted','completed',2,1,'executed')`);
   previous.close();
   const mainDb = new MainDb(path);
   const pairing = new DevicePairingService({ store: mainDb });
@@ -129,6 +132,7 @@ async function harness() {
     mainDb,
     api,
     baseWsUrl,
+    gateway,
     headers,
     remote,
     locks,
@@ -282,7 +286,28 @@ it("ローカル限定VRM、重複排除、割当、容量、GC、リンク拒�
       expect((await post({ extras: i }, `?modelId=m${i}`)).status).toBe(200);
     expect((await post({ extras: 20 })).status).toBe(409);
     await h.api("", { method: "PUT", body: JSON.stringify({ slot: "you", assetId: null }) });
-    const next = (await (await post({ extras: 20 }, "?slot=you")).json()) as Result;
+    const files = () => readdirSync(join(h.dir, "avatars")).sort();
+    const before = files();
+    h.mainDb.writer.exec(
+      "CREATE TRIGGER fail_assign BEFORE INSERT ON avatar_slots BEGIN SELECT RAISE(ABORT,'test'); END",
+    );
+    expect((await post({ extras: 20 }, "?slot=you")).status).toBe(500);
+    expect(files()).toEqual(before);
+    expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(glb());
+    expect(h.mainDb.writer.prepare("SELECT count(*) AS n FROM avatar_assets").get()).toEqual({
+      n: 20,
+    });
+    rmSync(path);
+    expect((await post({}, "?slot=you")).status).toBe(500);
+    expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(glb());
+    h.mainDb.writer.exec("DROP TRIGGER fail_assign");
+    const next = (await (
+      await h.api("?slot=you", {
+        method: "POST",
+        body: Buffer.from(glb({ extras: 20 }, undefined, true)),
+      })
+    ).json()) as Result;
+    expect(next.state.slots.you).toBe(next.asset.id);
     expect(next.state.assets).toHaveLength(20);
     expect(existsSync(path)).toBe(false);
     expect(
@@ -363,5 +388,55 @@ it.each([true, false])("応答切断でファイルを閉じる（転送前 %s�
   } finally {
     await file.close();
     socket.destroy();
+  }
+});
+
+it("snapshot 送信待ち中はロック通知を保留し、再開時に最新の全量だけを送る", async () => {
+  const h = await harness();
+  const socket = new WebSocket(h.baseWsUrl, { headers: h.headers });
+  try {
+    const frames: ServerFrame[] = [];
+    socket.on("message", (data) => frames.push(JSON.parse(data.toString())));
+    socket.on("open", () =>
+      socket.send(JSON.stringify({ t: "subscribe", projectId: "a", liveThreads: [] })),
+    );
+    await vi.waitFor(() => expect(frames.some((f) => f.t === "space.folderLocks")).toBe(true));
+    const [client] = h.gateway["subscribedClients"];
+    if (!client) throw Error("購読なし");
+    client.pendingSpaceCatalog = true;
+    const sent = vi.spyOn(
+      h.gateway as unknown as { sendFrame: (ws: WebSocket, frame: ServerFrame) => void },
+      "sendFrame",
+    );
+    h.locks.tryAcquire("t", "/secret/a", "w");
+    h.locks.release("t");
+    h.locks.tryAcquire("t", "/secret/b", "w");
+    expect(sent).not.toHaveBeenCalled();
+    h.gateway["onClientSendProgress"](client);
+    expect(sent.mock.calls.map((call) => call[1].t)).toEqual([
+      "threadSummaries",
+      "space.folderLocks",
+    ]);
+    expect(sent.mock.calls[1]?.[1]).toMatchObject({ byRepoId: { b: { ownerThreadId: "w" } } });
+    expect(h.mainDb.readThreadSummariesByIds(["w"])[0]?.executionModel).toBe("executed");
+    expect(h.mainDb.readThreadSummariesByIds(["w", "missing"])[0]?.executionModel).toBe("executed");
+  } finally {
+    socket.terminate();
+    await h.close();
+  }
+});
+
+it("最新ターンは時計が戻っても順序番号を優先し、同順位なら挿入順を共有する", async () => {
+  const h = await harness();
+  try {
+    const db = h.mainDb;
+    expect(db.readWorkspaceSnapshot("b").state.threadSummaries?.w?.executionModel).toBe("executed");
+    db.writer.exec("UPDATE turns SET ordinal=2,started_at=1,status='streaming' WHERE id='older'");
+    const { state } = db.readWorkspaceSnapshot("a");
+    expect(state.turns.older).toBeDefined();
+    expect(state.latestTurnTieBreaks?.w).toBe("t");
+    expect(state.threadSummaries?.w?.executionModel).toBe("executed");
+  } finally {
+    await h.close();
   }
 });

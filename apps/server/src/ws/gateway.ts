@@ -2909,6 +2909,7 @@ export class WsGateway {
           : new Set<string>(),
       };
       for (const client of clients) {
+        if (client.pendingSpaceCatalog) continue;
         const authScope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
         this.sendFrame(client.ws, {
           t: "space.folderLocks",
