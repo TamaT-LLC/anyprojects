@@ -1443,7 +1443,7 @@ export class AcpSessionClient {
     this.onRpcAuthRequired = options.onRpcAuthRequired;
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.spawnStagger = options.spawnStagger;
-    this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.3.2" };
+    this.clientInfo = options.clientInfo ?? { name: "anyprojects", version: "0.4.0" };
     this.clientCapabilities = options.clientCapabilities ?? {};
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxStdoutLineLength = options.maxStdoutLineLength ?? DEFAULT_MAX_NDJSON_LINE_LENGTH;
