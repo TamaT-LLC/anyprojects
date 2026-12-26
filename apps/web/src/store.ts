@@ -3607,7 +3607,13 @@ export function createWorkspaceStore(
   const guideListeners = new Set<(event: GuideChange) => void>();
   function subscribeReviewGuide(listener: (event: GuideChange) => void) {
     guideListeners.add(listener);
-    return () => guideListeners.delete(listener);
+    return {
+      unsubscribe: () => guideListeners.delete(listener),
+      // ガイド生成も新規ターンに含まれる。停止要求の応答待ちから生成を止め、閲覧は維持する。
+      acceptsTurns: () =>
+        (!state.daemonStatus || canDaemonAcceptNewTurns(state.daemonStatus.phase)) &&
+        !Object.values(state.pendingCommands).some((entry) => entry.type === "BeginDaemonDrain"),
+    };
   }
 
   function applyFrame(frame: ServerFrame): void {

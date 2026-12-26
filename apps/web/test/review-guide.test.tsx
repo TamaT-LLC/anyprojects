@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type {
   ClientFrame,
+  DaemonPhase,
   ReviewGuideRef,
   ReviewGuideResult,
   ServerFrame,
@@ -66,10 +67,11 @@ function saved(target: ReviewGuideRef = ref): ReviewGuideResult {
   };
 }
 let mount: (
-  client: ReviewGuides,
+  client: Omit<ReviewGuides, "subscribe">,
   canGenerate: boolean,
 ) => {
   root: TestNode;
+  store: ReturnType<typeof createWorkspaceStore>;
   dispose: () => void;
   setConnected: (connected: boolean) => void;
 };
@@ -87,16 +89,19 @@ beforeAll(async () => {
   const source = `
  import { createElement, render } from "${renderer}";
  import { DiffViewer } from "/src/components/DiffViewer.tsx";
+ import { createWorkspaceStore } from "/src/store.ts";
  import { Suspense, createComponent, createSignal } from "solid-js";
  export { setLocalePreference as locale } from "/src/i18n/index.ts";
  export function mount(client, canGenerate) {
    const root=createElement("div");
+   const store=createWorkspaceStore({resubscribe(){},requestBody(){}});
+   store.selectProject("p");
    const [connected,setConnected]=createSignal(true);
    const props={projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
      prs:[${JSON.stringify(first)},${JSON.stringify(second)}].map(prUrl=>({threadId:"w",repoId:"r",prUrl,title:prUrl,branchName:"dev"})),
-     defaultBaseBranch:"main",canCreatePr:false,reviewGuides:client,canGenerateGuide:canGenerate,highlightClient:{}};
+     defaultBaseBranch:"main",canCreatePr:false,reviewGuides:{...client,subscribe:store.subscribeReviewGuide},canGenerateGuide:canGenerate,highlightClient:{}};
    const dispose=render(()=>createComponent(Suspense,{fallback:"suspended",get children(){return createComponent(DiffViewer,props)}}),root);
-   return {root,dispose,setConnected};
+   return {root,store,dispose(){dispose();store.dispose()},setConnected};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -155,18 +160,8 @@ async function setup(initial: ReviewGuideResult, canGenerate = true) {
   const read = vi.fn<ReviewGuides["read"]>(async (_, url) => (url === first ? result : empty));
   const generate = vi.fn<ReviewGuides["generate"]>(async () => true);
   const file = vi.fn<ReviewGuides["file"]>(async () => ({ ...revision, patch, truncated: false }));
-  const listeners = new Set<Parameters<ReviewGuides["subscribe"]>[0]>();
-  const client: ReviewGuides = {
-    read,
-    generate,
-    file,
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-  };
   locale("en");
-  const ui = mount(client, canGenerate);
+  const ui = mount({ read, generate, file }, canGenerate);
   dispose = ui.dispose;
   const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
   const has = (key: string) =>
@@ -177,12 +172,12 @@ async function setup(initial: ReviewGuideResult, canGenerate = true) {
   };
   const change = async (next: ReviewGuideResult, prUrl = first) => {
     result = next;
-    for (const listener of listeners)
-      listener({ t: "reviewGuide.changed", projectId: "p", repoId: "r", prUrl });
+    ui.store.applyFrame({ t: "reviewGuide.changed", projectId: "p", repoId: "r", prUrl });
     await Promise.resolve();
   };
   await click("data-open-guide", first);
   return {
+    store: ui.store,
     setConnected: ui.setConnected,
     read,
     file,
@@ -194,6 +189,53 @@ async function setup(initial: ReviewGuideResult, canGenerate = true) {
     text: () => getText(find("data-review-guide")),
   };
 }
+
+it("停止要求から再開までガイド生成を送らず、保存済みガイドと差分は読める", async () => {
+  const ui = await setup(saved());
+  const phase = (phase: DaemonPhase) =>
+    ui.store.applyFrame({
+      t: "system",
+      event: {
+        type: "DaemonDrainChanged",
+        at: 1,
+        status: {
+          phase,
+          pid: 1,
+          version: "1",
+          protocolVersion: 1,
+          startedAt: 0,
+          wsPort: 43120,
+          safeMode: false,
+          activeTurnCount: 0,
+          pendingPermissionCount: 0,
+          activeWorkerCount: 0,
+        },
+      },
+    });
+  const blocked = async () => {
+    expect(ui.find("data-generate-guide").props.disabled).toBe(true);
+    await ui.click("data-generate-guide");
+    expect(ui.generate).not.toHaveBeenCalled();
+  };
+  phase("running");
+  ui.store.trackPendingCommand({ commandId: "drain", type: "BeginDaemonDrain" });
+  await blocked();
+  phase("draining");
+  ui.store.onCommandAck({ t: "command.ack", commandId: "drain", seq: 1, ok: true });
+  await blocked();
+  await ui.click("data-refresh-guide");
+  expect(ui.read).toHaveBeenLastCalledWith("r", first, true);
+  await ui.click("data-guide-file");
+  expect(ui.file).toHaveBeenCalledOnce();
+  await ui.click("data-open-guide", second);
+  await blocked();
+  phase("shutting_down");
+  await blocked();
+  phase("running");
+  expect(ui.find("data-generate-guide").props.disabled).toBeFalsy();
+  await ui.click("data-generate-guide");
+  expect(ui.generate).toHaveBeenCalledOnce();
+});
 
 it("PR 切替時に保存済み本文だけを再取得し、プレーンテキストで日英表示する", async () => {
   const ui = await setup(saved());
@@ -514,10 +556,10 @@ it("supervisor の WS は生成を送信せず、対象が一致する応答と�
     });
     const guides = client.reviewGuides;
     const listener = vi.fn();
-    const unsubscribe = guides.subscribe(listener);
+    const subscription = guides.subscribe(listener);
     receive({ t: "reviewGuide.changed", projectId: "elsewhere", ...address });
     receive({ t: "reviewGuide.changed", projectId: "p", ...address });
-    unsubscribe();
+    subscription.unsubscribe();
     receive({ t: "reviewGuide.changed", projectId: "p", ...address });
     expect(listener).toHaveBeenCalledTimes(1);
     const pending = guides.read("r", first, true);

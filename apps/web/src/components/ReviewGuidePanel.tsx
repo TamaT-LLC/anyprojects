@@ -207,12 +207,14 @@ function SavedContent(props: PanelProps & { guide: SavedGuide }) {
 
 export function ReviewGuidePanel(props: PanelProps) {
   const { result, receive, invalidate } = createReviewGuideResult();
+  const [subscription, setSubscription] = createSignal<ReturnType<ReviewGuides["subscribe"]>>();
   const [loading, setLoading] = createSignal(false);
   const [sending, setSending] = createSignal(false);
   const [sendFailed, setSendFailed] = createSignal(false);
   const [readFailed, setReadFailed] = createSignal(false);
   const attempt = () => result()?.attempt;
   const busy = () => sending() || attempt()?.status === "generating";
+  const generationDisabled = () => !props.connected || loading() || !subscription()?.acceptsTurns();
   const guide = createMemo(() => result()?.guide, undefined, {
     equals: (a, b) => a?.attemptId === b?.attemptId,
   });
@@ -259,7 +261,7 @@ export function ReviewGuidePanel(props: PanelProps) {
       (connected) => {
         if (!connected) return;
         const { repoId, prUrl } = props.pr;
-        const unsubscribe = props.client.subscribe((event) => {
+        const current = props.client.subscribe((event) => {
           if (
             event.projectId === props.projectId &&
             event.repoId === repoId &&
@@ -267,10 +269,12 @@ export function ReviewGuidePanel(props: PanelProps) {
           )
             void load();
         });
+        setSubscription(current);
         void load();
         onCleanup(() => {
           sequence++;
-          unsubscribe();
+          current.unsubscribe();
+          setSubscription(undefined);
           invalidate();
           setLoading(false);
           setSending(false);
@@ -281,7 +285,7 @@ export function ReviewGuidePanel(props: PanelProps) {
   );
 
   async function generate() {
-    if (busy() || loading() || !props.connected || !props.canGenerate || !props.projectId) return;
+    if (busy() || generationDisabled() || !props.canGenerate || !props.projectId) return;
     setSending(true);
     setSendFailed(false);
     const { threadId, repoId, prUrl } = props.pr;
@@ -373,7 +377,7 @@ export function ReviewGuidePanel(props: PanelProps) {
               variant="ghost"
               class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-guide-action"
               data-generate-guide=""
-              disabled={loading() || !props.connected}
+              disabled={generationDisabled()}
               onClick={() => void generate()}
             >
               {attempt() || sendFailed()

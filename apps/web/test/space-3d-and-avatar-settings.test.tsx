@@ -1,0 +1,866 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  buildSpaceFloorViewModel,
+  type ProjectThreadSummary,
+  SPACE_AVATAR_SLOTS,
+} from "@anyprojects/contracts";
+import * as THREE from "three";
+import { build } from "vite";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
+import {
+  createSpaceAvatarPool,
+  createSpaceLoadingManager,
+  createSpaceLoop,
+  decodeSpaceTexture,
+  layoutSpaceOffice,
+  loadSpaceMotion,
+  spacePixelRatio,
+} from "../src/space/vrm-stage-runtime.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("全5枠に5つの VRMA をリターゲットし、着席中は SpringBone を更新しない", async () => {
+  const pool = createSpaceAvatarPool();
+  onTestFinished(() => pool.dispose());
+  for (const slot of SPACE_AVATAR_SLOTS) {
+    const { vrm, mixer, clips, pose } = await pool.retain(slot);
+    const head = vrm.humanoid.getRawBoneNode("head");
+    expect(head).toBeTruthy();
+    const spring = vi.fn();
+    Object.defineProperty(vrm, "springBoneManager", { value: { update: spring } });
+    for (const name of ["typing", "idle", "hand_raise", "celebrate", "walk"] as const) {
+      expect(loadSpaceMotion(name)).toBe(loadSpaceMotion(name));
+      const clip = clips.get(name);
+      expect(clip).toBeInstanceOf(THREE.AnimationClip);
+      expect(clip?.validate()).toBe(true);
+      expect(clip?.tracks.length).toBeGreaterThan(2);
+      const seated = name !== "walk";
+      pose(name, 0.1, { seated, review: false });
+      expect(mixer.time).toBeGreaterThan(0);
+      expect(head?.quaternion.equals(new THREE.Quaternion())).toBe(false);
+      if (seated) {
+        pose(name, 0.1, { seated, review: true });
+        expect(spring).not.toHaveBeenCalled();
+      }
+    }
+    expect(spring).toHaveBeenCalledOnce();
+    pose("idle", 0.1, { seated: false, review: false });
+    expect(spring).toHaveBeenCalledTimes(2);
+  }
+});
+
+it("すべての URL を拒否し CAS の検査不合格バイナリを描画しない", async () => {
+  const manager = createSpaceLoadingManager();
+  for (const url of [
+    "https://example.com",
+    "http://localhost",
+    "file:///x",
+    "data:,x",
+    "blob:x",
+    "./x",
+    "//x",
+    "/x",
+    "",
+  ]) {
+    expect(() => manager.resolveURL(url)).toThrow("blocked");
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("bad")),
+  );
+  const pool = createSpaceAvatarPool({ url: "http://localhost/api/space/avatars", headers: {} });
+  await expect(
+    pool.retain("you", {
+      id: "id",
+      sha256: "a".repeat(64),
+      byteLength: 3,
+      name: "bad.vrm",
+      createdAt: 0,
+      vrmVersion: "1.0",
+    }),
+  ).rejects.toThrow("Invalid VRM");
+  expect(pool.usedBytes()).toBe(0);
+  pool.dispose();
+});
+
+function stubTextures() {
+  const bitmap = { width: 2048, height: 1024, close: vi.fn() };
+  const drawImage = vi.fn();
+  vi.stubGlobal(
+    "createImageBitmap",
+    vi.fn(async () => bitmap),
+  );
+  vi.stubGlobal(
+    "OffscreenCanvas",
+    class {
+      getContext() {
+        return { drawImage };
+      }
+    },
+  );
+  return { bitmap, drawImage };
+}
+
+it("画像を縦横比を保って縮小し、失敗時もビットマップを閉じる", async () => {
+  const { bitmap, drawImage } = stubTextures();
+  const image = await decodeSpaceTexture(new Blob());
+  expect([image.width, image.height]).toEqual([512, 256]);
+  expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 512, 256);
+  drawImage.mockImplementationOnce(() => {
+    throw Error("decode");
+  });
+  vi.stubGlobal("OffscreenCanvas", undefined);
+  vi.stubGlobal("document", { createElement: () => ({ getContext: () => ({ drawImage }) }) });
+  await expect(decodeSpaceTexture(new Blob())).rejects.toThrow("decode");
+  expect(bitmap.close).toHaveBeenCalledTimes(2);
+});
+
+function bundledGlb() {
+  const bytes = getBundledVrmBinary("openai");
+  const offset = 20 + new DataView(bytes.buffer).getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, offset)));
+  const data = Buffer.from(bytes.subarray(offset + 8));
+  function encode(binary = data) {
+    json.buffers[0].byteLength = binary.length;
+    const body = Buffer.from(JSON.stringify(json));
+    const padded = Math.ceil(body.length / 4) * 4;
+    const result = Buffer.alloc(28 + padded + binary.length, 32);
+    result.set(bytes.subarray(0, 20));
+    result.writeUInt32LE(result.length, 8);
+    result.writeUInt32LE(padded, 12);
+    result.set(body, 20);
+    result.writeUInt32LE(binary.length, 20 + padded);
+    result.writeUInt32LE(0x004e4942, 24 + padded);
+    result.set(binary, 28 + padded);
+    return result;
+  }
+  return { json, data, encode };
+}
+
+function legacyAvatar() {
+  const { json, encode } = bundledGlb();
+  const bones = json.extensions.VRMC_vrm.humanoid.humanBones;
+  // 同梱モデルの骨格とメッシュをともに VRM 0.x の正面 (-Z) へ向ける。
+  for (const index of json.scenes[0].nodes) json.nodes[index].rotation = [0, 1, 0, 0];
+  json.extensionsUsed = ["VRM"];
+  json.extensions = {
+    VRM: {
+      specVersion: "0.0",
+      meta: { title: "Space", author: "AnyProjects", version: "1" },
+      humanoid: {
+        humanBones: Object.keys(bones).map((bone) => ({ bone, node: bones[bone].node })),
+      },
+    },
+  };
+  return encode();
+}
+
+it.each(["1", "0"])(
+  "VRM %s の着席時は左右の膝が腰の前、足が膝の下にあり、頷くと下を向く",
+  async (version) => {
+    const bytes = version === "0" ? legacyAvatar() : getBundledVrmBinary("openai");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new Uint8Array(bytes))),
+    );
+    const pool = createSpaceAvatarPool({ url: "http://localhost/api/space/avatars", headers: {} });
+    onTestFinished(() => pool.dispose());
+    const { vrm, pose } = await pool.retain("openai", {
+      id: "rig",
+      name: "rig.vrm",
+      byteLength: bytes.length,
+      sha256: "c".repeat(64),
+      createdAt: 0,
+      vrmVersion: version === "0" ? "0.x" : "1.0",
+    });
+    expect(vrm.meta.metaVersion).toBe(version);
+    const chair = new THREE.Group();
+    chair.position.set(3, 1, -5);
+    chair.rotation.y = Math.PI / 3;
+    chair.add(vrm.scene);
+    chair.updateMatrixWorld(true);
+    const forward = chair.getWorldDirection(new THREE.Vector3());
+    pose("idle", 0.2, { seated: true, review: true });
+    const raw = (name: Parameters<typeof vrm.humanoid.getRawBoneNode>[0]) => {
+      const node = vrm.humanoid.getRawBoneNode(name);
+      if (!node) throw Error(name);
+      return node;
+    };
+    const hips = new THREE.Vector3().setFromMatrixPosition(raw("hips").matrixWorld);
+    for (const side of ["left", "right"] as const) {
+      const knee = new THREE.Vector3().setFromMatrixPosition(raw(`${side}LowerLeg`).matrixWorld);
+      const foot = new THREE.Vector3().setFromMatrixPosition(raw(`${side}Foot`).matrixWorld);
+      expect(knee.clone().sub(hips).dot(forward)).toBeGreaterThan(0.2);
+      expect(foot.y).toBeLessThan(knee.y);
+    }
+    expect(raw("head").getWorldDirection(new THREE.Vector3()).y).toBeLessThan(-0.05);
+  },
+);
+
+// 同梱 GLB に埋め込み画像と材質の参照を加え、実ローダーで共有を検査する。
+function texturedAvatar(textureCount = 1) {
+  const { json, data, encode } = bundledGlb();
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cWZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  json.images = [{ bufferView: json.bufferViews.length, mimeType: "image/png" }];
+  json.textures = Array.from({ length: textureCount }, (_, sampler) => ({ source: 0, sampler }));
+  json.samplers = json.textures.map(() => ({}));
+  for (let i = 1; i < textureCount; i++) {
+    const material =
+      json.materials.push({ pbrMetallicRoughness: { baseColorTexture: { index: i } } }) - 1;
+    const primitives = json.meshes[0].primitives;
+    primitives.push({ ...primitives[0], material });
+  }
+  json.materials[0].pbrMetallicRoughness.baseColorTexture = { index: 0 };
+  json.bufferViews.push({ buffer: 0, byteOffset: data.length, byteLength: png.length });
+  return encode(Buffer.concat([data, png]));
+}
+
+it("CAS を1度取得し、独立した VRM 間で geometry と texture の最終参照まで共有する", async () => {
+  const { bitmap } = stubTextures();
+  const bytes = texturedAvatar();
+  const fetchMock = vi.fn(async () => new Response(bytes));
+  vi.stubGlobal("fetch", fetchMock);
+  const target = { url: "http://localhost/api/space/avatars", headers: { Authorization: "local" } };
+  const pool = createSpaceAvatarPool(target);
+  const asset = {
+    id: "a",
+    name: "test.vrm",
+    sha256: "b".repeat(64),
+    createdAt: 0,
+    byteLength: bytes.length,
+    vrmVersion: "1.0",
+  };
+  const [a, b] = await Promise.all([pool.retain("google", asset), pool.retain("xai", asset)]);
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(bitmap.close).toHaveBeenCalledOnce();
+  function skin(root: THREE.Object3D) {
+    const mesh = root.getObjectByProperty("type", "SkinnedMesh");
+    if (!(mesh instanceof THREE.SkinnedMesh)) throw Error("skin");
+    return mesh;
+  }
+  const first = skin(a.vrm.scene),
+    second = skin(b.vrm.scene);
+  expect(a.vrm).not.toBe(b.vrm);
+  expect(a.mixer).not.toBe(b.mixer);
+  expect(first.skeleton).not.toBe(second.skeleton);
+  expect(first.geometry).toBe(second.geometry);
+  expect(first.material).not.toBe(second.material);
+  expect(first.material.map).toBeInstanceOf(THREE.Texture);
+  expect(first.material.map).toBe(second.material.map);
+  const geometry = vi.spyOn(first.geometry, "dispose");
+  const texture = vi.spyOn(first.material.map, "dispose");
+  a.release();
+  a.release();
+  expect(geometry).not.toHaveBeenCalled();
+  expect(texture).not.toHaveBeenCalled();
+  expect(pool.usedBytes()).toBeGreaterThan(0);
+  pool.dispose();
+  expect(geometry).toHaveBeenCalledOnce();
+  expect(texture).toHaveBeenCalledOnce();
+  expect(pool.usedBytes()).toBe(0);
+});
+
+it("GPU 予算を超えるモデルを登録せず、同梱素体への切替余地を残す", async () => {
+  const { bitmap } = stubTextures();
+  bitmap.height = bitmap.width;
+  const bytes = texturedAvatar(20);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(bytes)),
+  );
+  const pool = createSpaceAvatarPool({ url: "http://localhost/api/space/avatars", headers: {} });
+  await expect(
+    pool.retain("google", {
+      id: "a",
+      byteLength: bytes.length,
+      sha256: "a".repeat(64),
+      name: "large.vrm",
+      createdAt: 0,
+      vrmVersion: "1.0",
+    }),
+  ).rejects.toThrow("budget");
+  expect(pool.usedBytes()).toBe(0);
+  await pool.retain("google");
+  expect(pool.usedBytes()).toBeLessThan(36 * 1024 * 1024);
+  pool.dispose();
+});
+
+it("停止条件は予約済み rAF も破棄し、Live では描画間隔とピクセル数を制限する", () => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let n = 0;
+  vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => {
+    frames.set(++n, f);
+    return n;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  const state = {
+    visible: true,
+    documentHidden: false,
+    motionMode: "live" as "live" | "eco",
+    hasCameraMotion: false,
+    hasActiveTransition: false,
+    hasRunningOrAttentionAgent: false,
+  };
+  const draw = vi.fn();
+  const loop = createSpaceLoop(() => state, draw);
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.hasRunningOrAttentionAgent = true;
+  loop.refresh();
+  draw.mockClear();
+  for (const time of [0, 16, 33, 50, 67]) {
+    const next = frames.get(n);
+    frames.delete(n);
+    next?.(time);
+  }
+  expect(draw).toHaveBeenCalledTimes(3);
+  state.documentHidden = true;
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.documentHidden = false;
+  state.motionMode = "eco";
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.hasActiveTransition = true;
+  loop.refresh();
+  expect(frames.size).toBe(1);
+  state.visible = false;
+  loop.refresh();
+  expect(frames.size).toBe(0);
+  state.visible = true;
+  loop.refresh();
+  loop.dispose();
+  expect(frames.size).toBe(0);
+  for (const width of [1024, 3840, 5120]) {
+    const dpr = spacePixelRatio(width, 2880, 3);
+    expect(dpr).toBeLessThanOrEqual(1.5);
+    expect(width * dpr * 2880 * dpr).toBeLessThanOrEqual(1920 * 1080 * 1.5 + 0.001);
+  }
+});
+
+function snapshot() {
+  function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): ProjectThreadSummary {
+    return {
+      id,
+      projectId: "p",
+      title: id,
+      role: "worker",
+      origin: "spawned",
+      preferredEngine: "codex",
+      status: "running",
+      pendingPermissionCount: 0,
+      remindAt: null,
+      conflictCount: 0,
+      updatedAt: 0,
+      ...fields,
+    };
+  }
+  const threads = [
+    worker("lead", { role: "coordinator", modelFamily: "google" }),
+    worker("code", { executionModel: "codex-dev" }),
+    worker("review", { modelFamily: "anthropic", reviewOfThreadId: "code" }),
+    worker("writer", { repoId: "folder", modelFamily: "xai" }),
+    worker("queue", { repoId: "folder" }),
+    worker("ask", { pendingPermissionCount: 1, modelFamily: "anthropic" }),
+    worker("one"),
+    worker("two", { modelFamily: "google" }),
+    ...Array.from({ length: 5 }, (_, i) => worker(`orb${i}`, { projectId: "q", status: "idle" })),
+  ];
+  const focusedProjectId = "p",
+    selectedThreadId = "lead";
+  const floor = buildSpaceFloorViewModel({
+    projects: [
+      { id: "p", name: "Studio" },
+      { id: "q", name: "Tools" },
+    ],
+    threadSummaries: threads,
+    repositorySummaries: [{ id: "folder", kind: "folder", projectId: "p" }],
+    folderLocksByRepoId: {
+      folder: { held: true, ownerThreadId: "writer", waitingThreadIds: ["queue"] },
+    },
+    arenaSummaries: [
+      { id: "ab", projectId: "p", candidateThreadIds: ["one", "two"], status: "ready" },
+    ],
+    focusedProjectId,
+    selectedThreadId,
+  });
+  return {
+    floor,
+    focusedProjectId,
+    selectedThreadId,
+    locale: "en" as const,
+    motionMode: "eco" as const,
+    summariesById: Object.fromEntries(threads.map((t) => [t.id, t])),
+  };
+}
+
+it("YOU を含め10体までに制限し、レビューとソファを配置し、モデル指定を優先する", () => {
+  const asset = {
+    id: "variant",
+    sha256: "a".repeat(64),
+    name: "model.vrm",
+    byteLength: 4,
+    vrmVersion: "1.0",
+    createdAt: 0,
+  };
+  const { people, desks } = layoutSpaceOffice({
+    ...snapshot(),
+    onSelectRoom: vi.fn(),
+    onSelectAgent: vi.fn(),
+    avatarState: {
+      slots: { openai: "family" },
+      assets: [asset, { ...asset, id: "family" }],
+      variants: { "codex-dev": "variant" },
+    },
+  });
+  expect(people.filter((a) => a.full)).toHaveLength(10);
+  expect(people.filter((a) => !a.full)).toHaveLength(4);
+  const person = (id: string) => people.find((a) => a.id === id);
+  expect(person("@you")?.full).toBe(true);
+  expect(person("code")?.asset?.id).toBe("variant");
+  expect(person("review")?.z).toBe(person("code")?.z);
+  expect(person("review")?.x).not.toBe(person("code")?.x);
+  expect(person("queue")?.state.state).toBe("waiting_lock");
+  expect(person("queue")?.z).not.toBe(person("writer")?.z);
+  expect(desks.find((d) => d.kind === "studio")?.locked).toBe(true);
+  expect(people.filter((a) => a.id === "one")).toHaveLength(1);
+});
+
+it("末尾のデスクを外しても残る座標を維持し、追加フォルダの待機者を二重表示しない", () => {
+  const input = { ...snapshot(), onSelectRoom: vi.fn(), onSelectAgent: vi.fn() };
+  const room = input.floor.rooms[0],
+    studio = room?.folderStudios[0],
+    desk = room?.worktreeDesks[0];
+  if (!room || !studio || !desk) throw Error("room");
+  room.worktreeDesks.push({ ...desk, index: 10, threadId: "tail", reviewers: [] });
+  studio.lock = { held: true, waitingThreadIds: ["queue", "code"] };
+  const before = layoutSpaceOffice(input);
+  room.worktreeDesks.pop();
+  const after = layoutSpaceOffice(input, before.rowCounts);
+  expect(after.desks).toEqual(before.desks.filter((d) => d.id !== "p:11"));
+  const [code, ...rest] = after.people.filter((a) => a.id === "code");
+  expect(rest).toHaveLength(0);
+  expect(code?.deskId).toBe(after.desks.find((d) => d.kind === "studio")?.id);
+  expect(code?.state.state).toBe("waiting_lock");
+});
+
+const chrome = [
+  process.env.CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+].find((path) => path && existsSync(path));
+const fixture = `
+import {render} from "solid-js/web";
+import {createSignal} from "solid-js";
+import {SpaceAvatarSettingsDialog} from "./components/space/SpaceAvatarSettingsDialog";
+import {Space3DStage} from "./components/space/Space3DStage";
+import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
+import "./styles.css";
+const initial=${JSON.stringify(snapshot())};
+const [projection,setProjection]=createSignal(initial), [avatars,setAvatars]=createSignal(null);
+const [local,setLocal]=createSignal(false), [open,setOpen]=createSignal(false);
+const [saved,setSaved]=createSignal(null), [host,setHost]=createSignal("a");
+const target={url:"http://localhost/api/space/avatars",headers:{Authorization:"fixture"}};
+const get=s=>document.querySelector(s);
+function assert(ok,msg){if(!ok) throw Error(msg)}
+const wait=async (ok,reason)=>{
+  for(let i=0;i<300;i++){
+    if(ok())return;
+    await new Promise(r=>setTimeout(r,10));
+  }
+  throw Error(reason+" calls="+calls.join()+" busy="+get("dialog [aria-busy]")?.ariaBusy+" error="+get("dialog [role=alert]")?.textContent);
+};
+const changes=[], calls=[];
+let selected="",fallback="",renders=0,deletes=0;
+let resizeCanvas;
+const NativeObserver=window.ResizeObserver;
+window.ResizeObserver=class extends NativeObserver {
+  constructor(callback){super(callback);this.notify=callback}
+  observe(el,options){
+    if(el.matches("[data-space-floor] canvas"))resizeCanvas=this.notify;
+    super.observe(el,options);
+  }
+};
+const api=WebGL2RenderingContext.prototype;
+for (const key of ["drawElements","deleteBuffer"]) {
+  const original=api[key];
+  api[key]=function(...args){
+    if(key==="drawElements") renders++;else deletes++;
+    return original.apply(this,args);
+  }
+}
+const dispose=render(()=><>
+  <Space3DStage {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+    onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>selected=t}/>
+  <SpaceAvatarSettingsDialog locale="en" open={open()} onClose={()=>setOpen(false)}
+    authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
+    onStateChange={s=>{changes.push(s);setSaved(s)}}/>
+</>,get("#root"));
+function checkCamera(canvas){
+  const frame=window.requestAnimationFrame;
+  let next,now=0;
+  // リサイズとカメラの減衰だけをフレーム単位で進める。
+  window.requestAnimationFrame=fn=>{next=fn;return 1};
+  const settle=()=>{
+    for(let i=0;i<3 && next;i++){
+      const tick=next;
+      next=undefined;
+      tick(now+=3000);
+    }
+    assert(!next,"camera did not settle");
+  };
+  const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key}));
+  const position=()=>{
+    const label=get('[data-space-thread-id="lead"]').getBoundingClientRect();
+    const rect=canvas.getBoundingClientRect();
+    return [label.x+label.width/2-rect.x-rect.width/2,label.y+label.height/2-rect.y-rect.height/2];
+  };
+  const same=(a,b)=>a.every((v,i)=>Math.abs(v-b[i])<1);
+  try {
+    const home=position();
+    for(const command of ["ArrowRight","+"]){
+      key(command);
+      settle();
+      const manual=position(),width=canvas.width;
+      assert(!same(home,manual),"camera did not move "+command);
+      canvas.style.width="80%";
+      resizeCanvas();
+      settle();
+      assert(canvas.width<width && same(manual,position()),"resize reset camera "+command);
+      key("Home");
+      settle();
+      assert(!same(manual,position()),"Home did not recenter");
+      canvas.style.removeProperty("width");
+      resizeCanvas();
+      settle();
+      assert(same(home,position()),"resize after Home must fit the room");
+    }
+  } finally {
+    window.requestAnimationFrame=frame;
+  }
+}
+function checkProjection(){
+  const room=get('[data-space-project-id="p"]'),agent=get('[data-space-thread-id="lead"]');
+  const studio=get('[data-space-zone="studio"]'),lock=get("[data-space-folder-locked]");
+  const select=get("[data-space-floor] select"),option=get('option[value="a:lead"]');
+  const nodes=()=>Array.from(document.querySelectorAll("[data-space-floor] :is(button, select, optgroup, option, [data-space-zone])"));
+  const before=nodes();
+  for(const focused of [agent,room,select]){
+    focused.focus();
+    assert(document.activeElement===focused,"cannot focus overlay");
+    const next=structuredClone(projection());
+    next.floor.rooms[0].name+="!";
+    next.summariesById.lead.title+="!";
+    const studioState=next.floor.rooms[0].folderStudios[0].lock;
+    studioState.held=!studioState.held;
+    setProjection(next);
+    const after=nodes();
+    assert(before.length===after.length && before.every((el,i)=>el===after[i]),"HUD node replaced");
+    assert(document.activeElement===focused,"HUD lost focus");
+    assert(studio.contains(lock) && lock.dataset.spaceFolderLocked===String(studioState.held),"desk label stale");
+    assert(room.textContent.includes(next.floor.rooms[0].name) && option.textContent.includes(next.summariesById.lead.title),"HUD stale");
+  }
+}
+async function checkFallback(){
+  const notice=()=>get('[data-space-avatar-fallback-notice="true"]');
+  const bytes=getBundledVrmBinary("google");
+  const large=Uint8Array.from(atob("${texturedAvatar(20).toString("base64")}"),c=>c.charCodeAt(0));
+  const asset=(id)=>({id,name:id+".vrm",sha256:id.repeat(64),byteLength:id==="c"?large.length:bytes.length,vrmVersion:"1.0",createdAt:0});
+  const state=(id,overBudget=false)=>({
+    assets:overBudget?[asset(id),asset("c")]:[asset(id)],
+    slots:overBudget?{xai:"c"}:{},variants:{"codex-dev":id}
+  });
+  const requests=[];
+  window.fetch=async url=>{
+    const hash=new URL(url).searchParams.get("sha256");
+    requests.push(hash);
+    if(hash===asset("c").sha256)return new Response(large);
+    return hash===asset("b").sha256?new Response(bytes):new Response(null,{status:404});
+  };
+  assert(!notice(),"unexpected fallback");
+  setAvatars(state("a"));
+  await wait(notice,"missing custom avatar warning");
+  assert(notice().dataset.tone==="caution" && notice().getAttribute("role")==="status" && notice().innerText.includes("bundled"),"fallback status");
+  assert(!fallback && requests[0]===asset("a").sha256,"custom fallback disabled WebGL");
+  get('[data-space-thread-id="code"]').click();
+  assert(selected==="code","fallback blocked selection");
+  if(location.hash==="#fallback")return;
+  // 20 枚のテクスチャで予算を超えた席と、取得に失敗した席の通知を別々に解消する。
+  const decode=window.createImageBitmap;
+  const image=new OffscreenCanvas(512,512);
+  image.getContext("2d");
+  window.createImageBitmap=async()=>image.transferToImageBitmap();
+  try {
+    setAvatars(state("a",true));
+    await wait(()=>notice()?.innerText.includes("GPU"),"missing GPU budget warning");
+  } finally {
+    window.createImageBitmap=decode;
+  }
+  assert(notice().innerText.includes("could not be loaded"),"lost load warning");
+  const previous=renders;
+  setAvatars(state("b",true));
+  await wait(()=>requests.includes(asset("b").sha256) && renders>previous,"missing replacement");
+  assert(notice()?.innerText.includes("GPU") && !notice().innerText.includes("could not be loaded"),"stale fallback reason");
+  setAvatars(state("b"));
+  assert(!notice(),"stale fallback after replacement");
+  setAvatars(state("a"));
+  await wait(notice,"missing fallback after reassignment");
+  setAvatars(null);
+  assert(!notice() && !fallback,"stale fallback after reset");
+}
+async function run(){
+  await wait(()=>renders>=24 || fallback,"VRM render");
+  assert(!fallback,"fallback "+fallback);
+  const canvas=get("canvas"),gl=canvas.getContext("webgl2");
+  assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
+  assert(!/Approve|Deny/.test(document.body.innerText),"approval");
+  get('[data-space-thread-id="review"]').click();
+  assert(selected==="review","agent");
+  get('[data-space-project-id="p"]').click();
+  assert(selected==="p","room");
+  if(location.hash==="#stage")return;
+  checkCamera(canvas);
+  checkProjection();
+  await checkFallback();
+  if(location.hash==="#fallback")return;
+  const previous=renders;
+  setHost("b");
+  await wait(()=>renders>previous && deletes>0,"host switch");
+  const before=deletes;
+  const lost=new Event("webglcontextlost",{cancelable:true});
+  canvas.dispatchEvent(lost);
+  assert(lost.defaultPrevented && fallback==="webglcontextlost" && deletes>before,"context disposal");
+  let db={assets:[],slots:{},variants:{}};
+  window.fetch=async(url,opts)=>{
+    const u=new URL(url);
+    assert(u.pathname==="/api/space/avatars" && opts.headers.get("Authorization")==="fixture","target");
+    calls.push(opts.method);
+    const q=u.searchParams;
+    if(opts.method==="GET")return Response.json({ok:true,...db});
+    if(opts.method==="POST"){
+      const id=q.get("slot");
+      assert(opts.body instanceof ArrayBuffer && q.get("name")==="demo.vrm","raw file");
+      db.assets.push({id,name:id+".vrm",byteLength:opts.body.byteLength,vrmVersion:"1.0"});
+      db.slots[id]=id;
+    }else if(opts.method==="PUT"){
+      const {slot,modelId,assetId}=JSON.parse(opts.body);
+      const record=slot?db.slots:db.variants;
+      if(assetId===null)delete record[slot??modelId];else record[slot??modelId]=assetId;
+    }else if(opts.method==="DELETE"){
+      const id=q.get("id");
+      db.assets=db.assets.filter(a=>a.id!==id);
+      for (const record of [db.variants,db.slots])for(const k of Object.keys(record))if(record[k]===id)delete record[k];
+    }
+    return Response.json({ok:true,state:db});
+  };
+  setOpen(true);
+  assert(get("dialog").open && !get("dialog input") && !calls.length && get("dialog").innerText.includes("host computer"),"remote");
+  setLocal(true);
+  await wait(()=>saved(),"GET");
+  assert(document.querySelectorAll("[data-space-slot]").length===5,"slots");
+  const slot=s=>get('[data-space-slot="'+s+'"]');
+  const transfer=bytes=>{
+    const dataTransfer=new DataTransfer();
+    dataTransfer.items.add(new File([bytes],"demo.vrm"));
+    return dataTransfer;
+  };
+  const drop=bytes=>slot("openai").dispatchEvent(new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer:transfer(bytes)}));
+  drop("bad glb");
+  await wait(()=>get("dialog [role=alert]"),"invalid");
+  assert(calls.length===1,"invalid uploaded");
+  drop(getBundledVrmBinary("openai"));
+  await wait(()=>saved().slots.openai,"drop");
+  const file=slot("google").querySelector("input");
+  file.files=transfer(getBundledVrmBinary("google")).files;
+  file.dispatchEvent(new Event("change",{bubbles:true}));
+  await wait(()=>saved().slots.google,"file");
+  function change(el,value,type="change"){
+    el.value=value;el.dispatchEvent(new Event(type,{bubbles:true}));
+  }
+  change(slot("xai").querySelector("select"),"openai");
+  await wait(()=>saved().slots.xai==="openai","reuse");
+  change(get("dialog input[maxlength]"),"codex-dev","input");
+  change(get("dialog select[aria-label='Avatar for model']"),"google");
+  get("dialog button[data-variant=primary]").click();
+  await wait(()=>saved().variants["codex-dev"]==="google","model");
+  if(location.hash==="#dialog")return;
+  get("[data-space-variant] button").click();
+  await wait(()=>!saved().variants["codex-dev"],"remove model");
+  slot("google").querySelector("button").click();
+  await wait(()=>!saved().slots.google,"reset");
+  get("[data-space-asset=openai] button").click();
+  get("[data-space-asset=openai] button[data-variant=danger]").click();
+  await wait(()=>!saved().slots.xai && saved().assets.length===1,"delete");
+  assert(changes.length===8 && calls.join()==="GET,POST,POST,PUT,PUT,PUT,PUT,DELETE","requests");
+  setLocal(false);
+  assert(!get("dialog input") && !get("dialog").innerText.includes("google.vrm"),"remote after local");
+  dispose();
+  document.body.textContent="space passed";
+}
+run().then(
+  ()=>window.spaceResult(location.hash || document.body.outerHTML),
+  e=>window.spaceResult(e.stack || String(e))
+);
+`;
+
+interface ChromeMessage {
+  id?: number;
+  result?: { targetId?: string; sessionId?: string; data?: string; errorText?: string };
+  method?: string;
+  params?: { name?: string; payload?: string };
+  error?: { message: string };
+}
+
+// 仮想時計は File.arrayBuffer() の実際の読み込みより先に進む。
+// CDP の非公開パイプで完了通知を受け取り、実時間の上限は Chrome プロセスに設ける。
+async function runChrome(executable: string, args: string[], url: string, screenshot?: string) {
+  const child = spawn(executable, [...args, "--remote-debugging-pipe", "about:blank"], {
+    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    timeout: 35_000,
+  });
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  const input = child.stdio[3];
+  const output = child.stdio[4];
+  if (!input || !("write" in input) || !output || !("setEncoding" in output))
+    throw new Error("Chrome CDP パイプを開けません");
+  child.on("error", (error) => output.destroy(error));
+  input.on("error", (error) => output.destroy(error));
+  const stream = output.setEncoding("utf8")[Symbol.asyncIterator]();
+  let buffer = "";
+  let id = 0;
+  let sessionId: string | undefined;
+  const send = (method: string, params: Record<string, unknown> = {}) => {
+    input.write(`${JSON.stringify({ id: ++id, method, params, sessionId })}\0`);
+    return id;
+  };
+  async function receive(matches: (message: ChromeMessage) => boolean) {
+    while (true) {
+      const end = buffer.indexOf("\0");
+      if (end === -1) {
+        const chunk = await stream.next();
+        if (chunk.done) throw new Error("試験完了前に Chrome が終了しました");
+        buffer += chunk.value;
+        continue;
+      }
+      const message: ChromeMessage = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (message.error) throw new Error(message.error.message);
+      if (matches(message)) return message;
+    }
+  }
+  async function call(method: string, params?: Record<string, unknown>) {
+    const request = send(method, params);
+    return (await receive((m) => m.id === request)).result;
+  }
+  try {
+    const target = await call("Target.createTarget", { url: "about:blank" });
+    const attached = await call("Target.attachToTarget", {
+      targetId: target?.targetId,
+      flatten: true,
+    });
+    sessionId = attached?.sessionId;
+    if (!sessionId) throw new Error("Chrome のテストページに接続できません");
+    await call("Runtime.enable");
+    await call("Runtime.addBinding", { name: "spaceResult" });
+    send("Page.navigate", { url });
+    const done = await receive((m) => {
+      if (m.result?.errorText) throw new Error(m.result.errorText);
+      return m.method === "Runtime.bindingCalled" && m.params?.name === "spaceResult";
+    });
+    expect(done.params?.payload).toBe(screenshot ? new URL(url).hash : "<body>space passed</body>");
+    if (screenshot) {
+      const image = await call("Page.captureScreenshot", { format: "png" });
+      if (!image?.data) throw new Error("スクリーンショットを取得できません");
+      await writeFile(screenshot, Buffer.from(image.data, "base64"));
+    }
+  } finally {
+    sessionId = undefined;
+    if (input.writable) send("Browser.close");
+    await exited;
+    input.destroy();
+    output.destroy();
+  }
+}
+
+it.skipIf(!chrome)(
+  "Chrome の file:// で HUD の DOM とフォーカス、代替通知、GPU 解放、アバター設定を検証する",
+  async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "space-stage-"));
+    onTestFinished(() => rm(tmp, { recursive: true, force: true, maxRetries: 3 }));
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    const input = join(root, "src/space-stage-fixture.tsx");
+    const result = await build({
+      root,
+      base: "./",
+      logLevel: "error",
+      publicDir: false,
+      plugins: [
+        {
+          name: "stage-test",
+          resolveId(id) {
+            if (id === input) return id;
+          },
+          load(id) {
+            if (id === input) return fixture;
+          },
+        },
+      ],
+      build: { outDir: join(tmp, "dist"), sourcemap: false, rollupOptions: { input } },
+    });
+    if (Array.isArray(result) || !("output" in result)) throw Error("bundle");
+    const entry = result.output.find((c) => c.type === "chunk" && c.isEntry);
+    if (entry?.type !== "chunk") throw Error("entry");
+    const eager = new Set([entry.fileName]);
+    for (const fileName of eager) {
+      const chunk = result.output.find((c) => c.fileName === fileName);
+      if (chunk?.type !== "chunk") throw Error("chunk");
+      for (const name of chunk.imports) eager.add(name);
+      expect(chunk.moduleIds.filter((id) => /\/(three|@pixiv)\//.test(id))).toEqual([]);
+    }
+    expect(entry.dynamicImports.length).toBeGreaterThan(0);
+    const html = join(tmp, "dist/index.html");
+    const css = result.output
+      .filter((c) => c.fileName.endsWith(".css"))
+      .map((c) => `<link rel="stylesheet" href="./${c.fileName}">`)
+      .join("");
+    await writeFile(
+      html,
+      `<!doctype html><meta charset=utf-8>${css}<div id="root"></div><script>window.onerror=m=>window.spaceResult(String(m))</script><script type="module" src="./${entry.fileName}"></script>`,
+    );
+    const args = [
+      "--headless",
+      "--no-first-run",
+      "--disable-background-networking",
+      "--allow-file-access-from-files",
+      "--enable-unsafe-swiftshader",
+      "--use-angle=swiftshader",
+      "--window-size=1280,900",
+      `--user-data-dir=${join(tmp, "profile")}`,
+    ];
+    const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, url);
+    if (process.env.SPACE_SCREENSHOTS)
+      for (const name of ["stage", "fallback", "dialog"]) {
+        await runChrome(
+          chrome ?? "",
+          args,
+          `${url}#${name}`,
+          join(process.env.SPACE_SCREENSHOTS, `${name}.png`),
+        );
+      }
+  },
+  100000,
+);
