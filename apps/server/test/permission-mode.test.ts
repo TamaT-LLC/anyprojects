@@ -144,6 +144,20 @@ describe("Permission Mode", () => {
     );
   });
 
+  it("待機中の中断で先に取得したロックを解放し、後から取得しない", async () => {
+    const locks = new FolderTurnLocks();
+    const controller = new AbortController();
+    await locks.acquire("owner", ["b"]);
+    const pending = locks.acquire("waiting", ["b", "a"], controller.signal);
+    expect(locks.tryAcquire("other", "a")).toBe(false);
+    controller.abort();
+    await pending;
+    expect(locks.tryAcquire("other", "a")).toBe(true);
+    locks.release("owner");
+    await Promise.resolve();
+    expect(locks.tryAcquire("other", "b")).toBe(true);
+    locks.release("other");
+  });
   it("逆順の重複フォルダを直列化し、独立したターンは並行できる", async () => {
     const locks = new FolderTurnLocks();
     const log: string[] = [];

@@ -26,7 +26,7 @@ import {
   createEmptyOrchestratorState,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
-import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { describeWriteScope, ensureWorkspace } from "../src/runtime/session-manager.js";
 
 const dirs: string[] = [];
 const databases: MainDb[] = [];
@@ -74,7 +74,7 @@ const worker = {
 
 describe("プロジェクトのリポジトリと Worker の対象", () => {
   it("フォルダ共通設定と Worker ごとの追加先を永続化する", async () => {
-    const { send, attach, queue, db } = open();
+    const { send, attach, queue, db, dir } = open();
     await send(project);
     await attach("git");
     for (const repoId of ["z", "a", "b"])
@@ -109,11 +109,11 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
           coordinatorTurnId: "t",
           callerRole: "coordinator",
           trustLevel: "trusted",
-          workerThreadId: "w",
-          taskId: "task",
-          initialTurnId: "turn",
-          initialUserMessageId: "msg",
-          taskTitle: "task",
+          workerThreadId: readOnly ? "ro" : "w",
+          taskId: readOnly ? "ro-task" : "task",
+          initialTurnId: readOnly ? "ro-turn" : "turn",
+          initialUserMessageId: readOnly ? "ro-msg" : "msg",
+          taskTitle: readOnly ? "review" : "task",
           prompt: "edit",
           promptHash: "hash",
           additionalWriteRepoIds,
@@ -141,7 +141,28 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       "checkout-z",
     );
     await expect(spawn(["a"], true)).rejects.toThrow();
+    await spawn([], true);
+    expect(queue.getState().threads.ro?.readOnly).toBe(true);
     await spawn(["z", "a", "z", "b"]);
+    await expect(send({ type: "DetachRepository", projectId: "p", repoId: "z" })).rejects.toThrow(
+      /Finish pending/,
+    );
+    const thread = queue.getState().threads.w;
+    if (!thread) throw new Error("Worker missing");
+    const folders = ["b", "z", "shared", "other"].map((id) => ({
+      id,
+      projectId: "p",
+      rootPath: realpathSync(dir),
+      kind: "folder" as const,
+      isPrimary: false,
+      defaultBaseBranch: "",
+      sharedWrite: id === "shared",
+    }));
+    const flags = (owner: typeof thread) =>
+      describeWriteScope(owner, folders).map((repo) => "writable" in repo && repo.writable);
+    expect(flags(thread)).toEqual([true, true, true, false]);
+    expect(flags({ ...thread, readOnly: true })).toEqual([false, false, false, false]);
+    expect(flags({ ...thread, role: "coordinator" })).toEqual([false, false, false, false]);
     expect(db.readOrchestratorState().threads.w?.additionalWriteRepoIds).toEqual(["a", "z"]);
   });
   it("リモートのフォルダ一覧は full 権限に限る", () => {

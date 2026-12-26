@@ -5242,6 +5242,19 @@ export class WsGateway {
 
         let serverDerivedSandboxMode: VerificationSandboxMode | null = null;
         if (decision.kind === "permission") {
+          const option = decision.options.find((item) => item.id === payload.optionId);
+          if (
+            scope === "supervisor" &&
+            option &&
+            option.id !== "deny" &&
+            option.action !== "deny" &&
+            this.commandQueue.getState().permissions[decision.sourceRefId]?.escalationReason
+              ?.code === "unassigned_local_folder"
+          )
+            throw new CommandQueueError(
+              REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+              "Folder write access requires full scope",
+            );
           const linkedRunId = decision.evidence?.verificationRunId ?? decision.sourceRefId;
           if (linkedRunId) {
             const run = this.lookupVerificationRun(linkedRunId, decision.projectId);

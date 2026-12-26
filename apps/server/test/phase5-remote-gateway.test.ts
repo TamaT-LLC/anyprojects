@@ -675,6 +675,48 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     expect(h.commandQueue.getState().projects[projectId]?.permissionMode).toBe("auto_worktree");
     expect(h.commandQueue.getState().threads["mode-worker"]?.permissionMode).toBe("auto_trusted");
 
+    const folderId = "folder-perm";
+    await h.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RequestPermission",
+        projectId,
+        threadId: coordThreadId,
+        turnId: "turn-1",
+        permissionId: folderId,
+        engineGeneration: 1,
+        acpRequestId: folderId,
+        toolName: "edit",
+        toolKind: "edit",
+        inputSummary: "edit docs",
+        escalationReason: { code: "unassigned_local_folder", folderRepoId: "docs" },
+      },
+    });
+    const decisionId = `decision:perm:${folderId}`;
+    for (const payload of [
+      { type: "ResolvePermission", projectId, permissionId: folderId, decision: "approved" },
+      {
+        type: "BatchResolvePermissions",
+        projectId,
+        permissionIds: [folderId],
+        decision: "approved",
+      },
+      { type: "ResolveDecision", projectId, decisionId, optionId: "approve" },
+    ] as const) {
+      const commandId = payload.type;
+      supClient.send({ t: "command", commandId, payload });
+      expect(
+        await supClient.waitFor((f) => f.t === "command.error" && f.commandId === commandId),
+      ).toMatchObject({ code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE });
+      expect(h.commandQueue.getState().permissions[folderId]?.status).toBe("pending");
+    }
+    supClient.send({
+      t: "command",
+      commandId: "deny-folder",
+      payload: { type: "ResolveDecision", projectId, decisionId, optionId: "deny" },
+    });
+    await supClient.waitFor((f) => f.t === "command.ack" && f.commandId === "deny-folder");
+    expect(h.commandQueue.getState().permissions[folderId]?.status).toBe("denied");
     supClient.send({
       t: "command",
       commandId: "cmd-sup-perm",

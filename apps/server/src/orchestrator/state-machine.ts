@@ -1241,7 +1241,7 @@ export function hasActiveWriterOnFolder(
       id === excludeThreadId ||
       thread.role !== "worker" ||
       thread.readOnly ||
-      thread.repoId !== repoId ||
+      (thread.repoId !== repoId && !thread.additionalWriteRepoIds?.includes(repoId)) ||
       thread.status === "archived" ||
       isHidden(thread)
     )
@@ -7684,7 +7684,11 @@ export function decide(
           if (projectThreadIds) {
             for (const tid of projectThreadIds) {
               const t = state.threads[tid];
-              if (t?.role !== "worker" || t.repoId !== selected.id) {
+              if (
+                t?.role !== "worker" ||
+                (t.repoId !== selected.id &&
+                  (t.readOnly || !t.additionalWriteRepoIds?.includes(selected.id)))
+              ) {
                 continue;
               }
               const arenaStatus = t.arenaGroupId ? state.arenas[t.arenaGroupId]?.status : undefined;
@@ -11056,7 +11060,7 @@ export function decide(
       const ids = command.additionalWriteRepoIds ?? [];
       if (
         !Array.isArray(ids) ||
-        (readOnly && command.additionalWriteRepoIds !== undefined) ||
+        (readOnly && ids.length > 0) ||
         ids.some(
           (id) =>
             typeof id !== "string" ||

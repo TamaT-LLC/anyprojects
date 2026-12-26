@@ -1995,6 +1995,54 @@ describe("承認待ちと再起動中断", () => {
     }
   });
 
+  it("未割当フォルダの Decision では supervisor は拒否のみ選べる", () => {
+    const project = makeProject();
+    const decision = makeDecision("folder", {
+      kind: "permission",
+      options: [
+        { id: "approve", label: "Approve", riskLevel: "medium" },
+        { id: "deny", label: "Deny", riskLevel: "low" },
+      ],
+      evidence: { summary: "folder", escalationReason: { code: "unassigned_local_folder" } },
+    });
+    for (const scope of ["local", "full", "supervisor"] as const) {
+      const onResolveDecision = vi.fn();
+      const mounted = harness.mountInboxPanel({
+        activity: projectActivity({
+          projectId: project.id,
+          threads: [],
+          tasks: [],
+          arenas: [],
+          proposals: [],
+          permissions: [],
+          failovers: [],
+          decisions: [decision],
+        }),
+        project,
+        threads: {},
+        permissions: [],
+        conflicts: [],
+        engineCircuits: {},
+        authContext:
+          scope === "local"
+            ? LOCAL_AUTH_CONTEXT
+            : { mode: "remote", scope, deviceId: "device", deviceName: "Phone" },
+        decisions: [decision],
+        isConnected: true,
+        canResolvePermissions: true,
+        onResolveDecision,
+      });
+      try {
+        const card = findOne(mounted.root, (n) => hasProp(n, "data-decision-card", decision.id));
+        for (const id of ["approve", "deny"]) {
+          const button = findOne(card, (n) => hasProp(n, "data-decision-option", id));
+          expect(button.props["disabled"]).toBe(scope === "supervisor" && id === "approve");
+        }
+      } finally {
+        mounted.dispose();
+      }
+    }
+  });
   it("Routing 提案の差分をスロットごとに示し、1 クリックで適用・却下する", () => {
     const decision = makeDecision("dec-routing", {
       threadId: null,
