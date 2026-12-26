@@ -654,6 +654,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       });
     return {
       queue,
+      sessionManager,
       projectId,
       threadId,
       repoId,
@@ -823,18 +824,56 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     },
   );
 
-  it("対象を特定できないコマンドの人手承認は共通許可先と未割り当ての両方を直列化する", async () => {
+  it("対象を特定できないコマンドの人手承認は消失したフォルダを除き、共通許可先と未割り当ての両方を直列化する", async () => {
     const ctx = await setupFolderPermission("standard");
     const release = await ctx.startWriter();
     const shared = await ctx.attach("extra");
     await ctx.share(true, "extra");
+    const missing = await ctx.attach("missing");
+    rmSync(missing, { recursive: true });
     ctx.request({ command: "sh script.sh" });
-    await ctx.approve((await ctx.pending()).id);
+    const { id } = await ctx.pending();
+    await ctx.approve(id);
+    expect(ctx.queue.getState().permissions[id]?.status).toBe("approved");
     expect(ctx.waiting()).toBe(1);
+    expect(ctx.outcome()).toBeNull();
     release();
     await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
     expect(ctx.locks.tryAcquire("probe", shared)).toBe(false);
     expect(ctx.locks.tryAcquire("probe", ctx.rootPath)).toBe(false);
+    expect(ctx.locks.tryAcquire("probe", missing)).toBe(true);
+    ctx.locks.release("probe");
+  });
+
+  it("パスを持たない内蔵 MCP の権限要求は共通許可先のロックを待たない", async () => {
+    const ctx = await setupFolderPermission();
+    const release = await ctx.startWriter();
+    await ctx.share(true);
+    const turn = ctx.sessionManager["activeTurns"].get(ctx.threadId);
+    const session = turn?.sessionHandle;
+    if (!turn || !session?.acpSessionId) throw new Error("Chat セッションがありません");
+    // アダプターの即時許可を経ずに SessionManager へ届いた場合を再現する。
+    const resolve = vi.spyOn(session.client, "resolvePermission");
+    const request = ctx.sessionManager["handleAcpEvent"](turn, session, {
+      type: "PermissionRequested",
+      sessionId: session.acpSessionId,
+      requestId: "checkpoint-request",
+      toolCallId: "checkpoint-call",
+      toolName: "mcp__anyprojects__checkpoint",
+      title: "checkpoint",
+      toolKind: "edit",
+      mcpServer: "anyprojects",
+      rawInput: { summary: "作業中", nextSteps: "検証" },
+      options: [],
+    });
+    try {
+      expect(ctx.waiting()).toBe(0);
+      expect(resolve).toHaveBeenCalledWith("checkpoint-request", { decision: "approved" });
+    } finally {
+      release();
+      await request;
+      resolve.mockRestore();
+    }
   });
 
   it("共通許可先が使用中でも読み取りや検索を待たせない", async () => {

@@ -8971,8 +8971,10 @@ export class SessionManager {
                 ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
               });
 
+          // 内蔵 MCP のパスを持たない引数は、操作先不明のフォルダ書き込みではない。
+          const expandUnresolvedTargets = resolvedMcpServer !== ANYPROJECTS_MCP_SERVER_NAME;
           const needed = new Set(
-            assignedTargets.hasUnresolvableTarget
+            expandUnresolvedTargets && assignedTargets.hasUnresolvableTarget
               ? assignedWritable
               : assignedTargets.matchedFolders,
           );
@@ -8981,9 +8983,10 @@ export class SessionManager {
             (WORKER_FILE_WRITE_TOOL_KINDS.has(event.toolKind) || event.toolKind === "execute")
           )
             needed.add(assignedFolder);
-          const protectedTargets = unassignedTargets.hasUnresolvableTarget
-            ? unassignedFolders
-            : unassignedTargets.matchedFolders;
+          const protectedTargets =
+            expandUnresolvedTargets && unassignedTargets.hasUnresolvableTarget
+              ? unassignedFolders.filter(isCurrentLocalFolder)
+              : unassignedTargets.matchedFolders;
           return {
             policyResult,
             neededFolders: [...needed],
