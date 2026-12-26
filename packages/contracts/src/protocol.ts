@@ -64,6 +64,7 @@ import type {
   TailscaleStatus,
 } from "./remote.js";
 import type { RecentRoutingOutcomesSummary } from "./routing.js";
+import type { SpaceArenaSummary, SpaceFolderLockEntry, SpaceRepositorySummary } from "./space.js";
 import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
@@ -386,6 +387,12 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | {
+      readonly t: "space.folderLocks";
+      readonly epoch: string;
+      readonly revision: number;
+      readonly byRepoId: Readonly<Record<string, SpaceFolderLockEntry>>;
+    }
   | import("./antigravity-mcp.js").McpReadiness
   | import("./antigravity-mcp.js").AntigravityMcpResponse
   | PrivilegedResultFrame
@@ -521,6 +528,8 @@ export type ServerFrame =
     }
   | {
       readonly t: "threadSummaries";
+      readonly repositorySummaries?: readonly SpaceRepositorySummary[];
+      readonly arenaSummaries?: readonly SpaceArenaSummary[];
       readonly summaries: readonly ProjectThreadSummary[];
       readonly projects?: readonly Project[];
       /** 指定時は projects、summaries、libraryItems をまとめて置き換える。 */

@@ -36,6 +36,12 @@ const LEAN_RELEASE_ASSETS = {
 
 const PRIMARY_TARGETS = [
   {
+    id: "space-safety",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.spaceSafety_invariants",
+    view: "SpaceSafetyInvariants.view.mjs",
+  },
+  {
     id: "stream-sync",
     file: "StreamSyncInvariants.lean",
     theorem: "StreamSync.streamSync_invariants",
@@ -74,6 +80,36 @@ const PRIMARY_TARGETS = [
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
+  {
+    id: "aux-space-0",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm",
+  },
+  {
+    id: "aux-space-1",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.avatar_cas_strictly_local_only",
+  },
+  {
+    id: "aux-space-2",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.stable_slots_preserve_active_positions",
+  },
+  {
+    id: "aux-space-3",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.folder_lock_projection_redacts_paths_and_hidden_threads",
+  },
+  {
+    id: "aux-space-4",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.drawer_action_guard_blocks_project_or_gen_mismatch",
+  },
+  {
+    id: "aux-space-5",
+    file: "SpaceSafetyInvariants.lean",
+    theorem: "SpaceSafety.render_loop_zero_fps_when_hidden_or_idle",
+  },
   {
     id: "aux-privileged-never-auto-allows",
     file: "TurnContractAndSafety.lean",

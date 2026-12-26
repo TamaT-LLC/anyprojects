@@ -1,0 +1,61 @@
+# 07 Space View specification
+
+[日本語](../07-space-view-spec.md) · [Index](./README.md)
+
+## 1. Purpose and boundaries (INV-SPC-005)
+
+Space in AnyProjects presents work and pending decisions across all active Projects in an isometric office. Fixed navigation at the top of the left sidebar opens the overview. Focus in Space in a Project header frames its room. Pure functions derive placement from existing state without starting agents.
+
+Maintain 1 Host = 1 WebSocket = 1 active project subscription. Keep exactly two existing `<aside>` landmarks (#ap-left and #ap-right). The floor reads only projects, threadSummaries, repositorySummaries, arenaSummaries and folderLocks for the Host. A single Project onSnapshot preserves this catalog. Its repositories, threads and arenas never supply the floor.
+
+## 2. Spatial mapping (INV-SPC-007)
+
+Place Project Rooms on a fixed four-column grid. Pass the previous slots into each projection, reserve surviving IDs first and assign new IDs the lowest vacant indices in input order. Apply this rule to rooms and desks within each room. An amber beacon marks rooms needing attention. Attention changes and archiving adjacent Workers leave surviving positions intact.
+
+Reserve the central Command Desk for the Coordinator. Give each git Worker a Worktree Desk. Project reviewOf for a reviewer (role: review) as reviewOfThreadId and place the reviewer beside the subject, for example Claude beside Codex. A running or ready ArenaGroup seats candidates side by side in order in a Compare Booth, without duplicate desks. YOU moves to the focused room and stands at the inspected desk in that room.
+
+## 3. Folder Studio and synchronization (INV-SPC-006)
+
+SessionManager FolderTurnLocks serialize one writer per rootPath across primary repoId, sharedWrite: true and additionalWriteRepoIds writable folders. Each folder has a LOCKED (1 writer) lamp and a waiting sofa. Reflect holding A while waiting for B in both studios.
+
+WsGateway sends a complete space.folderLocks {epoch, revision, byRepoId} on initial connection, reconnect and lock or visibility changes. No DB or event_log writes occur. Clear on a new connection-confirmed epoch and replace only with newer revisions in that epoch. Discard frames from old connections. Exclude paths and hidden or archived entries. Represent invisible owners with held: true and ownerThreadId: null. Filter waiters to visible IDs and send only held to supervisor.
+
+Thread summaries optionally include repoId, additionalWriteRepoIds, arenaGroupId, reviewOfThreadId, modelFamily and executionModel. Add optional repositorySummaries and arenaSummaries to the catalog frame. Exclude raw paths and prompts. Initialize missing collections from older senders as empty.
+
+## 4. Thread drawer (INV-SPC-001)
+
+Selecting a room or character keeps `<main data-space-view="true">` mounted and switches HostRuntime to targetProjectId. The Thread tab in RightInspector (#ap-right, asides[1]) provides live messages, the canonical PermissionCard, SecretInputBroker and question answers. Open full thread takes one click to reach the regular composer and InteractiveSurface. Keep zero Approve or Deny buttons on the floor.
+
+Increment latestReqGen per request and unmount old cards. Disable decisions until loadedProjectId equals targetProjectId and activeSubGen equals latestReqGen. Recheck the card’s Host, Project, Thread and subscription generation immediately before execution. In A₁ → B₂ → A₃ discard late A₁ responses and stale clicks.
+
+## 5. Avatars and rendering budget (INV-SPC-003, INV-SPC-008)
+
+The five drag-and-drop slots are Claude / anthropic, Codex / openai, Gemini / google, Grok / xai and YOU / you. Resolve a model override first, then a family slot (infer from engine and model when absent), then the original bundled low-poly humanoid GLB. Bundle five .vrma clips named typing, hand_raise, walk, celebrate and idle.
+
+Default Live plays foreground typing, review nods, raised hands, walking, celebrations and camera pan or zoom at 24–30 FPS. Sleep seated SpringBone to stay below 1 ms/frame CPU. All idle without interaction or transition means 0 FPS. The Eco header toggle uses a static seated pose and CSS badge even while running. Only 1.5-second transitions and camera interaction wake Eco at up to 30 FPS.
+
+Drive animation by rAF(now) deltas without setTimeout or setInterval. Immediately stop at 0 FPS when invisible or document.hidden, retaining textures. On unmount, Host switch or webglcontextlost release GPU resources with dispose() and fall back to 2D if still displayed.
+
+Use antialias: false, area-clamped DPR ≤ 1.5 and < 36 MiB of GPU asset memory. Downscale to at most 512×512 via OffscreenCanvas and call ImageBitmap.close(). Share reference-counted BufferGeometry and Texture across independent VRMs. Allocate up to ten full avatars in order of YOU, selection, attention, running, focused room and remaining agents. Use instanced model-color orbs from the eleventh onward.
+
+## 6. Binary checks and storage (INV-SPC-002, INV-SPC-004)
+
+Require authContext.mode === "local" for upload, deletion, assignment and raw binary delivery. Remote Desktop uses bundled bodies and Mobile Companion uses 2D. Never transfer raw VRM over Tailscale or E2EE, including full scope.
+
+The server checks GLB 2.0 magic, total length, four-byte alignment, initial JSON (strict UTF-8, up to 4 MiB and depth 64) and a single BIN required when a buffer exists. Reject duplicate chunks, trailing bytes, every uri including external, relative, data: and blob:, and ordinary GLB. Require distinct valid hips and head nodes in VRM 1.0 VRMC_vrm or 0.x VRM.
+
+Check bufferView and accessor references, bounds and strides. Allow up to 512 primitives and 300,000 vertices both per primitive and in total. Count each POSITION accessor index once toward the total. Limit joints to 256 per skin and overall. Reject duplicates within a skin and count shared joint node indices only once across skins. Allow 64 images and 64 textures, limit each PNG / JPEG dimension to 4096 and reject sparse accessors.
+
+Only the following 15 extensions are allowed in extensionsRequired, extensionsUsed and extensions objects at any depth. `VRM`, `VRMC_vrm`, `VRMC_springBone`, `VRMC_materials_mtoon`, `VRMC_materials_hdr_emissiveMultiplier`, `VRMC_node_constraint`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_texture_transform`, `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_clearcoat`, `KHR_materials_sheen`.
+
+At render time Three.js LoadingManager also blocks external URIs by default.
+
+After validation store atomically at `<dataDir>/avatars/<sha256>.bin` (directory 0700, file 0600, O_NOFOLLOW). Limit each asset to 50 MiB and the collection to 500 MiB and 20 entries. Collect only unreferenced assets. Use SQLite v27 avatar_assets and avatar_slots and keep binaries out of event_log.
+
+## 7. Verification and rollout
+
+Layer 1 uses depgraph for browser boundaries. Layer 2 checks finite subscription, lock and rendering transitions in space-subscription-and-lock-sync. Layer 3 proves six abstract contracts in SpaceSafetyInvariants.lean. When the UI lands, Layer 4 uses Bombadil to check aside count, no floor approvals, generation changes and hidden suspension.
+
+Wave 1 (PR-1) introduces this specification, pure contracts and formal verification. Wave 2 runs PR-2A (catalog and locks) and PR-2B (CAS and bundled assets) in parallel. Wave 3 connects 2D and the drawer in PR-3. Wave 4 validates 3D and power use.
+
+PR-3 includes bilingual UI and Feature Map, Live / Eco controls and Bombadil checks `spaceShellAndDrawerIntegrity` and `exercisesSpaceView`. PR-4 dynamically imports Three.js and @pixiv/three-vrm with 0 KB initial bundle growth. Verify Electron file:// and Mobile builds and deliver shared loading, LOD, five slots and variant settings.

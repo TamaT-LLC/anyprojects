@@ -24,6 +24,7 @@ export * from "./remote.js";
 export * from "./remote-compatibility.js";
 export * from "./review-guide.js";
 export * from "./routing.js";
+export * from "./space.js";
 export * from "./subscriptions.js";
 export * from "./surface.js";
 export * from "./tool-diagnostics.js";

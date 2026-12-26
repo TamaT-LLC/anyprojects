@@ -118,6 +118,18 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 
 ---
 
+### 7. `SpaceSafetyInvariants.lean` (`out/space-safety/`)
+
+SpaceSafety.spaceSafety_invariants は URI・範囲・骨格、local 限定、固定席、ロック秘匿、決裁世代、描画停止の6補題を統合する。
+
+- `SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm`
+- `SpaceSafety.avatar_cas_strictly_local_only`
+- `SpaceSafety.stable_slots_preserve_active_positions` — reserve_spec と fill_spec により、旧席の衝突時も割当先の重複を防ぎ、残存 ID 間に衝突がなければ旧席を保持する。
+- `SpaceSafety.folder_lock_projection_redacts_paths_and_hidden_threads`
+- `SpaceSafety.drawer_action_guard_blocks_project_or_gen_mismatch`
+- `SpaceSafety.render_loop_zero_fps_when_hidden_or_idle`
+- `SpaceSafety.spaceSafety_invariants`
+
 ## 監査アーキテクチャ (`verify-lean.mjs`)
 
 1. 初回逐次＋残り並列実行: 最初の `statechart` ターゲットを逐次完了させて `mise install` の競合を防ぎ、残りのターゲットと Lean 環境監査を並列実行する。

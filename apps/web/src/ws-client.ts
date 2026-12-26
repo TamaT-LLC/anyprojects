@@ -593,6 +593,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
     t === "command.ack" ||
     t === "command.error" ||
     t === "threadSummaries" ||
+    t === "space.folderLocks" ||
     t === "system" ||
     t === "device.tokenIssued"
   );
