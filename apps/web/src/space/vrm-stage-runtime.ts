@@ -782,10 +782,12 @@ export function createSpaceStage(
   const pressedArrows = new Set<"left" | "right" | "up" | "down">();
   const velocity = new THREE.Vector2();
   let tapRemainingMs = 0;
-  const stepping = () => pressedArrows.size > 0 || tapRemainingMs > 0;
+  const hasKeys = () => pressedArrows.size > 0 || tapRemainingMs > 0;
+  const stepping = () => (pressedArrows.size ? velocity.lengthSq() > 0 : tapRemainingMs > 0);
   function setDirection() {
     const sx = Number(pressedArrows.has("right")) - Number(pressedArrows.has("left"));
     const sy = Number(pressedArrows.has("down")) - Number(pressedArrows.has("up"));
+    if (!sx && !sy) tapRemainingMs = 0;
     velocity.set(sx + sy, sy - sx).normalize();
   }
   function clearArrows() {
@@ -803,11 +805,26 @@ export function createSpaceStage(
         dz = you.y - z;
       if (dx || dz) {
         youHeading = Math.atan2(dx, dz);
-        pixel.set(you.x, 1, you.y).project(camera);
-        if (Math.abs(pixel.x) > 0.68 || Math.abs(pixel.y) > 0.68) {
+        const { x: px0, y: py0 } = pixel.set(x, 1, z).project(camera);
+        const { x: px1, y: py1 } = pixel.set(you.x, 1, you.y).project(camera);
+        if (Math.abs(px0) > 1.05 || Math.abs(py0) > 1.05) {
           manualCamera = true;
-          goal.x += dx;
-          goal.y += dz;
+          goal.x = you.x;
+          goal.y = you.y;
+        } else {
+          // 画面の外へ進む軸だけ追従し、中央へ戻る動きは妨げない。
+          if ((px1 > 0.68 && px1 > px0) || (px1 < -0.68 && px1 < px0)) {
+            const h = (dx - dz) / 2;
+            manualCamera = true;
+            goal.x += h;
+            goal.y -= h;
+          }
+          if ((py1 > 0.68 && py1 > py0) || (py1 < -0.68 && py1 < py0)) {
+            const v = (dx + dz) / 2;
+            manualCamera = true;
+            goal.x += v;
+            goal.y += v;
+          }
         }
       }
     } else if (walking > 0) {
@@ -1000,15 +1017,17 @@ export function createSpaceStage(
   }
   function update(next: StageInput, layout: Layout) {
     if (signal.aborted) return;
+    const explicitSelect = input !== undefined && input.selectionToken !== next.selectionToken;
     const refocus =
       !input ||
+      explicitSelect ||
       input.focusedProjectId !== next.focusedProjectId ||
       (!next.focusedProjectId && office.rooms.length !== layout.rooms.length);
     const visitor = layout.people.find((a) => !a.threadId);
     const selected =
       input?.focusedProjectId !== next.focusedProjectId ||
       input?.selectedThreadId !== next.selectedThreadId ||
-      input?.selectionToken !== next.selectionToken;
+      explicitSelect;
     if (!visitor || selected || next.visible === false) clearArrows();
     marker.visible = !!visitor;
     if (!visitor) {
@@ -1191,6 +1210,7 @@ export function createSpaceStage(
       (el?.closest("#ap-left") && !el.closest("[data-space-nav]"))
     );
   }
+  const modifier = (key: string) => key === "Meta" || key === "Control" || key === "Alt";
   function stopKeys() {
     clearArrows();
     loop.refresh();
@@ -1199,13 +1219,14 @@ export function createSpaceStage(
   window.addEventListener(
     "focusin",
     (e) => {
-      if (stepping() && excluded(e.target)) stopKeys();
+      if (hasKeys() && excluded(e.target)) stopKeys();
     },
     { signal },
   );
   window.addEventListener(
     "keyup",
     (e) => {
+      if (modifier(e.key) && pressedArrows.size) return stopKeys();
       const arrow = arrows.get(e.key);
       if (!arrow || !pressedArrows.delete(arrow)) return;
       if (pressedArrows.size) setDirection();
@@ -1216,6 +1237,11 @@ export function createSpaceStage(
   window.addEventListener(
     "keydown",
     (e) => {
+      // macOS では Command を押したまま離した矢印の keyup が届かない。
+      if (modifier(e.key) || e.metaKey || e.ctrlKey || e.altKey) {
+        if (hasKeys()) stopKeys();
+        return;
+      }
       if (
         !input ||
         input.visible === false ||
@@ -1223,17 +1249,15 @@ export function createSpaceStage(
         !office.rooms.length ||
         e.defaultPrevented ||
         e.isComposing ||
-        e.metaKey ||
-        e.ctrlKey ||
-        e.altKey ||
         excluded(e.target)
       )
         return;
       const arrow = arrows.get(e.key);
+      if (arrow && e.shiftKey) clearArrows();
       if (arrow && !e.shiftKey) {
         pressedArrows.add(arrow);
-        setDirection();
         if (!e.repeat) tapRemainingMs = 150;
+        setDirection();
         manualYou = true;
         walking = 0;
         loop.refresh();

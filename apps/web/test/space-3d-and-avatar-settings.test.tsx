@@ -566,7 +566,8 @@ function checkCamera(canvas){
   }
 }
 function checkYouWalk(){
-  const frame=window.requestAnimationFrame;
+  const frame=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
+  window.cancelAnimationFrame=()=>{next=undefined};
   let next,now=0;
   window.requestAnimationFrame=fn=>{next=fn;return 1};
   const tick=()=>{
@@ -584,7 +585,7 @@ function checkYouWalk(){
     const {x,y}=el.getBoundingClientRect();
     return [x,y];
   };
-  const send=(type,key)=>document.activeElement.dispatchEvent(new KeyboardEvent(type,{key,bubbles:true,cancelable:true}));
+  const send=(type,key,opts={})=>document.activeElement.dispatchEvent(new KeyboardEvent(type,{key,bubbles:true,cancelable:true,...opts}));
   const tap=key=>{send("keydown",key);send("keyup",key);settle()};
   try{
     room.focus();
@@ -619,7 +620,61 @@ function checkYouWalk(){
     lead.click();
     settle();
     assert(String(start)===String(pos()),"reselect missed desk");
-  }finally{window.requestAnimationFrame=frame}
+    for(const [key,stop] of [
+      ["ArrowRight",()=>send("keydown","Meta",{metaKey:true})],
+      ["ArrowLeft",()=>window.dispatchEvent(new Event("blur"))]
+    ]){
+      const before=pos();
+      send("keydown",key);
+      tick();tick();
+      const moved=pos();
+      assert(next && Math.abs(moved[0]-before[0])>4,"hold "+key);
+      stop();
+      assert(!next && String(pos())===String(moved),"stuck "+key);
+    }
+    send("keydown","ArrowLeft");
+    send("keydown","ArrowRight");
+    assert(!next,"opposing arrows");
+    send("keyup","ArrowLeft");
+    tick();tick();
+    assert(next && pos()[0]>start[0]+4,"resume held arrow");
+    send("keyup","ArrowRight");
+    settle();
+    for(const [id,nav] of [["ap-right",false],["ap-left",false],["ap-left",true]]){
+      const panel=document.createElement("div"),button=document.createElement("button");
+      panel.id=id;
+      if(nav)button.dataset.spaceNav="true";
+      panel.append(button);
+      document.body.append(panel);
+      button.focus();
+      const before=pos();
+      tap("ArrowDown");
+      assert(nav?pos()[1]>before[1]+8:String(before)===String(pos()),"focus "+id+nav);
+      panel.remove();
+    }
+    room.focus();
+    lead.click();
+    settle();
+    const panLeft=n=>{
+      for(let i=0;i<n;i++)send("keydown","ArrowLeft",{shiftKey:true});
+      settle();
+    };
+    panLeft(6);
+    const edge=pos(lead)[0];
+    tap("ArrowRight");
+    const followed=pos(lead)[0],outside=pos()[0];
+    assert(followed<edge-8 && outside<innerWidth,"outward follow");
+    tap("ArrowLeft");
+    assert(pos()[0]<outside-8 && Math.abs(pos(lead)[0]-followed)<1,"inward follow");
+    lead.click();
+    settle();
+    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"refocus");
+    panLeft(12);
+    tap("ArrowRight");
+    assert(Math.abs(pos()[0]-innerWidth/2)<40,"offscreen recovery");
+    lead.click();
+    settle();
+  }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
   assert(get('option[value="a:code"]').textContent.includes("Codex"),"HUD family");
