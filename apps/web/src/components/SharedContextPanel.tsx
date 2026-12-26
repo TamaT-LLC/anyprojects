@@ -41,6 +41,7 @@ import {
   resolveGoalDraftForProject,
   unusedSectionId,
 } from "./shared-context-drafts.js";
+import { Badge, type BadgeProps, Button, Input, Textarea } from "./ui/index.js";
 
 export {
   type AppendContextEntryInput,
@@ -217,25 +218,27 @@ export interface SharedContextPanelProps {
   readonly onReviewContextProposal: (proposalId: string, decision: "accept" | "reject") => void;
 }
 
-function proposalStatusClass(status: SharedContextProposal["status"]): string {
+function proposalStatusTone(
+  status: SharedContextProposal["status"],
+): NonNullable<BadgeProps["tone"]> {
   switch (status) {
     case "pending":
-      return "border-amber-500/35 bg-amber-500/15 text-amber-300";
+      return "privileged";
     case "accepted":
-      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+      return "success";
     case "rejected":
-      return "border-rose-500/35 bg-rose-500/15 text-rose-300";
+      return "danger";
   }
 }
 
-function authorRoleBadgeClass(role: SharedContextEntry["authorRole"]): string {
+function authorRoleTone(role: SharedContextEntry["authorRole"]): NonNullable<BadgeProps["tone"]> {
   switch (role) {
     case "user":
-      return "border-sky-500/35 bg-sky-500/15 text-sky-300";
+      return "accent";
     case "coordinator":
-      return "border-amber-500/35 bg-amber-500/15 text-amber-300";
+      return "privileged";
     case "worker":
-      return "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
+      return "accent";
   }
 }
 
@@ -589,7 +592,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         <p title={props.projectName}>
           {tr("Goals and notes shared across project conversations.")}
         </p>
-        <input
+        <Input
           type="search"
           aria-label={tr("Search project context")}
           placeholder={tr("Search all project notes…")}
@@ -625,17 +628,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
       </Show>
       <Show when={!query().trim()}>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <button
+          <Button
+            size="sm"
             type="button"
             data-curate-context-trigger
             disabled={busy() || !props.curation?.canRequest || !!pendingCuration()}
             onClick={() => props.curation?.request()}
-            class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+            class="rounded-lg border border-(--border-strong) px-3 py-1.5 text-xs text-(--fg-default) hover:bg-(--bg-raised) disabled:opacity-50"
           >
             {tr("Review & Distill Context")}
-          </button>
+          </Button>
           <Show when={contextHygiene(props.sharedContext.entries).recommended}>
-            <span class="rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
+            <span class="rounded bg-(--privileged-surface) px-2 py-1 text-xs text-(--privileged-fg)">
               {tr("Review recommended")}
             </span>
           </Show>
@@ -645,9 +649,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             <article
               data-curation-proposal-id={p().id}
               data-curation-proposal-status="pending"
-              class="space-y-2 rounded-xl border border-amber-400/30 bg-zinc-900/60 p-3 text-xs break-words"
+              class="space-y-2 rounded-xl border border-(--privileged-border) bg-(--bg-canvas) p-3 text-xs break-words"
             >
-              <strong class="text-zinc-100">{p().summary}</strong>
+              <strong class="text-(--fg-default)">{p().summary}</strong>
               <For each={p().sectionUpserts}>
                 {(section) => {
                   const before = () =>
@@ -655,20 +659,20 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       (s) => s.sectionId === section.sectionId,
                     );
                   return (
-                    <div class="space-y-1 rounded-lg bg-zinc-950/60 p-2 whitespace-pre-wrap">
-                      <span class="text-zinc-400">
+                    <div class="space-y-1 rounded-lg bg-(--bg-well) p-2 whitespace-pre-wrap">
+                      <span class="text-(--fg-muted)">
                         {SHARED_CONTEXT_DOC_LABELS.architecture} · {section.sectionId}
                       </span>
                       <Show when={before()}>
                         {(old) => (
-                          <p class="text-zinc-400">
+                          <p class="text-(--fg-muted)">
                             {tr("Before")} · {old().heading}
                             {"\n"}
                             {old().body}
                           </p>
                         )}
                       </Show>
-                      <p class="text-emerald-200">
+                      <p class="text-(--success-fg)">
                         {before() ? tr("After") : tr("New section")} · {section.heading}
                         {"\n"}
                         {section.body}
@@ -678,7 +682,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 }}
               </For>
               <Show when={p().entryRetirements.length}>
-                <p class="text-zinc-400">
+                <p class="text-(--fg-muted)">
                   {tr("To retire ({count})", { count: p().entryRetirements.length })}
                 </p>
               </Show>
@@ -695,48 +699,53 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 )}
               </For>
               <div class="grid grid-cols-2 gap-2">
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   data-accept-curation
                   disabled={busy()}
                   onClick={() => props.curation?.review(p().id, "accept")}
-                  class="rounded-lg bg-emerald-600 px-2 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  class="rounded-lg bg-(--accent-surface) px-2 py-1.5 font-semibold text-(--fg-default) hover:bg-(--accent-surface) disabled:opacity-50"
                 >
                   {tr("Accept curation")}
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="sm"
                   type="button"
                   data-reject-curation
                   disabled={busy()}
                   onClick={() => props.curation?.review(p().id, "reject")}
-                  class="rounded-lg border border-rose-500/40 py-1.5 text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                  class="rounded-lg border border-(--danger-border) py-1.5 text-(--danger-fg) hover:bg-(--danger-surface) disabled:opacity-50"
                 >
                   {tr("Reject")}
-                </button>
+                </Button>
               </div>
             </article>
           )}
         </Show>
         <Show when={reversible()}>
           {(record) => (
-            <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 p-2 text-xs">
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-(--border-subtle) p-2 text-xs">
               <span class="min-w-0 break-words">{record().summary}</span>
-              <button
+              <Button
+                size="sm"
                 type="button"
                 data-revert-curation
                 disabled={busy()}
                 onClick={() => props.curation?.undo(record().id)}
-                class="shrink-0 rounded border border-zinc-700 px-2 py-1 text-zinc-100 disabled:opacity-50"
+                class="shrink-0 rounded border border-(--border-strong) px-2 py-1 text-(--fg-default) disabled:opacity-50"
               >
                 {tr("Undo")}
-              </button>
+              </Button>
             </div>
           )}
         </Show>
         <Show when={props.sharedContext.proposals.length || pendingCuration()}>
-          <button
+          <Button
+            size="sm"
             type="button"
-            class="ap-proposals"
+            variant="ghost"
+            class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-proposals"
             aria-expanded={props.reviewProposals}
             onClick={(ev) => {
               props.onToggleProposals();
@@ -744,19 +753,19 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             }}
           >
             <span>{tr("Suggested updates")}</span>
-            <span class="ml-auto text-amber-200">
+            <span class="ml-auto text-(--privileged-fg)">
               {tr("{p0} pending", {
                 p0: partitionedProposals().pending.length + (pendingCuration() ? 1 : 0),
               })}
             </span>
             <span>{props.reviewProposals ? tr("Hide") : tr("Review")}</span>
-          </button>
+          </Button>
           <Show when={props.reviewProposals}>
             <section ref={proposals} aria-label={tr("Worker Proposals Queue")} class="space-y-2">
               <Show
                 when={partitionedProposals().pending.length > 0}
                 fallback={
-                  <div class="ap-proposal-copy rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 px-3 py-2.5 text-center text-[11px] text-zinc-500">
+                  <div class="ap-proposal-copy rounded-lg border border-dashed border-(--border-subtle) bg-(--bg-canvas) px-3 py-2.5 text-center text-xs text-(--fg-muted)">
                     {tr("No pending worker context proposals")}
                   </div>
                 }
@@ -771,52 +780,55 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         <article
                           data-proposal-id={proposal.id}
                           data-proposal-status={proposal.status}
-                          class="rounded-xl border border-amber-500/35 bg-amber-950/15 p-2.5 space-y-2"
+                          class="rounded-xl border border-(--privileged-border) bg-(--privileged-surface) p-2.5 space-y-2"
                         >
                           <div class="ap-proposal-copy flex items-start justify-between gap-2">
                             <div class="min-w-0">
                               <div class="flex items-center gap-1.5">
-                                <span class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-sky-300">
+                                <span class="rounded border border-(--border-strong) bg-(--bg-canvas) px-1.5 py-0.5 font-mono text-xs uppercase text-(--accent-fg)">
                                   {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
                                 </span>
-                                <span class="truncate text-[11.5px] font-semibold text-zinc-100">
+                                <span class="truncate text-xs font-semibold text-(--fg-default)">
                                   {proposal.title}
                                 </span>
                               </div>
-                              <div class="mt-0.5 text-[10.5px] text-zinc-500">
+                              <div class="mt-0.5 text-xs text-(--fg-muted)">
                                 {tr("From: {p0}", { p0: workerTitle() })}
                               </div>
                             </div>
-                            <span
-                              class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
+                            <Badge
+                              tone={proposalStatusTone(proposal.status)}
+                              class="font-mono text-xs uppercase"
                             >
                               {tr(proposal.status)}
-                            </span>
+                            </Badge>
                           </div>
 
-                          <p class="ap-proposal-copy rounded-md border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                          <p class="ap-proposal-copy rounded-md border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 text-xs leading-relaxed text-(--fg-default) whitespace-pre-wrap break-words">
                             {proposal.body}
                           </p>
 
                           <div class="grid grid-cols-2 gap-1.5">
-                            <button
+                            <Button
+                              size="sm"
                               type="button"
                               aria-label={tr("Accept proposal {p0}", { p0: proposal.title })}
                               disabled={!props.isConnected}
                               onClick={() => props.onReviewContextProposal(proposal.id, "accept")}
-                              class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                              class="rounded-lg bg-(--accent-surface) px-2.5 py-1 text-xs font-semibold text-(--fg-default) transition-colors hover:bg-(--accent-surface) disabled:opacity-50"
                             >
                               {tr("Accept")}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              size="sm"
                               type="button"
                               aria-label={tr("Reject proposal {p0}", { p0: proposal.title })}
                               disabled={!props.isConnected}
                               onClick={() => props.onReviewContextProposal(proposal.id, "reject")}
-                              class="rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+                              class="rounded-lg border border-(--danger-border) bg-(--danger-surface) px-2.5 py-1 text-xs font-semibold text-(--danger-fg) transition-colors hover:bg-(--danger-surface) disabled:opacity-50"
                             >
                               {tr("Reject")}
-                            </button>
+                            </Button>
                           </div>
                         </article>
                       );
@@ -827,7 +839,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
 
               <Show when={partitionedProposals().resolved.length > 0}>
                 <div class="ap-proposal-copy space-y-1">
-                  <div class="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-600">
+                  <div class="px-0.5 text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                     {tr("Reviewed Proposals")}
                   </div>
                   <For each={partitionedProposals().resolved.slice(0, 6)}>
@@ -835,19 +847,20 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       <div
                         data-proposal-id={proposal.id}
                         data-proposal-status={proposal.status}
-                        class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-2.5 py-1.5"
+                        class="flex items-center justify-between gap-2 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-1.5"
                       >
                         <div class="min-w-0">
-                          <span class="mr-1.5 font-mono text-[9.5px] uppercase text-zinc-500">
+                          <span class="mr-1.5 font-mono text-xs uppercase text-(--fg-muted)">
                             {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
                           </span>
-                          <span class="truncate text-[11px] text-zinc-300">{proposal.title}</span>
+                          <span class="truncate text-xs text-(--fg-default)">{proposal.title}</span>
                         </div>
-                        <span
-                          class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${proposalStatusClass(proposal.status)}`}
+                        <Badge
+                          tone={proposalStatusTone(proposal.status)}
+                          class="font-mono text-xs uppercase"
                         >
                           {tr(proposal.status)}
-                        </span>
+                        </Badge>
                       </div>
                     )}
                   </For>
@@ -860,7 +873,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
         {/* 4 Canonical Context Docs Selector */}
         <fieldset
           aria-label={tr("Context Document Selector")}
-          class="ap-switch-track grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1"
+          class="ap-switch-track grid grid-cols-2 gap-1 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) p-1"
           style={{
             "--column": SHARED_CONTEXT_DOC_NAMES.indexOf(selectedDoc()) % 2,
             "--row": Math.floor(SHARED_CONTEXT_DOC_NAMES.indexOf(selectedDoc()) / 2),
@@ -879,10 +892,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     p1: props.sharedContext.docs[docName]?.version ?? 0,
                   })}
                   onClick={() => setSelectedDoc(docName)}
-                  class={`flex items-center justify-between rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  class={`flex items-center justify-between rounded-md px-2 py-1 text-xs font-medium transition-colors ${
                     active()
-                      ? "bg-zinc-800 text-zinc-100 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
+                      ? "bg-(--bg-raised) text-(--fg-default) shadow-sm"
+                      : "text-(--fg-muted) hover:text-(--fg-default)"
                   }`}
                 >
                   <span class="flex items-center gap-1.5">
@@ -890,7 +903,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                     <Show when={hasUnsavedDraftForDoc(docName)}>
                       <span
                         title={tr("Unsaved draft")}
-                        class="h-1.5 w-1.5 rounded-full bg-amber-400"
+                        class="h-1.5 w-1.5 rounded-full bg-(--privileged-fg)"
                       />
                     </Show>
                   </span>
@@ -907,13 +920,14 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             <div
               data-goal-document="true"
               tabIndex={-1}
-              class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5"
+              class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2.5"
             >
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="text-sm font-semibold text-zinc-100">{tr("Project goal")}</div>
+                  <div class="text-sm font-semibold text-(--fg-default)">{tr("Project goal")}</div>
                 </div>
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   disabled={!props.isConnected}
                   onClick={() => {
@@ -928,10 +942,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       });
                     }
                   }}
-                  class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                  class="rounded border border-(--border-strong) bg-(--bg-raised) px-2 py-0.5 text-xs font-medium text-(--fg-default) hover:bg-(--bg-raised) disabled:opacity-50"
                 >
                   {editingGoal() ? tr("Cancel") : tr("Edit Goal")}
-                </button>
+                </Button>
               </div>
 
               <Show
@@ -940,7 +954,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   <Show
                     when={(goalDoc()?.sections.length ?? 0) > 0}
                     fallback={
-                      <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
+                      <div class="py-2 text-xs leading-relaxed text-(--fg-muted)">
                         {tr("Set a goal to give the coordinator and workers a shared objective.")}
                       </div>
                     }
@@ -953,8 +967,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                             tabIndex={-1}
                             class="space-y-1 py-1"
                           >
-                            <div class="text-sm font-semibold text-zinc-100">{section.heading}</div>
-                            <p class="text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                            <div class="text-sm font-semibold text-(--fg-default)">
+                              {section.heading}
+                            </div>
+                            <p class="text-xs leading-relaxed text-(--fg-default) whitespace-pre-wrap break-words">
                               {section.body}
                             </p>
                           </div>
@@ -965,7 +981,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 }
               >
                 <form onSubmit={handleSaveGoal} class="space-y-2">
-                  <input
+                  <Input
                     type="text"
                     aria-label={tr("Goal Heading")}
                     placeholder={tr("Goal heading")}
@@ -978,9 +994,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       })
                     }
                     disabled={!props.isConnected}
-                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-50"
+                    class="w-full px-2 py-1"
                   />
-                  <textarea
+                  <Textarea
                     rows={4}
                     aria-label={tr("Goal Document Body")}
                     placeholder={tr("Describe the canonical project goal and constraints…")}
@@ -993,15 +1009,17 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       })
                     }
                     disabled={!props.isConnected}
-                    class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                    class="w-full resize-y px-2 py-1.5"
                   />
-                  <button
+                  <Button
+                    size="sm"
                     type="submit"
                     disabled={!props.isConnected}
-                    class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                    variant="primary"
+                    class="min-w-0 h-auto py-1.5 whitespace-normal text-left w-full text-xs"
                   >
                     {tr("Save Goal")}
-                  </button>
+                  </Button>
                 </form>
               </Show>
             </div>
@@ -1009,14 +1027,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
 
           {/* 2. Architecture Document (Optimistic-Locked Sections) */}
           <Match when={selectedDoc() === "architecture"}>
-            <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2.5">
+            <div class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="text-sm font-semibold text-zinc-100">
+                  <div class="text-sm font-semibold text-(--fg-default)">
                     {tr("Architecture Sections")}
                   </div>
                 </div>
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   disabled={!props.isConnected}
                   onClick={() => {
@@ -1031,18 +1050,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       });
                     }
                   }}
-                  class="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                  class="rounded border border-(--border-strong) bg-(--bg-raised) px-2 py-0.5 text-xs font-medium text-(--fg-default) hover:bg-(--bg-raised) disabled:opacity-50"
                 >
                   {addingArchSection() ? tr("Cancel") : tr("+ Section")}
-                </button>
+                </Button>
               </div>
 
               <Show when={addingArchSection() && activeProjectKey()} keyed>
                 <form
                   onSubmit={handleAddArchSection}
-                  class="rounded-lg border border-sky-500/35 bg-zinc-950/90 p-2.5 space-y-2"
+                  class="rounded-lg border border-(--accent-border) bg-(--bg-well) p-2.5 space-y-2"
                 >
-                  <input
+                  <Input
                     type="text"
                     aria-label={tr("New Section Heading")}
                     placeholder={tr("Section heading")}
@@ -1055,18 +1074,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       })
                     }
                     disabled={!props.isConnected}
-                    class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-400 outline-none focus:border-sky-500"
+                    class="w-full bg-(--bg-canvas) px-2 py-1 placeholder-(--fg-muted)"
                     required
                   />
                   {/* Seed the disclosure once per draft. Clearing the ID should leave it open. */}
                   <details
-                    class="text-xs text-zinc-400"
+                    class="text-xs text-(--fg-muted)"
                     ref={(details) => {
                       details.open = Boolean(untrack(newSectionIdDraft));
                     }}
                   >
                     <summary>{tr("Custom section ID (optional)")}</summary>
-                    <input
+                    <Input
                       type="text"
                       aria-label={tr("New Section ID")}
                       placeholder={tr("section-id (optional)")}
@@ -1080,15 +1099,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       }
                       disabled={!props.isConnected}
                       aria-invalid={newSectionIdTaken()}
-                      class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 placeholder-zinc-400 outline-none focus:border-sky-500"
+                      class="w-full bg-(--bg-canvas) px-2 py-1 font-mono placeholder-(--fg-muted)"
                     />
                   </details>
                   <Show when={newSectionIdTaken()}>
-                    <p role="alert" class="text-xs text-amber-200">
+                    <p role="alert" class="text-xs text-(--privileged-fg)">
                       {tr("This section ID is already used. Enter another one or leave it blank.")}
                     </p>
                   </Show>
-                  <textarea
+                  <Textarea
                     rows={3}
                     aria-label={tr("New Section Body")}
                     placeholder={tr("Architecture details…")}
@@ -1101,26 +1120,28 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       })
                     }
                     disabled={!props.isConnected}
-                    class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500"
+                    class="w-full resize-y bg-(--bg-canvas) px-2 py-1.5 placeholder-(--fg-muted)"
                   />
-                  <button
+                  <Button
+                    size="sm"
                     type="submit"
                     disabled={
                       !props.isConnected ||
                       newSectionHeadingDraft().trim().length === 0 ||
                       newSectionIdTaken()
                     }
-                    class="w-full rounded-lg bg-sky-600 px-3 py-1 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                    variant="primary"
+                    class="min-w-0 h-auto py-1.5 whitespace-normal text-left w-full text-xs"
                   >
                     {tr("Save section")}
-                  </button>
+                  </Button>
                 </form>
               </Show>
 
               <Show
                 when={(archDoc()?.sections.length ?? 0) > 0}
                 fallback={
-                  <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
+                  <div class="py-2 text-xs leading-relaxed text-(--fg-muted)">
                     {tr("No architecture sections recorded yet.")}
                   </div>
                 }
@@ -1134,7 +1155,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                           data-section-id={section.sectionId}
                           data-context-hit={section.sectionId}
                           tabIndex={-1}
-                          class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 space-y-1.5"
+                          class="rounded-lg border border-(--border-subtle) bg-(--bg-well) p-2.5 space-y-1.5"
                         >
                           <Show
                             when={isEditing()}
@@ -1142,24 +1163,25 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               <>
                                 <div class="flex items-start justify-between gap-2">
                                   <div class="min-w-0">
-                                    <div class="text-sm font-semibold text-zinc-100">
+                                    <div class="text-sm font-semibold text-(--fg-default)">
                                       {section.heading}
                                     </div>
-                                    <div class="font-mono text-[9.5px] text-zinc-500">
+                                    <div class="font-mono text-xs text-(--fg-muted)">
                                       #{section.sectionId}
                                     </div>
                                   </div>
-                                  <button
+                                  <Button
+                                    size="sm"
                                     type="button"
                                     aria-label={tr("Edit Section {p0}", { p0: section.heading })}
                                     disabled={!props.isConnected || savingRuleTo(section.sectionId)}
                                     onClick={() => startEditArchSection(section)}
-                                    class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                                    class="shrink-0 rounded border border-(--border-strong) bg-(--bg-canvas) px-2 py-0.5 text-xs text-(--fg-default) hover:bg-(--bg-raised) disabled:opacity-50"
                                   >
                                     {tr("Edit")}
-                                  </button>
+                                  </Button>
                                 </div>
-                                <p class="text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                                <p class="text-xs leading-relaxed text-(--fg-default) whitespace-pre-wrap break-words">
                                   {section.body}
                                 </p>
                               </>
@@ -1169,13 +1191,13 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               onSubmit={(ev) => handleSaveArchSection(ev, section.sectionId)}
                               class="space-y-2"
                             >
-                              <div class="flex items-center justify-between font-mono text-[10px] text-zinc-500">
+                              <div class="flex items-center justify-between font-mono text-xs text-(--fg-muted)">
                                 <span>#{section.sectionId}</span>
                                 <span>
                                   {tr("Editing revision {p0}", { p0: archDoc()?.version ?? 0 })}
                                 </span>
                               </div>
-                              <input
+                              <Input
                                 type="text"
                                 aria-label={tr("Architecture Section Heading")}
                                 value={sectionHeadingDraft()}
@@ -1187,10 +1209,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   })
                                 }
                                 disabled={!props.isConnected}
-                                class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-100 outline-none focus:border-sky-500"
+                                class="w-full bg-(--bg-canvas) px-2 py-1"
                                 required
                               />
-                              <textarea
+                              <Textarea
                                 rows={3}
                                 aria-label={tr("Architecture Section Body")}
                                 value={sectionBodyDraft()}
@@ -1202,25 +1224,28 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   })
                                 }
                                 disabled={!props.isConnected}
-                                class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1.5 text-[11.5px] text-zinc-200 outline-none focus:border-sky-500"
+                                class="w-full resize-y bg-(--bg-canvas) px-2 py-1.5"
                               />
                               <div class="grid grid-cols-2 gap-1.5">
-                                <button
+                                <Button
+                                  size="sm"
                                   type="submit"
                                   disabled={
                                     !props.isConnected || sectionHeadingDraft().trim().length === 0
                                   }
-                                  class="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                                  variant="primary"
+                                  class="min-w-0 h-auto py-1.5 whitespace-normal text-left text-xs"
                                 >
                                   {tr("Save Section")}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
+                                  size="sm"
                                   type="button"
                                   onClick={() => updateArchEditDraft(null)}
-                                  class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                                  class="rounded-lg border border-(--border-strong) bg-(--bg-raised) px-2.5 py-1 text-xs text-(--fg-default) hover:bg-(--bg-raised)"
                                 >
                                   {tr("Cancel")}
-                                </button>
+                                </Button>
                               </div>
                             </form>
                           </Show>
@@ -1247,12 +1272,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                 activeEntryDoc() === "discoveries" ? discoveriesEntries() : decisionsEntries();
 
               return (
-                <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-3">
+                <div class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-3">
                   <div class="flex items-center justify-between">
-                    <span class="text-sm font-semibold text-zinc-100">
+                    <span class="text-sm font-semibold text-(--fg-default)">
                       {SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()]}
                     </span>
-                    <span class="font-mono text-[10px] text-zinc-500">
+                    <span class="font-mono text-xs text-(--fg-muted)">
                       {tr(activeEntries().length === 1 ? "{count} entry" : "{count} entries", {
                         count: activeEntries().length,
                       })}
@@ -1262,7 +1287,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   <Show
                     when={activeEntries().length > 0}
                     fallback={
-                      <div class="py-2 text-[13px] leading-relaxed text-zinc-400">
+                      <div class="py-2 text-xs leading-relaxed text-(--fg-muted)">
                         {tr("No entries recorded in {p0} yet.", {
                           p0: SHARED_CONTEXT_DOC_LABELS[activeEntryDoc()],
                         })}
@@ -1282,31 +1307,32 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                               data-context-entry-id={entry.id}
                               data-context-hit={entry.id}
                               tabIndex={-1}
-                              class="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 space-y-1.5"
+                              class="rounded-lg border border-(--border-subtle) bg-(--bg-well) p-2.5 space-y-1.5"
                             >
                               <div class="flex items-start justify-between gap-2">
-                                <span class="text-[11.5px] font-semibold text-zinc-100 break-words">
+                                <span class="text-xs font-semibold text-(--fg-default) break-words">
                                   {entry.title}
                                 </span>
-                                <span class="shrink-0 font-mono text-[9.5px] text-zinc-500">
+                                <span class="shrink-0 font-mono text-xs text-(--fg-muted)">
                                   {new Date(entry.createdAt).toLocaleDateString()}
                                 </span>
                               </div>
                               <div class="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${authorRoleBadgeClass(entry.authorRole)}`}
+                                <Badge
+                                  tone={authorRoleTone(entry.authorRole)}
+                                  class="font-mono text-xs uppercase"
                                 >
                                   {tr(entry.authorRole)}
-                                </span>
+                                </Badge>
                                 <Show when={sourceThreadTitle()}>
                                   {(title) => (
-                                    <span class="truncate font-mono text-[10px] text-zinc-500">
+                                    <span class="truncate font-mono text-xs text-(--fg-muted)">
                                       {title()}
                                     </span>
                                   )}
                                 </Show>
                               </div>
-                              <p class="text-[13px] leading-relaxed text-zinc-300 whitespace-pre-wrap break-words">
+                              <p class="text-xs leading-relaxed text-(--fg-default) whitespace-pre-wrap break-words">
                                 {entry.body}
                               </p>
                             </article>
@@ -1317,18 +1343,18 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   </Show>
 
                   <Show when={retired().length}>
-                    <details class="space-y-2 text-xs text-zinc-400">
+                    <details class="space-y-2 text-xs text-(--fg-muted)">
                       <summary data-toggle-retired-entries class="cursor-pointer">
                         {tr("Retired ({count})", { count: retired().length })}
                       </summary>
                       <For each={retired()}>
                         {(entry) => (
-                          <article class="space-y-1 rounded-lg border border-zinc-800 p-2 break-words">
+                          <article class="space-y-1 rounded-lg border border-(--border-subtle) p-2 break-words">
                             <strong>{entry.title}</strong>
                             <div>
                               <Show when={entry.retiredReason}>
                                 {(reason) => (
-                                  <span class="mr-2 rounded bg-zinc-800 px-1.5 py-0.5">
+                                  <span class="mr-2 rounded bg-(--bg-raised) px-1.5 py-0.5">
                                     {tr(reason())}
                                   </span>
                                 )}
@@ -1344,12 +1370,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   {/* Inline Append Entry Form */}
                   <form
                     onSubmit={(ev) => handleAppendEntry(ev, activeEntryDoc())}
-                    class="border-t border-zinc-800/80 pt-2.5 space-y-2"
+                    class="border-t border-(--border-subtle) pt-2.5 space-y-2"
                   >
-                    <div class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <div class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
                       {tr("Add a note · Saved notes stay in the project history")}
                     </div>
-                    <input
+                    <Input
                       type="text"
                       aria-label={tr("Context Entry Title")}
                       placeholder={
@@ -1365,10 +1391,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         })
                       }
                       disabled={!props.isConnected}
-                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-100 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
+                      class="w-full px-2 py-1 placeholder-(--fg-muted)"
                       required
                     />
-                    <textarea
+                    <Textarea
                       rows={2}
                       aria-label={tr("Context Entry Body")}
                       placeholder={tr("Record decision rationale or discovery notes…")}
@@ -1380,10 +1406,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         })
                       }
                       disabled={!props.isConnected}
-                      class="w-full resize-none rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1.5 text-[11.5px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
+                      class="w-full resize-none px-2 py-1.5 placeholder-(--fg-muted)"
                       required
                     />
-                    <button
+                    <Button
+                      size="sm"
                       type="submit"
                       disabled={
                         !props.isConnected ||
@@ -1391,10 +1418,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         getEntryDraft(activeEntryDoc()).title.trim().length === 0 ||
                         getEntryDraft(activeEntryDoc()).body.trim().length === 0
                       }
-                      class="w-full rounded-lg bg-sky-600 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                      variant="primary"
+                      class="min-w-0 h-auto py-1.5 whitespace-normal text-left w-full text-xs"
                     >
                       {props.pendingEntryDocs?.[activeEntryDoc()] ? tr("Saving…") : tr("Save note")}
-                    </button>
+                    </Button>
                   </form>
                 </div>
               );

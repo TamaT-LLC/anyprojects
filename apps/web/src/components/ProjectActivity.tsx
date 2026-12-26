@@ -223,7 +223,7 @@ export function WorkSummary(
         title: thread.title,
         thread,
         status: THREAD_LABEL[thread.status],
-        dot: thread.status === "running" ? "bg-sky-400" : "bg-zinc-400",
+        dot: thread.status === "running" ? "bg-(--accent-fg)" : "bg-(--fg-subtle)",
       });
       if (thread.status === "running") running += 1;
       else if (thread.status === "queued") queued += 1;
@@ -273,9 +273,9 @@ export function WorkSummary(
                 if (details) props.onToggleProgress?.(details);
               }}
             >
-              <Icon name={ListChecks} size={17} class="text-sky-300" />
-              <span class="font-medium text-zinc-100">{tr("Progress")}</span>
-              <span class="min-w-0 flex-1 truncate text-zinc-400">{rowsData().summary}</span>
+              <Icon name={ListChecks} size={17} class="text-(--accent-fg)" />
+              <span class="font-medium text-(--fg-default)">{tr("Progress")}</span>
+              <span class="min-w-0 flex-1 truncate text-(--fg-muted)">{rowsData().summary}</span>
               <ResumeAllButton
                 threadIds={rowIds().map((id) => rowsData().byId.get(id)?.thread?.id)}
               />
@@ -313,13 +313,18 @@ export function WorkSummary(
                               </span>
                               <Show when={detail()}>
                                 {(text) => (
-                                  <span title={text()} class="block truncate text-xs text-zinc-400">
+                                  <span
+                                    title={text()}
+                                    class="block truncate text-xs text-(--fg-muted)"
+                                  >
                                     {text()}
                                   </span>
                                 )}
                               </Show>
                             </span>
-                            <span class="text-right text-xs text-zinc-400">{current().status}</span>
+                            <span class="text-right text-xs text-(--fg-muted)">
+                              {current().status}
+                            </span>
                           </button>
                           <ResumeButton threadId={thread()?.id} />
                           <Show

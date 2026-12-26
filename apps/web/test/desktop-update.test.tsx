@@ -136,7 +136,8 @@ it.each(["ja", "en"] as const)("エラー時は注意色と再試行を表示す
   expect(getText(banner)).toContain(
     language === "ja" ? "直近の更新エラー: EPERM" : "Last update error: EPERM",
   );
-  expect(banner.props["class"]).toContain("amber");
+  expect(banner.props["data-tone"]).toBe("caution");
+  expect(banner.props["data-desktop-update-error"]).toBe("true");
   expect(getText(findOne(banner, (n) => n.tag === "button"))).toBe(
     language === "ja" ? "再試行" : "Retry",
   );

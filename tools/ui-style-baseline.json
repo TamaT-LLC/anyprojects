@@ -15,27 +15,7 @@
     "tour.css"
   ],
   "counts": {
-    "components/DiffViewer.tsx": 185,
-    "components/EvidenceCard.tsx": 149,
-    "components/HostAttentionList.tsx": 11,
-    "components/InspectorInboxPanel.tsx": 265,
-    "components/LeftSidebar.tsx": 58,
-    "components/MobileSyncNotice.tsx": 2,
-    "components/ProjectActivity.tsx": 7,
-    "components/RemoteAccessPanel.tsx": 382,
-    "components/RemotePairingGate.tsx": 24,
-    "components/ReviewGuidePanel.tsx": 6,
-    "components/RightInspector.tsx": 17,
-    "components/SharedContextPanel.tsx": 225,
-    "components/SharedFilePreview.tsx": 19,
-    "components/SystemStatusBar.tsx": 42,
-    "components/TaskBoard.tsx": 82,
-    "components/TextOnlyPreview.tsx": 1,
-    "components/diff-draft.ts": 12,
     "components/formal-verification.css": 3,
-    "components/inspector-helpers.ts": 9,
-    "components/task-meta.ts": 20,
-    "qr-svg.ts": 2,
     "styles.css": 179
   }
 }

@@ -35,6 +35,7 @@ import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import type { RenderedQrSvg, RenderQrSvgOptions } from "../qr-svg.js";
 import { formatConnectionModeLabel, PAIRING_TOKEN_QUERY_PARAM } from "../remote-auth.js";
 import { ConfirmAction } from "./ConfirmationDialog.js";
+import { Badge, Button, CodeWell, FieldLabel, Input, Notice, Select } from "./ui/index.js";
 
 type RenderQrSvgFn = (text: string, options?: RenderQrSvgOptions) => RenderedQrSvg;
 
@@ -178,14 +179,14 @@ function formatTimestamp(ms: number | null, emptyLabel: string): string {
   return new Date(ms).toLocaleString();
 }
 
-function deviceStatusClass(status: PairedDeviceDisplayStatus): string {
+function deviceStatusTone(status: PairedDeviceDisplayStatus) {
   switch (status) {
     case "active":
-      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+      return "success";
     case "expired":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+      return "privileged";
     case "revoked":
-      return "border-zinc-600 bg-zinc-800 text-zinc-400";
+      return "neutral";
   }
 }
 
@@ -574,7 +575,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     try {
       return {
         ticket,
-        qr: render(jsonPayload, { margin: 4, darkColor: "#09090b", lightColor: "#ffffff" }),
+        qr: render(jsonPayload, { margin: 4 }),
         qrLoading: false,
         qrError: null as string | null,
         deepLink,
@@ -671,33 +672,27 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
     });
   };
 
-  const fieldClass =
-    "w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50";
-
   return (
     <section data-remote-access-panel="" aria-label={tr("Remote Access Panel")} class="space-y-3">
       {/* Connection mode */}
       <div class="flex items-center justify-between px-0.5">
-        <span class="text-[12px] font-semibold tracking-tight text-zinc-100">
+        <span class="text-xs font-semibold tracking-tight text-(--fg-default)">
           {tr("Remote Access")}
         </span>
-        <span
+        <Badge
           data-remote-mode={props.authContext.mode}
           data-remote-scope={props.authContext.scope}
-          class={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
-            isLocal()
-              ? "border-zinc-700 bg-zinc-800 text-zinc-300"
-              : props.authContext.scope === "full"
-                ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                : "border-amber-500/40 bg-amber-500/15 text-amber-200"
-          }`}
+          tone={
+            isLocal() ? "neutral" : props.authContext.scope === "full" ? "accent" : "privileged"
+          }
+          class="font-mono"
         >
           {tr(modeLabel())}
-        </span>
+        </Badge>
       </div>
       <Show when={props.authContext.mode === "remote" ? props.authContext : null}>
         {(remote) => (
-          <p class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-2.5 py-1.5 text-[11px] text-zinc-300">
+          <p class="rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-1.5 text-xs text-(--fg-default)">
             {tParts(
               "Connected as paired device {device}. Pairing and Tailscale configuration are local-only.",
               { device: <span class="font-mono">{remote().deviceName}</span> },
@@ -715,21 +710,22 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             <section
               aria-label={tr("Desktop Connected Host")}
               data-desktop-connected-host="true"
-              class="space-y-2.5 rounded-xl border border-sky-500/35 bg-sky-950/20 p-3"
+              class="space-y-2.5 rounded-xl border border-(--accent-border) bg-(--accent-surface) p-3"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="text-[10.5px] font-semibold uppercase tracking-wider text-sky-200">
+                <span class="text-xs font-semibold uppercase tracking-wider text-(--accent-fg)">
                   {tr("Connected Host")}
                 </span>
                 <Show when={!endpoint().isLocal}>
-                  <span
-                    class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                  <Badge
+                    tone={
                       endpoint().tunnelState === "error"
-                        ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                        ? "danger"
                         : endpoint().tunnelState === "starting"
-                          ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                          : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    }`}
+                          ? "privileged"
+                          : "success"
+                    }
+                    class="font-mono"
                   >
                     {endpoint().tunnelState === "starting"
                       ? tr("Starting SSH…")
@@ -738,56 +734,60 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                         : endpoint().tunnelState === "connected"
                           ? tr("SSH Tunnel")
                           : tr("Remote WS")}
-                  </span>
+                  </Badge>
                 </Show>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <select
+                <Select
                   aria-label={tr("Active AnyProjects Host")}
                   value={snapshot().activeHostId}
                   onChange={(ev) => props.onSelectDesktopHost?.(ev.currentTarget.value)}
-                  class="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  class="min-w-0 flex-1"
                 >
                   <For each={snapshot().hosts}>
                     {(host) => (
-                      <option value={host.id}>
+                      <option value={host.id} selected={host.id === snapshot().activeHostId}>
                         {formatDesktopHostDisplayName(host)} (
                         {formatDesktopHostTransportLabel(host.transport)})
                       </option>
                     )}
                   </For>
-                </select>
-                <button
+                </Select>
+                <Button
+                  size="sm"
                   type="button"
                   onClick={() => props.onOpenDesktopHosts?.()}
-                  class="shrink-0 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/25"
+                  variant="primary"
+                  class="shrink-0"
                 >
                   {tr("Manage Hosts…")}
-                </button>
+                </Button>
               </div>
               <Show when={activeHost()}>
                 {(host) => (
-                  <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <div class="flex items-center justify-between gap-2 text-xs text-(--fg-muted)">
                     <span class="truncate font-mono">
                       {formatDesktopHostTransportLabel(host().transport)}
                     </span>
                     <Show when={!endpoint().isLocal}>
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
                         onClick={() => props.onReconnectDesktopHost?.()}
-                        class="shrink-0 text-[11px] text-sky-300 hover:text-sky-200"
+                        variant="primary"
+                        class="shrink-0"
                       >
                         {tr("Reconnect")}
-                      </button>
+                      </Button>
                     </Show>
                   </div>
                 )}
               </Show>
               <Show when={endpoint().errorMessage}>
                 {(err) => (
-                  <p class="rounded-lg border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200 break-words">
+                  <Notice tone="danger" class="break-words">
                     {err()}
-                  </p>
+                  </Notice>
                 )}
               </Show>
             </section>
@@ -798,51 +798,50 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       {/* Companion 3-Route Transports & Mac Sleep Policy */}
       <section
         aria-label={tr("Mobile Companion Routes")}
-        class="space-y-2.5 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+        class="space-y-2.5 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3"
       >
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+          <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
             {tr("Mobile Companion Routes")}
           </span>
-          <span
+          <Badge
             data-caffeinate-active={companion().caffeinateActive ? "true" : "false"}
-            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-              companion().caffeinateActive
-                ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                : "border-zinc-700 bg-zinc-800 text-zinc-400"
-            }`}
+            tone={companion().caffeinateActive ? "accent" : "neutral"}
+            class="font-mono"
           >
             {companion().caffeinateActive ? tr("caffeinate active") : tr("caffeinate idle")}
-          </span>
+          </Badge>
         </div>
 
         {/* 1. LAN Direct (mDNS) */}
-        <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2.5 py-2">
           <div class="min-w-0">
-            <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+            <div class="flex items-center gap-1.5 text-xs font-medium text-(--fg-default)">
               <span>{tr("LAN Direct (mDNS)")}</span>
-              <span
+              <Badge
                 data-route-lan-enabled={companion().lanEnabled ? "true" : "false"}
-                class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                tone={
                   companion().mdnsActive
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    ? "success"
                     : companion().lanEnabled
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                }`}
+                      ? "privileged"
+                      : "neutral"
+                }
+                class="font-mono"
               >
                 {companion().mdnsActive
                   ? tr("mDNS active")
                   : companion().lanEnabled
                     ? tr("Enabled")
                     : tr("Off")}
-              </span>
+              </Badge>
             </div>
-            <p class="text-[10.5px] text-zinc-400">
+            <p class="text-xs text-(--fg-muted)">
               {tr("Fastest direct E2EE route on the same Wi-Fi.")}
             </p>
           </div>
-          <button
+          <Button
+            size="sm"
             type="button"
             role="switch"
             aria-label={tr("Toggle LAN Direct (mDNS)")}
@@ -851,50 +850,47 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             onClick={() =>
               props.onConfigureCompanionTransports?.({ lanEnabled: !companion().lanEnabled })
             }
-            class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
-              companion().lanEnabled
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                : "border-zinc-700 bg-zinc-800 text-zinc-300"
-            }`}
+            variant={companion().lanEnabled ? "primary" : "secondary"}
+            class="shrink-0"
           >
             {companion().lanEnabled ? tr("On") : tr("Off")}
-          </button>
+          </Button>
         </div>
         <Show when={companion().lanError ?? companion().mdnsError}>
           {(err) => (
-            <p class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+            <Notice tone="danger" class="break-words">
               {err()}
-            </p>
+            </Notice>
           )}
         </Show>
 
         {/* 2. Tailscale route toggle */}
-        <div class="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2.5 py-2">
           <div class="min-w-0">
-            <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+            <div class="flex items-center gap-1.5 text-xs font-medium text-(--fg-default)">
               <span>{tr("Tailscale Route")}</span>
-              <span
+              <Badge
                 data-route-tailscale-enabled={companion().tailscaleEnabled ? "true" : "false"}
-                class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                tone={
                   tailscaleRoutePublished()
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    ? "success"
                     : companion().tailscaleEnabled
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                }`}
+                      ? "privileged"
+                      : "neutral"
+                }
+                class="font-mono"
               >
                 {tailscaleRoutePublished()
                   ? tr("Active")
                   : companion().tailscaleEnabled
                     ? tr("Unavailable")
                     : tr("Off")}
-              </span>
+              </Badge>
             </div>
-            <p class="text-[10.5px] text-zinc-400">
-              {tr("Private tailnet access away from home.")}
-            </p>
+            <p class="text-xs text-(--fg-muted)">{tr("Private tailnet access away from home.")}</p>
           </div>
-          <button
+          <Button
+            size="sm"
             type="button"
             role="switch"
             aria-label={tr("Toggle Tailscale Route")}
@@ -905,44 +901,43 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 tailscaleEnabled: !companion().tailscaleEnabled,
               })
             }
-            class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
-              companion().tailscaleEnabled
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                : "border-zinc-700 bg-zinc-800 text-zinc-300"
-            }`}
+            variant={companion().tailscaleEnabled ? "primary" : "secondary"}
+            class="shrink-0"
           >
             {companion().tailscaleEnabled ? tr("On") : tr("Off")}
-          </button>
+          </Button>
         </div>
 
         {/* 3. Cloudflare Tunnel */}
-        <div class="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
+        <div class="space-y-2 rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2.5 py-2">
           <div class="flex items-center justify-between gap-2">
             <div class="min-w-0">
-              <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-100">
+              <div class="flex items-center gap-1.5 text-xs font-medium text-(--fg-default)">
                 <span>Cloudflare Tunnel</span>
-                <span
+                <Badge
                   data-route-cloudflare-enabled={companion().cloudflaredEnabled ? "true" : "false"}
-                  class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                  tone={
                     companion().cloudflaredRunning
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      ? "success"
                       : companion().cloudflaredEnabled
-                        ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                        : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                  }`}
+                        ? "privileged"
+                        : "neutral"
+                  }
+                  class="font-mono"
                 >
                   {companion().cloudflaredRunning
                     ? tr("Running")
                     : companion().cloudflaredEnabled
                       ? tr("Starting")
                       : tr("Off")}
-                </span>
+                </Badge>
               </div>
-              <p class="text-[10.5px] text-zinc-400">
+              <p class="text-xs text-(--fg-muted)">
                 {tr("Zero-VPN HTTPS/WSS fallback via cloudflared.")}
               </p>
             </div>
-            <button
+            <Button
+              size="sm"
               type="button"
               role="switch"
               aria-label={tr("Toggle Cloudflare Tunnel")}
@@ -953,18 +948,16 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 (!companion().cloudflaredEnabled && !canToggleCloudflareOn())
               }
               onClick={() => applyCloudflaredMode(!companion().cloudflaredEnabled)}
-              class={`shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 ${
-                companion().cloudflaredEnabled
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                  : "border-zinc-700 bg-zinc-800 text-zinc-300"
-              }`}
+              variant={companion().cloudflaredEnabled ? "primary" : "secondary"}
+              class="shrink-0"
             >
               {companion().cloudflaredEnabled ? tr("On") : tr("Off")}
-            </button>
+            </Button>
           </div>
 
           <div class="grid grid-cols-2 gap-1.5">
-            <button
+            <Button
+              size="sm"
               type="button"
               aria-pressed={tunnelModeKind() === "quick"}
               disabled={!props.isConnected || !canConfigureCompanion()}
@@ -977,58 +970,49 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   });
                 }
               }}
-              class={`rounded border px-2 py-1 text-[10.5px] font-medium ${
-                tunnelModeKind() === "quick"
-                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-400"
-              }`}
+              variant={tunnelModeKind() === "quick" ? "primary" : "secondary"}
+              class="min-w-0 h-auto py-1 whitespace-normal"
             >
               {tr("Quick Tunnel")}
-            </button>
-            <button
+            </Button>
+            <Button
+              size="sm"
               type="button"
               aria-pressed={tunnelModeKind() === "named"}
               disabled={!props.isConnected || !canConfigureCompanion()}
               onClick={() => setTunnelModeKind("named")}
-              class={`rounded border px-2 py-1 text-[10.5px] font-medium ${
-                tunnelModeKind() === "named"
-                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-400"
-              }`}
+              variant={tunnelModeKind() === "named" ? "primary" : "secondary"}
+              class="min-w-0 h-auto py-1 whitespace-normal"
             >
               {tr("Named Tunnel")}
-            </button>
+            </Button>
           </div>
 
           <Show when={tunnelModeKind() === "named"}>
             <div class="space-y-1.5">
               <div class="grid grid-cols-2 gap-1.5">
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   aria-pressed={namedAuthKind() === "token"}
                   onClick={() => setNamedAuthKind("token")}
-                  class={`rounded border px-2 py-1 text-[10px] font-medium ${
-                    namedAuthKind() === "token"
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-400"
-                  }`}
+                  variant={namedAuthKind() === "token" ? "primary" : "secondary"}
+                  class="min-w-0 h-auto py-1 whitespace-normal"
                 >
                   {tr("Tunnel Token")}
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="sm"
                   type="button"
                   aria-pressed={namedAuthKind() === "name"}
                   onClick={() => setNamedAuthKind("name")}
-                  class={`rounded border px-2 py-1 text-[10px] font-medium ${
-                    namedAuthKind() === "name"
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-400"
-                  }`}
+                  variant={namedAuthKind() === "name" ? "primary" : "secondary"}
+                  class="min-w-0 h-auto py-1 whitespace-normal"
                 >
                   {tr("Local Tunnel Name")}
-                </button>
+                </Button>
               </div>
-              <input
+              <Input
                 type={namedAuthKind() === "token" ? "password" : "text"}
                 aria-label={tr("Cloudflare Tunnel Token")}
                 placeholder={
@@ -1044,37 +1028,39 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     setNamedTunnelName(ev.currentTarget.value);
                   }
                 }}
-                class={fieldClass}
+                class="w-full"
               />
-              <input
+              <Input
                 type="text"
                 aria-label={tr("Cloudflare Public Hostname")}
                 placeholder={tr("e.g. mac.example.com")}
                 value={namedPublicHostname()}
                 onInput={(ev) => setNamedPublicHostname(ev.currentTarget.value)}
-                class={fieldClass}
+                class="w-full"
               />
-              <button
+              <Button
+                size="sm"
                 type="button"
                 disabled={!props.isConnected || !canConfigureCompanion() || !namedConfigValid()}
                 onClick={() => applyCloudflaredMode(true)}
-                class="w-full rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                variant="primary"
+                class="w-full h-auto min-h-8 py-1 whitespace-normal"
               >
                 {tr("Save Named Tunnel")}
-              </button>
+              </Button>
             </div>
           </Show>
 
           <Show when={companion().cloudflaredPublicUrl}>
             {(url) => (
-              <code class="block truncate font-mono text-[10px] text-sky-300">{url()}</code>
+              <code class="block truncate font-mono text-xs text-(--accent-fg)">{url()}</code>
             )}
           </Show>
           <Show when={companion().cloudflaredError}>
             {(err) => (
-              <p class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+              <Notice tone="danger" class="break-words">
                 {err()}
-              </p>
+              </Notice>
             )}
           </Show>
         </div>
@@ -1082,19 +1068,20 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
         {/* Active route badges */}
         <Show when={companion().activeRoutes.length > 0}>
           <section class="space-y-1" aria-label={tr("Active Companion Routes")}>
-            <span class="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
               {tr("Active E2EE Routes")}
             </span>
             <div class="flex flex-wrap gap-1.5">
               <For each={companion().activeRoutes}>
                 {(route) => (
-                  <span
+                  <Badge
                     data-active-route-kind={route.kind}
-                    class="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200"
+                    tone="success"
+                    class="font-mono"
                     title={route.wsUrl}
                   >
                     {route.label}
-                  </span>
+                  </Badge>
                 )}
               </For>
             </div>
@@ -1102,11 +1089,11 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
         </Show>
 
         {/* Mac Sleep Policy */}
-        <label class="block space-y-1">
-          <span class="block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+        <FieldLabel class="block space-y-1">
+          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
             {tr("Mac Sleep Policy")}
           </span>
-          <select
+          <Select
             aria-label={tr("Mac Sleep Policy")}
             value={companion().sleepPolicy}
             disabled={!props.isConnected || !canConfigureCompanion()}
@@ -1115,39 +1102,39 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                 sleepPolicy: ev.currentTarget.value as RemoteSleepPolicy,
               })
             }
-            class={fieldClass}
+            class="w-full"
           >
             <For each={SLEEP_POLICY_OPTIONS}>
               {(option) => <option value={option.value}>{option.label}</option>}
             </For>
-          </select>
-        </label>
+          </Select>
+        </FieldLabel>
       </section>
 
       {/* Pair Mobile App (QR) */}
       <Show when={canIssueMobilePairing()}>
         <section
           aria-label={tr("Pair Mobile App")}
-          class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+          class="space-y-2 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+            <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
               {tr("Mobile App E2EE Pairing")}
             </span>
-            <span class="font-mono text-[10px] text-zinc-400">{tr("5 min · single-use")}</span>
+            <span class="font-mono text-xs text-(--fg-muted)">{tr("5 min · single-use")}</span>
           </div>
-          <input
+          <Input
             type="text"
             aria-label={tr("Mobile Device Name")}
             placeholder={tr("Suggested device name (e.g. Takehiro iPhone)")}
             value={mobileDeviceName()}
             onInput={(ev) => setMobileDeviceName(ev.currentTarget.value)}
-            class={fieldClass}
+            class="w-full"
           />
           <fieldset aria-label={tr("Mobile Device Scope")} class="space-y-1">
             <For each={REMOTE_SCOPE_OPTIONS}>
               {(option) => (
-                <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                <label class="flex items-center gap-1.5 text-xs text-(--fg-default) select-none">
                   <input
                     type="radio"
                     name="mobile-pairing-scope"
@@ -1155,10 +1142,10 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     value={option.value}
                     checked={mobileScope() === option.value}
                     onChange={() => setMobileScope(option.value)}
-                    class="accent-sky-500"
+                    class="accent-(--accent-fg)"
                   />
                   <span class="font-medium">{option.label}</span>
-                  <span class="text-zinc-500">— {option.description}</span>
+                  <span class="text-(--fg-muted)">— {option.description}</span>
                 </label>
               )}
             </For>
@@ -1167,7 +1154,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             <div
               role="status"
               data-pairing-readiness={pairingReadiness().status}
-              class="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-950/35 px-2.5 py-2 text-[11px] text-amber-100"
+              class="space-y-1.5 rounded-lg border border-(--privileged-border) bg-(--privileged-surface) px-2.5 py-2 text-xs text-(--privileged-fg)"
             >
               <p>{pairingReadiness().message}</p>
               <Show
@@ -1178,37 +1165,41 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   props.onConfigureCompanionTransports
                 }
               >
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   aria-label={tr("Enable LAN Direct")}
                   onClick={() => props.onConfigureCompanionTransports?.({ lanEnabled: true })}
-                  class="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                  class="shrink-0"
                 >
                   {tr("Enable LAN Direct")}
-                </button>
+                </Button>
               </Show>
             </div>
           </Show>
-          <button
+          <Button
+            size="sm"
             type="button"
+            data-pair-mobile-qr=""
             aria-label={tr("Pair Mobile App (QR)")}
             disabled={!props.isConnected || !canIssueMobilePairing() || !pairingReadiness().ready}
             onClick={handleIssueMobileQr}
-            class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+            variant="primary"
+            class="w-full h-auto min-h-8 py-1 whitespace-normal"
           >
             {tr("Pair Mobile App (QR)")}
-          </button>
+          </Button>
 
           <Show when={renderedPairingQr()}>
             {(qrData) => (
               <section
                 aria-label={tr("Mobile Pairing QR Code")}
                 data-pairing-ticket-id={qrData().ticket.ticketId}
-                class="space-y-2 rounded-lg border border-sky-500/40 bg-zinc-950 p-2.5"
+                class="space-y-2 rounded-lg border border-(--accent-border) bg-(--bg-well) p-2.5"
               >
-                <div class="flex items-center justify-between text-[10.5px]">
-                  <span class="font-medium text-sky-200">{qrData().ticket.hostName}</span>
-                  <span class="font-mono text-zinc-400">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-medium text-(--accent-fg)">{qrData().ticket.hostName}</span>
+                  <span class="font-mono text-(--fg-muted)">
                     {formatPairingExpiryText(qrData().ticket.expiresAt, pairingNowMs())}
                   </span>
                 </div>
@@ -1216,19 +1207,16 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   <Show
                     when={qrData().ticket.routes.length > 0}
                     fallback={
-                      <span class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[9.5px] text-rose-200">
+                      <Badge tone="danger" class="font-mono">
                         {tr("No routes")}
-                      </span>
+                      </Badge>
                     }
                   >
                     <For each={qrData().ticket.routes}>
                       {(route) => (
-                        <span
-                          class="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[9.5px] text-sky-200"
-                          title={route.wsUrl}
-                        >
+                        <Badge tone="accent" class="font-mono" title={route.wsUrl}>
                           {route.label ?? route.kind}
-                        </span>
+                        </Badge>
                       )}
                     </For>
                   </Show>
@@ -1246,10 +1234,10 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     <p
                       role="alert"
                       data-pairing-qr-route-state={routeWarning().status}
-                      class={`rounded border px-2.5 py-1.5 text-[10.5px] ${
+                      class={`rounded border px-2.5 py-1.5 text-xs ${
                         routeWarning().status === "empty"
-                          ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
-                          : "border-amber-500/40 bg-amber-950/40 text-amber-200"
+                          ? "border-(--danger-border) bg-(--danger-surface) text-(--danger-fg)"
+                          : "border-(--privileged-border) bg-(--privileged-surface) text-(--privileged-fg)"
                       }`}
                     >
                       {routeWarning().message}
@@ -1264,7 +1252,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                       fallback={
                         <p
                           role="alert"
-                          class="rounded border border-amber-500/40 bg-amber-950/40 px-2.5 py-2 text-[11px] text-amber-200"
+                          class="rounded border border-(--privileged-border) bg-(--privileged-surface) px-2.5 py-2 text-xs text-(--privileged-fg)"
                         >
                           {qrData().qrError ??
                             tr(
@@ -1275,7 +1263,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     >
                       <p
                         role="status"
-                        class="rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-center text-[11px] text-zinc-400"
+                        class="rounded border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2 text-center text-xs text-(--fg-muted)"
                       >
                         {tr("Generating QR code…")}
                       </p>
@@ -1283,34 +1271,39 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   }
                 >
                   {(qrSvg) => (
-                    <div class="mx-auto w-48 overflow-hidden rounded-lg bg-white p-2">
+                    <div
+                      class="mx-auto w-48 overflow-hidden rounded-lg p-2"
+                      style={{ background: "white" }}
+                    >
                       <svg
                         viewBox={qrSvg().viewBox}
                         shape-rendering="crispEdges"
                         role="img"
+                        data-mobile-pairing-qr=""
                         aria-label={tr("Mobile Pairing QR")}
                         class="block h-auto w-full"
                       >
-                        <rect width={qrSvg().totalSize} height={qrSvg().totalSize} fill="#ffffff" />
-                        <path d={qrSvg().pathD} fill="#09090b" />
+                        <rect width={qrSvg().totalSize} height={qrSvg().totalSize} fill="white" />
+                        <path d={qrSvg().pathD} fill="black" />
                       </svg>
                     </div>
                   )}
                 </Show>
                 <div class="space-y-0.5">
-                  <span class="text-[10px] text-zinc-400">{tr("Deep link")}</span>
-                  <code class="block select-all break-all rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[10px] text-sky-200">
+                  <span class="text-xs text-(--fg-muted)">{tr("Deep link")}</span>
+                  <CodeWell class="select-all whitespace-pre-wrap break-all">
                     {qrData().deepLink}
-                  </code>
+                  </CodeWell>
                 </div>
-                <button
+                <Button
+                  size="sm"
                   type="button"
                   aria-label={tr("Dismiss Pairing QR")}
                   onClick={() => props.onDismissPairingTicket?.()}
-                  class="w-full rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                  class="w-full h-auto min-h-8 py-1 whitespace-normal"
                 >
                   {tr("Dismiss QR")}
-                </button>
+                </Button>
               </section>
             )}
           </Show>
@@ -1320,27 +1313,24 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       {/* Tailscale status */}
       <section
         aria-label={tr("Tailscale Status")}
-        class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+        class="space-y-2 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3"
       >
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+          <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
             Tailscale
           </span>
-          <span
+          <Badge
             data-tailscale-serve-active={serveActive() ? "true" : "false"}
-            class={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-              serveActive()
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                : "border-zinc-700 bg-zinc-800 text-zinc-400"
-            }`}
+            tone={serveActive() ? "success" : "neutral"}
+            class="font-mono"
           >
             {serveActive() ? tr("Serve active") : tr("Serve off")}
-          </span>
+          </Badge>
         </div>
         <Show
           when={props.tailscaleStatus}
           fallback={
-            <p class="text-[11px] text-zinc-500">{tr("Tailscale status not reported yet.")}</p>
+            <p class="text-xs text-(--fg-muted)">{tr("Tailscale status not reported yet.")}</p>
           }
         >
           {(ts) => (
@@ -1356,30 +1346,30 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
               </p>
               <details class="ap-diagnostics" open={!!ts().error}>
                 <summary>{tr("Network details")}</summary>
-                <dl class="space-y-1 font-mono text-[11px]">
+                <dl class="space-y-1 font-mono text-xs">
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-zinc-500">{tr("installed")}</dt>
-                    <dd class={ts().installed ? "text-emerald-300" : "text-rose-300"}>
+                    <dt class="text-(--fg-muted)">{tr("installed")}</dt>
+                    <dd class={ts().installed ? "text-(--success-fg)" : "text-(--danger-fg)"}>
                       {ts().installed ? tr("yes") : tr("no")}
                     </dd>
                   </div>
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-zinc-500">{tr("running")}</dt>
-                    <dd class={ts().running ? "text-emerald-300" : "text-amber-300"}>
+                    <dt class="text-(--fg-muted)">{tr("running")}</dt>
+                    <dd class={ts().running ? "text-(--success-fg)" : "text-(--privileged-fg)"}>
                       {ts().running ? tr("yes") : tr("no")}
                     </dd>
                   </div>
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-zinc-500">{tr("dns name")}</dt>
-                    <dd class="truncate text-zinc-300">{ts().dnsName ?? "—"}</dd>
+                    <dt class="text-(--fg-muted)">{tr("dns name")}</dt>
+                    <dd class="truncate text-(--fg-default)">{ts().dnsName ?? "—"}</dd>
                   </div>
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-zinc-500">{tr("serve url")}</dt>
-                    <dd class="truncate text-sky-300">{ts().serveUrl ?? "—"}</dd>
+                    <dt class="text-(--fg-muted)">{tr("serve url")}</dt>
+                    <dd class="truncate text-(--accent-fg)">{ts().serveUrl ?? "—"}</dd>
                   </div>
                   <Show when={ts().error}>
                     {(err) => (
-                      <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[10.5px] text-rose-300 break-words">
+                      <div class="rounded border border-(--danger-border) bg-(--danger-surface) px-2 py-1 text-xs text-(--danger-fg) break-words">
                         {err()}
                       </div>
                     )}
@@ -1389,7 +1379,8 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             </>
           )}
         </Show>
-        <button
+        <Button
+          size="sm"
           type="button"
           aria-label={serveActive() ? tr("Disable Tailscale Serve") : tr("Enable Tailscale Serve")}
           disabled={
@@ -1398,12 +1389,12 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
             (!serveActive() && props.tailscaleStatus?.running !== true)
           }
           onClick={() => props.onConfigureTailscaleServe(!serveActive())}
-          class="w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          class="w-full h-auto min-h-8 py-1 whitespace-normal"
         >
           {serveActive() ? tr("Disable Tailscale Serve") : tr("Enable Tailscale Serve")}
-        </button>
+        </Button>
         <Show when={!props.canConfigureTailscale}>
-          <p class="text-[10.5px] text-zinc-500">{tr("Configure Serve on the host computer.")}</p>
+          <p class="text-xs text-(--fg-muted)">{tr("Configure Serve on the host computer.")}</p>
         </Show>
       </section>
 
@@ -1413,41 +1404,41 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           <section
             aria-label={tr("Issued Pairing Token")}
             data-issued-token-device={issued().device.id}
-            class="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3"
+            class="space-y-2 rounded-xl border border-(--success-border) bg-(--success-surface) p-3"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="text-[10.5px] font-semibold uppercase tracking-wider text-emerald-300">
+              <span class="text-xs font-semibold uppercase tracking-wider text-(--success-fg)">
                 {tr("Pairing token for {p0}", { p0: issued().device.deviceName })}
               </span>
-              <span class="font-mono text-[10px] text-emerald-300/90">{tr("shown once")}</span>
+              <span class="font-mono text-xs text-(--success-fg)">{tr("shown once")}</span>
             </div>
             <code
               data-issued-token="true"
-              class="block select-all break-all rounded border border-emerald-500/30 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-emerald-100"
+              class="block select-all break-all rounded border border-(--success-border) bg-(--bg-well) px-2 py-1.5 font-mono text-xs text-(--success-fg)"
             >
               {issued().token}
             </code>
             <Show when={issuedQuickUrl()}>
               {(url) => (
                 <div class="space-y-0.5">
-                  <span class="text-[10px] text-emerald-300/90">{tr("Quick connect URL")}</span>
-                  <code class="block select-all break-all rounded border border-emerald-500/20 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-emerald-200">
-                    {url()}
-                  </code>
+                  <span class="text-xs text-(--success-fg)">{tr("Quick connect URL")}</span>
+                  <CodeWell class="select-all whitespace-pre-wrap break-all">{url()}</CodeWell>
                 </div>
               )}
             </Show>
-            <p class="text-[10.5px] text-emerald-200/80">
+            <p class="text-xs text-(--success-fg)">
               {tr("Copy it now: the raw token is never stored and cannot be shown again.")}
             </p>
-            <button
+            <Button
+              size="sm"
               type="button"
               aria-label={tr("Dismiss Token")}
               onClick={() => props.onDismissIssuedToken()}
-              class="w-full rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-emerald-100 hover:bg-emerald-500/25"
+              variant="primary"
+              class="w-full h-auto min-h-8 py-1 whitespace-normal"
             >
               {tr("Dismiss Token")}
-            </button>
+            </Button>
           </section>
         )}
       </Show>
@@ -1459,23 +1450,23 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
           <form
             aria-label={tr("Pair New Device")}
             onSubmit={handleIssue}
-            class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+            class="space-y-2 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3"
           >
-            <span class="block text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+            <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
               {tr("Device name")}
             </span>
-            <input
+            <Input
               type="text"
               aria-label={tr("Device Name")}
               placeholder={tr("e.g. Work phone")}
               value={deviceName()}
               onInput={(ev) => setDeviceName(ev.currentTarget.value)}
-              class={fieldClass}
+              class="w-full"
             />
             <fieldset aria-label={tr("Device Scope")} class="space-y-1">
               <For each={REMOTE_SCOPE_OPTIONS}>
                 {(option) => (
-                  <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 select-none">
+                  <label class="flex items-center gap-1.5 text-xs text-(--fg-default) select-none">
                     <input
                       type="radio"
                       name="remote-device-scope"
@@ -1483,34 +1474,36 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                       value={option.value}
                       checked={scope() === option.value}
                       onChange={() => setScope(option.value)}
-                      class="accent-sky-500"
+                      class="accent-(--accent-fg)"
                     />
                     <span class="font-medium">{option.label}</span>
-                    <span class="text-zinc-500">— {option.description}</span>
+                    <span class="text-(--fg-muted)">— {option.description}</span>
                   </label>
                 )}
               </For>
             </fieldset>
-            <label class="ap-help">
+            <FieldLabel class="ap-help">
               {tr("Access duration")}
-              <select
+              <Select
                 aria-label={tr("Token Lifetime")}
                 value={ttlOptionId()}
                 onChange={(ev) => setTtlOptionId(ev.currentTarget.value)}
-                class={fieldClass}
+                class="w-full"
               >
                 <For each={DEVICE_TTL_OPTIONS}>
                   {(option) => <option value={option.id}>{option.label}</option>}
                 </For>
-              </select>
-            </label>
-            <button
+              </Select>
+            </FieldLabel>
+            <Button
+              size="sm"
               type="submit"
               disabled={!canSubmitPairing()}
-              class="w-full rounded-md bg-sky-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+              variant="primary"
+              class="w-full h-auto min-h-8 py-1 whitespace-normal"
             >
               {tr("Generate Pairing Token")}
-            </button>
+            </Button>
           </form>
         </details>
       </Show>
@@ -1518,17 +1511,17 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       {/* Paired devices */}
       <section aria-label={tr("Paired Devices")} class="space-y-2">
         <div class="flex items-center justify-between px-0.5">
-          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+          <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
             {tr("Paired Devices")}
           </span>
-          <span class="font-mono text-[10px] text-zinc-500">
+          <span class="font-mono text-xs text-(--fg-muted)">
             {tr("{p0} active / {p1}", { p0: activeDeviceCount(), p1: props.pairedDevices.length })}
           </span>
         </div>
         <Show
           when={sortedDevices().length > 0}
           fallback={
-            <div class="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-3.5 py-3 text-center text-[11.5px] text-zinc-500">
+            <div class="rounded-xl border border-dashed border-(--border-subtle) bg-(--bg-canvas) px-3.5 py-3 text-center text-xs text-(--fg-muted)">
               {tr("No paired devices")}
             </div>
           }
@@ -1541,43 +1534,35 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                   <li
                     data-paired-device-id={device.id}
                     data-paired-device-status={status()}
-                    class="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-2"
+                    class="space-y-1 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2"
                   >
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="truncate text-[12px] font-medium text-zinc-100">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="truncate text-xs font-medium text-(--fg-default)">
                         {device.deviceName}
                       </span>
-                      <div class="flex shrink-0 items-center gap-1">
-                        <span
+                      <div class="flex flex-wrap items-center gap-1">
+                        <Badge
                           data-device-auth-method={device.authMethod ?? "token"}
-                          class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
-                            device.authMethod === "e2ee_key"
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                              : "border-zinc-700 bg-zinc-800 text-zinc-300"
-                          }`}
+                          tone={device.authMethod === "e2ee_key" ? "success" : "neutral"}
+                          class="font-mono"
                         >
                           {device.authMethod === "e2ee_key" ? tr("E2EE Key") : tr("Token")}
-                        </span>
-                        <span
+                        </Badge>
+                        <Badge
                           data-device-scope={device.scope}
-                          class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${
-                            device.scope === "full"
-                              ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                              : "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                          }`}
+                          tone={device.scope === "full" ? "accent" : "privileged"}
+                          class="font-mono uppercase"
                         >
                           {tr(device.scope)}
-                        </span>
-                        <span
-                          class={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase ${deviceStatusClass(status())}`}
-                        >
+                        </Badge>
+                        <Badge tone={deviceStatusTone(status())} class="font-mono uppercase">
                           {tr(status())}
-                        </span>
+                        </Badge>
                       </div>
                     </div>
                     <Show when={device.publicKeyFingerprint}>
                       {(fp) => (
-                        <div class="truncate font-mono text-[10px] text-zinc-400" title={fp()}>
+                        <div class="truncate font-mono text-xs text-(--fg-muted)" title={fp()}>
                           {tr("Key: {p0}", { p0: fp() })}
                         </div>
                       )}
@@ -1595,16 +1580,18 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                       </div>
                     </div>
                     <Show when={status() !== "revoked" && props.canRevokeDeviceToken}>
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
                         data-revoke-device={device.id}
                         aria-label={tr("Revoke device {p0}", { p0: device.deviceName })}
                         disabled={!props.isConnected}
                         onClick={() => setRevoking(device.id)}
-                        class="w-full rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                        variant="danger"
+                        class="w-full h-auto min-h-8 py-1 whitespace-normal"
                       >
                         {tr("Revoke access")}
-                      </button>
+                      </Button>
                       <Show when={revoking() === device.id}>
                         <ConfirmAction
                           title={tr("Revoke access for {p0}?", { p0: device.deviceName })}
@@ -1635,15 +1622,15 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
       {/* Daemon lifecycle */}
       <section
         aria-label={tr("Daemon Lifecycle")}
-        class="space-y-2 rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
+        class="space-y-2 rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3"
       >
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
+          <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-default)">
             {tr("Host service")}
           </span>
           <span
             data-daemon-phase={props.daemonStatus?.phase ?? "unknown"}
-            class="font-mono text-[10.5px] text-zinc-400"
+            class="font-mono text-xs text-(--fg-muted)"
           >
             {props.daemonStatus
               ? `${tr(props.daemonStatus.phase)} · v${props.daemonStatus.version}`
@@ -1652,24 +1639,25 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
         </div>
         <Show when={props.daemonStatus}>
           {(daemon) => (
-            <div class="grid grid-cols-3 gap-1.5 font-mono text-[10.5px] text-zinc-400">
+            <div class="grid grid-cols-3 gap-1.5 font-mono text-xs text-(--fg-muted)">
               <span>{tr("turns {p0}", { p0: daemon().activeTurnCount })}</span>
               <span>{tr("workers {p0}", { p0: daemon().activeWorkerCount })}</span>
               <span>{tr("approvals {p0}", { p0: daemon().pendingPermissionCount })}</span>
             </div>
           )}
         </Show>
-        <button
+        <Button
+          size="sm"
           type="button"
           aria-label={tr("Begin Daemon Drain")}
           disabled={
             !props.isConnected || !props.canBeginDrain || isDraining() || !props.daemonStatus
           }
           onClick={() => setPause(true)}
-          class="w-full rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11.5px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+          class="w-full h-auto min-h-8 py-1 whitespace-normal"
         >
           {isDraining() ? tr("Waiting for active work…") : tr("Pause new work for an update")}
-        </button>
+        </Button>
         <Show when={pause()}>
           <ConfirmAction
             title={tr("Pause new work on this host?")}
