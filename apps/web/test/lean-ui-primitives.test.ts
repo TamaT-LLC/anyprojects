@@ -98,6 +98,19 @@ it("singleClick は同期の連続クリックを除外し、キーボード入�
   expect(onClick).toHaveBeenCalledTimes(2);
 });
 
+it("Button は簡易イベントや引数なしでも無効時と連続クリックの操作を除外する", async () => {
+  type Click = (event?: { detail: number }) => Promise<void>;
+  const onClick = vi.fn();
+  const disabled = render("Button", { disabled: true, onClick }).node.props.onClick as Click;
+  const click = render("Button", { singleClick: true, onClick }).node.props.onClick as Click;
+  await disabled();
+  await disabled({ detail: 1 });
+  await click({ detail: 2 });
+  expect(onClick).not.toHaveBeenCalled();
+  await click();
+  expect(onClick).toHaveBeenCalledOnce();
+});
+
 it("submit は初回の既定動作を保ち、処理中と連続クリックの送信を取り消す", async () => {
   let done!: () => void;
   const pending = new Promise<void>((resolve) => {
