@@ -512,7 +512,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
       for (const [j, a] of agents.entries()) {
         const summary = p.summariesById[a.threadId];
         const slot = resolveSpaceBaseAvatarSlot(a.slot, summary);
-        const model = summary?.executionModel;
+        const model = summary?.executionModel?.trim();
         const variant =
           model && state && Object.hasOwn(state.variants, model)
             ? state.variants[model]

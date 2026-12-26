@@ -396,7 +396,7 @@ it("特権、承認、質問、エラーの順に両方向へ循環し、順番�
     motion: "idle",
   });
 });
-function snapshot() {
+function snapshot(executionModel = "codex-dev") {
   function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): ProjectThreadSummary {
     return {
       id,
@@ -415,7 +415,7 @@ function snapshot() {
   }
   const threads = [
     worker("lead", { role: "coordinator", modelFamily: "google" }),
-    worker("code", { executionModel: "codex-dev" }),
+    worker("code", { executionModel }),
     worker("review", { modelFamily: "anthropic", reviewOfThreadId: "code" }),
     worker("writer", { repoId: "folder", modelFamily: "xai" }),
     worker("queue", { repoId: "folder" }),
@@ -562,8 +562,9 @@ it("YOU を含め10体までに制限し、レビューとソファを配置し�
     vrmVersion: "1.0",
     createdAt: 0,
   };
+  // 未正規化の投影でファミリー枠になっていても、描画時はモデル割り当てを優先する。
   const { people, desks } = layoutSpaceOffice({
-    ...snapshot(),
+    ...snapshot(" codex-dev "),
     onSelectRoom: vi.fn(),
     onSelectAgent: vi.fn(),
     avatarState: {

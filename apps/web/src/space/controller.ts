@@ -150,7 +150,11 @@ export function createSpaceController(
       const floor = buildSpaceFloorViewModel({
         variants: avatarState()?.variants ?? {},
         projects: Object.values(state.projects),
-        threadSummaries: Object.values(state.threadSummaries),
+        threadSummaries: Object.values(state.threadSummaries).map((summary) => {
+          const model = summary.executionModel?.trim();
+          if (model === undefined || model === summary.executionModel) return summary;
+          return { ...summary, executionModel: model };
+        }),
         repositorySummaries: state.spaceRepositorySummaries,
         arenaSummaries: state.spaceArenaSummaries,
         folderLocksByRepoId: state.spaceFolderLocksByRepoId,
