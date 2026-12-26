@@ -404,7 +404,7 @@ export function FormalVerificationPanel(props: {
                                 <Show
                                   when={view() === "Report"}
                                   fallback={
-                                    <CodeWell class="fv-source" classList={{ "fv-wrap": wrap() }}>
+                                    <CodeWell class={wrap() ? "fv-source fv-wrap" : "fv-source"}>
                                       {content()}
                                     </CodeWell>
                                   }

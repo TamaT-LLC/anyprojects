@@ -217,3 +217,14 @@ it("未接続なら診断を無効にし、接続と同期を待つ理由を表�
     panel.dispose();
   }
 });
+
+it("ソースの初回表示から行を折り返す", async () => {
+  const panel = mount({ "biome.json": "x".repeat(200) }, { catalog: partial });
+  try {
+    await vi.waitFor(() =>
+      expect(panel.find("class", "ap-ui-code ap-scroll fv-source fv-wrap")).toBeDefined(),
+    );
+  } finally {
+    panel.dispose();
+  }
+});

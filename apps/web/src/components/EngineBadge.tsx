@@ -13,13 +13,12 @@ import claudeIcon from "../assets/providers/claude.png";
 import grokIcon from "../assets/providers/grok.png";
 import openaiIcon from "../assets/providers/openai.png";
 import { t as tr } from "../i18n/index.js";
-import { Badge, type BadgeProps } from "./ui/index.js";
+import { Badge } from "./ui/index.js";
 
 export interface EngineMeta {
   readonly id: EngineId;
   readonly label: string;
   readonly shortLabel: string;
-  readonly tone: NonNullable<BadgeProps["tone"]>;
   readonly icon: string;
 }
 
@@ -28,28 +27,24 @@ export const ENGINE_META: Record<EngineId, EngineMeta> = {
     id: "claude",
     label: "Claude Code",
     shortLabel: "claude",
-    tone: "privileged",
     icon: claudeIcon,
   },
   codex: {
     id: "codex",
     label: "OpenAI Codex",
     shortLabel: "codex",
-    tone: "success",
     icon: openaiIcon,
   },
   antigravity: {
     id: "antigravity",
     label: "Antigravity",
     shortLabel: "agy",
-    tone: "accent",
     icon: antigravityIcon,
   },
   grok: {
     id: "grok",
     label: "Grok Build",
     shortLabel: "grok",
-    tone: "neutral",
     icon: grokIcon,
   },
 };
@@ -77,7 +72,7 @@ export function ProviderIcon(props: { engine: EngineId; size?: number }) {
 export function EngineBadge(props: { engine: EngineId; compact?: boolean }) {
   const meta = () => ENGINE_META[props.engine];
   return (
-    <Badge class="items-center gap-1.5 font-mono tracking-tight" tone={meta().tone}>
+    <Badge class="items-center gap-1.5 font-mono tracking-tight" tone="neutral">
       <ProviderIcon engine={props.engine} size={props.compact ? 14 : 16} />
       {props.compact ? meta().shortLabel : meta().label}
     </Badge>
@@ -107,7 +102,7 @@ const threadColors: Partial<Record<ThreadStatus, string>> = {
   completed: "var(--success-fg)",
   failed: "var(--danger-fg)",
   blocked: "var(--danger-fg)",
-  reminded: "var(--untrusted-fg)",
+  reminded: "var(--accent-fg)",
 };
 
 export function ThreadStatusDot(props: { status: ThreadStatus }) {
