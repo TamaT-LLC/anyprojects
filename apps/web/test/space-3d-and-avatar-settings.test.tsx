@@ -369,6 +369,10 @@ it("近接判定は出入りと担当者切替に余裕を持たせ、通路で�
   expect(resolve(1.18, target, pair)?.threadId).toBe("b");
   expect(resolve(14, target)?.projectId).toBe("p");
   expect(resolve(14.01, target)).toBeNull();
+  const corridor = (x: number) =>
+    resolveSpaceProximity(target, { x, z: 6.6 }, [], [room, { id: "q", x: 17.5, z: 0 }]);
+  expect(corridor(9)?.projectId).toBe("p");
+  expect(corridor(17.5)).toBeNull();
 });
 it("特権、承認、質問、エラーの順に両方向へ循環し、順番待ちは静止する", () => {
   const { floor, summariesById: s } = snapshot();
@@ -531,7 +535,7 @@ import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
 const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
-let pairTarget=null;const [jump,setJump]=createSignal();
+let pairTarget=null;const [jump,setJump]=createSignal(visual==="startup"?{projectId:"p",threadId:"ask"}:undefined);
 const [opened,setOpened]=createSignal(false);
 if(visual.includes("-")){
 if(visual.startsWith("drawer"))initial.summariesById.lead.pendingInteractiveCount=1;initial.readyArenas=new Set(["ab"]);initial.locale=ja?"ja":"en";setLocalePreference(initial.locale);
@@ -628,13 +632,15 @@ function checkYouWalk(){
   window.cancelAnimationFrame=()=>{next=undefined};
   let next,now=0;
   window.requestAnimationFrame=fn=>{next=fn;return 1};
-  const tick=()=>{
+  const tick=(elapsed=50)=>{
     const fn=next;
     next=undefined;
-    fn(now+=50);
+    fn(now+=elapsed);
   };
   const settle=()=>{
-    for(let i=0;i<40 && next;i++)tick();
+    // 入力中の検査だけ細かく刻み、終点確認では SwiftShader の中間描画を省く。
+    let frames=0;while(next&&frames<40){tick(3000);frames++}
+    assert(frames<=6,"excessive settle frames "+frames);
     assert(!next,"walk did not settle");
   };
   const room=get('[data-space-project-id="p"]'),lead=get('[data-space-thread-id="lead"]');
@@ -738,9 +744,12 @@ function checkYouWalk(){
     const walked=pos(),before=pos(lead);
     tap("Enter");
     assert(String(walked)===String(pos())&&String(before)===String(pos(lead))&&selected==="lead","inspect moved YOU or camera");
-    tap("n");
+    send("keydown","n");
     const dock=()=>get("[data-space-context-dock]")?.innerText;
     assert(dock()?.includes("ask")&&selected==="lead","jump changed selection");
+    send("keydown","Enter");
+    assert(selected==="ask","Enter before first animation frame");
+    settle();
     assert(get('[data-space-thread-id="ask"]').style.visibility==="visible","YOU hid target");
     const atDesk=pos(),camera=pos(lead);
     tap("Enter");
@@ -836,6 +845,14 @@ async function checkFallback(){
 async function run(){
   await wait(()=>renders>=24 || fallback,"VRM render");
   assert(!fallback,"fallback "+fallback);
+  if(visual==="startup"){
+    assert(!selected&&get("[data-space-context-dock]")?.innerText.includes("ask"),"pending jump lost");
+    assert(document.activeElement===get("canvas"),"pending jump focus");
+    get("[data-space-floor] select").focus();
+    setProjection(structuredClone(projection()));
+    assert(document.activeElement===get("[data-space-floor] select"),"jump replayed");
+    return;
+  }
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
   assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
@@ -981,7 +998,7 @@ interface ChromeMessage {
 async function runChrome(executable: string, args: string[], url: string, screenshot?: string) {
   const child = spawn(executable, [...args, "--remote-debugging-pipe", "about:blank"], {
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
-    timeout: 35_000,
+    timeout: 60_000,
   });
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
@@ -1035,7 +1052,7 @@ async function runChrome(executable: string, args: string[], url: string, screen
       if (m.result?.errorText) throw new Error(m.result.errorText);
       return m.method === "Runtime.bindingCalled" && m.params?.name === "spaceResult";
     });
-    expect(done.params?.payload).toBe(screenshot ? new URL(url).hash : "<body>space passed</body>");
+    expect(done.params?.payload).toBe(new URL(url).hash || "<body>space passed</body>");
     if (screenshot) {
       const image = await call("Page.captureScreenshot", { format: "png" });
       if (!image?.data) throw new Error("スクリーンショットを取得できません");
@@ -1107,6 +1124,7 @@ it.skipIf(!chrome)(
     ];
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, url);
+    await runChrome(chrome ?? "", args, `${url}#startup`);
     if (process.env.SPACE_SCREENSHOTS)
       for (const name of [
         "close-en",

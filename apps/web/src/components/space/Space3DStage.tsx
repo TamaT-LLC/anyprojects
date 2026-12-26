@@ -128,10 +128,11 @@ export function Space3DStage(p: Space3DStageProps) {
       bumpSelection((n) => n + 1);
     });
   };
+  const [readyStage, setReadyStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
   const jumpRequest = createMemo(() => p.jumpTarget?.());
   createEffect(() => {
     const target = jumpRequest();
-    const current = stage();
+    const current = readyStage();
     if (target && current) {
       origin = "jump";
       untrack(() => current.jump(target));
@@ -188,6 +189,8 @@ export function Space3DStage(p: Space3DStageProps) {
     const next = snapshot(),
       current = stage();
     if (next && current) untrack(() => current.update(next.input, next.layout));
+    // 初回配置前の要求を保持し、同じランタイムの再投影では再実行しない。
+    setReadyStage(next ? current : undefined);
   });
   const near = () =>
     layout()?.people.find((a) => a.threadId && a.threadId === proximateTarget()?.threadId);

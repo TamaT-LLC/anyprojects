@@ -884,6 +884,9 @@ export function createSpaceStage(
     clearArrows();
     manualYou = manualCamera = true;
     destination = target;
+    // 次の描画より先に Enter を受けても移動先を開く。
+    proximate = target;
+    input?.onProximity?.(target);
     from.copy(you);
     to.set(a.x, a.z + 1.9 * a.scale);
     goal.set(a.x, a.z, Math.max(view.z, Math.min(width / 12, height / 10)));

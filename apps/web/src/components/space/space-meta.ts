@@ -159,7 +159,7 @@ export function resolveSpaceProximity(
   if (agent) return { threadId: agent.threadId, projectId: agent.projectId };
   const room =
     rooms.find((r) => Math.abs(r.x - you.x) <= 8.4 && Math.abs(r.z - you.z) <= 6.4) ??
-    (rooms.some((r) => distance(r) <= 14) && rooms.find((r) => r.id === prev?.projectId));
+    rooms.find((r) => r.id === prev?.projectId && distance(r) <= 14);
   return room ? { projectId: room.id, threadId: null } : null;
 }
 const slots = new Map(
