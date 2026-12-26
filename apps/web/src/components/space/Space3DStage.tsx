@@ -1,15 +1,21 @@
 import {
+  type Accessor,
   createEffect,
   createMemo,
   createSignal,
   For,
+  type JSX,
   onCleanup,
   onMount,
   Show,
   untrack,
 } from "solid-js";
-import type { SpaceAvatarTarget, StageInput } from "../../space/vrm-stage-runtime.js";
-import { Badge, Button, Card, Select } from "../ui/index.js";
+import type {
+  SpaceAvatarFallback,
+  SpaceAvatarTarget,
+  StageInput,
+} from "../../space/vrm-stage-runtime.js";
+import { Badge, Button, Card, Notice, Select } from "../ui/index.js";
 import { formatSpaceSlotLabel, formatSpaceStateLabel } from "./space-meta.js";
 
 export interface Space3DStageProps extends StageInput {
@@ -18,6 +24,19 @@ export interface Space3DStageProps extends StageInput {
   onWebGlFallback?: (reason: string) => void;
 }
 type Runtime = typeof import("../../space/vrm-stage-runtime.js");
+
+// 投影が変わっても、同じ ID のラベルと選択肢は DOM とフォーカスを保つ。
+function ById<T extends { id: string }>(props: {
+  each: readonly T[] | undefined;
+  children: (id: string, item: Accessor<T>) => JSX.Element;
+}) {
+  const items = createMemo(() => new Map(props.each?.map((item) => [item.id, item])));
+  return (
+    <For each={[...items().keys()]}>
+      {(id) => <Show when={items().get(id)}>{(item) => props.children(id, item)}</Show>}
+    </For>
+  );
+}
 
 export function Space3DStage(p: Space3DStageProps) {
   const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
@@ -31,6 +50,7 @@ export function Space3DStage(p: Space3DStageProps) {
   let canvas!: HTMLCanvasElement;
   const [runtime, setRuntime] = createSignal<Runtime>();
   const [stage, setStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
+  const [fallbacks, setFallbacks] = createSignal<ReadonlySet<SpaceAvatarFallback>>(new Set());
   const host = createMemo(() => ({ id: p.hostId, target: p.avatarTarget }), undefined, {
     equals: (a, b) =>
       !!a &&
@@ -57,8 +77,12 @@ export function Space3DStage(p: Space3DStageProps) {
     const connection = host();
     if (!module || !connection) return;
     try {
-      const current = module.createSpaceStage(canvas, connection.target, labels, (reason) =>
-        p.onWebGlFallback?.(reason),
+      const current = module.createSpaceStage(
+        canvas,
+        connection.target,
+        labels,
+        (reason) => p.onWebGlFallback?.(reason),
+        setFallbacks,
       );
       setStage(current);
       onCleanup(() => {
@@ -102,10 +126,8 @@ export function Space3DStage(p: Space3DStageProps) {
       current = stage();
     if (next && current) untrack(() => current.update(next.input, next.layout));
   });
-  const agents = createMemo(() => new Map(layout()?.people.map((a) => [a.id, a])));
-  const rooms = createMemo(() => new Map(layout()?.rooms.map((r) => [r.id, r])));
   const select = (id: string) => {
-    const a = agents().get(id);
+    const a = layout()?.people.find((person) => person.id === id);
     if (a?.threadId) p.onSelectAgent(a.projectId, a.threadId);
   };
   return (
@@ -125,12 +147,12 @@ export function Space3DStage(p: Space3DStageProps) {
         )}
         style={{ "touch-action": "none", cursor: "grab" }}
       />
-      <For each={layout()?.desks}>
-        {(d) => (
+      <ById each={layout()?.desks}>
+        {(id, d) => (
           <div
-            ref={label(`desk:${d.id}`)}
+            ref={label(`desk:${id}`)}
             class="pointer-events-none absolute flex items-center gap-1"
-            data-space-zone={d.kind}
+            data-space-zone={d().kind}
             style={{
               "white-space": "nowrap",
               left: "0",
@@ -139,117 +161,133 @@ export function Space3DStage(p: Space3DStageProps) {
               "border-radius": "var(--radius-md)",
             }}
           >
-            <Show when={d.kind !== "studio"}>
+            <Show when={d().kind !== "studio"}>
               <Badge class="truncate" style={{ "max-width": "9rem" }}>
-                {d.label}
+                {d().label}
               </Badge>
             </Show>
-            <Show when={d.kind === "studio"}>
+            <Show when={d().kind === "studio"}>
               <Badge
-                tone={d.locked ? "privileged" : "success"}
-                data-space-folder-locked={String(d.locked)}
+                tone={d().locked ? "privileged" : "success"}
+                data-space-folder-locked={String(d().locked)}
               >
-                {d.locked
+                {d().locked
                   ? tr("LOCKED (1 writer)", "ロック中（書き込み1人）")
                   : tr("Available", "利用可能")}
               </Badge>
               <span class="sr-only">
-                {d.label} · {tr("Waiting Sofa", "待機ソファ")}
+                {d().label} · {tr("Waiting Sofa", "待機ソファ")}
               </span>
             </Show>
           </div>
         )}
-      </For>
-      <For each={[...agents().keys()]}>
-        {(id) => (
-          <Show when={agents().get(id)}>
-            {(a) => (
-              <Show
-                when={a().threadId}
-                fallback={
-                  <div
-                    ref={label(`agent:${id}`)}
-                    class="pointer-events-none absolute"
-                    style={{
-                      left: "0",
-                      top: "0",
-                      background: "var(--bg-panel)",
-                      "border-radius": "var(--radius-md)",
-                    }}
-                  >
-                    <Badge tone="privileged">YOU</Badge>
-                  </div>
-                }
+      </ById>
+      <ById each={layout()?.people}>
+        {(id, a) => (
+          <Show
+            when={a().threadId}
+            fallback={
+              <div
+                ref={label(`agent:${id}`)}
+                class="pointer-events-none absolute"
+                style={{
+                  left: "0",
+                  top: "0",
+                  background: "var(--bg-panel)",
+                  "border-radius": "var(--radius-md)",
+                }}
               >
-                <Button
-                  ref={label(`agent:${id}`)}
-                  size="sm"
-                  class="absolute gap-1"
+                <Badge tone="privileged">YOU</Badge>
+              </div>
+            }
+          >
+            <Button
+              ref={label(`agent:${id}`)}
+              size="sm"
+              class="absolute gap-1"
+              style={{
+                padding: "0 6px",
+                left: "0",
+                top: "0",
+                height: "24px",
+                "font-size": "var(--text-xs)",
+                "border-color":
+                  p.selectedThreadId === id ? "var(--accent-fg)" : "var(--border-strong)",
+              }}
+              data-space-thread-id={id}
+              data-space-state={a().state.state}
+              data-space-lod={a().full ? "full" : "orb"}
+              aria-pressed={p.selectedThreadId === id}
+              onClick={() => select(id)}
+              title={`${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
+              aria-label={`${formatSpaceSlotLabel(a().slot, p.locale)} · ${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
+            >
+              {formatSpaceSlotLabel(a().slot, p.locale)}
+              <Show when={a().state.state !== "idle"}>
+                <Badge
+                  tone={a().state.tone}
                   style={{
-                    padding: "0 6px",
-                    left: "0",
-                    top: "0",
-                    height: "24px",
+                    padding: "0",
+                    border: "0",
+                    background: "transparent",
                     "font-size": "var(--text-xs)",
-                    "border-color":
-                      p.selectedThreadId === id ? "var(--accent-fg)" : "var(--border-strong)",
                   }}
-                  data-space-thread-id={id}
-                  data-space-state={a().state.state}
-                  data-space-lod={a().full ? "full" : "orb"}
-                  aria-pressed={p.selectedThreadId === id}
-                  onClick={() => select(id)}
-                  title={`${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
-                  aria-label={`${formatSpaceSlotLabel(a().slot, p.locale)} · ${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
                 >
-                  {formatSpaceSlotLabel(a().slot, p.locale)}
-                  <Show when={a().state.state !== "idle"}>
-                    <Badge
-                      tone={a().state.tone}
-                      style={{
-                        padding: "0",
-                        border: "0",
-                        background: "transparent",
-                        "font-size": "var(--text-xs)",
-                      }}
-                    >
-                      {a().state.state === "needs_human"
-                        ? "!"
-                        : a().state.state === "waiting_lock"
-                          ? "Ⅱ"
-                          : "●"}
-                    </Badge>
-                  </Show>
-                </Button>
+                  {a().state.state === "needs_human"
+                    ? "!"
+                    : a().state.state === "waiting_lock"
+                      ? "Ⅱ"
+                      : "●"}
+                </Badge>
               </Show>
-            )}
+            </Button>
           </Show>
         )}
-      </For>
-      <For each={[...rooms().keys()]}>
-        {(id) => (
-          <Show when={rooms().get(id)}>
-            {(r) => (
-              <Button
-                ref={label(`room:${id}`)}
-                class="absolute gap-2"
-                style={{ left: "0", top: "0" }}
-                data-space-project-id={id}
-                data-space-beacon={String(r().beacon)}
-                aria-pressed={p.focusedProjectId === id}
-                onClick={() => p.onSelectRoom(id)}
-              >
-                <strong class="truncate" style={{ "max-width": "12rem" }}>
-                  {r().name}
-                </strong>
-                <Show when={r().beacon}>
-                  <Badge tone="privileged">● {tr("Attention", "要対応")}</Badge>
-                </Show>
-              </Button>
+      </ById>
+      <ById each={layout()?.rooms}>
+        {(id, r) => (
+          <Button
+            ref={label(`room:${id}`)}
+            class="absolute gap-2"
+            style={{ left: "0", top: "0" }}
+            data-space-project-id={id}
+            data-space-beacon={String(r().beacon)}
+            aria-pressed={p.focusedProjectId === id}
+            onClick={() => p.onSelectRoom(id)}
+          >
+            <strong class="truncate" style={{ "max-width": "12rem" }}>
+              {r().name}
+            </strong>
+            <Show when={r().beacon}>
+              <Badge tone="privileged">● {tr("Attention", "要対応")}</Badge>
+            </Show>
+          </Button>
+        )}
+      </ById>
+      <Show when={fallbacks().size}>
+        <Notice
+          tone="caution"
+          data-space-avatar-fallback-notice="true"
+          class="pointer-events-none absolute"
+          style={{
+            top: "0.75rem",
+            left: "0.75rem",
+            "max-width": "min(22rem, calc(100% - 1.5rem))",
+            background: "var(--bg-panel)",
+          }}
+        >
+          {tr("Using bundled avatars.", "同梱アバターで代替しています。")}{" "}
+          <Show when={fallbacks().has("load")}>
+            {tr("A custom VRM could not be loaded.", "一部のカスタム VRM を読み込めませんでした。")}
+          </Show>{" "}
+          <Show when={fallbacks().has("budget")}>
+            {tr(
+              "A custom VRM exceeded the GPU memory budget.",
+              "一部のカスタム VRM が GPU メモリの上限を超えました。",
             )}
           </Show>
-        )}
-      </For>
+        </Notice>
+      </Show>
       <Show
         when={p.floor.rooms.length}
         fallback={
@@ -274,21 +312,21 @@ export function Space3DStage(p: Space3DStageProps) {
             }}
           >
             <option value="">{tr("Room or agent…", "部屋・担当者を選択…")}</option>
-            <For each={layout()?.rooms}>
-              {(r) => (
-                <optgroup label={r.name}>
-                  <option value={`r:${r.id}`}>{r.name}</option>
-                  <For each={layout()?.people.filter((a) => a.threadId && a.projectId === r.id)}>
-                    {(a) => (
-                      <option value={`a:${a.id}`}>
-                        {formatSpaceSlotLabel(a.slot, p.locale)} · {p.summariesById[a.id]?.title} ·{" "}
-                        {formatSpaceStateLabel(a.state.state, p.locale)}
+            <ById each={layout()?.rooms}>
+              {(roomId, r) => (
+                <optgroup label={r().name}>
+                  <option value={`r:${roomId}`}>{r().name}</option>
+                  <ById each={layout()?.people.filter((a) => a.threadId && a.projectId === roomId)}>
+                    {(id, a) => (
+                      <option value={`a:${id}`}>
+                        {formatSpaceSlotLabel(a().slot, p.locale)} · {p.summariesById[id]?.title} ·{" "}
+                        {formatSpaceStateLabel(a().state.state, p.locale)}
                       </option>
                     )}
-                  </For>
+                  </ById>
                 </optgroup>
               )}
-            </For>
+            </ById>
           </Select>
           <Button aria-label={tr("Zoom out", "縮小")} onClick={() => stage()?.zoom(0.8)}>
             −

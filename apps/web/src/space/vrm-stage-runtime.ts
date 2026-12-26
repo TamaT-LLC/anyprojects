@@ -45,6 +45,8 @@ export interface StageInput extends Space2DFloorProps {
 }
 type Slot = (typeof SPACE_AVATAR_SLOTS)[number];
 type Motion = Parameters<typeof getBundledVrmaBinary>[0];
+export type SpaceAvatarFallback = "budget" | "load";
+class AvatarBudgetError extends Error {}
 
 export function createSpaceLoadingManager() {
   return new THREE.LoadingManager().setURLModifier(() => {
@@ -114,10 +116,11 @@ export function loadSpaceMotion(motion: Motion) {
 }
 const motionNames = ["idle", "typing", "hand_raise", "walk", "celebrate"] as const;
 
-export function updateSpaceRig(vrm: VRM, motion: Motion, delta: number) {
-  if (motion === "walk" || motion === "hand_raise" || motion === "celebrate") {
+export function updateSpaceRig(vrm: VRM, seated: boolean, delta: number) {
+  if (!seated) {
     vrm.update(delta);
   } else {
+    // 挙手・祝福中も、着席している限り SpringBone は休止する。
     vrm.humanoid.update();
     vrm.nodeConstraintManager?.update();
   }
@@ -279,7 +282,8 @@ export function createSpaceAvatarPool(target?: SpaceAvatarTarget | null) {
       own = bindResources(vrm, entry);
       privateBytes += own.bytes;
       // 同梱素体への退避用に 1 MiB を確保する。
-      if (!(usedBytes() < (asset ? 35 : 36) * 1024 * 1024)) throw new Error("VRM budget exceeded");
+      if (!(usedBytes() < (asset ? 35 : 36) * 1024 * 1024))
+        throw new AvatarBudgetError("VRM budget exceeded");
       VRMUtils.rotateVRM0(vrm);
       if (vrm.lookAt) {
         const proxy = new VRMLookAtQuaternionProxy(vrm.lookAt);
@@ -295,11 +299,27 @@ export function createSpaceAvatarPool(target?: SpaceAvatarTarget | null) {
       const head = vrm.humanoid.getNormalizedBoneNode("head");
       const rotation = new THREE.Quaternion();
       let nodded = false;
-      function pose(motion: Motion, delta: number, review: boolean) {
+      let wasSeated = false;
+      // rotateVRM0 はルートを回すだけなので、正規化ボーンの X 回転は VRMA と同じく反転する。
+      const pitchSign = vrm.meta?.metaVersion === "0" ? -1 : 1;
+      function pose(
+        motion: Motion,
+        delta: number,
+        { seated, review }: { seated: boolean; review: boolean },
+      ) {
         if (head && nodded) head.quaternion.copy(rotation);
         nodded = review;
-        if (motion !== last) {
+        const postureChanged = seated !== wasSeated;
+        if (motion !== last || postureChanged) {
           animator.stopAllAction();
+          if (postureChanged) {
+            const pitch = seated ? 1.32 * pitchSign : 0;
+            for (const side of ["left", "right"] as const) {
+              vrm.humanoid.getNormalizedBoneNode(`${side}UpperLeg`)?.rotation.set(-pitch, 0, 0);
+              vrm.humanoid.getNormalizedBoneNode(`${side}LowerLeg`)?.rotation.set(pitch, 0, 0);
+            }
+            wasSeated = seated;
+          }
           const clip = clips.get(motion);
           if (!clip) throw new Error("Missing VRMA");
           animator.clipAction(clip).play();
@@ -308,9 +328,10 @@ export function createSpaceAvatarPool(target?: SpaceAvatarTarget | null) {
         animator.update(delta);
         if (review && head) {
           rotation.copy(head.quaternion);
-          head.rotateX(0.13 * Math.sin(animator.time * 4));
+          head.rotateX(pitchSign * 0.13 * Math.sin(animator.time * 4));
         }
-        updateSpaceRig(vrm, motion, delta);
+        updateSpaceRig(vrm, seated, delta);
+        if (postureChanged) vrm.scene.updateMatrixWorld(true);
       }
       return { vrm, mixer: animator, clips, pose, release };
     } catch (error) {
@@ -691,6 +712,7 @@ interface Occupant {
   person: Person;
   rig?: Rig;
   facing?: number;
+  avatarFallback?: SpaceAvatarFallback;
   remaining: number;
 }
 const duration = SPACE_TRANSITION_DURATION_MS;
@@ -702,6 +724,7 @@ export function createSpaceStage(
   target: SpaceAvatarTarget | null | undefined,
   labels: ReadonlyMap<string, HTMLElement>,
   fallback: (reason: string) => void,
+  onAvatarFallback?: (reasons: ReadonlySet<SpaceAvatarFallback>) => void,
 ) {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -849,7 +872,8 @@ export function createSpaceStage(
       const { person: a, rig } = o;
       o.remaining = Math.max(0, o.remaining - ms);
       if (!rig) continue;
-      const walk = !a.threadId && walking > 0;
+      const seated = a.threadId !== null;
+      const walk = !seated && walking > 0;
       const action = a.state.motion;
       const animate = live || o.remaining > 0;
       const motion = walk
@@ -858,14 +882,17 @@ export function createSpaceStage(
           ? "idle"
           : action;
       const root = rig.vrm.scene;
-      if (!a.threadId) {
+      if (!seated) {
         root.position.set(you.x, 0, you.y);
         root.rotation.y =
           (o.facing ?? 0) + (walk ? Math.atan2(to.x - from.x, to.y - from.y) : 0.48);
       } else {
         root.position.set(a.x, -0.29 * a.scale, a.z);
       }
-      rig.pose(motion, animate || walk ? Math.min(ms, 100) / 1000 : 0, !!live && a.review);
+      rig.pose(motion, animate || walk ? Math.min(ms, 100) / 1000 : 0, {
+        seated,
+        review: live && a.review,
+      });
     }
     if (labelsDirty) {
       projectLabels();
@@ -873,30 +900,36 @@ export function createSpaceStage(
     }
     renderer.render(scene, camera);
   }
+  // 同じアセットを使う複数の席があるため、現在の席から通知の理由を集計する。
+  function publishAvatarFallbacks() {
+    const reasons = new Set<SpaceAvatarFallback>();
+    for (const o of occupants.values()) if (o.avatarFallback) reasons.add(o.avatarFallback);
+    onAvatarFallback?.(reasons);
+  }
   async function load(o: Occupant) {
     const { slot, asset, id } = o.person;
     const valid = () => !signal.aborted && occupants.get(id) === o;
     try {
       let rig: Rig;
+      let reason: SpaceAvatarFallback | undefined;
       try {
         rig = await pool.retain(slot, asset);
       } catch (error) {
         if (!valid() || !asset) throw error;
+        reason = error instanceof AvatarBudgetError ? "budget" : "load";
         rig = await pool.retain(slot);
       }
       if (!valid()) return rig.release();
       o.rig = rig;
       o.facing = rig.vrm.scene.rotation.y;
-      if (o.person.threadId) {
-        for (const side of ["left", "right"] as const) {
-          rig.vrm.humanoid.getNormalizedBoneNode(`${side}UpperLeg`)?.rotation.set(-1.32, 0, 0);
-          rig.vrm.humanoid.getNormalizedBoneNode(`${side}LowerLeg`)?.rotation.set(1.32, 0, 0);
-        }
-      }
       const head = rig.vrm.humanoid.getNormalizedBoneNode("head");
       const size = head?.getWorldPosition(new THREE.Vector3()).y ?? 1.48;
       rig.vrm.scene.scale.setScalar((o.person.scale * 1.48) / Math.max(0.1, size));
       scene.add(rig.vrm.scene);
+      if (reason) {
+        o.avatarFallback = reason;
+        publishAvatarFallbacks();
+      }
       loop.refresh();
     } catch {
       if (valid()) fail("vrm-load");
@@ -927,13 +960,16 @@ export function createSpaceStage(
     );
     transition = 0;
     const desired = new Map(layout.people.filter((a) => a.full).map((a) => [a.id, a]));
+    let removedFallback = false;
     for (const [key, o] of occupants) {
       const a = desired.get(key);
       if (!a || o.person.asset?.sha256 !== a.asset?.sha256 || o.person.slot !== a.slot) {
         o.rig?.release();
         occupants.delete(key);
+        if (o.avatarFallback) removedFallback = true;
       }
     }
+    if (removedFallback) publishAvatarFallbacks();
     for (const [id, a] of desired) {
       const old = occupants.get(id);
       if (old) {
@@ -1120,6 +1156,7 @@ export function createSpaceStage(
     loop.dispose();
     pool.dispose();
     occupants.clear();
+    publishAvatarFallbacks();
     furniture?.dispose();
     scene.clear();
     renderer.dispose();
