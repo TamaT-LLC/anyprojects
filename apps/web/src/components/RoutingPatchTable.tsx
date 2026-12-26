@@ -9,6 +9,7 @@ import {
 import { createMemo, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { formatSlotRoute } from "./SlotRouteEditor.js";
+import { Badge } from "./ui/index.js";
 
 interface RouteCell {
   readonly route: {
@@ -37,21 +38,16 @@ function RouteValue(props: { readonly cell: RouteCell | null; readonly proposed?
     <Show when={props.cell} fallback={<span>{tr("Preset")}</span>}>
       {(cell) => (
         <>
-          <div class={`font-mono ${props.proposed ? "text-sky-200" : "text-zinc-300"}`}>
+          <Badge tone={props.proposed ? "accent" : "neutral"}>
             {formatSlotRoute(cell().route)}
-          </div>
+          </Badge>
           <Show when={cell().strict}>
-            <span
-              data-routing-patch-strict="true"
-              class="mt-0.5 inline-block rounded border border-amber-500/40 bg-amber-500/15 px-1 text-[10px] text-amber-200"
-            >
+            <Badge tone="privileged" data-routing-patch-strict="true">
               {tr("Stops if unavailable")}
-            </span>
+            </Badge>
           </Show>
-          <div class="text-[10px] text-zinc-400">{sourceLabel(cell().source)}</div>
-          <Show when={cell().note}>
-            {(note) => <div class="text-[10px] text-zinc-300">{note()}</div>}
-          </Show>
+          <div>{sourceLabel(cell().source)}</div>
+          <Show when={cell().note}>{(note) => <div>{note()}</div>}</Show>
         </>
       )}
     </Show>
@@ -87,20 +83,17 @@ export function RoutingPatchTable(props: {
     }),
   );
   return (
-    <table
-      data-routing-patch="true"
-      class="w-full table-fixed border-collapse text-left text-[11px] text-zinc-300"
-    >
+    <table data-routing-patch="true" class="w-full table-fixed text-left">
       <caption class="sr-only">{tr("Routing changes by slot")}</caption>
-      <thead class="text-[10px] text-zinc-400">
+      <thead>
         <tr>
-          <th scope="col" class="w-28 py-1 pr-2 font-medium">
+          <th scope="col" class="w-28 py-1 pr-2">
             {tr("Slot")}
           </th>
-          <th scope="col" class="py-1 pr-2 font-medium">
+          <th scope="col" class="py-1 pr-2">
             {tr("Before")}
           </th>
-          <th scope="col" class="py-1 font-medium">
+          <th scope="col" class="py-1">
             {tr("After")}
           </th>
         </tr>
@@ -108,11 +101,8 @@ export function RoutingPatchTable(props: {
       <tbody>
         <For each={rows()}>
           {(row) => (
-            <tr
-              data-routing-patch-slot={row.slot}
-              class="border-t border-zinc-800/80 align-top [overflow-wrap:anywhere]"
-            >
-              <th scope="row" class="py-1.5 pr-2 font-mono font-semibold text-zinc-200">
+            <tr data-routing-patch-slot={row.slot} class="align-top wrap-anywhere">
+              <th scope="row" class="py-1.5 pr-2">
                 {row.slot}
               </th>
               <td data-routing-patch-before={row.slot} class="py-1.5 pr-2">

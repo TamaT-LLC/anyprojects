@@ -46,7 +46,6 @@ import { EngineAuthBadge } from "./EngineAuth.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import {
-  circuitPillClass,
   formatCircuitStateLabel,
   formatRoutingCandidateLabel,
   formatRoutingSelectionReason,
@@ -62,6 +61,7 @@ import { type ChangeRepository, repositoryName } from "./RepositoryControls.js";
 import { RepositorySettings } from "./RepositorySettings.js";
 import { RoutingScoreboard } from "./RoutingScoreboard.js";
 import { createSlotModelCatalog, formatSlotRoute, SlotRouteEditor } from "./SlotRouteEditor.js";
+import { Badge, Button, Card, FieldLabel, Input, Notice, Select, Textarea } from "./ui/index.js";
 
 export { RepositorySettings };
 
@@ -295,259 +295,248 @@ function RepositoryVerificationCommandsEditor(props: {
     <section
       aria-label={tr("Verification Commands")}
       data-verification-spec-editor={activeRepo()?.id ?? ""}
-      class="space-y-2 border-t border-zinc-800/80 pt-2.5"
+      class="space-y-2 pt-2.5"
     >
       <div class="flex items-center justify-between gap-2">
         <div>
-          <h4 class="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-            {tr("Verification Commands")}
-          </h4>
-          <p class="text-[10px] text-zinc-400">
-            {tr("Independent checks run in an OS sandbox before merging or opening PRs.")}
-          </p>
+          <h4>{tr("Verification Commands")}</h4>
+          <p>{tr("Independent checks run in an OS sandbox before merging or opening PRs.")}</p>
           <Show when={props.onOpenFormalVerification}>
             {(open) => (
-              <button
-                type="button"
-                class="py-1 text-xs text-sky-300 hover:underline"
-                data-settings-open-verify=""
-                onClick={open()}
-              >
+              <Button size="sm" type="button" data-settings-open-verify="" onClick={open()}>
                 {tr("Open Verify guide →")}
-              </button>
+              </Button>
             )}
           </Show>
         </div>
         <Show when={dirty()}>
-          <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-            {tr("Unsaved")}
-          </span>
+          <Badge tone="privileged">{tr("Unsaved")}</Badge>
         </Show>
       </div>
 
       <Show
         when={props.repositories.length > 0}
-        fallback={
-          <p class="text-[10.5px] text-zinc-400">
-            {tr("Connect a Git repository to configure verification commands.")}
-          </p>
-        }
+        fallback={<p>{tr("Connect a Git repository to configure verification commands.")}</p>}
       >
         <Show when={props.repositories.length > 1}>
-          <select
+          <Select
             aria-label={tr("Verification Repository")}
             value={activeRepo()?.id ?? ""}
             onChange={(ev) => setSelectedRepoId(ev.currentTarget.value)}
-            class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500"
+            class="w-full"
           >
             <For each={props.repositories}>
               {(repo) => (
                 <option value={repo.id}>{repositoryName(repo, props.repositories)}</option>
               )}
             </For>
-          </select>
+          </Select>
         </Show>
 
         <form onSubmit={handleSave} class="space-y-2">
           <Index each={commands()}>
             {(cmd, index) => (
-              <div
-                data-verification-command-row={index}
-                class="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2"
-              >
-                <div class="flex items-center justify-between gap-1.5">
-                  <input
-                    type="text"
-                    aria-label={tr("Command Label")}
-                    placeholder={tr("Label (e.g. Typecheck)")}
-                    value={cmd().label}
-                    disabled={!props.editable}
-                    onInput={(ev) => updateCommandAt(index, { label: ev.currentTarget.value })}
-                    class="min-w-0 flex-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
-                  />
-                  <button
-                    type="button"
-                    aria-label={tr("Remove Verification Command")}
-                    disabled={!props.editable}
-                    onClick={() => removeCommandAt(index)}
-                    class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
-                  >
-                    {tr("Remove")}
-                  </button>
-                </div>
+              <Card padding="sm" tone="inset" data-verification-command-row={index}>
                 <div class="space-y-1.5">
-                  <input
-                    type="text"
-                    aria-label={tr("Command Executable")}
-                    placeholder={tr("Executable (e.g. pnpm)")}
-                    value={cmd().executable}
-                    disabled={!props.editable}
-                    onInput={(ev) => updateCommandAt(index, { executable: ev.currentTarget.value })}
-                    class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
-                  />
-                  <fieldset aria-label={tr("Command Args")} class="m-0 space-y-1 border-0 p-0">
-                    <div class="flex items-center justify-between text-[10px] text-zinc-400">
-                      <span>{tr("Arguments")}</span>
-                      <button
-                        type="button"
-                        aria-label={tr("Add Command Arg")}
-                        disabled={!props.editable}
-                        onClick={() => addCommandArgAt(index)}
-                        class="rounded border border-zinc-700/70 px-1.5 py-0.5 text-[9.5px] text-zinc-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-50"
-                      >
-                        {tr("+ Arg")}
-                      </button>
-                    </div>
-                    <Index each={cmd().args}>
-                      {(arg, argIndex) => (
-                        <div class="flex items-start gap-1">
-                          <textarea
-                            rows={1}
-                            aria-label={tr("Command Arg {p0}", { p0: argIndex + 1 })}
-                            placeholder={tr("Arg {p0}", { p0: argIndex + 1 })}
-                            value={arg()}
-                            disabled={!props.editable}
-                            onInput={(ev) =>
-                              updateCommandArgAt(index, argIndex, ev.currentTarget.value)
-                            }
-                            class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500 disabled:opacity-50"
-                          />
-                          <button
-                            type="button"
-                            aria-label={tr("Remove Command Arg {p0}", { p0: argIndex + 1 })}
-                            disabled={!props.editable}
-                            onClick={() => removeCommandArgAt(index, argIndex)}
-                            class="shrink-0 rounded border border-zinc-700/70 px-1.5 py-1 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
-                          >
-                            ×
-                          </button>
-                        </div>
-                      )}
-                    </Index>
-                  </fieldset>
-                </div>
-                <div class="grid grid-cols-2 gap-1.5">
-                  <label class="space-y-0.5 text-[10px] text-zinc-400">
-                    <span>{tr("Network mode")}</span>
-                    <select
-                      aria-label={tr("Network Mode")}
-                      value={cmd().networkMode}
+                  <div class="flex items-center justify-between gap-1.5">
+                    <Input
+                      type="text"
+                      aria-label={tr("Command Label")}
+                      placeholder={tr("Label (e.g. Typecheck)")}
+                      value={cmd().label}
                       disabled={!props.editable}
-                      onChange={(ev) =>
-                        updateCommandAt(index, {
-                          networkMode: ev.currentTarget.value as VerificationNetworkMode,
-                        })
-                      }
-                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+                      onInput={(ev) => updateCommandAt(index, { label: ev.currentTarget.value })}
+                      class="min-w-0 flex-1"
+                    />
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      type="button"
+                      aria-label={tr("Remove Verification Command")}
+                      disabled={!props.editable}
+                      onClick={() => removeCommandAt(index)}
+                      class="shrink-0"
                     >
-                      <option value="loopback">{tr("loopback (default)")}</option>
-                      <option value="none">{tr("none (offline)")}</option>
-                      <option value="full">{tr("full (requires approval)")}</option>
-                    </select>
-                  </label>
-                  <label class="space-y-0.5 text-[10px] text-zinc-400">
-                    <span>{tr("Timeout (ms)")}</span>
-                    <input
-                      type="number"
-                      min={1000}
-                      max={MAX_VERIFICATION_COMMAND_TIMEOUT_MS}
-                      step={1000}
-                      aria-label={tr("Timeout (ms)")}
-                      value={cmd().timeoutMs}
+                      {tr("Remove")}
+                    </Button>
+                  </div>
+                  <div class="space-y-1.5">
+                    <Input
+                      type="text"
+                      aria-label={tr("Command Executable")}
+                      placeholder={tr("Executable (e.g. pnpm)")}
+                      value={cmd().executable}
                       disabled={!props.editable}
-                      onInput={(ev) => {
-                        const parsed = Number.parseInt(ev.currentTarget.value, 10);
-                        if (Number.isFinite(parsed)) {
-                          updateCommandAt(index, { timeoutMs: parsed });
+                      onInput={(ev) =>
+                        updateCommandAt(index, { executable: ev.currentTarget.value })
+                      }
+                      class="w-full"
+                    />
+                    <fieldset aria-label={tr("Command Args")} class="m-0 space-y-1 p-0">
+                      <div class="flex items-center justify-between">
+                        <span>{tr("Arguments")}</span>
+                        <Button
+                          size="sm"
+                          type="button"
+                          aria-label={tr("Add Command Arg")}
+                          disabled={!props.editable}
+                          onClick={() => addCommandArgAt(index)}
+                        >
+                          {tr("+ Arg")}
+                        </Button>
+                      </div>
+                      <Index each={cmd().args}>
+                        {(arg, argIndex) => (
+                          <div class="flex items-start gap-1">
+                            <Textarea
+                              rows={1}
+                              aria-label={tr("Command Arg {p0}", { p0: argIndex + 1 })}
+                              placeholder={tr("Arg {p0}", { p0: argIndex + 1 })}
+                              value={arg()}
+                              disabled={!props.editable}
+                              onInput={(ev) =>
+                                updateCommandArgAt(index, argIndex, ev.currentTarget.value)
+                              }
+                              class="min-w-0 flex-1 resize-y"
+                            />
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              type="button"
+                              aria-label={tr("Remove Command Arg {p0}", { p0: argIndex + 1 })}
+                              disabled={!props.editable}
+                              onClick={() => removeCommandArgAt(index, argIndex)}
+                              class="shrink-0"
+                            >
+                              ×
+                            </Button>
+                          </div>
+                        )}
+                      </Index>
+                    </fieldset>
+                  </div>
+                  <div class="grid grid-cols-2 gap-1.5">
+                    <FieldLabel class="space-y-0.5">
+                      <span>{tr("Network mode")}</span>
+                      <Select
+                        aria-label={tr("Network Mode")}
+                        value={cmd().networkMode}
+                        disabled={!props.editable}
+                        onChange={(ev) =>
+                          updateCommandAt(index, {
+                            networkMode: ev.currentTarget.value as VerificationNetworkMode,
+                          })
                         }
-                      }}
-                      class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
-                    />
-                  </label>
+                        class="w-full"
+                      >
+                        <option value="loopback">{tr("loopback (default)")}</option>
+                        <option value="none">{tr("none (offline)")}</option>
+                        <option value="full">{tr("full (requires approval)")}</option>
+                      </Select>
+                    </FieldLabel>
+                    <FieldLabel class="space-y-0.5">
+                      <span>{tr("Timeout (ms)")}</span>
+                      <Input
+                        type="number"
+                        min={1000}
+                        max={MAX_VERIFICATION_COMMAND_TIMEOUT_MS}
+                        step={1000}
+                        aria-label={tr("Timeout (ms)")}
+                        value={cmd().timeoutMs}
+                        disabled={!props.editable}
+                        onInput={(ev) => {
+                          const parsed = Number.parseInt(ev.currentTarget.value, 10);
+                          if (Number.isFinite(parsed)) {
+                            updateCommandAt(index, { timeoutMs: parsed });
+                          }
+                        }}
+                        class="w-full"
+                      />
+                    </FieldLabel>
+                  </div>
+                  <div class="flex items-center gap-3">
+                    <span>{tr("Stages:")}</span>
+                    <FieldLabel class="inline-flex items-center gap-1">
+                      <Input
+                        type="checkbox"
+                        aria-label={tr("Stage contract")}
+                        checked={cmd().stages.includes("contract")}
+                        disabled={!props.editable}
+                        onChange={() => toggleStageAt(index, "contract")}
+                      />
+                      <span>{tr("contract")}</span>
+                    </FieldLabel>
+                    <FieldLabel class="inline-flex items-center gap-1">
+                      <Input
+                        type="checkbox"
+                        aria-label={tr("Stage implement")}
+                        checked={cmd().stages.includes("implement")}
+                        disabled={!props.editable}
+                        onChange={() => toggleStageAt(index, "implement")}
+                      />
+                      <span>{tr("implement")}</span>
+                    </FieldLabel>
+                  </div>
                 </div>
-                <div class="flex items-center gap-3 text-[10.5px] text-zinc-300">
-                  <span class="text-zinc-500">{tr("Stages:")}</span>
-                  <label class="inline-flex items-center gap-1">
-                    <input
-                      type="checkbox"
-                      aria-label={tr("Stage contract")}
-                      checked={cmd().stages.includes("contract")}
-                      disabled={!props.editable}
-                      onChange={() => toggleStageAt(index, "contract")}
-                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
-                    />
-                    <span>{tr("contract")}</span>
-                  </label>
-                  <label class="inline-flex items-center gap-1">
-                    <input
-                      type="checkbox"
-                      aria-label={tr("Stage implement")}
-                      checked={cmd().stages.includes("implement")}
-                      disabled={!props.editable}
-                      onChange={() => toggleStageAt(index, "implement")}
-                      class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
-                    />
-                    <span>{tr("implement")}</span>
-                  </label>
-                </div>
-              </div>
+              </Card>
             )}
           </Index>
 
-          <details class="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2">
-            <summary class="cursor-pointer select-none text-[10.5px] font-medium text-zinc-300">
-              {tr("Surface & Test Globs")}
-            </summary>
-            <div class="mt-2 space-y-2">
-              <label class="block space-y-0.5 text-[10px] text-zinc-400">
-                <span>{tr("Verification Surface Globs (one per line)")}</span>
-                <textarea
-                  rows={3}
-                  aria-label={tr("Verification Surface Globs")}
-                  value={surfaceGlobsText()}
-                  disabled={!props.editable}
-                  onInput={(ev) => {
-                    setDirty(true);
-                    setSurfaceGlobsText(ev.currentTarget.value);
-                  }}
-                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
-                />
-              </label>
-              <label class="block space-y-0.5 text-[10px] text-zinc-400">
-                <span>{tr("Test File Globs (one per line)")}</span>
-                <textarea
-                  rows={3}
-                  aria-label={tr("Test File Globs")}
-                  value={testGlobsText()}
-                  disabled={!props.editable}
-                  onInput={(ev) => {
-                    setDirty(true);
-                    setTestGlobsText(ev.currentTarget.value);
-                  }}
-                  class="w-full resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
-                />
-              </label>
-            </div>
-          </details>
+          <Card padding="sm">
+            <details>
+              <summary class="select-none">{tr("Surface & Test Globs")}</summary>
+              <div class="mt-2 space-y-2">
+                <FieldLabel class="block space-y-0.5">
+                  <span>{tr("Verification Surface Globs (one per line)")}</span>
+                  <Textarea
+                    rows={3}
+                    aria-label={tr("Verification Surface Globs")}
+                    value={surfaceGlobsText()}
+                    disabled={!props.editable}
+                    onInput={(ev) => {
+                      setDirty(true);
+                      setSurfaceGlobsText(ev.currentTarget.value);
+                    }}
+                    class="w-full resize-y"
+                  />
+                </FieldLabel>
+                <FieldLabel class="block space-y-0.5">
+                  <span>{tr("Test File Globs (one per line)")}</span>
+                  <Textarea
+                    rows={3}
+                    aria-label={tr("Test File Globs")}
+                    value={testGlobsText()}
+                    disabled={!props.editable}
+                    onInput={(ev) => {
+                      setDirty(true);
+                      setTestGlobsText(ev.currentTarget.value);
+                    }}
+                    class="w-full resize-y"
+                  />
+                </FieldLabel>
+              </div>
+            </details>
+          </Card>
 
           <div class="flex items-center justify-between gap-2">
-            <button
+            <Button
+              size="sm"
               type="button"
               data-add-verification-command="true"
               disabled={!props.editable}
               onClick={addCommand}
-              class="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
             >
               {tr("+ Add command")}
-            </button>
-            <button
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
               type="submit"
               data-save-verification-spec="true"
               disabled={!props.editable}
-              class="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
             >
               {tr("Save Verification")}
-            </button>
+            </Button>
           </div>
         </form>
       </Show>
@@ -646,25 +635,25 @@ export function ProjectSettingsExtraFields(props: {
 
   return (
     <>
-      <div class="space-y-1.5 border-t border-zinc-800/80 pt-2 text-[11px] text-zinc-300">
-        <label for="project-turn-limit" class="block font-medium">
+      <div class="space-y-1.5 pt-2">
+        <FieldLabel for="project-turn-limit" class="block">
           {tr("Autonomous turn limit")}
-        </label>
+        </FieldLabel>
         <div class="flex flex-wrap items-center gap-2">
-          <select
+          <Select
             id="project-turn-limit"
-            class="min-w-0 max-w-full flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 disabled:opacity-50"
+            class="min-w-0 max-w-full flex-1"
             disabled={!props.canEditProjectSettings}
             value={custom() ? "custom" : "0"}
             onChange={(ev) => setCustom(ev.currentTarget.value === "custom")}
           >
             <option value="0">{tr("Unlimited (Default)")}</option>
             <option value="custom">{tr("Custom limit")}</option>
-          </select>
-          <button
+          </Select>
+          <Button
+            size="sm"
             type="button"
             id="save-turn-limit"
-            class="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700 disabled:opacity-50"
             disabled={!canSave()}
             onClick={() => {
               if (canSave())
@@ -675,11 +664,11 @@ export function ProjectSettingsExtraFields(props: {
             }}
           >
             {tr("Save")}
-          </button>
+          </Button>
         </div>
         <Show when={custom()}>
           <div class="flex items-center gap-2">
-            <input
+            <Input
               id="project-turn-count"
               type="number"
               min={MIN_FINITE_MAX_AUTONOMOUS_TURNS}
@@ -688,30 +677,23 @@ export function ProjectSettingsExtraFields(props: {
               aria-label={tr("Autonomous turn limit")}
               aria-invalid={!valid()}
               aria-describedby="turn-count-help"
-              class="w-16 shrink-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono aria-invalid:border-amber-400 disabled:opacity-50"
+              class="w-16 shrink-0"
               disabled={!props.canEditProjectSettings}
               value={draft()}
               onInput={(ev) => setDraft(ev.currentTarget.value)}
             />
-            <span
-              id="turn-count-help"
-              aria-live="polite"
-              class={valid() ? "text-zinc-400" : "text-amber-300"}
-            >
+            <span id="turn-count-help" aria-live="polite">
               {valid() ? tr("1–100 turns") : tr("Enter a whole number from 1 to 100.")}
             </span>
           </div>
         </Show>
       </div>
-      <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
-        <label
-          for="project-permission-mode"
-          class="flex items-center gap-1.5 text-[10.5px] font-medium text-zinc-300"
-        >
+      <div class="space-y-1.5 pt-2">
+        <FieldLabel for="project-permission-mode" class="flex items-center gap-1.5">
           <Icon name={Shield} size={14} />
           {tr("Default tool execution permissions")}
-        </label>
-        <select
+        </FieldLabel>
+        <Select
           id="project-permission-mode"
           aria-label={tr("Default tool execution permissions")}
           aria-describedby="project-permission-mode-help"
@@ -724,29 +706,27 @@ export function ProjectSettingsExtraFields(props: {
             if (props.canEditProjectSettings && isPermissionMode(next) && next !== permissionMode())
               props.onUpdateProjectSettings({ permissionMode: next });
           }}
-          class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+          class="w-full"
         >
           <For each={ALL_PERMISSION_MODES}>
             {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
           </For>
-        </select>
-        <p id="project-permission-mode-help" class="text-[10px] text-zinc-400">
+        </Select>
+        <p id="project-permission-mode-help">
           {permissionModeDescriptions[permissionMode()]}{" "}
           {tr(
             "The Coordinator stays read-only. Untrusted turns from external subscriptions still require approval for changes and external tools.",
           )}
         </p>
       </div>
-      <div class="space-y-1.5 border-t border-zinc-800/80 pt-2">
+      <div class="space-y-1.5 pt-2">
         <div>
-          <label for="project-routing-preset" class="block text-[10.5px] font-medium text-zinc-300">
+          <FieldLabel for="project-routing-preset" class="block">
             {tr("Engine selection for new workers")}
-          </label>
-          <p class="text-[10px] text-zinc-400">
-            {tr("Existing conversations keep their current engine.")}
-          </p>
+          </FieldLabel>
+          <p>{tr("Existing conversations keep their current engine.")}</p>
         </div>
-        <select
+        <Select
           id="project-routing-preset"
           aria-label={tr("Routing Preset")}
           value={props.project.routingPreset ?? "balanced"}
@@ -758,7 +738,7 @@ export function ProjectSettingsExtraFields(props: {
               props.onUpdateProjectSettings,
             );
           }}
-          class="w-full rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
+          class="w-full"
         >
           <For each={ALL_ROUTING_PRESETS}>
             {(preset) => (
@@ -771,12 +751,12 @@ export function ProjectSettingsExtraFields(props: {
               </option>
             )}
           </For>
-        </select>
+        </Select>
       </div>
       <div class="space-y-0.5">
-        <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+        <FieldLabel class="flex items-center justify-between gap-2 select-none">
           <span>{tr("Require independent review")}</span>
-          <input
+          <Input
             type="checkbox"
             aria-label={tr("Require independent review")}
             checked={props.project.requireIndependentReview !== false}
@@ -788,12 +768,9 @@ export function ProjectSettingsExtraFields(props: {
                 requireIndependentReview: nextValue,
               });
             }}
-            class="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
           />
-        </label>
-        <p class="text-[10px] leading-snug text-zinc-400">
-          {tr("Assign reviews to a different model family from the one that wrote the code.")}
-        </p>
+        </FieldLabel>
+        <p>{tr("Assign reviews to a different model family from the one that wrote the code.")}</p>
       </div>
       <SlotRouteEditor
         project={props.project}
@@ -811,54 +788,51 @@ export function ProjectSettingsExtraFields(props: {
         <section
           aria-label={tr("Approved Slot Profile Overrides")}
           data-slot-profile-overrides="true"
-          class="space-y-1.5 rounded-lg border border-sky-500/30 bg-sky-950/20 p-2"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[10.5px] font-semibold uppercase tracking-wider text-sky-200">
-              {tr("Approved Slot Overrides")}
-            </span>
-            <span class="font-mono text-[10px] text-sky-300/80">
-              {approvedSlotOverrides().length} {tr("active")}
-            </span>
-          </div>
-          <div class="space-y-1">
-            <For each={approvedSlotOverrides()}>
-              {(entry) => {
-                return (
-                  <div
-                    data-slot-override-row={entry.slot}
-                    class="flex items-center justify-between gap-2 rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1 text-[11px]"
-                  >
-                    <div class="min-w-0">
-                      <span class="font-mono font-semibold text-zinc-200">{entry.slot}</span>
-                      <span class="mx-1.5 text-zinc-500">→</span>
-                      <span class="font-mono text-sky-300">{entry.label}</span>
-                      <Show when={entry.detail}>
-                        <span class="ml-1.5 font-mono text-[10px] text-zinc-400">
-                          ({entry.detail})
-                        </span>
-                      </Show>
-                      <Show when={entry.strict}>
-                        <span class="ml-1.5 text-[10px] text-amber-300">
-                          {tr("Stops if unavailable")}
-                        </span>
-                      </Show>
-                    </div>
-                    <button
-                      type="button"
-                      data-clear-slot-override={entry.slot}
-                      aria-label={tr("Clear {p0} override", { p0: entry.slot })}
-                      disabled={!props.canEditProjectSettings}
-                      onClick={() => props.onUpdateProjectSettings(entry.clear)}
-                      class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
-                    >
-                      {tr("Clear")}
-                    </button>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
+          <Card padding="sm">
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span>{tr("Approved Slot Overrides")}</span>
+                <span>
+                  {approvedSlotOverrides().length} {tr("active")}
+                </span>
+              </div>
+              <div class="space-y-1">
+                <For each={approvedSlotOverrides()}>
+                  {(entry) => {
+                    return (
+                      <Card padding="sm" tone="inset" data-slot-override-row={entry.slot}>
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="min-w-0">
+                            <span>{entry.slot}</span>
+                            <span class="mx-1.5">→</span>
+                            <span>{entry.label}</span>
+                            <Show when={entry.detail}>
+                              <span class="ml-1.5">({entry.detail})</span>
+                            </Show>
+                            <Show when={entry.strict}>
+                              <span class="ml-1.5">{tr("Stops if unavailable")}</span>
+                            </Show>
+                          </div>
+                          <Button
+                            size="sm"
+                            type="button"
+                            data-clear-slot-override={entry.slot}
+                            aria-label={tr("Clear {p0} override", { p0: entry.slot })}
+                            disabled={!props.canEditProjectSettings}
+                            onClick={() => props.onUpdateProjectSettings(entry.clear)}
+                            class="shrink-0"
+                          >
+                            {tr("Clear")}
+                          </Button>
+                        </div>
+                      </Card>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          </Card>
         </section>
       </Show>
       <Show when={props.requestRoutingOutcomes}>
@@ -871,106 +845,96 @@ export function ProjectSettingsExtraFields(props: {
           />
         )}
       </Show>
-      <details
-        class="group rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2"
-        data-routing-preview="true"
-        onToggle={(ev) => setRoutingPreviewOpen(ev.currentTarget.open)}
-      >
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-          <span class="flex items-center gap-1.5">
-            <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-              ▸
+      <Card padding="sm">
+        <details
+          class="group"
+          data-routing-preview="true"
+          onToggle={(ev) => setRoutingPreviewOpen(ev.currentTarget.open)}
+        >
+          <summary class="flex items-center justify-between gap-2 select-none">
+            <span class="flex items-center gap-1.5">
+              <span class="inline-block group-open:rotate-90">▸</span>
+              <span>{tr("See which engine handles each task")}</span>
             </span>
-            <span>{tr("See which engine handles each task")}</span>
-          </span>
-          <span class="font-mono text-[10.5px] font-normal normal-case text-zinc-400">
-            {tr("default:")} {props.project.defaultWorkerEngine}
-          </span>
-        </summary>
-        <Show when={routingPreviewOpen()}>
-          <div class="mt-2 space-y-1.5">
-            <For each={routingSlotsPreview()}>
-              {(entry) => (
-                <div class="rounded border border-zinc-800/60 bg-zinc-900/50 px-2 py-1.5 space-y-1">
-                  <div class="flex items-center justify-between gap-2 text-[11px]">
-                    <span class="font-mono text-zinc-300">{entry.slot}</span>
-                    <Show
-                      when={entry.resolved}
-                      fallback={<span class="font-mono text-rose-400">{tr("unavailable")}</span>}
-                    >
-                      {(resolved) => (
-                        <span class="font-mono font-medium text-zinc-100">
-                          {formatSlotRoute(resolved())}
-                        </span>
-                      )}
-                    </Show>
-                  </div>
-                  <div class="text-[10.5px] text-zinc-300">
-                    {formatRoutingSelectionReason(entry)}
-                  </div>
-                  <Show when={entry.fallbacks.length > 0}>
-                    <div class="font-mono text-[10.5px] text-zinc-400">
-                      {tr("next:")}{" "}
-                      {entry.fallbacks.map((f) => formatRoutingCandidateLabel(f)).join(" → ")}
+            <span>
+              {tr("default:")} {props.project.defaultWorkerEngine}
+            </span>
+          </summary>
+          <Show when={routingPreviewOpen()}>
+            <div class="mt-2 space-y-1.5">
+              <For each={routingSlotsPreview()}>
+                {(entry) => (
+                  <Card padding="sm" tone="inset">
+                    <div class="space-y-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span>{entry.slot}</span>
+                        <Show when={entry.resolved} fallback={<span>{tr("unavailable")}</span>}>
+                          {(resolved) => <span>{formatSlotRoute(resolved())}</span>}
+                        </Show>
+                      </div>
+                      <div>{formatRoutingSelectionReason(entry)}</div>
+                      <Show when={entry.fallbacks.length > 0}>
+                        <div>
+                          {tr("next:")}{" "}
+                          {entry.fallbacks.map((f) => formatRoutingCandidateLabel(f)).join(" → ")}
+                        </div>
+                      </Show>
+                      <Show when={entry.skipped.length > 0}>
+                        <Notice tone="caution">
+                          {tr("skipped:")}{" "}
+                          {entry.skipped.map(formatSkippedRouteCandidate).join(", ")}
+                        </Notice>
+                      </Show>
                     </div>
-                  </Show>
-                  <Show when={entry.skipped.length > 0}>
-                    <div class="font-mono text-[10.5px] text-amber-300/90">
-                      {tr("skipped:")} {entry.skipped.map(formatSkippedRouteCandidate).join(", ")}
-                    </div>
-                  </Show>
-                </div>
-              )}
-            </For>
-          </div>
-        </Show>
-      </details>
-      <details
-        class="group rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2"
-        open={props.hasUnsavedSetupScript}
-      >
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-[10.5px] font-medium text-zinc-300">
-          <span class="flex items-center gap-1.5">
-            <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-              ▸
-            </span>
-            <span>{tr("Worktree Setup Script")}</span>
-          </span>
-          <Show
-            when={props.hasUnsavedSetupScript}
-            fallback={
-              <span class="font-mono text-[10px] text-zinc-400">
-                {props.serverSetupScript.trim().length > 0 ? tr("Configured") : tr("None")}
-              </span>
-            }
-          >
-            <span class="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300">
-              {tr("Unsaved")}
-            </span>
+                  </Card>
+                )}
+              </For>
+            </div>
           </Show>
-        </summary>
-        <form onSubmit={props.onSaveProjectSettings} class="mt-2 space-y-1.5">
-          <div class="flex items-start gap-1.5">
-            <textarea
-              id="project-worktree-setup-script"
-              rows={2}
-              aria-label={tr("Worktree Setup Script")}
-              placeholder="e.g. cp .env.example .env && pnpm install --offline"
-              value={props.effectiveSetupScriptDraft}
-              disabled={!props.canEditProjectSettings}
-              onInput={(ev) => props.onSetupScriptInput(ev.currentTarget.value)}
-              class="min-w-0 flex-1 resize-y rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder-zinc-400 outline-none focus:border-sky-500 disabled:opacity-50"
-            />
-            <button
-              type="submit"
-              disabled={!props.canEditProjectSettings}
-              class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+        </details>
+      </Card>
+      <Card padding="sm">
+        <details class="group" open={props.hasUnsavedSetupScript}>
+          <summary class="flex items-center justify-between gap-2 select-none">
+            <span class="flex items-center gap-1.5">
+              <span class="inline-block group-open:rotate-90">▸</span>
+              <span>{tr("Worktree Setup Script")}</span>
+            </span>
+            <Show
+              when={props.hasUnsavedSetupScript}
+              fallback={
+                <span>
+                  {props.serverSetupScript.trim().length > 0 ? tr("Configured") : tr("None")}
+                </span>
+              }
             >
-              {tr("Save")}
-            </button>
-          </div>
-        </form>
-      </details>
+              <Badge tone="privileged">{tr("Unsaved")}</Badge>
+            </Show>
+          </summary>
+          <form onSubmit={props.onSaveProjectSettings} class="mt-2 space-y-1.5">
+            <div class="flex items-start gap-1.5">
+              <Textarea
+                id="project-worktree-setup-script"
+                rows={2}
+                aria-label={tr("Worktree Setup Script")}
+                placeholder="e.g. cp .env.example .env && pnpm install --offline"
+                value={props.effectiveSetupScriptDraft}
+                disabled={!props.canEditProjectSettings}
+                onInput={(ev) => props.onSetupScriptInput(ev.currentTarget.value)}
+                class="min-w-0 flex-1 resize-y"
+              />
+              <Button
+                size="sm"
+                type="submit"
+                disabled={!props.canEditProjectSettings}
+                class="shrink-0"
+              >
+                {tr("Save")}
+              </Button>
+            </div>
+          </form>
+        </details>
+      </Card>
 
       <Show when={props.onUpdateVerificationSpec}>
         {(onUpdateSpec) => (
@@ -988,11 +952,11 @@ export function ProjectSettingsExtraFields(props: {
       <section
         aria-label={tr("Bounded Self-Healing")}
         data-auto-repair-settings="true"
-        class="space-y-2 border-t border-zinc-800/80 pt-2.5"
+        class="space-y-2 pt-2.5"
       >
-        <label class="flex items-center justify-between gap-2 text-[11.5px] text-zinc-200 select-none">
+        <FieldLabel class="flex items-center justify-between gap-2 select-none">
           <span>{tr("Bounded Self-Healing (Auto-Repair)")}</span>
-          <input
+          <Input
             type="checkbox"
             aria-label={tr("Enable Bounded Auto-Repair")}
             checked={repairSettings().autoRepairEnabled}
@@ -1004,19 +968,16 @@ export function ProjectSettingsExtraFields(props: {
                 autoRepairEnabled: nextValue,
               });
             }}
-            class="rounded border-zinc-700 bg-zinc-950 accent-sky-500"
           />
-        </label>
-        <p class="text-[10px] leading-snug text-zinc-400">
+        </FieldLabel>
+        <p>
           {tr(
             "Opt-in: automatically schedules bounded repair turns on command failures unless verification surface files or locked tests were modified.",
           )}
         </p>
         <div class="flex items-center justify-between gap-2">
-          <label for="project-max-repair-attempts" class="text-[10.5px] text-zinc-300">
-            {tr("Max repair attempts")}
-          </label>
-          <select
+          <FieldLabel for="project-max-repair-attempts">{tr("Max repair attempts")}</FieldLabel>
+          <Select
             id="project-max-repair-attempts"
             aria-label={tr("Max Repair Attempts")}
             value={String(repairSettings().maxRepairAttempts)}
@@ -1028,12 +989,11 @@ export function ProjectSettingsExtraFields(props: {
               ev.currentTarget.value = String(repairSettings().maxRepairAttempts);
               props.onUpdateProjectSettings({ maxRepairAttempts: nextMax });
             }}
-            class="rounded border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none focus:border-sky-500 disabled:opacity-50"
           >
             <option value="1">1</option>
             <option value="2">{tr("2 (default)")}</option>
             <option value="3">3</option>
-          </select>
+          </Select>
         </div>
       </section>
     </>
@@ -1062,15 +1022,15 @@ export function SettingsTelemetrySections(props: {
   readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
 }) {
-  const statusBadgeClass = () => {
+  const statusTone = (): "success" | "privileged" | "danger" => {
     switch (props.connectionStatus) {
       case "connected":
-        return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+        return "success";
       case "connecting":
       case "reconnecting":
-        return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+        return "privileged";
       case "disconnected":
-        return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+        return "danger";
     }
   };
 
@@ -1094,246 +1054,238 @@ export function SettingsTelemetrySections(props: {
             data-desktop-update-manual={
               update().kind === "available" ? update().manualUpdate : undefined
             }
-            class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-200"
           >
-            <div class="font-semibold">AnyProjects v{update().bootVersion}</div>
-            <div class="wrap-anywhere font-mono text-zinc-400">
-              {tr("Build")} {update().bootBuildId}
-            </div>
-            <div class="text-zinc-400">
-              {tr("Last checked ·")}{" "}
-              {update().lastCheckedAt
-                ? new Date(update().lastCheckedAt ?? 0).toLocaleString()
-                : tr("Never")}
-            </div>
-            <Show when={manualUpdateGuidance(update())}>
-              {(message) => <p class="wrap-anywhere leading-relaxed text-sky-200">{message()}</p>}
-            </Show>
-            <Show when={update().error}>
-              {(message) => (
-                <p role="alert" class="wrap-anywhere text-rose-300">
-                  {updateErrorText(message())}
-                </p>
-              )}
-            </Show>
-            <button
-              type="button"
-              class="rounded-md border border-zinc-600 px-3 py-1.5 hover:bg-zinc-800 disabled:opacity-50"
-              disabled={
-                update().checking ||
-                update().kind === "in_progress" ||
-                update().manualUpdate === "rollback_failed"
-              }
-              onClick={() => void getUpdateBridge()?.checkForUpdates()}
-            >
-              {update().checking ? tr("Checking…") : tr("Check for updates")}
-            </button>
-            <label class="flex items-center gap-2">
-              <input
-                type="checkbox"
-                class="accent-sky-500"
-                checked={update().autoApplyLocalBuilds}
-                onChange={(event) => {
-                  const input = event.currentTarget;
-                  const enabled = input.checked;
-                  input.checked = !enabled;
-                  void getUpdateBridge()?.setAutoApplyLocalBuilds(enabled);
-                }}
-              />
-              {tr("Auto-apply new local .app builds when idle")}
-            </label>
+            <Card padding="sm">
+              <div class="space-y-2">
+                <div>AnyProjects v{update().bootVersion}</div>
+                <div>
+                  {tr("Build")} {update().bootBuildId}
+                </div>
+                <div>
+                  {tr("Last checked ·")}{" "}
+                  {update().lastCheckedAt
+                    ? new Date(update().lastCheckedAt ?? 0).toLocaleString()
+                    : tr("Never")}
+                </div>
+                <Show when={manualUpdateGuidance(update())}>{(message) => <p>{message()}</p>}</Show>
+                <Show when={update().error}>
+                  {(message) => (
+                    <Notice tone="danger" role="alert">
+                      {updateErrorText(message())}
+                    </Notice>
+                  )}
+                </Show>
+                <Button
+                  size="sm"
+                  type="button"
+                  disabled={
+                    update().checking ||
+                    update().kind === "in_progress" ||
+                    update().manualUpdate === "rollback_failed"
+                  }
+                  onClick={() => void getUpdateBridge()?.checkForUpdates()}
+                >
+                  {update().checking ? tr("Checking…") : tr("Check for updates")}
+                </Button>
+                <FieldLabel class="flex items-center gap-2">
+                  <Input
+                    type="checkbox"
+                    checked={update().autoApplyLocalBuilds}
+                    onChange={(event) => {
+                      const input = event.currentTarget;
+                      const enabled = input.checked;
+                      input.checked = !enabled;
+                      void getUpdateBridge()?.setAutoApplyLocalBuilds(enabled);
+                    }}
+                  />
+                  {tr("Auto-apply new local .app builds when idle")}
+                </FieldLabel>
+              </div>
+            </Card>
           </section>
         )}
       </Show>
       {/* Connection & Turn Telemetry (compact when connected & idle/completed, auto-expanded when active/abnormal) */}
-      <section class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3 space-y-2">
-        <details
-          class="group"
-          open={
-            props.connectionStatus !== "connected" ||
-            props.activeTurn?.status === "requested" ||
-            props.activeTurn?.status === "dispatched" ||
-            props.activeTurn?.status === "streaming" ||
-            props.activeTurn?.status === "failed" ||
-            props.activeTurn?.status === "interrupted"
-          }
-        >
-          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-            <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-              <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-                ▸
-              </span>
-              <span>{tr("Connection details")}</span>
-            </span>
-            <span
-              class={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] uppercase ${statusBadgeClass()}`}
+      <section>
+        <Card padding="sm">
+          <div class="space-y-2">
+            <details
+              class="group"
+              open={
+                props.connectionStatus !== "connected" ||
+                props.activeTurn?.status === "requested" ||
+                props.activeTurn?.status === "dispatched" ||
+                props.activeTurn?.status === "streaming" ||
+                props.activeTurn?.status === "failed" ||
+                props.activeTurn?.status === "interrupted"
+              }
             >
-              {tr(props.connectionStatus)}
-              {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
-                ? ` #${props.reconnectAttempt}`
-                : ""}
-            </span>
-          </summary>
+              <summary class="flex items-center justify-between gap-2 select-none">
+                <span class="flex items-center gap-1.5">
+                  <span class="inline-block group-open:rotate-90">▸</span>
+                  <span>{tr("Connection details")}</span>
+                </span>
+                <Badge tone={statusTone()}>
+                  {tr(props.connectionStatus)}
+                  {props.connectionStatus === "reconnecting" && props.reconnectAttempt > 0
+                    ? ` #${props.reconnectAttempt}`
+                    : ""}
+                </Badge>
+              </summary>
 
-          <div class="mt-2.5 space-y-1 font-mono text-[11px]">
-            <div class="flex items-center justify-between gap-2 text-zinc-400">
-              <span class="text-zinc-500">{tr("endpoint")}</span>
-              <span class="truncate text-zinc-300">{props.wsUrl}</span>
-            </div>
-            <div class="flex items-center justify-between gap-2 text-zinc-400">
-              <span class="text-zinc-500">{tr("epoch")}</span>
-              <span class="truncate text-zinc-300">
-                {props.epoch ? props.epoch.slice(0, 12) : "—"}
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-2 text-zinc-400">
-              <span class="text-zinc-500">{tr("durable seq")}</span>
-              <span class="text-zinc-200">{props.seq}</span>
-            </div>
-            <div class="flex items-center justify-between gap-2 text-zinc-400">
-              <span class="text-zinc-500">{tr("inbox pending")}</span>
-              <span class={props.inboxPendingCount > 0 ? "text-amber-300" : "text-zinc-300"}>
-                {props.inboxPendingCount}
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-2 text-zinc-400">
-              <span class="text-zinc-500">{tr("autonomous")}</span>
-              <span class={props.autonomousPaused ? "text-amber-300" : "text-zinc-300"}>
-                {props.autonomousPaused
-                  ? tr("paused ({count})", { count: props.autonomousTurnsSinceUser })
-                  : props.maxAutonomousTurns === DEFAULT_MAX_AUTONOMOUS_TURNS
-                    ? tr("unlimited")
-                    : tr("{count} turns", { count: props.autonomousTurnsSinceUser })}
-              </span>
-            </div>
-            <Show when={props.worktree}>
-              {(wt) => (
-                <div class="flex items-center justify-between gap-2 text-zinc-400">
-                  <span class="text-zinc-500">worktree</span>
-                  <span class="truncate text-emerald-300/90">
-                    {wt().branchName ?? wt().worktreePath}
-                  </span>
+              <div class="mt-2.5 space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span>{tr("endpoint")}</span>
+                  <span class="truncate">{props.wsUrl}</span>
                 </div>
-              )}
-            </Show>
-          </div>
-
-          <Show when={props.connectionStatus !== "connected"}>
-            <button
-              type="button"
-              onClick={props.onReconnect}
-              class="mt-2.5 w-full rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 hover:bg-zinc-700"
-            >
-              {tr("Reconnect Now")}
-            </button>
-          </Show>
-
-          <Show when={props.activeTurn}>
-            {(turn) => (
-              <div class="mt-2.5 border-t border-zinc-800 pt-2.5 space-y-1.5">
-                <div class="flex items-center justify-between">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    {tr("Latest Turn")}
-                  </span>
-                  <TurnStatusPill status={turn().status} />
+                <div class="flex items-center justify-between gap-2">
+                  <span>{tr("epoch")}</span>
+                  <span class="truncate">{props.epoch ? props.epoch.slice(0, 12) : "—"}</span>
                 </div>
-                <div class="space-y-1 font-mono text-[11px]">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-zinc-500">{tr("trigger")}</span>
-                    <span class="text-zinc-300">
-                      {turn().triggerKind} ({turn().trustLevel})
-                    </span>
-                  </div>
-                  <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
+                <div class="flex items-center justify-between gap-2">
+                  <span>{tr("durable seq")}</span>
+                  <span>{props.seq}</span>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span>{tr("inbox pending")}</span>
+                  <Badge tone={props.inboxPendingCount > 0 ? "privileged" : "neutral"}>
+                    {props.inboxPendingCount}
+                  </Badge>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span>{tr("autonomous")}</span>
+                  <Badge tone={props.autonomousPaused ? "privileged" : "neutral"}>
+                    {props.autonomousPaused
+                      ? tr("paused ({count})", { count: props.autonomousTurnsSinceUser })
+                      : props.maxAutonomousTurns === DEFAULT_MAX_AUTONOMOUS_TURNS
+                        ? tr("unlimited")
+                        : tr("{count} turns", { count: props.autonomousTurnsSinceUser })}
+                  </Badge>
+                </div>
+                <Show when={props.worktree}>
+                  {(wt) => (
                     <div class="flex items-center justify-between gap-2">
-                      <span class="text-zinc-500">{tr("checkpoint")}</span>
-                      <span class="truncate text-sky-400/90">
-                        {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(-16)}
-                      </span>
+                      <span>worktree</span>
+                      <span class="truncate">{wt().branchName ?? wt().worktreePath}</span>
                     </div>
-                  </Show>
-                  <Show when={turn().errorDetail}>
-                    <div class="rounded border border-rose-500/30 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-300 break-words">
-                      {turn().errorKind ? `[${turn().errorKind}] ` : ""}
-                      {turn().errorDetail}
-                    </div>
-                  </Show>
-                </div>
+                  )}
+                </Show>
               </div>
-            )}
-          </Show>
-        </details>
+
+              <Show when={props.connectionStatus !== "connected"}>
+                <Button size="sm" type="button" onClick={props.onReconnect} class="mt-2.5 w-full">
+                  {tr("Reconnect Now")}
+                </Button>
+              </Show>
+
+              <Show when={props.activeTurn}>
+                {(turn) => (
+                  <div class="mt-2.5 pt-2.5 space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <span>{tr("Latest Turn")}</span>
+                      <TurnStatusPill status={turn().status} />
+                    </div>
+                    <div class="space-y-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span>{tr("trigger")}</span>
+                        <span>
+                          {turn().triggerKind} ({turn().trustLevel})
+                        </span>
+                      </div>
+                      <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
+                        <div class="flex items-center justify-between gap-2">
+                          <span>{tr("checkpoint")}</span>
+                          <span class="truncate">
+                            {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
+                              -16,
+                            )}
+                          </span>
+                        </div>
+                      </Show>
+                      <Show when={turn().errorDetail}>
+                        <Notice tone="danger" class="break-words">
+                          {turn().errorKind ? `[${turn().errorKind}] ` : ""}
+                          {turn().errorDetail}
+                        </Notice>
+                      </Show>
+                    </div>
+                  </div>
+                )}
+              </Show>
+            </details>
+          </div>
+        </Card>
       </section>
 
       {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
-      <section
-        data-engine-circuit-breakers=""
-        aria-label={tr("Engine Circuit Breakers")}
-        class="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3"
-      >
-        <details class="group" open={hasUnhealthyCircuit()}>
-          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-            <span class="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-300">
-              <span class="inline-block text-[10px] text-zinc-400 transition-transform group-open:rotate-90">
-                ▸
-              </span>
-              <span>{tr("Engine availability")}</span>
-            </span>
-            <span
-              class={`font-mono text-[10.5px] ${
-                hasUnhealthyCircuit() ? "text-amber-300" : "text-emerald-300/90"
-              }`}
-            >
-              {hasUnhealthyCircuit() ? tr("Some limited") : tr("All available")}
-            </span>
-          </summary>
-          <div class="mt-2 grid gap-1.5">
-            <For each={ALL_ENGINE_IDS}>
-              {(engineId) => {
-                const circuit = () => props.engineCircuits[engineId];
-                const circuitState = (): CircuitBreakerState =>
-                  resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
-                return (
-                  <div
-                    data-circuit-engine={engineId}
-                    data-circuit-state={circuitState()}
-                    class="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5"
+      <section data-engine-circuit-breakers="" aria-label={tr("Engine Circuit Breakers")}>
+        <Card padding="sm">
+          <div>
+            <details class="group" open={hasUnhealthyCircuit()}>
+              <summary class="flex items-center justify-between gap-2 select-none">
+                <span class="flex items-center gap-1.5">
+                  <span class="inline-block group-open:rotate-90">▸</span>
+                  <span>{tr("Engine availability")}</span>
+                </span>
+                <Badge tone={hasUnhealthyCircuit() ? "privileged" : "success"}>
+                  {hasUnhealthyCircuit() ? tr("Some limited") : tr("All available")}
+                </Badge>
+              </summary>
+              <div class="mt-2 grid gap-1.5">
+                <For each={ALL_ENGINE_IDS}>
+                  {(engineId) => {
+                    const circuit = () => props.engineCircuits[engineId];
+                    const circuitState = (): CircuitBreakerState =>
+                      resolveEffectiveCircuitState(circuit(), props.circuitNowMs);
+                    return (
+                      <Card
+                        padding="sm"
+                        tone="inset"
+                        data-circuit-engine={engineId}
+                        data-circuit-state={circuitState()}
+                      >
+                        <div class="flex flex-wrap items-center justify-between gap-1.5">
+                          <span class="truncate">{ENGINE_META[engineId].label}</span>
+                          <Show when={props.engineAuth?.[engineId]}>
+                            {(auth) => <EngineAuthBadge auth={auth()} />}
+                          </Show>
+                          <Badge
+                            tone={
+                              circuitState() === "closed"
+                                ? "success"
+                                : circuitState() === "open"
+                                  ? "danger"
+                                  : "privileged"
+                            }
+                            title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
+                          >
+                            {circuitState() === "closed"
+                              ? tr("Available")
+                              : circuitState() === "open"
+                                ? tr("Limited")
+                                : tr("Retry")}
+                          </Badge>
+                        </div>
+                      </Card>
+                    );
+                  }}
+                </For>
+              </div>
+              <Show when={props.onOpenUsage}>
+                {(openUsage) => (
+                  <Button
+                    size="sm"
+                    type="button"
+                    onClick={(ev) => openUsage()(ev.currentTarget)}
+                    class="mt-2 w-full"
                   >
-                    <span class="truncate text-xs text-zinc-300">
-                      {ENGINE_META[engineId].label}
-                    </span>
-                    <Show when={props.engineAuth?.[engineId]}>
-                      {(auth) => <EngineAuthBadge auth={auth()} />}
-                    </Show>
-                    <span
-                      title={circuit()?.lastError ?? formatCircuitStateLabel(circuitState())}
-                      class={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${circuitPillClass(
-                        circuitState(),
-                      )}`}
-                    >
-                      {circuitState() === "closed"
-                        ? tr("Available")
-                        : circuitState() === "open"
-                          ? tr("Limited")
-                          : tr("Retry")}
-                    </span>
-                  </div>
-                );
-              }}
-            </For>
+                    {tr("Open usage & quotas")}
+                  </Button>
+                )}
+              </Show>
+            </details>
           </div>
-          <Show when={props.onOpenUsage}>
-            {(openUsage) => (
-              <button
-                type="button"
-                onClick={(ev) => openUsage()(ev.currentTarget)}
-                class="mt-2 w-full rounded-md border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-              >
-                {tr("Open usage & quotas")}
-              </button>
-            )}
-          </Show>
-        </details>
+        </Card>
       </section>
     </>
   );

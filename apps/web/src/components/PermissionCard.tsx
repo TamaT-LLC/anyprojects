@@ -24,6 +24,7 @@ import {
   permissionWait,
 } from "./inspector-helpers.js";
 import { UntrustedBadge } from "./subscription-meta.js";
+import { Badge, Button, Card, CodeWell, Notice } from "./ui/index.js";
 
 const PERMISSION_CATEGORY_LABEL: Readonly<
   Record<ReturnType<typeof formatCompactPermissionCommand>["category"], string>
@@ -54,16 +55,11 @@ export function PrivilegedReview(props: {
 }) {
   return (
     <div data-privileged-review="true" class="min-w-0 space-y-2">
-      <span class="inline-block rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-200">
-        {tr("Privileged command")}
-      </span>
-      <pre
-        dir="ltr"
-        class="ap-scroll max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-zinc-950 p-2.5 text-xs text-zinc-100 [overflow-wrap:anywhere]"
-      >
+      <Badge tone="privileged">{tr("Privileged command")}</Badge>
+      <CodeWell dir="ltr" class="min-w-0 whitespace-pre-wrap wrap-anywhere max-h-48">
         {props.summary}
-      </pre>
-      <div role="note" class="text-balance text-xs leading-relaxed text-amber-200">
+      </CodeWell>
+      <Notice tone="privileged" role="note">
         {tr(
           "Individual approval is required. Privileged execution cannot be stopped once started.",
         )}
@@ -74,7 +70,7 @@ export function PrivilegedReview(props: {
             )}
           </div>
         </Show>
-      </div>
+      </Notice>
     </div>
   );
 }
@@ -85,11 +81,8 @@ export function EscalationReasonLine(props: {
   return (
     <Show when={props.reason && describeEscalationReason(props.reason)}>
       {(label) => (
-        <div
-          data-escalation-reason={props.reason?.code}
-          class="mt-1.5 text-xs leading-relaxed text-zinc-300 [overflow-wrap:anywhere]"
-        >
-          <span class="text-zinc-400">{tr("Why approval is needed:")}</span> {label()}
+        <div data-escalation-reason={props.reason?.code} class="mt-1.5 wrap-anywhere">
+          <span>{tr("Why approval is needed:")}</span> {label()}
         </div>
       )}
     </Show>
@@ -157,153 +150,172 @@ export function PermissionCard(props: {
     props.onApproveAndEnableAutoWorktree &&
     canApproveAndEnableAutoWorktree(perm, props.thread, props.project, props.authContext);
   return (
-    <div
+    <Card
+      privileged={!!perm.privileged}
+      untrusted={untrusted}
+      privilegedHeader={perm.privileged && tr("Run this command?")}
+      provenanceLabel={
+        untrusted && (
+          <>
+            <UntrustedBadge title={tr("External request. Approve individually.")} />
+            <p role="note" data-untrusted-approval-gate="true">
+              {describeUntrustedPermission(perm, props.subscriptionName)}
+            </p>
+          </>
+        )
+      }
       tabindex="-1"
       data-permission-card={perm.id}
       data-permission-trust={untrusted ? "untrusted" : "trusted"}
-      class="ap-permission"
     >
-      <header class="flex-wrap">
-        <Show when={hostLabel()}>
-          {(host) => (
-            <span class="ap-host-label" data-host-id={host().id} title={host().name}>
-              {host().name}
-            </span>
-          )}
-        </Show>
-        <span
-          class={`rounded-full px-2 py-0.5 text-xs font-medium tabular-nums ${wait().overdue ? "bg-amber-500/20 text-amber-200" : "bg-zinc-800 text-zinc-300"}`}
-        >
-          {wait().label}
-        </span>
-        <strong>{perm.privileged ? tr("Run this command?") : permissionPrompt(perm)}</strong>
-        <span
-          data-permission-category={category()}
-          class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-            category() === "read_only"
-              ? "bg-sky-500/20 text-sky-200"
-              : category() === "network"
-                ? "bg-amber-500/20 text-amber-200"
-                : "bg-zinc-800 text-zinc-300"
-          }`}
-        >
-          {PERMISSION_CATEGORY_LABEL[category()]}
-        </span>
-        <Show when={untrusted}>
-          <UntrustedBadge title={tr("External request. Approve individually.")} />
-        </Show>
-      </header>
-      <Show when={untrusted}>
-        <p role="note" data-untrusted-approval-gate="true">
-          {describeUntrustedPermission(perm, props.subscriptionName)}
-        </p>
-      </Show>
-      <EscalationReasonLine reason={perm.escalationReason} />
-      <Show when={props.onSelectThread}>
-        {(select) => (
-          <button
-            type="button"
-            class="ap-permission-source"
-            onClick={() => select()(perm.threadId)}
-          >
-            {props.thread?.title ?? perm.threadId.slice(-6)} <Icon name={ArrowUpRight} size={14} />
-          </button>
-        )}
-      </Show>
-      <Show
-        when={perm.privileged}
-        fallback={<pre class="ap-scroll">{compact().primaryCommand}</pre>}
-      >
-        <PrivilegedReview summary={perm.inputSummary} supervisor={supervisor()} />
-      </Show>
-      <details>
-        <summary>{tr("Tool details")}</summary>
-        <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
-        <Show when={!perm.privileged && compact().hadPrefixStripped}>
-          <pre class="ap-scroll mt-1">{compact().fullSummary}</pre>
-        </Show>
-      </details>
-      <div class="space-y-1.5">
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            aria-label={
-              untrusted
-                ? tr("Approve untrusted {p0}", { p0: perm.toolName })
-                : tr("Approve {p0}", { p0: perm.toolName })
-            }
-            disabled={
-              !props.canResolvePermissions ||
-              ((perm.privileged || perm.escalationReason?.code === "unassigned_local_folder") &&
-                supervisor())
-            }
-            onClick={singleClick(() => props.onResolvePermission(perm.id, "approved"))}
-            class="flex-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:opacity-50"
-          >
-            {perm.privileged ? tr("Approve once") : tr("Approve")}
-          </button>
-          <button
-            type="button"
-            aria-label={
-              untrusted
-                ? tr("Deny untrusted {p0}", { p0: perm.toolName })
-                : tr("Deny {p0}", { p0: perm.toolName })
-            }
-            disabled={!props.canResolvePermissions}
-            onClick={singleClick(() => props.onResolvePermission(perm.id, "denied"))}
-            class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
-          >
-            {tr("Deny")}
-          </button>
-        </div>
-        <Show when={grantFolder()}>
-          {(folder) => (
-            <button
-              type="button"
-              data-approve-folder-write={perm.id}
-              disabled={!props.canResolvePermissions}
-              onClick={singleClick(() => props.onGrantFolder?.(perm.id, folder().id))}
-              class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 disabled:opacity-50"
-            >
-              {tr("Approve & allow writes to {p0} in this project", {
-                p0: folder().rootPath.split(/[\\/]/).at(-1) ?? folder().id,
-              })}
-            </button>
-          )}
-        </Show>
-        <Show when={canSwitch()}>
-          <button
-            type="button"
-            data-approve-auto-worktree={perm.id}
-            disabled={!props.canResolvePermissions}
-            onClick={singleClick(() =>
-              props.onApproveAndEnableAutoWorktree?.(perm.id, perm.threadId),
+      <div class="space-y-2">
+        <header class="flex flex-wrap items-center gap-2">
+          <Show when={hostLabel()}>
+            {(host) => (
+              <span class="ap-host-label" data-host-id={host().id} title={host().name}>
+                {host().name}
+              </span>
             )}
-            class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
+          </Show>
+          <Badge tone={wait().overdue ? "privileged" : "neutral"}>{wait().label}</Badge>
+          <Show when={!perm.privileged}>
+            <strong>{permissionPrompt(perm)}</strong>
+          </Show>
+          <Badge
+            tone={
+              category() === "read_only"
+                ? "accent"
+                : category() === "network"
+                  ? "privileged"
+                  : "neutral"
+            }
+            data-permission-category={category()}
           >
-            {tr("Approve & switch this thread to Auto (Worktree)")}
-          </button>
+            {PERMISSION_CATEGORY_LABEL[category()]}
+          </Badge>
+        </header>
+
+        <EscalationReasonLine reason={perm.escalationReason} />
+        <Show when={props.onSelectThread}>
+          {(select) => (
+            <Button
+              class="min-w-0 max-w-full"
+              variant="ghost"
+              type="button"
+              onClick={() => select()(perm.threadId)}
+            >
+              <span class="truncate">{props.thread?.title ?? perm.threadId.slice(-6)}</span>
+              <Icon class="shrink-0" name={ArrowUpRight} size={14} />
+            </Button>
+          )}
         </Show>
         <Show
-          when={
-            props.canUpdateThreadPermissionMode &&
-            props.onApproveAndEnableAutoTrusted &&
-            canApproveAndEnableAutoTrusted(perm, props.thread, props.project, props.authContext)
+          when={perm.privileged}
+          fallback={
+            <CodeWell class="max-h-40 min-w-0 whitespace-pre-wrap wrap-anywhere">
+              {compact().primaryCommand}
+            </CodeWell>
           }
         >
-          <button
-            type="button"
-            data-approve-auto-trusted={perm.id}
-            disabled={!props.canResolvePermissions}
-            onClick={singleClick(() =>
-              props.onApproveAndEnableAutoTrusted?.(perm.id, perm.threadId),
-            )}
-            class="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-          >
-            {tr("Approve & switch this thread to Auto (Trusted)")}
-          </button>
+          <PrivilegedReview summary={perm.inputSummary} supervisor={supervisor()} />
         </Show>
+        <details>
+          <summary>{tr("Tool details")}</summary>
+          <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
+          <Show when={!perm.privileged && compact().hadPrefixStripped}>
+            <CodeWell class="max-h-40 min-w-0 whitespace-pre-wrap wrap-anywhere">
+              {compact().fullSummary}
+            </CodeWell>
+          </Show>
+        </details>
+        <div class="space-y-1.5">
+          <div class="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              type="button"
+              aria-label={
+                untrusted
+                  ? tr("Approve untrusted {p0}", { p0: perm.toolName })
+                  : tr("Approve {p0}", { p0: perm.toolName })
+              }
+              disabled={
+                !props.canResolvePermissions ||
+                ((perm.privileged || perm.escalationReason?.code === "unassigned_local_folder") &&
+                  supervisor())
+              }
+              singleClick
+              onClick={() => props.onResolvePermission(perm.id, "approved")}
+              class="flex-1"
+            >
+              {perm.privileged ? tr("Approve once") : tr("Approve")}
+            </Button>
+            <Button
+              variant="secondary"
+              type="button"
+              aria-label={
+                untrusted
+                  ? tr("Deny untrusted {p0}", { p0: perm.toolName })
+                  : tr("Deny {p0}", { p0: perm.toolName })
+              }
+              disabled={!props.canResolvePermissions}
+              singleClick
+              onClick={() => props.onResolvePermission(perm.id, "denied")}
+              class="flex-1"
+            >
+              {tr("Deny")}
+            </Button>
+          </div>
+          <Show when={grantFolder()}>
+            {(folder) => (
+              <Button
+                variant="secondary"
+                type="button"
+                data-approve-folder-write={perm.id}
+                disabled={!props.canResolvePermissions}
+                singleClick
+                onClick={() => props.onGrantFolder?.(perm.id, folder().id)}
+                class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
+              >
+                {tr("Approve & allow writes to {p0} in this project", {
+                  p0: folder().rootPath.split(/[\\/]/).at(-1) ?? folder().id,
+                })}
+              </Button>
+            )}
+          </Show>
+          <Show when={canSwitch()}>
+            <Button
+              variant="secondary"
+              type="button"
+              data-approve-auto-worktree={perm.id}
+              disabled={!props.canResolvePermissions}
+              singleClick
+              onClick={() => props.onApproveAndEnableAutoWorktree?.(perm.id, perm.threadId)}
+              class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
+            >
+              {tr("Approve & switch this thread to Auto (Worktree)")}
+            </Button>
+          </Show>
+          <Show
+            when={
+              props.canUpdateThreadPermissionMode &&
+              props.onApproveAndEnableAutoTrusted &&
+              canApproveAndEnableAutoTrusted(perm, props.thread, props.project, props.authContext)
+            }
+          >
+            <Button
+              variant="secondary"
+              type="button"
+              data-approve-auto-trusted={perm.id}
+              disabled={!props.canResolvePermissions}
+              singleClick
+              onClick={() => props.onApproveAndEnableAutoTrusted?.(perm.id, perm.threadId)}
+              class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
+            >
+              {tr("Approve & switch this thread to Auto (Trusted)")}
+            </Button>
+          </Show>
+        </div>
       </div>
-    </div>
+    </Card>
   );
 }

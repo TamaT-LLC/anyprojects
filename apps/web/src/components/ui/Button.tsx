@@ -18,8 +18,8 @@ export function Button(props: ButtonProps) {
   ]);
   const [busy, setBusy] = createSignal(false);
   const click: NonNullable<ButtonProps["onClick"]> = async (event) => {
-    if (p.disabled || busy() || (p.singleClick && event.detail > 1)) {
-      event.preventDefault();
+    if (p.disabled || busy() || (p.singleClick && (event?.detail ?? 0) > 1)) {
+      event?.preventDefault?.();
       return;
     }
     if (!p.singleClick) return p.onClick?.(event);

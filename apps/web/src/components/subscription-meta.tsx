@@ -8,6 +8,7 @@ import {
   type SubscriptionSource,
 } from "@anyprojects/contracts";
 import { t as tr } from "../i18n/index.js";
+import { Badge } from "./ui/index.js";
 
 export interface CreateSubscriptionInput {
   readonly name: string;
@@ -50,27 +51,14 @@ export function countEnabledSubscriptions(records: readonly SubscriptionRecord[]
   return count;
 }
 
-function sourceBadgeClass(source: SubscriptionSource): string {
-  switch (source) {
-    case "github_pr":
-      return "border-violet-500/40 bg-violet-500/15 text-violet-200";
-    case "github_ci":
-      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
-    case "slack":
-      return "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-200";
-    case "cron":
-      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
-  }
-}
-
 export function SubscriptionSourceBadge(props: { readonly source: SubscriptionSource }) {
   return (
-    <span
+    <Badge
+      tone={props.source === "cron" ? "success" : "accent"}
       data-subscription-source={props.source}
-      class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${sourceBadgeClass(props.source)}`}
     >
       {formatSubscriptionSourceLabel(props.source)}
-    </span>
+    </Badge>
   );
 }
 
@@ -104,27 +92,24 @@ function formatPrWatchStatus(status: PrWatchStatus): string {
 
 export function PrWatchBadge(props: { readonly prNumber: number; readonly status: PrWatchStatus }) {
   return (
-    <span
+    <Badge
+      tone={props.status === "watching" ? "success" : "neutral"}
       data-pr-watch-status={props.status}
-      class={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
-        props.status === "watching"
-          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-          : "border-zinc-700 bg-zinc-800 text-zinc-300"
-      }`}
     >
       {tr("One-shot PR #{p0}", { p0: props.prNumber })} · {formatPrWatchStatus(props.status)}
-    </span>
+    </Badge>
   );
 }
 
 export function UntrustedBadge(props: { readonly title?: string }) {
   return (
-    <span
+    <Badge
+      tone="untrusted"
       data-untrusted-badge="true"
       title={props.title ?? tr("External source: every triggered action requires human approval")}
-      class="shrink-0 rounded border border-rose-500/50 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase tracking-wide text-rose-200"
+      class="shrink-0"
     >
       {tr("UNTRUSTED")}
-    </span>
+    </Badge>
   );
 }
