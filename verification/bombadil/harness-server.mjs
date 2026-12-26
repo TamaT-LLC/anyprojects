@@ -208,7 +208,10 @@ function isOneShotPrWatch(config) {
     watch !== null &&
     Number.isInteger(watch.prNumber) &&
     watch.prNumber >= 1 &&
-    Number.isSafeInteger(watch.expiresAt)
+    Number.isSafeInteger(watch.expiresAt) &&
+    Array.isArray(config.events) &&
+    config.events.length === 0 &&
+    (config.baseBranch === undefined || config.baseBranch === null)
   );
 }
 
@@ -238,9 +241,7 @@ function validateSubscriptionConfig(config) {
       return typeof config.repo === "string" &&
         config.repo.includes("/") &&
         Array.isArray(config.events) &&
-        (config.oneShot === undefined
-          ? config.events.length > 0
-          : isOneShotPrWatch(config) && config.events.length === 0)
+        (config.oneShot === undefined ? config.events.length > 0 : isOneShotPrWatch(config))
         ? null
         : "github_pr requires repo and events";
     case "github_ci":

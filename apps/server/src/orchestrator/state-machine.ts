@@ -45,8 +45,6 @@ import {
   isTrashExpired,
   isValidAutonomousTurnLimit,
   isValidCronExpression,
-  isValidGithubPrOneShotWatch,
-  isValidGithubRepoSlug,
   isValidPrivilegedArgv,
   isValidPrivilegedReason,
   LIBRARY_NAME_MAX_LENGTH,
@@ -100,6 +98,7 @@ import {
   type SubscriptionConfig,
   type SubscriptionRecord,
   slotRouteOverridesFromProfiles,
+  startGithubPrWatchCursor,
   type TaskItem,
   type Thread,
   type ThreadConflictInfo,
@@ -1415,13 +1414,10 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
         fail(`repo must be "owner/name" (got "${config.repo}")`);
       }
       if (config.oneShot !== undefined) {
-        if (!isValidGithubPrOneShotWatch(config.oneShot) || !isValidGithubRepoSlug(config.repo)) {
+        if (getGithubPrOneShotWatch(config) === null) {
           fail(
-            "oneShot requires a valid repo, prNumber, expiresAt and at least one watched signal",
+            "oneShot requires a valid repo, prNumber, expiresAt and at least one watched signal, and cannot be combined with events or baseBranch",
           );
-        }
-        if (!Array.isArray(config.events) || config.events.length > 0) {
-          fail("oneShot cannot be combined with events");
         }
         checkInterval(config.pollIntervalSeconds);
         return;
@@ -13716,7 +13712,10 @@ export function decide(
         name: normalizeSubscriptionName(command.name),
         source: command.config.source,
         config: command.config,
-        cursorStateJson: null,
+        cursorStateJson:
+          getGithubPrOneShotWatch(command.config) !== null
+            ? startGithubPrWatchCursor(ctx.nextId())
+            : null,
         enabled: command.enabled,
         trustLevel: resolveSubscriptionConfigTrustLevel(command.config),
         lastTriggeredAt: null,
@@ -13769,7 +13768,9 @@ export function decide(
       }
       const subscription: SubscriptionRecord = {
         ...existing,
-        ...(rearmed ? { cursorStateJson: null, lastTriggeredAt: null } : {}),
+        ...(rearmed
+          ? { cursorStateJson: startGithubPrWatchCursor(ctx.nextId()), lastTriggeredAt: null }
+          : {}),
         name: command.name !== undefined ? normalizeSubscriptionName(command.name) : existing.name,
         config: nextConfig,
         enabled,
@@ -13832,6 +13833,15 @@ export function decide(
         throw new OrchestratorError(
           "INVALID_STATE",
           `Subscription ${existing.id} config changed before trigger could be recorded`,
+        );
+      }
+      if (
+        command.expectedCursorStateJson !== undefined &&
+        command.expectedCursorStateJson !== existing.cursorStateJson
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          `Subscription ${existing.id} restarted before trigger could be recorded`,
         );
       }
       if (trigger.dedupeKey.trim().length === 0) {
@@ -13931,8 +13941,10 @@ export function decide(
     case "RecordSubscriptionPollState": {
       const existing = requireSubscription(state, command.projectId, command.subscriptionId);
       if (
-        command.expectedConfig !== undefined &&
-        !subscriptionConfigsEqual(existing.config, command.expectedConfig)
+        (command.expectedConfig !== undefined &&
+          !subscriptionConfigsEqual(existing.config, command.expectedConfig)) ||
+        (command.expectedCursorStateJson !== undefined &&
+          command.expectedCursorStateJson !== existing.cursorStateJson)
       ) {
         return finalizeDecision(state, events, outboxEffects);
       }

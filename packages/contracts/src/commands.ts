@@ -886,6 +886,8 @@ export interface RecordSubscriptionTriggerCommand {
   readonly triggeredAt?: number;
   /** Config snapshot when the trigger was detected; rejects stale triggers after updates. */
   readonly expectedConfig?: SubscriptionConfig;
+  /** Cursor the trigger was derived from; rejects results of an earlier one-shot watch run. */
+  readonly expectedCursorStateJson?: string | null;
 }
 
 /** Watcher-internal: persist cursor progress and/or the last poll error without a trigger. */
@@ -897,6 +899,8 @@ export interface RecordSubscriptionPollStateCommand {
   readonly lastError: string | null;
   /** Config snapshot when polling started; ignores stale poll state after updates. */
   readonly expectedConfig?: SubscriptionConfig;
+  /** Cursor the poll started from; ignores results of an earlier one-shot watch run. */
+  readonly expectedCursorStateJson?: string | null;
 }
 
 export interface UpdateRepositoryVerificationSpecCommand {

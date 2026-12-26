@@ -95,17 +95,30 @@ describe("One-shot PR watch", () => {
     );
   });
   it.each([
-    [true, null, "watching"],
-    [false, 99, "completed"],
-    [false, 100, "expired"],
-    [false, null, "stopped"],
-  ] as const)("enabled=%s, last triggered at %s is %s", (enabled, lastTriggeredAt, status) => {
-    expect(getPrWatchStatus({ config, enabled, lastTriggeredAt })).toBe(status);
-  });
+    [true, null, undefined, "watching"],
+    [false, 99, "checks_settled", "completed"],
+    // The final poll can pass the deadline and still find a result.
+    [false, 100, "checks_settled", "completed"],
+    [false, 100, "activity_increased", "completed"],
+    [false, 100, "state_changed", "completed"],
+    [false, 100, "expired", "expired"],
+    [false, null, undefined, "stopped"],
+  ] as const)(
+    "enabled=%s, last triggered at %s with reason %s is %s",
+    (enabled, lastTriggeredAt, firedReason, status) => {
+      const cursorStateJson = JSON.stringify({ runId: "run", firedReason });
+      expect(getPrWatchStatus({ config, enabled, lastTriggeredAt, cursorStateJson })).toBe(status);
+    },
+  );
   it("does not label recurring subscriptions", () => {
     const { oneShot: _, ...recurring } = config;
     expect(
-      getPrWatchStatus({ config: recurring, enabled: true, lastTriggeredAt: null }),
+      getPrWatchStatus({
+        config: recurring,
+        enabled: true,
+        lastTriggeredAt: null,
+        cursorStateJson: null,
+      }),
     ).toBeNull();
   });
 });

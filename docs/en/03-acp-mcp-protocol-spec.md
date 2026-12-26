@@ -129,9 +129,11 @@ The `role` of `spawn_worker` is `implement` (default), `review`, `explore` or `c
 
 `watch_github_pr` stores `source: "github_pr"` with `config.oneShot` in `subscriptions` without changing the table. When `repo` is omitted, the github.com `owner/name` comes from the `origin` remote of `repoId`, or of the primary repository. Calling it again for the same PR replaces the watch and takes a new baseline. The polling interval is 15 to 300 seconds (default 30) and the deadline is 5 to 1440 minutes (default 120).
 
-* Conditions: the PR is no longer `OPEN` (`state_changed`), no check is unfinished (`checks_settled`), the review or comment count exceeds its first value (`activity_increased`), or the deadline passes (`expired`). If several hold at once, the first in this order is reported.
+* Conditions: the PR is no longer `OPEN` (`state_changed`), no check is unfinished (`checks_settled`), the number of reviews, conversation comments or inline review threads exceeds its first value (`activity_increased`), or the deadline passes (`expired`). If several hold at once, the first in this order is reported.
+* While GitHub reports the checks as a whole as unfinished, for example because a required check has not reported, they are not considered finished even if none are counted.
 * While a PR has no checks, they are not considered finished for 90 seconds after its head commit is first seen. If there are still none, the watch fires with `no_checks` only when checks are the only signal. With `headSha`, checks of any other commit are ignored during the same 90 seconds.
 * The trigger and `enabled: false` are committed by the same `RecordSubscriptionTrigger`. The watch never polls or fires again.
+* Creating, replacing or restarting a watch stores a new `runId` in `cursor_state_json` and polls at once. Results of a poll started under an earlier `runId` are discarded. The reason a watch fired is kept as `firedReason` in the same column and decides whether the panel shows Completed or Expired.
 * Trust boundary: only configs that satisfy `isValidGithubPrOneShotWatch` are `trusted`. Ordinary `github_pr` subscriptions stay `untrusted`. The query asks GitHub for counts and states only. The notification contains the validated `owner/repo`, the PR number, a constructed URL, fixed enum values and counts.
 
 Coordinator tools that modify Shared Context check the grant and the current turn. An untrusted Subscription does not block later trusted user turns. Worker proposals retain the thread’s untrusted history (`INV-EVD-004`) in their Inbox notifications.

@@ -1,7 +1,9 @@
 import {
   type DaemonPhase,
   DEFAULT_SUBSCRIPTION_POLL_INTERVAL_SECONDS,
+  type GithubPrWatchReason,
   getGithubPrOneShotWatch,
+  parseGithubPrWatchRun,
   resolveSubscriptionConfigTrustLevel,
   type SubscriptionConfig,
   type SubscriptionRecord,
@@ -34,7 +36,6 @@ import {
   buildPrWatchEvent,
   evaluatePrWatch,
   fetchPrWatchSnapshot,
-  type PrWatchReason,
   type PrWatchSnapshot,
   parsePrWatchCursor,
 } from "./github-pr-watch.js";
@@ -194,6 +195,22 @@ function hasSubscriptionConfigChanged(
   );
 }
 
+/** True once a result obtained for `initial` no longer applies to `current`. */
+function isSuperseded(initial: SubscriptionRecord, current: SubscriptionRecord): boolean {
+  return (
+    hasSubscriptionConfigChanged(initial, current) ||
+    // Only one poll per watch runs at a time, so a different cursor means the watch was restarted.
+    (getGithubPrOneShotWatch(initial.config) !== null &&
+      initial.cursorStateJson !== current.cursorStateJson)
+  );
+}
+
+function watchRunId(subscription: SubscriptionRecord): string | null {
+  return getGithubPrOneShotWatch(subscription.config) !== null
+    ? (parseGithubPrWatchRun(subscription.cursorStateJson)?.runId ?? null)
+    : null;
+}
+
 interface SlackConnectionState {
   socket: SlackSocket | null;
   botUserId: string | null;
@@ -221,7 +238,11 @@ export class SubscriptionRunner {
   private readonly now: () => number;
   private readonly tickIntervalMs: number;
   private readonly inFlight = new Map<string, Promise<void>>();
-  private readonly lastPolledAt = new Map<string, number>();
+  /** `runId` tells a restarted one-shot watch, which is due at once, from the run polled last. */
+  private readonly lastPolled = new Map<
+    string,
+    { readonly at: number; readonly runId: string | null }
+  >();
   private readonly configKeys = new Map<string, string>();
   private readonly cronCache = new Map<string, ParsedCron | Error>();
   private readonly slack: SlackConnectionState = {
@@ -317,13 +338,13 @@ export class SubscriptionRunner {
       const key = `${subscription.enabled}:${JSON.stringify(subscription.config)}`;
       if (this.configKeys.get(subscription.id) !== key) {
         this.configKeys.set(subscription.id, key);
-        this.lastPolledAt.delete(subscription.id);
+        this.lastPolled.delete(subscription.id);
       }
     }
     for (const id of [...this.configKeys.keys()]) {
       if (!present.has(id)) {
         this.configKeys.delete(id);
-        this.lastPolledAt.delete(id);
+        this.lastPolled.delete(id);
       }
     }
     this.syncTickTimer(enabled.length);
@@ -407,7 +428,7 @@ export class SubscriptionRunner {
         const freshSubscription = subscription;
         const pollNow = this.now();
         if (freshSubscription.config.source !== "cron") {
-          this.lastPolledAt.set(subscriptionId, pollNow);
+          this.markPolled(freshSubscription, pollNow);
         }
         outcome = await this.launch(subscriptionId, () =>
           freshSubscription.config.source === "cron"
@@ -439,19 +460,24 @@ export class SubscriptionRunner {
         return () => this.evaluateCron(subscription, now);
       case "github_pr":
       case "github_ci": {
-        const last = this.lastPolledAt.get(subscription.id);
+        const polled = this.lastPolled.get(subscription.id);
+        const last = polled?.runId === watchRunId(subscription) ? polled.at : undefined;
         const expiresAt = getGithubPrOneShotWatch(subscription.config)?.expiresAt;
         const justExpired =
           expiresAt !== undefined && last !== undefined && last < expiresAt && now >= expiresAt;
         if (last !== undefined && now - last < pollIntervalMs(subscription) && !justExpired) {
           return null;
         }
-        this.lastPolledAt.set(subscription.id, now);
+        this.markPolled(subscription, now);
         return () => this.pollGithub(subscription, now);
       }
       case "slack":
         return null;
     }
+  }
+
+  private markPolled(subscription: SubscriptionRecord, at: number): void {
+    this.lastPolled.set(subscription.id, { at, runId: watchRunId(subscription) });
   }
 
   private launch(id: string, job: () => Promise<PollOutcome>): Promise<PollOutcome> {
@@ -473,7 +499,7 @@ export class SubscriptionRunner {
     cursorStateJson?: string | null,
   ): Promise<void> {
     const fresh = this.deps.getSubscription(subscription.id);
-    if (fresh && hasSubscriptionConfigChanged(subscription, fresh)) {
+    if (fresh && isSuperseded(subscription, fresh)) {
       return;
     }
     const target = fresh ?? subscription;
@@ -537,15 +563,30 @@ export class SubscriptionRunner {
       error = errorMessage(err);
     }
     const subscription = this.deps.getSubscription(initial.id);
-    if (!subscription?.enabled || hasSubscriptionConfigChanged(initial, subscription)) {
+    if (!subscription?.enabled) {
       return EMPTY_OUTCOME;
     }
+    if (isSuperseded(initial, subscription)) {
+      if (!this.canFire()) {
+        return EMPTY_OUTCOME;
+      }
+      // The watch was restarted during the request: take the new run's baseline without waiting.
+      const restartedAt = this.now();
+      this.markPolled(subscription, restartedAt);
+      return this.pollPrWatch(subscription, restartedAt);
+    }
+    // Every stored watch has a run ID; the fallback only covers an unreadable cursor.
+    const runId = watchRunId(subscription) ?? String(subscription.updatedAt);
     let cursor = parsePrWatchCursor(subscription.cursorStateJson);
-    let reason: PrWatchReason | null = now >= watch.expiresAt ? "expired" : null;
+    let reason: GithubPrWatchReason | null = now >= watch.expiresAt ? "expired" : null;
     if (snapshot) {
       ({ cursor, reason } = evaluatePrWatch(watch, cursor, snapshot, now));
     }
-    const cursorStateJson = cursor ? JSON.stringify(cursor) : null;
+    const cursorStateJson = JSON.stringify({
+      runId,
+      ...cursor,
+      ...(reason !== null ? { firedReason: reason } : {}),
+    });
     if (reason === null) {
       await this.reportState(subscription, error, cursorStateJson);
       return { triggered: 0, error };
@@ -557,7 +598,7 @@ export class SubscriptionRunner {
       repo: config.repo,
       prNumber: watch.prNumber,
       reason,
-      armedAt: cursor?.armedAt ?? now,
+      runId,
       snapshot,
       baseline: cursor?.baseline ?? null,
     });
@@ -738,7 +779,7 @@ export class SubscriptionRunner {
       await this.deps.recordTrigger({ subscription: initial, trigger, cursorStateJson });
     } catch (err) {
       const latest = this.deps.getSubscription(initial.id);
-      if (!latest?.enabled || hasSubscriptionConfigChanged(initial, latest)) {
+      if (!latest?.enabled || isSuperseded(initial, latest)) {
         return EMPTY_OUTCOME;
       }
       const error = `recording trigger failed: ${errorMessage(err)}`;

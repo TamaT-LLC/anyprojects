@@ -1,5 +1,6 @@
 import {
   type GithubPrOneShotWatchConfig,
+  type GithubPrWatchReason,
   isGitOid,
   isValidGithubRepoSlug,
 } from "@anyprojects/contracts";
@@ -9,7 +10,6 @@ import { type ExternalEvent, type GhContext, isRecord, runGhJson } from "./githu
 export const PR_WATCH_CHECKS_GRACE_MS = 90_000;
 
 export type PrWatchState = "OPEN" | "MERGED" | "CLOSED";
-export type PrWatchReason = "checks_settled" | "activity_increased" | "state_changed" | "expired";
 export type PrWatchChecksOutcome = "all_passed" | "has_failures" | "no_checks" | "pending";
 
 /** Everything a watch knows about a PR: enum values, counts and a hex commit id. */
@@ -20,34 +20,37 @@ export interface PrWatchSnapshot {
   readonly passedChecks: number;
   readonly failedChecks: number;
   readonly pendingChecks: number;
+  /** Submitted reviews. GitHub also files every inline comment and reply under a review. */
   readonly totalReviews: number;
+  /** Comments in the PR conversation, without inline review comments. */
   readonly totalComments: number;
+  readonly totalReviewThreads: number;
 }
 
 export interface PrWatchBaseline {
   readonly prState: PrWatchState;
   readonly totalReviews: number;
   readonly totalComments: number;
+  readonly totalReviewThreads: number;
   readonly checksPending: number;
   readonly checksTotal: number;
   readonly headOid: string;
 }
 
 export interface PrWatchCursor {
-  /** First successful poll of this run; also makes the dedupe key unique per run. */
-  readonly armedAt: number;
   readonly baseline: PrWatchBaseline;
   readonly head: { readonly oid: string; readonly seenAt: number };
 }
 
 // Requests counts and enum values only, so text written on GitHub never reaches this process.
+// `totalCommentsCount` is left out: it is nullable, so it cannot be compared reliably between polls.
 const PR_WATCH_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       state
       headRefOid
-      totalCommentsCount
       comments{totalCount}
+      reviewThreads{totalCount}
       reviews(states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){totalCount}
       statusCheckRollup{
         state
@@ -128,18 +131,19 @@ function parseChecks(
       }
     }
   }
-  // The rollup state ignores superseded reruns and includes required checks that have not reported.
+  // The rollup state ignores superseded reruns and includes required checks that have not reported,
+  // so an unfinished rollup is pending even when it has no counts yet.
+  const isRollupFinished =
+    rollup.state === "SUCCESS" || rollup.state === "FAILURE" || rollup.state === "ERROR";
   let checksOutcome: PrWatchChecksOutcome;
-  if (passedChecks + failedChecks + pendingChecks === 0) {
-    checksOutcome = "no_checks";
-  } else if (pendingChecks > 0) {
+  if (pendingChecks > 0 || !isRollupFinished) {
     checksOutcome = "pending";
+  } else if (passedChecks + failedChecks === 0) {
+    checksOutcome = "no_checks";
   } else if (rollup.state === "SUCCESS") {
     checksOutcome = "all_passed";
-  } else if (rollup.state === "FAILURE" || rollup.state === "ERROR") {
-    checksOutcome = "has_failures";
   } else {
-    checksOutcome = "pending";
+    checksOutcome = "has_failures";
   }
   return { checksOutcome, passedChecks, failedChecks, pendingChecks };
 }
@@ -156,11 +160,8 @@ export function parsePrWatchSnapshot(response: unknown): PrWatchSnapshot {
     headOid: pr.headRefOid,
     ...parseChecks(pr.statusCheckRollup),
     totalReviews: totalCount(pr.reviews),
-    // `totalCommentsCount` is nullable; the issue comment count is always present.
-    totalComments: Math.max(
-      totalCount(pr.comments),
-      isCount(pr.totalCommentsCount) ? pr.totalCommentsCount : 0,
-    ),
+    totalComments: totalCount(pr.comments),
+    totalReviewThreads: totalCount(pr.reviewThreads),
   };
 }
 
@@ -204,12 +205,12 @@ export function parsePrWatchCursor(cursorStateJson: string | null): PrWatchCurso
   if (!isRecord(parsed) || !isRecord(parsed.baseline) || !isRecord(parsed.head)) {
     return null;
   }
-  const { armedAt, baseline, head } = parsed;
+  const { baseline, head } = parsed;
   if (
-    !isCount(armedAt) ||
     !isPrState(baseline.prState) ||
     !isCount(baseline.totalReviews) ||
     !isCount(baseline.totalComments) ||
+    !isCount(baseline.totalReviewThreads) ||
     !isCount(baseline.checksPending) ||
     !isCount(baseline.checksTotal) ||
     !isGitOid(baseline.headOid) ||
@@ -219,11 +220,11 @@ export function parsePrWatchCursor(cursorStateJson: string | null): PrWatchCurso
     return null;
   }
   return {
-    armedAt,
     baseline: {
       prState: baseline.prState,
       totalReviews: baseline.totalReviews,
       totalComments: baseline.totalComments,
+      totalReviewThreads: baseline.totalReviewThreads,
       checksPending: baseline.checksPending,
       checksTotal: baseline.checksTotal,
       headOid: baseline.headOid,
@@ -239,11 +240,11 @@ function advanceCursor(
 ): PrWatchCursor {
   if (!previous) {
     return {
-      armedAt: now,
       baseline: {
         prState: snapshot.prState,
         totalReviews: snapshot.totalReviews,
         totalComments: snapshot.totalComments,
+        totalReviewThreads: snapshot.totalReviewThreads,
         checksPending: snapshot.pendingChecks,
         checksTotal: snapshot.passedChecks + snapshot.failedChecks + snapshot.pendingChecks,
         headOid: snapshot.headOid,
@@ -253,12 +254,12 @@ function advanceCursor(
   }
   const { baseline, head } = previous;
   return {
-    armedAt: previous.armedAt,
     baseline: {
       ...baseline,
       // Follow deletions down, so a bot that deletes and reposts its comment is still noticed.
       totalReviews: Math.min(baseline.totalReviews, snapshot.totalReviews),
       totalComments: Math.min(baseline.totalComments, snapshot.totalComments),
+      totalReviewThreads: Math.min(baseline.totalReviewThreads, snapshot.totalReviewThreads),
     },
     head: head.oid === snapshot.headOid ? head : { oid: snapshot.headOid, seenAt: now },
   };
@@ -288,10 +289,10 @@ export function evaluatePrWatch(
   previous: PrWatchCursor | null,
   snapshot: PrWatchSnapshot,
   now: number,
-): { readonly cursor: PrWatchCursor; readonly reason: PrWatchReason | null } {
+): { readonly cursor: PrWatchCursor; readonly reason: GithubPrWatchReason | null } {
   const cursor = advanceCursor(previous, snapshot, now);
   const { baseline } = cursor;
-  let reason: PrWatchReason | null = null;
+  let reason: GithubPrWatchReason | null = null;
   if (watch.watchStateChange !== false && snapshot.prState !== "OPEN") {
     reason = "state_changed";
   } else if (watch.watchChecks !== false && haveChecksSettled(watch, cursor, snapshot, now)) {
@@ -299,7 +300,8 @@ export function evaluatePrWatch(
   } else if (
     watch.watchReviewsAndComments !== false &&
     (snapshot.totalReviews > baseline.totalReviews ||
-      snapshot.totalComments > baseline.totalComments)
+      snapshot.totalComments > baseline.totalComments ||
+      snapshot.totalReviewThreads > baseline.totalReviewThreads)
   ) {
     reason = "activity_increased";
   } else if (now >= watch.expiresAt) {
@@ -315,13 +317,13 @@ export function evaluatePrWatch(
 export function buildPrWatchEvent(input: {
   readonly repo: string;
   readonly prNumber: number;
-  readonly reason: PrWatchReason;
-  readonly armedAt: number;
+  readonly reason: GithubPrWatchReason;
+  readonly runId: string;
   /** `null` when the watch expired and the PR could not be read. */
   readonly snapshot: PrWatchSnapshot | null;
   readonly baseline: PrWatchBaseline | null;
 }): Pick<ExternalEvent, "dedupeKey" | "summary" | "body"> & { readonly url: string } {
-  const { repo, prNumber, reason, armedAt, snapshot, baseline } = input;
+  const { repo, prNumber, reason, runId, snapshot, baseline } = input;
   if (!isValidGithubRepoSlug(repo) || !Number.isInteger(prNumber)) {
     throw new Error("invalid GitHub pull request reference");
   }
@@ -336,10 +338,12 @@ export function buildPrWatchEvent(input: {
         `newReviews=${snapshot.totalReviews - (baseline?.totalReviews ?? snapshot.totalReviews)}`,
         `totalComments=${snapshot.totalComments}`,
         `newComments=${snapshot.totalComments - (baseline?.totalComments ?? snapshot.totalComments)}`,
+        `totalReviewThreads=${snapshot.totalReviewThreads}`,
+        `newReviewThreads=${snapshot.totalReviewThreads - (baseline?.totalReviewThreads ?? snapshot.totalReviewThreads)}`,
       ]
     : ["The PR could not be read before the watch expired."];
   return {
-    dedupeKey: `github_pr:${repo}#${prNumber}:one_shot:${armedAt}`,
+    dedupeKey: `github_pr:${repo}#${prNumber}:one_shot:${runId}`,
     summary: `One-shot PR watch finished for ${repo}#${prNumber} (reason=${reason})`,
     body: [
       ...facts,

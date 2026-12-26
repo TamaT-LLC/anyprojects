@@ -1,5 +1,6 @@
 import {
   getGithubPrOneShotWatch,
+  parseGithubPrWatchRun,
   resolveSubscriptionConfigTrustLevel,
   resolveSubscriptionTrustLevel,
   type SubscriptionConfig,
@@ -77,13 +78,15 @@ export type PrWatchStatus = "watching" | "completed" | "expired" | "stopped";
 
 /** Status of a one-shot PR watch, or `null` for a recurring subscription. */
 export function getPrWatchStatus(
-  record: Pick<SubscriptionRecord, "config" | "enabled" | "lastTriggeredAt">,
+  record: Pick<SubscriptionRecord, "config" | "enabled" | "lastTriggeredAt" | "cursorStateJson">,
 ): PrWatchStatus | null {
-  const watch = getGithubPrOneShotWatch(record.config);
-  if (!watch) return null;
+  if (!getGithubPrOneShotWatch(record.config)) return null;
   if (record.enabled) return "watching";
   if (record.lastTriggeredAt === null) return "stopped";
-  return record.lastTriggeredAt >= watch.expiresAt ? "expired" : "completed";
+  // The last poll may pass the deadline and still find a result, so ask why it fired, not when.
+  return parseGithubPrWatchRun(record.cursorStateJson)?.firedReason === "expired"
+    ? "expired"
+    : "completed";
 }
 
 function formatPrWatchStatus(status: PrWatchStatus): string {

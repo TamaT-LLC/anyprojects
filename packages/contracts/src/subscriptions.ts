@@ -183,13 +183,64 @@ export function isValidGithubPrOneShotWatch(value: unknown): value is GithubPrOn
   );
 }
 
-/** The one-shot watch of `config`, or `null` for every other subscription. */
+/**
+ * The one-shot watch of `config`, or `null` for every other subscription. This decides whether a
+ * stored config is `trusted`, so anything a pure one-shot watch would not contain fails closed.
+ */
 export function getGithubPrOneShotWatch(
   config: SubscriptionConfig,
 ): GithubPrOneShotWatchConfig | null {
-  return config.source === "github_pr" && isValidGithubPrOneShotWatch(config.oneShot)
+  return config.source === "github_pr" &&
+    isValidGithubPrOneShotWatch(config.oneShot) &&
+    isValidGithubRepoSlug(config.repo) &&
+    Array.isArray(config.events) &&
+    config.events.length === 0 &&
+    (config.baseBranch === undefined || config.baseBranch === null)
     ? config.oneShot
     : null;
+}
+
+export const GITHUB_PR_WATCH_REASONS = [
+  "checks_settled",
+  "activity_increased",
+  "state_changed",
+  "expired",
+] as const;
+export type GithubPrWatchReason = (typeof GITHUB_PR_WATCH_REASONS)[number];
+
+/** The part of a one-shot watch cursor that identifies its run and how that run ended. */
+export interface GithubPrWatchRun {
+  /** New for every creation or restart, so nothing from an earlier run can be mistaken for it. */
+  readonly runId: string;
+  /** `null` while the run has not fired. */
+  readonly firedReason: GithubPrWatchReason | null;
+}
+
+const WATCH_RUN_ID_PATTERN = /^[\w-]{1,64}$/;
+
+/** Cursor of a run that has not been polled yet. */
+export function startGithubPrWatchCursor(runId: string): string {
+  return JSON.stringify({ runId });
+}
+
+export function parseGithubPrWatchRun(cursorStateJson: string | null): GithubPrWatchRun | null {
+  if (cursorStateJson === null) {
+    return null;
+  }
+  let cursor: { runId?: unknown; firedReason?: unknown } | null;
+  try {
+    cursor = JSON.parse(cursorStateJson);
+  } catch {
+    return null;
+  }
+  const runId = cursor?.runId;
+  if (typeof runId !== "string" || !WATCH_RUN_ID_PATTERN.test(runId)) {
+    return null;
+  }
+  return {
+    runId,
+    firedReason: GITHUB_PR_WATCH_REASONS.find((reason) => reason === cursor?.firedReason) ?? null,
+  };
 }
 
 /**
