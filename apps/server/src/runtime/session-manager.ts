@@ -1201,6 +1201,7 @@ export interface PermissionPolicyParams {
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
   readonly additionalWritableRoots?: readonly string[];
+  readonly matchedFolders?: readonly ProjectRepository[];
   readonly protectedFolderRoots?: readonly string[];
   /** 承認理由に付ける、`protectedFolderRoots` の各フォルダの ID。 */
   readonly protectedFolderRepoIds?: ReadonlyMap<string, string>;
@@ -1228,22 +1229,49 @@ function escalate(code: PermissionEscalationCode): PermissionPolicyResult {
   return { outcome: "escalate", escalationReason: { code } };
 }
 
+function matchingFolderRoots(
+  input: unknown,
+  kind: string,
+  cwd: string | null,
+  roots: readonly string[],
+) {
+  if (!roots.length || (!WORKER_FILE_WRITE_TOOL_KINDS.has(kind) && kind !== "execute")) return [];
+  const touches = (paths: readonly string[]) =>
+    targetsProtectedFolder(input, kind === "execute", cwd, paths);
+  // 空集合でも一致する場合は解決不能。自動許可は止めるが、特定のフォルダには帰属させない。
+  return touches([]) ? [] : roots.filter((root) => touches([root]));
+}
+
+export function resolveFolderTargets(
+  input: unknown,
+  kind: string,
+  cwd: string,
+  folders: readonly ProjectRepository[],
+) {
+  const protectedFolderRoots = folders.map((folder) => folder.rootPath);
+  const roots = new Set(matchingFolderRoots(input, kind, cwd, protectedFolderRoots));
+  const matchedFolders = folders.filter(
+    (folder) => roots.has(folder.rootPath) && isCurrentLocalFolder(folder),
+  );
+  return { protectedFolderRoots, matchedFolders };
+}
+
 /** 保護フォルダに触れた要求について、どのフォルダかを特定する。 */
 function describeProtectedFolderEscalation(
   params: PermissionPolicyParams,
   roots: readonly string[],
 ): PermissionPolicyResult {
-  const touches = (candidates: readonly string[]) =>
-    targetsProtectedFolder(
-      params.rawInput,
-      params.toolKind === "execute",
-      params.worktreePath,
-      candidates,
-    );
-  // 対象のパスを解決できない要求は、保護フォルダがなくても一致する。触れたとは断定しない。
-  const root = touches([]) ? undefined : roots.find((candidate) => touches([candidate]));
+  const matched = params.matchedFolders;
+  const root = matched
+    ? matched[0]?.rootPath
+    : matchingFolderRoots(
+        params.rawInput,
+        params.toolKind,
+        params.toolCwd ?? params.worktreePath,
+        roots,
+      )[0];
   if (root === undefined) return escalate("outside_worktree");
-  const folderRepoId = params.protectedFolderRepoIds?.get(root);
+  const folderRepoId = matched?.[0]?.id ?? params.protectedFolderRepoIds?.get(root);
   const folderName = pathDisplayName(root);
   return {
     outcome: "escalate",
@@ -1347,7 +1375,7 @@ export function evaluatePermissionPolicyDetailed(
     targetsProtectedFolder(
       params.rawInput,
       params.toolKind === "execute",
-      params.worktreePath,
+      params.toolCwd ?? params.worktreePath,
       params.protectedFolderRoots,
     )
   )
@@ -8721,6 +8749,12 @@ export class SessionManager {
             )
           : [];
         const unassignedFolders = localFolders.filter((folder) => !writable.includes(folder));
+        const targets = resolveFolderTargets(
+          event.rawInput,
+          event.toolKind,
+          session.cwd,
+          unassignedFolders,
+        );
         const policyResult: PermissionPolicyResult = attachmentViolation
           ? DENY_COORDINATOR
           : evaluatePermissionPolicyDetailed({
@@ -8742,10 +8776,7 @@ export class SessionManager {
                 : {}),
               additionalReadableRoots,
               additionalWritableRoots: writable.map((folder) => folder.rootPath),
-              protectedFolderRoots: unassignedFolders.map((folder) => folder.rootPath),
-              protectedFolderRepoIds: new Map(
-                unassignedFolders.map((folder) => [folder.rootPath, folder.id]),
-              ),
+              ...targets,
               worktreePath:
                 role === "chat"
                   ? session.cwd
@@ -8823,17 +8854,7 @@ export class SessionManager {
         }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
-          folders:
-            WORKER_FILE_WRITE_TOOL_KINDS.has(event.toolKind) || event.toolKind === "execute"
-              ? unassignedFolders.filter((folder) =>
-                  targetsProtectedFolder(
-                    event.rawInput,
-                    event.toolKind === "execute",
-                    session.cwd,
-                    [folder.rootPath],
-                  ),
-                )
-              : [],
+          folders: targets.matchedFolders,
           recordDecision,
           permissionId,
           threadId,

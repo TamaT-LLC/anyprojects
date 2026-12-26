@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -18,6 +18,7 @@ import {
   evaluatePermissionPolicyDetailed,
   FolderTurnLocks,
   privilegedInputSummary,
+  resolveFolderTargets,
 } from "../src/runtime/session-manager.js";
 
 function fixture() {
@@ -885,6 +886,90 @@ describe("承認を求めた理由", () => {
     });
   });
 
+  it("解決不能な要求は自動許可せず、使用中や切断済みの無関係なフォルダは承認を妨げない", () => {
+    const worktreePath = realpathSync(fixture());
+    const busy = {
+      id: "busy",
+      projectId: "p",
+      kind: "folder" as const,
+      rootPath: realpathSync(fixture()),
+      isPrimary: false,
+      defaultBaseBranch: "",
+    };
+    const missing = { ...busy, id: "missing", rootPath: join(fixture(), "missing") };
+    const locks = new FolderTurnLocks();
+    locks.tryAcquire("other", busy.rootPath);
+    for (const command of ["echo file://remote-host/share/a.md", "pnpm test"]) {
+      const rawInput = { command };
+      const targets = resolveFolderTargets(rawInput, "execute", worktreePath, [busy, missing]);
+      expect(targets.matchedFolders).toEqual([]);
+      expect(
+        reasonOf({
+          ...base,
+          ...targets,
+          rawInput,
+          worktreePath,
+          permissionMode: command === "pnpm test" ? "standard" : "auto_trusted",
+        }),
+      ).toEqual({ code: command === "pnpm test" ? "standard_mode" : "outside_worktree" });
+      expect(() =>
+        locks.claimForApproval(
+          "chat",
+          targets.matchedFolders.map((f) => f.rootPath),
+        ),
+      ).not.toThrow();
+    }
+    const stale = { path: join(missing.rootPath, "a") };
+    const targets = resolveFolderTargets(stale, "edit", worktreePath, [missing]);
+    expect(targets.matchedFolders).toEqual([]);
+    expect(
+      reasonOf({
+        ...base,
+        ...targets,
+        rawInput: stale,
+        toolKind: "edit",
+        worktreePath,
+        permissionMode: "auto_trusted",
+      }),
+    ).toEqual({ code: "outside_worktree" });
+  });
+  it("実在する対象だけを承認理由とロックに使い、他ターンとの競合を拒否する", () => {
+    const cwd = realpathSync(fixture());
+    const docs = {
+      id: "docs",
+      projectId: "p",
+      kind: "folder" as const,
+      rootPath: realpathSync(fixture()),
+      isPrimary: false,
+      defaultBaseBranch: "",
+    };
+    const other = { ...docs, id: "other", rootPath: realpathSync(fixture()) };
+    const rawInput = { path: join(docs.rootPath, "new.md") };
+    const targets = resolveFolderTargets(rawInput, "edit", cwd, [other, docs]);
+    expect(targets.matchedFolders).toEqual([docs]);
+    expect(
+      reasonOf({
+        ...base,
+        ...targets,
+        rawInput,
+        toolKind: "edit",
+        worktreePath: cwd,
+        permissionMode: "auto_trusted",
+      }),
+    ).toMatchObject({ code: "unassigned_local_folder", folderRepoId: "docs" });
+    const locks = new FolderTurnLocks();
+    const approve = () =>
+      locks.claimForApproval(
+        "chat",
+        targets.matchedFolders.map((f) => f.rootPath),
+      );
+    locks.tryAcquire("worker", docs.rootPath);
+    expect(approve).toThrow(expect.objectContaining({ code: "THREAD_BUSY" }));
+    locks.release("worker");
+    approve();
+    expect(locks.tryAcquire("worker", docs.rootPath)).toBe(false);
+    expect(locks.tryAcquire("worker", other.rootPath)).toBe(true);
+  });
   it("対象のパスを解決できない場合は、特定のフォルダに触れたとは示さない", () => {
     expect(
       reasonOf({
