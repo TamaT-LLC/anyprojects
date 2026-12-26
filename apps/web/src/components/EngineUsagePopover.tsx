@@ -31,6 +31,7 @@ import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { EngineLogin, engineLoginKey, loginError } from "./EngineLogin.js";
 import { Icon } from "./Icon.js";
 import { resolveEffectiveCircuitState } from "./inspector-helpers.js";
+import { Badge, Button, Card, Notice } from "./ui/index.js";
 
 export function formatConsumptionSummary(c: EngineUsageEntry["consumption"] | undefined) {
   if (!c || (c.turnsLast24h === 0 && c.turnsLast7d === 0)) {
@@ -103,10 +104,10 @@ function MeterBarRow(props: {
   };
 
   return (
-    <div class="ap-usage-meter" data-tone={tone()} title={tooltip()}>
+    <div class="flex flex-col gap-1" data-tone={tone()} title={tooltip()}>
       <div class="ap-usage-meter-head">
         <span class="ap-usage-meter-label">{rowTitle()}</span>
-        <span class="ap-usage-meter-meta">
+        <span class="inline-flex shrink-0 items-baseline gap-1.5">
           <Show
             when={(() => {
               const v = usedPercent();
@@ -264,32 +265,33 @@ function EngineUsageCard(props: {
   const modelRows = () => consumption()?.byModel ?? [];
 
   return (
-    <section
+    <Card
+      padding="sm"
       class="ap-usage-card"
       data-usage-engine={props.engine}
       data-circuit-state={circuitState()}
     >
-      <div class="ap-usage-card-head">
-        <div class="ap-usage-engine-id">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="inline-flex min-w-0 items-center gap-1.5">
           <ProviderIcon engine={props.engine} />
-          <span class="ap-usage-engine-name">{ENGINE_META[props.engine].label}</span>
+          <span class="ap-usage-title">{ENGINE_META[props.engine].label}</span>
           <Show when={props.entry?.planLabel}>
-            {(plan) => <span class="ap-usage-plan-pill">{plan()}</span>}
+            {(plan) => <Badge class="block max-w-30 truncate">{plan()}</Badge>}
           </Show>
         </div>
-        <div class="ap-usage-card-status">
+        <div class="inline-flex shrink-0 items-center gap-1.5">
           <Show when={props.refreshing}>
             <span class="ap-usage-syncing">{tr("Syncing…")}</span>
           </Show>
           <Show when={circuitStatusLabel()}>
             {(label) => (
-              <span
-                class="ap-usage-status-pill"
+              <Badge
+                tone={circuitState() === "open" ? "danger" : "privileged"}
                 data-state={circuitState()}
                 title={props.circuit?.lastError ?? label()}
               >
                 {label()}
-              </span>
+              </Badge>
             )}
           </Show>
         </div>
@@ -307,7 +309,11 @@ function EngineUsageCard(props: {
         )}
       </Show>
       <Show when={circuitResetNote()}>
-        {(note) => <p class="ap-usage-circuit-note">{note()}</p>}
+        {(note) => (
+          <Notice tone="danger" role="status">
+            {note()}
+          </Notice>
+        )}
       </Show>
 
       <Show
@@ -322,7 +328,7 @@ function EngineUsageCard(props: {
           </p>
         }
       >
-        <div class="ap-usage-meters">
+        <div class="flex flex-col gap-1.5">
           <For each={percentPools()}>
             {(pool) => (
               <For each={pool.meters.filter((m) => m.usedPercent !== null)}>
@@ -341,7 +347,7 @@ function EngineUsageCard(props: {
       </Show>
 
       <Show when={balanceEntries().length > 0}>
-        <div class="ap-usage-balances">
+        <div class="flex flex-col gap-1 pt-0.5">
           <For each={balanceEntries()}>
             {(item) => <BalanceMeterRow pool={item.pool} meter={item.meter} />}
           </For>
@@ -360,16 +366,16 @@ function EngineUsageCard(props: {
                 {modelRows().length} {modelRows().length === 1 ? "model" : "models"}
               </span>
             </summary>
-            <div class="ap-usage-models-table">
+            <div class="mt-1.5 flex flex-col gap-1 pl-0.5">
               <For each={modelRows()}>
                 {(row) => {
                   const tok7 = formatCompactTokens(row.totalTokensLast7d);
                   return (
-                    <div class="ap-usage-model-row">
+                    <div class="flex items-center justify-between gap-2">
                       <span class="truncate" title={row.model ?? tr("Default")}>
                         {row.model ?? tr("Default")}
                       </span>
-                      <span class="font-mono shrink-0 text-zinc-400">
+                      <span class="font-mono shrink-0">
                         {row.turnsLast24h > 0
                           ? `${row.turnsLast24h}t / 24h`
                           : `${row.turnsLast7d}t / 7d`}
@@ -383,7 +389,7 @@ function EngineUsageCard(props: {
           </details>
         </Show>
       </div>
-    </section>
+    </Card>
   );
 }
 
@@ -506,7 +512,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
       }}
     >
       <header class="ap-usage-header">
-        <div class="ap-usage-title-group">
+        <div class="flex min-w-0 items-baseline gap-2">
           <h2 class="ap-usage-title">{tr("Engine usage")}</h2>
           <span class="ap-usage-updated">
             {isRefreshing()
@@ -516,11 +522,11 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
                 : tr("Local activity")}
           </span>
         </div>
-        <div class="ap-usage-header-actions">
+        <div class="inline-flex items-center gap-0.5">
           <Show when={props.canRefresh}>
-            <button
-              type="button"
-              class="ap-icon"
+            <Button
+              variant="ghost"
+              size="icon"
               aria-label={tr("Refresh usage and sign-in status")}
               data-refresh-engine-usage=""
               title={tr("Refresh usage and sign-in status")}
@@ -528,17 +534,17 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
               onClick={() => props.onRefresh()}
             >
               <Icon name={RefreshCw} size={14} class={isRefreshing() ? "animate-spin" : ""} />
-            </button>
+            </Button>
           </Show>
-          <button
-            type="button"
-            class="ap-icon"
+          <Button
+            variant="ghost"
+            size="icon"
             aria-label={tr("Close engine usage")}
             title={tr("Close")}
             onClick={(ev) => (ev.detail ? dismissSheet(dialog, props.onClose) : props.onClose())}
           >
             <Icon name={X} size={15} />
-          </button>
+          </Button>
         </div>
       </header>
 

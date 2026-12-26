@@ -6,6 +6,7 @@ import {
   type RuleDraftState,
   resolveRuleSubmission,
 } from "./shared-context-drafts.js";
+import { Button, Card, FieldLabel, Input, Notice, Select, Textarea } from "./ui/index.js";
 
 export interface RuleDraftActions {
   readonly draft: RuleDraftState | undefined;
@@ -30,7 +31,7 @@ export function RuleDraftCard(props: {
   readonly onSaved: (destination: RuleDestination) => void;
 }) {
   const id = createUniqueId();
-  let card!: HTMLElement;
+  let card!: HTMLDivElement;
   const sections = () => props.architecture?.sections ?? EMPTY_SECTIONS;
   const appending = () => props.draft.destination === "architecture" && !!props.draft.sectionId;
   const missing = () =>
@@ -54,7 +55,9 @@ export function RuleDraftCard(props: {
   ];
 
   return (
-    <section
+    <Card
+      role="region"
+      padding="sm"
       ref={card}
       tabIndex={-1}
       data-rule-draft
@@ -93,9 +96,9 @@ export function RuleDraftCard(props: {
             </For>
           </div>
           <Show when={props.draft.destination === "architecture"}>
-            <label class="ap-rule-field">
+            <FieldLabel>
               <span>{tr("Section")}</span>
-              <select
+              <Select
                 data-rule-section
                 onChange={(ev) => update({ sectionId: ev.currentTarget.value })}
               >
@@ -117,52 +120,58 @@ export function RuleDraftCard(props: {
                     {tr("Removed section")}
                   </option>
                 </Show>
-              </select>
-            </label>
+              </Select>
+            </FieldLabel>
           </Show>
           <Show
             when={!appending()}
             fallback={
-              <p role="status">
+              <Notice role="status">
                 {missing()
                   ? tr("This section no longer exists. Choose another one.")
                   : editing()
                     ? tr("You are editing this section below. Save or cancel that edit first.")
                     : tr("The rule is added to the end of this section.")}
-              </p>
+              </Notice>
             }
           >
-            <label class="ap-rule-field">
+            <FieldLabel>
               <span>{tr("Rule title")}</span>
-              <input
+              <Input
                 type="text"
                 data-rule-title
                 value={props.draft.title}
                 onInput={(ev) => update({ title: ev.currentTarget.value })}
                 required
               />
-            </label>
+            </FieldLabel>
           </Show>
-          <label class="ap-rule-field">
+          <FieldLabel>
             <span>{tr("Rule text")}</span>
-            <textarea
+            <Textarea
+              class="resize-y"
               rows={5}
               data-rule-body
               value={props.draft.body}
               onInput={(ev) => update({ body: ev.currentTarget.value })}
               required
             />
-          </label>
-          <div class="ap-rule-actions">
-            <button type="button" onClick={() => props.actions.onChange(props.projectId, null)}>
+          </FieldLabel>
+          <div class="flex flex-wrap justify-end gap-2">
+            <Button onClick={() => props.actions.onChange(props.projectId, null)}>
               {tr("Discard draft")}
-            </button>
-            <button type="submit" data-save-rule disabled={!submission() || editing()}>
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              data-save-rule
+              disabled={!submission() || editing()}
+            >
               {props.actions.saving ? tr("Saving…") : tr("Save rule")}
-            </button>
+            </Button>
           </div>
         </fieldset>
       </form>
-    </section>
+    </Card>
   );
 }
