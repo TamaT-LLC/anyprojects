@@ -24,7 +24,7 @@ export function isAbsolutePreviewPath(path: string): boolean {
 export function isPathSegmentName(name: string): boolean {
   return (
     name.trim().length > 0 &&
-    !/[\\/\p{Cc}\p{Zl}\p{Zp}\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(name) &&
+    !/[\\/\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) &&
     !/^[a-z]:/i.test(name) &&
     name !== "." &&
     !name.includes("..")

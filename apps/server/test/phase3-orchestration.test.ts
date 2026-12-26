@@ -335,9 +335,11 @@ rl.on("line", async (line) => {
 
     if (promptText.includes("SCENARIO:SILENT_COORDINATOR")) return;
 
-    // 危険なモードへ移り、session/cancel にも応答しない。
+    // 危険なモードへ移り、session/cancel に応答せず、停止にも時間がかかる。
     if (promptText.includes("SCENARIO:UNSAFE_MODE")) {
       activePromptRpcId = null;
+      setInterval(() => undefined, 1_000);
+      process.on("SIGTERM", () => setTimeout(() => process.exit(0), 400));
       sendUpdate(sessionId, {
         sessionUpdate: "current_mode_update",
         currentModeId: "bypassPermissions",
@@ -2606,9 +2608,10 @@ it("ターン中に Claude の権限モードを戻せなければ、ターン�
       "could not return to permission mode",
     );
     expect(server.mainDb.getLatestEngineSession("coord")?.status).toBe("crashed");
+    // 同じ作業領域の次のターンと並行しないよう、停止を確認してからターンを失敗にする。
     const pid = Number(readJsonlLog(logPath).find((e) => e["event"] === "session_prompt")?.["pid"]);
     expect(pid).toBeGreaterThan(0);
-    await expect.poll(() => isProcessAlive(pid), { timeout: 5_000, interval: 25 }).toBe(false);
+    expect(isProcessAlive(pid)).toBe(false);
   } finally {
     await client.close();
   }

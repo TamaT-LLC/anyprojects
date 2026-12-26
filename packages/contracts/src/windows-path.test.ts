@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { parsePermissionEscalationReason } from "./domain.js";
+import { parsePermissionEscalationReason } from "./permission-escalation.js";
 import { isUnsafeWindowsPath, pathDisplayName } from "./windows-path.js";
 
 it("ドライブの区切りだけを許可し、共有・デバイス・代替ストリーム・末尾の別名を拒否する", () => {
@@ -87,6 +87,9 @@ it("承認理由のフォルダ名は、パスになりうる値だけを捨て�
     "a\u0000b",
     "a\nb",
     "a\u202eb",
+    "a\u061cb",
+    "a\u200bb",
+    "\ufeffdocs",
     1,
   ])
     expect(parsePermissionEscalationReason({ ...base, folderName }), String(folderName)).toEqual(

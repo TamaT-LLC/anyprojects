@@ -5325,6 +5325,36 @@ export class SessionManager {
     return disposal;
   }
 
+  /**
+   * ターンの途中で信頼できなくなったセッションを破棄する。`sessions` からの除外と破棄の追跡を
+   * 同期的に行い、後続のターンや Worktree の削除が必ず停止を待つようにする。
+   */
+  private discardTurnSession(turnCtx: ActiveTurnContext, session: SessionHandle): Promise<void> {
+    const { threadId, turnId } = turnCtx;
+    void session.client.cancel().catch(() => undefined);
+    if (this.sessions.get(threadId) === session) {
+      this.sessions.delete(threadId);
+    }
+    const remaining = this.deferredSessionDisposals
+      .get(turnId)
+      ?.filter((handle) => handle !== session);
+    if (remaining?.length) {
+      this.deferredSessionDisposals.set(turnId, remaining);
+    } else {
+      this.deferredSessionDisposals.delete(turnId);
+    }
+    if (!this.shuttingDown) {
+      try {
+        // Mark the discarded session crashed so the next turn starts a fresh session/new
+        // with deterministic crash_recovery rehydration instead of reloading a wedged session.
+        this.mainDb.markEngineSessionCrashedIfActive(session.engineSessionId);
+      } catch {
+        // ignore if DB closed
+      }
+    }
+    return this.trackSessionDisposal(session);
+  }
+
   private async disposeSessionHandle(handle: SessionHandle): Promise<void> {
     if (handle.capabilityToken) {
       this.udsMcpServer?.revokeToken(handle.capabilityToken);
@@ -6218,47 +6248,22 @@ export class SessionManager {
       const discardSession =
         err instanceof PermissionModeRecoveryError ||
         (err instanceof AcpEngineError && err.timedOut);
-      if (discardSession && !this.abortedForCrashTest && turnCtx.sessionHandle?.unsubscribeEvents) {
-        // Stop queueing new ACP notifications while draining already-queued events in eventChain.
-        turnCtx.sessionHandle.unsubscribeEvents();
-        turnCtx.sessionHandle.unsubscribeEvents = null;
-      }
+      const disposal =
+        discardSession && !this.abortedForCrashTest && turnCtx.sessionHandle
+          ? this.discardTurnSession(turnCtx, turnCtx.sessionHandle)
+          : undefined;
+      // Drain already-queued events before settling the turn.
       await turnCtx.eventChain.catch(() => undefined);
-      if (discardSession && turnCtx.sessionHandle) {
+      if (disposal) {
         turnCtx.finished = true;
+        this.clearPendingPermissionsForTurn(turnId, true);
+        this.clearPendingElicitationsForTurn(turnId, true);
+        // 停止前に FailTurn を確定すると、同じ作業領域で次のターンが並行して始まりうる。
+        await disposal;
       }
 
       if (this.abortedForCrashTest) {
         return;
-      }
-
-      if (discardSession && turnCtx.sessionHandle) {
-        const staleSession = turnCtx.sessionHandle;
-        this.clearPendingPermissionsForTurn(turnId, true);
-        this.clearPendingElicitationsForTurn(turnId, true);
-        await staleSession.client.cancel().catch(() => undefined);
-        if (this.sessions.get(threadId) === staleSession) {
-          this.sessions.delete(threadId);
-        }
-        const deferred = this.deferredSessionDisposals.get(turnId);
-        if (deferred) {
-          const remaining = deferred.filter((handle) => handle !== staleSession);
-          if (remaining.length > 0) {
-            this.deferredSessionDisposals.set(turnId, remaining);
-          } else {
-            this.deferredSessionDisposals.delete(turnId);
-          }
-        }
-        if (!this.shuttingDown) {
-          try {
-            // Mark the discarded session crashed so the next turn starts a fresh session/new
-            // with deterministic crash_recovery rehydration instead of reloading a wedged session.
-            this.mainDb.markEngineSessionCrashedIfActive(staleSession.engineSessionId);
-          } catch {
-            // ignore if DB closed
-          }
-        }
-        void this.trackSessionDisposal(staleSession);
       }
 
       if (

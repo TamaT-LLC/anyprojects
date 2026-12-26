@@ -12,7 +12,6 @@ import type {
   InboxItemKind,
   MaxRepairAttempts,
   PermissionDecision,
-  PermissionEscalationReason,
   PermissionMode,
   PermissionOrigin,
   ProjectRepositoryKind,
@@ -61,6 +60,7 @@ import type {
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { MediaArtifact } from "./media.js";
+import type { PermissionEscalationReason } from "./permission-escalation.js";
 import type { PrivilegedCommandFailure, PrivilegedCommandRequest } from "./privileged-command.js";
 import type { RemoteScope } from "./remote.js";
 import type {

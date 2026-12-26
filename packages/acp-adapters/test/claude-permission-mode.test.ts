@@ -556,4 +556,176 @@ describe("Claude permission mode", () => {
       await second;
     },
   );
+
+  /** ターンを始めて auto へ移し、`session/prompt` と `session/set_mode` の要求を保留する。 */
+  const driftDuringTurn = async (handlers: Record<string, Handler> = {}) => {
+    const prompts: Request[] = [];
+    const modeRequests: Request[] = [];
+    const server = serve({
+      "session/new": (request, s) =>
+        s.reply(request, { sessionId: "s1", configOptions: [modeOption("default")] }),
+      "session/prompt": (request) => prompts.push(request),
+      "session/set_mode": (request) => modeRequests.push(request),
+      ...handlers,
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    const turn = server.client.prompt({ prompt: "go" });
+    await expect.poll(() => prompts.length).toBe(1);
+    server.update(modeUpdate("auto"));
+    await expect.poll(() => modeRequests.length).toBe(1);
+    return {
+      server,
+      turn,
+      modeRequests,
+      refused: { id: modeRequests[0]?.id, error: { code: -32603, message: "refused" } },
+      restored: { id: modeRequests[0]?.id, result: {} },
+      ended: { id: prompts[0]?.id, result: { stopReason: "end_turn" } },
+    };
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  describe("復旧の結果とターンの完了が前後する場合", () => {
+    it.each(["拒否、完了", "完了、拒否", "完了の後に拒否"])(
+      "%s の順に届いても、ターンを正常終了にしない",
+      async (order) => {
+        const { server, turn, refused, ended } = await driftDuringTurn();
+        const rejected = expect(turn).rejects.toBeInstanceOf(PermissionModeRecoveryError);
+        if (order === "拒否、完了") server.send(refused, ended);
+        else if (order === "完了、拒否") server.send(ended, refused);
+        else {
+          server.send(ended);
+          await pause();
+          server.send(refused);
+        }
+        await rejected;
+        expect(server.events.filter((event) => event.type === "TurnEnded")).toEqual([]);
+      },
+    );
+
+    it("完了が先に届いても、復旧を確認してから正常終了にする", async () => {
+      const { server, turn, restored, ended } = await driftDuringTurn();
+      server.send(ended);
+      await pause();
+      expect(server.events.filter((event) => event.type === "TurnEnded")).toEqual([]);
+      server.send(restored);
+      await expect(turn).resolves.toMatchObject({ stopReason: "end_turn" });
+    });
+  });
+
+  describe("設定変更を待つ間に届いた通知", () => {
+    const modelOption = (currentValue: string) => ({
+      id: "model",
+      category: "model",
+      type: "select",
+      currentValue,
+    });
+
+    it("古い応答で、モードも設定の一覧も巻き戻さない", async () => {
+      const server = serve({
+        "session/new": newIn("default"),
+        "session/set_config_option": (request, s) =>
+          s.send(
+            notice({
+              sessionUpdate: "config_option_update",
+              configOptions: [modelOption("newer"), modeOption("default")],
+            }),
+            {
+              id: request.id,
+              result: { configOptions: [modelOption("older"), modeOption("auto")] },
+            },
+          ),
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      await server.client.setModel("older");
+      await server.client.prompt({ prompt: "go" });
+      expect(server.client).toHaveProperty(
+        "sessionConfigOptions",
+        expect.arrayContaining([modelOption("newer")]),
+      );
+      expect(server.calls("session/set_mode")).toEqual([]);
+    });
+  });
+
+  it("load の再生通知だけで広告された mode オプションでも戻す", async () => {
+    const server = serve({
+      "session/load": (request, s) =>
+        s.send(notice(optionUpdate("auto")), { id: request.id, result: {} }),
+      "session/set_mode": (request, s) => s.fail(request, -32601),
+      "session/set_config_option": (request, s) =>
+        s.reply(request, { configOptions: [modeOption("default")] }),
+    });
+    await server.client.initialize();
+    await server.client.loadSession({ sessionId: "s1" });
+    expect(server.calls("session/set_config_option")).toEqual([
+      { sessionId: "s1", configId: "mode", value: "default" },
+    ]);
+  });
+
+  describe("ターン中の plan", () => {
+    it("set_mode が使えなくても、代わりの要求で解除しない", async () => {
+      const { server, turn, modeRequests, ended } = await driftDuringTurn();
+      server.update(modeUpdate("plan"));
+      server.fail(modeRequests[0] as Request, -32601);
+      await pause();
+      server.send(ended);
+      await expect(turn).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(server.calls("session/set_config_option")).toEqual([]);
+      expect(modeRequests).toHaveLength(1);
+    });
+
+    it("復旧の応答より先にターンが完了しても、そのターンでは解除しない", async () => {
+      const { server, turn, modeRequests, restored, ended } = await driftDuringTurn();
+      server.send(notice(modeUpdate("plan")), ended, restored);
+      await expect(turn).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(modeRequests).toHaveLength(1);
+      void server.client.prompt({ prompt: "next" }).catch(() => undefined);
+      await expect.poll(() => modeRequests.length).toBe(2);
+    });
+
+    it("同じセッションの別のプロンプトが先に終わっても維持する", async () => {
+      const prompts: Request[] = [];
+      const server = serve({
+        "session/new": newIn("default"),
+        "session/prompt": (request) => prompts.push(request),
+      });
+      await server.client.initialize();
+      await server.client.newSession();
+      const first = server.client.prompt({ prompt: "one" });
+      const second = server.client.prompt({ prompt: "two" });
+      await expect.poll(() => prompts.length).toBe(2);
+      server.reply(prompts[1] as Request, { stopReason: "end_turn" });
+      await second;
+      server.update(modeUpdate("plan"));
+      await pause();
+      expect(server.calls("session/set_mode")).toEqual([]);
+      server.reply(prompts[0] as Request, { stopReason: "end_turn" });
+      await first;
+    });
+  });
+
+  it("別セッションの通知が大量に届いても、保持数を抑えて使用中の状態を残す", async () => {
+    const prompts: Request[] = [];
+    const server = serve({
+      "session/new": newIn("default"),
+      "session/prompt": (request) => prompts.push(request),
+    });
+    await server.client.initialize();
+    await server.client.newSession();
+    const turn = server.client.prompt({ prompt: "go" });
+    await expect.poll(() => prompts.length).toBe(1);
+    server.update(modeUpdate("plan"));
+    for (let i = 0; i < 200; i += 1) server.update(modeUpdate("auto"), `other-${i}`);
+    server.reply(prompts[0] as Request, { stopReason: "end_turn" });
+    await turn;
+    const { sessionSettings } = server.client as unknown as {
+      sessionSettings: Map<string, unknown>;
+    };
+    expect(sessionSettings.size).toBe(64);
+    expect(sessionSettings.has("s1")).toBe(true);
+    expect(sessionSettings.has("other-199")).toBe(true);
+    void server.client.prompt({ prompt: "next" }).catch(() => undefined);
+    await expect.poll(() => server.calls("session/set_mode")).toEqual([setDefault]);
+  });
 });

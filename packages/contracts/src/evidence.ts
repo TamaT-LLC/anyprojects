@@ -1,5 +1,6 @@
-import type { PermissionEscalationReason, TrustLevel } from "./domain.js";
+import type { TrustLevel } from "./domain.js";
 import type { EngineId } from "./engines.js";
+import type { PermissionEscalationReason } from "./permission-escalation.js";
 import type {
   ModelFamily,
   ReviewIndependence,

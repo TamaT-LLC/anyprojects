@@ -180,7 +180,7 @@ Always run Claude ACP sessions in `default` (Manual) so the `PermissionMode` abo
 * When a response, `current_mode_update` or `config_option_update` reports another mode, restore it with `session/set_mode`. On `-32601`, change the advertised `mode` option with `session/set_config_option`.
 * Record notifications per session ID in arrival order. A `default` in a response must not cancel out a notification that arrived while waiting for it. This includes notifications that arrive before the `session/new` or `session/load` response.
 * Restore the mode during a turn as well. Keep `plan` until the next turn so plan approval still works.
-* If the mode cannot be restored, stop before starting the session or sending `session/prompt`. During a turn, send `session/cancel`, fail the turn without waiting for a reply and discard the agent process.
+* If the mode cannot be restored, stop before starting the session or sending `session/prompt`. During a turn, send `session/cancel` and discard the agent process without waiting for a reply. Fail the turn once the process has stopped. If the turn's response arrives first, do not complete the turn until the restore result is known.
 * Send nothing to adapters that report no mode.
 
 #### Why approval was requested (`escalationReason`)

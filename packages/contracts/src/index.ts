@@ -16,6 +16,7 @@ export * from "./i18n.js";
 export * from "./library.js";
 export * from "./media.js";
 export * from "./permission-envelope.js";
+export * from "./permission-escalation.js";
 export * from "./privileged-command.js";
 export * from "./protocol.js";
 export * from "./remote.js";
