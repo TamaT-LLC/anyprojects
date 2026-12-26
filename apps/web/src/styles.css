@@ -947,6 +947,13 @@
 .ap-config {
   color: var(--muted);
   font-size: 12px;
+  margin-left: auto;
+  flex: 0 1 auto;
+}
+@container workspace (width >= 800px) {
+  .ap-controls:has(.ap-config) .ap-actions {
+    margin-left: 0;
+  }
 }
 .ap-send,
 .ap-stop,
@@ -1113,9 +1120,6 @@
   }
   .ap-config {
     display: none;
-  }
-  .ap-controls .ap-actions {
-    flex-shrink: 0;
   }
 }
 @container workspace (width < 600px) {

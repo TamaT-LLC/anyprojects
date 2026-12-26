@@ -28,6 +28,7 @@ const [leftOpen, setLeftOpen] = createSignal(true);
 const [rightOpen, setRightOpen] = createSignal(false);
 const [rightPanel, setRightPanel] = createSignal("context");
 const [draft, setDraft] = createSignal("");
+const [modelId, setModelId] = createSignal("gemini-carbon");
 const [effort, setEffort] = createSignal(null);
 const [permissionMode, setPermissionMode] = createSignal("auto_trusted");
 
@@ -94,6 +95,11 @@ const modelHistory = {
           label: "Gemini Carbon",
           efforts: ["low", "medium", "high", "xhigh"],
         },
+        {
+          id: "gemini-carbon-ultra-max-length",
+          label: "Gemini Carbon Ultra Preview 2026 Extended Enterprise Edition",
+          efforts: ["low", "medium", "high", "xhigh"],
+        },
       ],
       fetchFailed: false,
     },
@@ -109,6 +115,7 @@ function FixtureApp() {
   });
   const thread = () => ({
     ...baseThread,
+    preferredModel: modelId(),
     preferredEffort: effort(),
   });
   return (
@@ -235,6 +242,9 @@ window.__composerFixture = {
   setDraft(text) {
     setDraft(text);
   },
+  setModel(id) {
+    setModelId(id);
+  },
   setEffort(level) {
     setEffort(level);
   },
@@ -262,6 +272,7 @@ interface LayoutMetrics {
   readonly coarsePointer: boolean;
   readonly controlsClientWidth: number;
   readonly controlsScrollWidth: number;
+  readonly controlsRight: number;
   readonly controlsHeight: number;
   readonly settingsOpen: string | null;
   readonly permissionSelectWidth: number;
@@ -454,12 +465,43 @@ class ChromeCdpSession {
   }
 
   async close() {
+    const exitPromise =
+      this.child.exitCode !== null || this.child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(killTimer);
+              this.child.off("exit", done);
+              this.child.off("close", done);
+              resolve();
+            };
+            const killTimer = setTimeout(() => {
+              if (this.child.exitCode === null && this.child.signalCode === null) {
+                try {
+                  this.child.kill("SIGKILL");
+                } catch {
+                  // ignore if process already exited
+                }
+              }
+            }, 3_000);
+            killTimer.unref();
+            this.child.once("exit", done);
+            this.child.once("close", done);
+          });
+
     try {
       await this.rpc("Browser.close");
     } catch {
       // ignore if already closing
     }
-    this.child.kill("SIGTERM");
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      try {
+        this.child.kill("SIGTERM");
+      } catch {
+        // ignore if process already exited
+      }
+    }
+    await exitPromise;
   }
 }
 
@@ -523,6 +565,7 @@ const measureScript = `(() => {
     coarsePointer: window.matchMedia("(pointer: coarse)").matches,
     controlsClientWidth: controls.clientWidth,
     controlsScrollWidth: controls.scrollWidth,
+    controlsRight: controlsRect.right,
     controlsHeight: Math.round(controlsRect.height),
     settingsOpen: controls.getAttribute("data-settings"),
     permissionSelectWidth: Math.round(permSelectRect.width),
@@ -562,6 +605,10 @@ function assertSingleRowDesktop(metrics: LayoutMetrics, label: string) {
       Math.abs(item.centerY - baseCenterY),
       `${label}: item ${item.selector} wrapped onto another row (centerY=${item.centerY}, base=${baseCenterY})`,
     ).toBeLessThanOrEqual(4);
+    expect(
+      item.right,
+      `${label}: item ${item.selector} overflowed controls right edge (${item.right} > ${metrics.controlsRight})`,
+    ).toBeLessThanOrEqual(metrics.controlsRight + 0.5);
   }
   expect(metrics.controlsHeight, `${label}: toolbar height`).toBeLessThanOrEqual(58);
 }
@@ -634,7 +681,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
 
           // 1. 1280x800 fine pointer: left sidebar open, right inspector closed
           await chrome.evaluate(
-            `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setDraft(""); window.__composerFixture.setEffort(null);`,
+            `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setModel("gemini-carbon"); window.__composerFixture.setDraft(""); window.__composerFixture.setEffort(null);`,
           );
           await chrome.setViewport(1280, 800, { mobile: false });
           const desktopWide = await measure();
@@ -660,6 +707,29 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             return next;
           })()`);
           expect(changedMode).toBe("standard");
+
+          // 1c. Wide container (>= 800px) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setModel("gemini-carbon-ultra-max-length"); window.__composerFixture.setEffort("xhigh"); window.__composerFixture.setDraft("/ar");`,
+          );
+          await chrome.setViewport(1280, 800, { mobile: false });
+          const desktopMaxWide = await measure();
+          expect(desktopMaxWide.configVisible).toBe(true);
+          assertSingleRowDesktop(desktopMaxWide, `1280x800-${lang}-max-model-ar`);
+          await snap(`1280x800-${lang}-max-model-ar`);
+
+          // 1d. 820px main width (>= 800px lower edge) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          await chrome.evaluate(
+            `window.__composerFixture.setPanels({ left: false, right: false });`,
+          );
+          await chrome.setViewport(820, 800, { mobile: false });
+          const main820Max = await measure();
+          expect(main820Max.mainWidth).toBeGreaterThanOrEqual(800);
+          expect(main820Max.configVisible).toBe(true);
+          assertSingleRowDesktop(main820Max, `820x800-${lang}-max-model-ar`);
+          await snap(`820x800-${lang}-max-model-ar`);
+
+          await chrome.evaluate(`window.__composerFixture.setModel("gemini-carbon");`);
 
           // 2. 1280x800 fine pointer: both sidebars open + /btw badge + Extra high effort
           await chrome.evaluate(
