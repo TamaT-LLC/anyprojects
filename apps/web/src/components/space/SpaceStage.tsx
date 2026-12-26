@@ -134,7 +134,6 @@ export function SpaceStage(props: {
           avatarTarget={
             space.avatarsOpen() && !space.avatarsLoading() ? space.avatarTarget() : null
           }
-          initialState={space.avatarState()}
           onStateChange={space.updateAvatars}
         />
       </Show>

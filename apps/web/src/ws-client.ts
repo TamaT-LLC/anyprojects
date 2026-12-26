@@ -659,6 +659,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const { store } = options;
   const { acceptEpoch, desktopTokenHostId: optionsHostId } = options;
   let foreground = options.foreground ?? true;
+  // 非プール接続では workspaceVerified が初期状態でも true。VRM は現接続の明示的な local snapshot を待つ。
+  const [localAvatarSnapshot, setLocalAvatarSnapshot] = createSignal(false);
   const [workspaceVerified, setWorkspaceVerified] = createSignal(!acceptEpoch);
   const [duplicateOf, setDuplicateOf] = createSignal<string | null>(null);
   let activeWsUrl = options.url === null ? "" : resolveWsUrl(options.url);
@@ -2137,6 +2139,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     });
   }
   function getSpaceAvatarsHttpTarget() {
+    if (!localAvatarSnapshot() || surfaceHost() !== "local" || pairingToken !== null) return null;
     if (store.state.authContext.mode !== "local") return null;
     const target = getAttachmentHttpTarget();
     return target
@@ -2457,6 +2460,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const hostSnapshotRequired = !!acceptEpoch || !!options.requireFreshDesktopSnapshot;
 
   function invalidateHostSnapshot() {
+    setLocalAvatarSnapshot(false);
     if (acceptEpoch) setWorkspaceVerified(false);
     if (hostSnapshotRequired) store.clearDaemonStatus();
   }
@@ -2547,6 +2551,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }),
     );
     socket = ws;
+    const connectedHost = surfaceHost();
 
     ws.onopen = () => {
       if (socket !== ws || disposed) {
@@ -2835,6 +2840,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       batch(() => {
         store.applyFrame(parsed);
         if (parsed.t === "snapshot") {
+          setLocalAvatarSnapshot(
+            connectedHost === "local" && parsed.state.authContext?.mode === "local",
+          );
           needsReconnectSnapshot = false;
           if (parsed.requestId !== undefined) pendingSnapshots.length = 0;
           setSpaceRequest(undefined);
@@ -3038,6 +3046,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
     }
 
+    setLocalAvatarSnapshot(false);
     activeWsUrl = resolveWsUrl(next.url);
     if (next.createSocket !== undefined) {
       activeCreateSocket = next.createSocket;
