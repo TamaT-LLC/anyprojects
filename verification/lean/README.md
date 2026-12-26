@@ -124,7 +124,7 @@ SpaceSafety.spaceSafety_invariants combines six lemmas on URIs, bounds and human
 
 - `SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm`
 - `SpaceSafety.avatar_cas_strictly_local_only`
-- `SpaceSafety.stable_slots_preserve_active_positions`
+- `SpaceSafety.stable_slots_preserve_active_positions` — reserve_spec and fill_spec ensure unique output slots even after collisions and preserve prior positions when surviving IDs have distinct slots.
 - `SpaceSafety.folder_lock_projection_redacts_paths_and_hidden_threads`
 - `SpaceSafety.drawer_action_guard_blocks_project_or_gen_mismatch`
 - `SpaceSafety.render_loop_zero_fps_when_hidden_or_idle`

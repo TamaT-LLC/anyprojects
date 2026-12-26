@@ -19,7 +19,7 @@ TLC explores every reachable state in the bounded TLA+ models of AnyProjects orc
 | **VerificationAdoptGate** | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 states / 647 steps | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 states, 36 arrows) | Phase 7 separates a `finish(done)` claim from `RUN_VERIFICATION` at `CompleteTurn`, and `contract_partial` from `full_adoptable` and `adoptable`. Live edits or base advances invalidate evidence and require reverification. PR operations preserve prior base advances. Repairs stop on `surface_touched`, `same_digest`, `base_advanced` or exhaustion. User turns supersede late results, which are recorded without effects. `turnSeq \in 1..3` exercises repair reachability after late results. Recovery steps 4–5 invalidate interrupted work and approvals. |
 | **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 states / 81 steps | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 states, 56 arrows) | Phase 7.5 verified fan-in (`contract` → parallel `impl1` / `impl2` → `audit`). Siblings continue during decisions. Crashes during `running` / `verifying` or denied verification lead to `blocked`, recovery or cancellation. A base advance during or after audit requires another audit, invalidates pending `adopt` and safely absorbs late `superseded_by_reverification` interruptions. |
 | **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 states / 94 steps | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 states, 21 arrows) | Phase 9 CAS (`absent` → `staging` → `published` → `evicted`). Order in-memory leases (`leaseCount`), streams (`activeStreams`), durable references (`dbRefCount` for `availability = "available"`) and `MediaArtifactsEvicted` recording (`evictionEventRecorded`). Reimporting a duplicate SHA-256 cancels eviction. Startup collects crash orphans. |
-| SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 432 states / 4,212 steps | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Single subscription, locks and render suspension in Space |
+| SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 states / 4,315 steps | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Single subscription, locks and render suspension in Space |
 
 Every model stays within the 500-state limit of `statechart`. TLC runs its standard `NoDeadlock` check with no nonterminal state hidden by `Done`.
 
@@ -108,9 +108,9 @@ Both the owner and another sender can attempt submission. The model tracks a sec
 
 ### 2.10 `SpaceSubscriptionAndLockSync`
 
-Checks late P1 → P2 → P1 snapshots, one subscription, catalog retention, decisions, lock epochs and render suspension across 432 states and 4,212 steps.
+Checks late P1 → P2 → P1 snapshots, one subscription, catalog retention, decisions, lock epochs and render suspension across 483 states and 4,315 steps.
 
-`TypeOK`, `SingleProjectSubscription`, `CrossProjectCatalogPreservedOnProjectSnapshot`, `NoStaleCrossProjectDrawerAction`, `MonotoneLockRevisionAndEpochReset`, `ZeroFpsWhenHiddenOrStationary`, `NoDeadlock`
+`TypeOK`, `SingleProjectSubscription`, `CrossProjectCatalogPreservedOnProjectSnapshot`, `NoStaleCrossProjectDrawerAction`, `MonotoneLockRevisionAndEpochReset`, `ZeroFpsWhenHiddenOrStationary`, `NoDeadlock`, `NoStaleEpochLockAccepted`
 
 ## 3. Running the Checks
 

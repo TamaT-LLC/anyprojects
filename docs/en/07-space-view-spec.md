@@ -44,7 +44,11 @@ Require authContext.mode === "local" for upload, deletion, assignment and raw bi
 
 The server checks GLB 2.0 magic, total length, four-byte alignment, initial JSON (strict UTF-8, up to 4 MiB and depth 64) and a single BIN required when a buffer exists. Reject duplicate chunks, trailing bytes, every uri including external, relative, data: and blob:, and ordinary GLB. Require distinct valid hips and head nodes in VRM 1.0 VRMC_vrm or 0.x VRM.
 
-Check bufferView and accessor references, bounds and strides. Limit primitives to 512, vertices to 300,000, joints to 256, images and textures to 64 each and PNG / JPEG dimensions to 4096 per side. Reject sparse accessors and compressed extensions whose decoded sizes are unchecked (EXT_meshopt_compression and KHR_draco_mesh_compression). At render time Three.js LoadingManager also blocks external URIs by default.
+Check bufferView and accessor references, bounds and strides. Allow up to 512 primitives and 300,000 vertices both per primitive and in total. Count each POSITION accessor index once toward the total. Limit joints to 256 per skin and overall. Reject duplicates within a skin and count shared joint node indices only once across skins. Allow 64 images and 64 textures, limit each PNG / JPEG dimension to 4096 and reject sparse accessors.
+
+Only the following 15 extensions are allowed in extensionsRequired, extensionsUsed and extensions objects at any depth. `VRM`, `VRMC_vrm`, `VRMC_springBone`, `VRMC_materials_mtoon`, `VRMC_materials_hdr_emissiveMultiplier`, `VRMC_node_constraint`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_texture_transform`, `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_clearcoat`, `KHR_materials_sheen`.
+
+At render time Three.js LoadingManager also blocks external URIs by default.
 
 After validation store atomically at `<dataDir>/avatars/<sha256>.bin` (directory 0700, file 0600, O_NOFOLLOW). Limit each asset to 50 MiB and the collection to 500 MiB and 20 entries. Collect only unreferenced assets. Use SQLite v27 avatar_assets and avatar_slots and keep binaries out of event_log.
 

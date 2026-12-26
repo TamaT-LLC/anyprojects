@@ -260,3 +260,52 @@ it("keeps sibling slots, attaches reviewers and budgets YOU", () => {
   expect(next.rooms[0]?.booths[0]?.candidates[0]?.threadId).toBe("d");
   expect(next.rooms[0]?.folderStudios[0]?.lock.held).toBe(true);
 });
+
+describe("VRM の共有資源と拡張", () => {
+  it.each([
+    "KHR_meshopt_compression",
+    "EXT_meshopt_compression",
+    "KHR_draco_mesh_compression",
+    "KHR_texture_basisu",
+    "EXT_texture_webp",
+    "VENDOR_unknown",
+  ])("未対応の %s を宣言と入れ子の両方で拒否する", (name) => {
+    for (const changes of [
+      { extensionsRequired: [name] },
+      { extensionsUsed: [name] },
+      { materials: [{ extensions: { [name]: {} } }] },
+    ])
+      expect(validateVrmGlbBinary(glb(changes))).toBe(false);
+  });
+  it("許可した拡張内でも URI を拒否する", () => {
+    const name = "VRMC_materials_mtoon";
+    const model = (payload: object) =>
+      glb({
+        extensionsUsed: [name],
+        extensionsRequired: [name],
+        materials: [{ extensions: { [name]: payload } }],
+      });
+    expect(validateVrmGlbBinary(model({}))).toBe(true);
+    expect(validateVrmGlbBinary(model({ nested: { uri: "a" } }))).toBe(false);
+  });
+  it("4個の skin で200関節を共有できるが、合計超過と同一 skin 内の重複は拒否する", () => {
+    const nodes = Array.from({ length: 257 }, () => ({}));
+    const joints = Array.from({ length: 200 }, (_, i) => i);
+    const meshes = Array.from({ length: 4 }, () => base.meshes[0]);
+    const model = (last: number[]) =>
+      glb({ nodes, meshes, skins: [{ joints }, { joints }, { joints }, { joints: last }] });
+    expect(validateVrmGlbBinary(model(joints))).toBe(true);
+    expect(validateVrmGlbBinary(model(joints.map((i) => i + 57)))).toBe(false);
+    expect(validateVrmGlbBinary(model([1, 1]))).toBe(false);
+  });
+  it("POSITION は共有可能でプリミティブは個別に数える", () => {
+    const model = (second: number) =>
+      glb({
+        accessors: [...base.accessors, ...base.accessors],
+        meshes: [{ primitives: [0, second].map((POSITION) => ({ attributes: { POSITION } })) }],
+      });
+    expect(validateVrmGlbBinary(model(0), { maxVertices: 1 })).toBe(true);
+    expect(validateVrmGlbBinary(model(0), { maxPrimitives: 1 })).toBe(false);
+    expect(validateVrmGlbBinary(model(1), { maxVertices: 1 })).toBe(false);
+  });
+});

@@ -19,7 +19,7 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 | VerificationAdoptGate | [`verification-adopt-gate/VerificationAdoptGate.tla`](./verification-adopt-gate/VerificationAdoptGate.tla) | 421 状態 / 647 ステップ | [`out/chart.mmd`](./verification-adopt-gate/out/chart.mmd) (18 状態・36 矢印) | Phase 7 Evidence Plane ゲート (`finish(done)` 申告→`CompleteTurn` 境界での `RUN_VERIFICATION` 発行、`contract_partial` vs `full_adoptable` + `adoptable` 分離、検証後 live worktree 未コミット編集・Base 進行による即時 Stale 失効と再検証、PR 作成/更新における先行 Base 進行の保持、有界自己修復ループと `surface_touched` / `same_digest` / `base_advanced` / 上限停止、ユーザー新ターン割込と superseded 遅延結果の無害記録、`turnSeq \in 1..3` による遅延結果後の修復到達性検証、デーモン異常終了時の Step 4/5 リカバリ失効) |
 | ExecutionPlanBarrier | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 33 状態 / 81 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (21 状態・56 矢印) | Phase 7.5 静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、一部ブランチ判断待ち中の兄弟ブランチ継続実行、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
 | MediaCasLifecycle | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 状態 / 94 ステップ | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 状態・21 矢印) | Phase 9 Media Artifact CAS ライフサイクル (`absent` → `staging` → `published` → `evicted`)、メモリ上 Lease (`leaseCount`)・アクティブ配信ストリーム (`activeStreams`)・永続 DB 参照数 (`dbRefCount`, `availability = "available"`)・`MediaArtifactsEvicted` イベント記録 (`evictionEventRecorded`) の順序制約、重複 SHA-256 取り込み時の退避キャンセル、および起動時孤立ファイル回収・クラッシュ耐性 |
-| SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 432 状態 / 4,212 ステップ | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Space の単一購読・ロック・描画停止 |
+| SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 状態 / 4,315 ステップ | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Space の単一購読・ロック・描画停止 |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -108,9 +108,9 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 
 ### 2.10 `SpaceSubscriptionAndLockSync`
 
-P1 → P2 → P1 の遅延受信、単一購読、カタログ保持、決裁、ロック世代と描画停止を432状態・4,212ステップで検査する。
+P1 → P2 → P1 の遅延受信、単一購読、カタログ保持、決裁、ロック世代と描画停止を483状態・4,315ステップで検査する。
 
-`TypeOK`, `SingleProjectSubscription`, `CrossProjectCatalogPreservedOnProjectSnapshot`, `NoStaleCrossProjectDrawerAction`, `MonotoneLockRevisionAndEpochReset`, `ZeroFpsWhenHiddenOrStationary`, `NoDeadlock`
+`TypeOK`, `SingleProjectSubscription`, `CrossProjectCatalogPreservedOnProjectSnapshot`, `NoStaleCrossProjectDrawerAction`, `MonotoneLockRevisionAndEpochReset`, `ZeroFpsWhenHiddenOrStationary`, `NoDeadlock`, `NoStaleEpochLockAccepted`
 
 ## 3. 実行方法
 

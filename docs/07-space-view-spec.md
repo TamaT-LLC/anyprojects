@@ -44,7 +44,11 @@ antialias: false、面積制限付き DPR ≤ 1.5、アセット GPU メモリ <
 
 サーバーは GLB 2.0 の magic、全長、4バイト境界、先頭 JSON（厳密 UTF-8、4 MiB、深さ64まで）、バッファがあれば必須の単一 BIN を検査する。重複チャンク、余剰バイト、外部・相対・data:・blob: を含む全 uri、通常の GLB を拒否する。VRM 1.0 の VRMC_vrm または 0.x の VRM で hips と head が別々の有効ノードを参照することを要求する。
 
-bufferView と accessor の参照・範囲・ストライドを検査する。上限は512プリミティブ、30万頂点、256関節、画像・テクスチャ各64、PNG / JPEG の各辺4096。疎アクセサと展開後の容量を検証できない圧縮拡張（EXT_meshopt_compression、KHR_draco_mesh_compression）を拒否する。描画時も Three.js LoadingManager で外部 URI を既定拒否する。
+bufferView と accessor の参照・範囲・ストライドを検査する。プリミティブは512個までとし、各プリミティブと全体の頂点数をそれぞれ30万以下に制限する。全体では同じ POSITION アクセサ番号を一度だけ数える。関節は各 skin と全体でそれぞれ256個までとし、skin 内の重複は禁止する。複数の skin で共有する関節ノード番号は一度だけ数える。画像・テクスチャは各64個、PNG / JPEG の各辺は4096までとし、疎アクセサは拒否する。
+
+extensionsRequired、extensionsUsed、全階層の extensions に許可する拡張は次の15種に限る。`VRM`, `VRMC_vrm`, `VRMC_springBone`, `VRMC_materials_mtoon`, `VRMC_materials_hdr_emissiveMultiplier`, `VRMC_node_constraint`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_texture_transform`, `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_clearcoat`, `KHR_materials_sheen`。
+
+描画時も Three.js LoadingManager で外部 URI を既定拒否する。
 
 検査後に `<dataDir>/avatars/<sha256>.bin` へ原子的に保存する（ディレクトリ0700、ファイル0600、O_NOFOLLOW）。1件50 MiB、総量500 MiB、20件以内とし未参照のみを回収する。SQLite v27 の avatar_assets と avatar_slots で管理し、event_log にバイナリを入れない。
 

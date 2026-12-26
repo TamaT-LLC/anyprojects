@@ -124,7 +124,7 @@ SpaceSafety.spaceSafety_invariants は URI・範囲・骨格、local 限定、�
 
 - `SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm`
 - `SpaceSafety.avatar_cas_strictly_local_only`
-- `SpaceSafety.stable_slots_preserve_active_positions`
+- `SpaceSafety.stable_slots_preserve_active_positions` — reserve_spec と fill_spec により、旧席の衝突時も割当先の重複を防ぎ、残存 ID 間に衝突がなければ旧席を保持する。
 - `SpaceSafety.folder_lock_projection_redacts_paths_and_hidden_threads`
 - `SpaceSafety.drawer_action_guard_blocks_project_or_gen_mismatch`
 - `SpaceSafety.render_loop_zero_fps_when_hidden_or_idle`

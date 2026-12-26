@@ -315,20 +315,39 @@ function at<T>(items: readonly T[], index: unknown): T {
   return item;
 }
 
+const ALLOWED_VRM_GLTF_EXTENSIONS = new Set([
+  "VRM",
+  "VRMC_vrm",
+  "VRMC_springBone",
+  "VRMC_materials_mtoon",
+  "VRMC_materials_hdr_emissiveMultiplier",
+  "VRMC_node_constraint",
+  "KHR_materials_unlit",
+  "KHR_materials_emissive_strength",
+  "KHR_texture_transform",
+  "KHR_materials_ior",
+  "KHR_materials_specular",
+  "KHR_materials_transmission",
+  "KHR_materials_volume",
+  "KHR_materials_clearcoat",
+  "KHR_materials_sheen",
+]);
+
 function inspectJson(value: unknown, depth = 0) {
   requireValid(depth <= 64);
   if (value === null || typeof value !== "object") return;
   for (const [key, child] of Object.entries(value)) {
-    requireValid(
-      ![
-        "uri",
-        "__proto__",
-        "prototype",
-        "constructor",
-        "EXT_meshopt_compression",
-        "KHR_draco_mesh_compression",
-      ].includes(key),
-    );
+    requireValid(!["uri", "__proto__", "prototype", "constructor"].includes(key));
+    if (key === "extensions") {
+      for (const [name, payload] of Object.entries(object(child))) {
+        requireValid(ALLOWED_VRM_GLTF_EXTENSIONS.has(name));
+        object(payload);
+      }
+    }
+    if (depth === 0 && (key === "extensionsRequired" || key === "extensionsUsed")) {
+      for (const name of list(child))
+        requireValid(typeof name === "string" && ALLOWED_VRM_GLTF_EXTENSIONS.has(name));
+    }
     inspectJson(child, depth + 1);
   }
 }
@@ -441,13 +460,20 @@ function checkPayload(root: JsonObject, bin: Uint8Array | undefined, limits: typ
     return count;
   });
   let primitives = 0,
-    vertices = 0,
-    joints = 0;
+    vertices = 0;
+  const positions = new Set<number>();
+  const joints = new Set<number>();
   for (const mesh of list(root.meshes)) {
     for (const primitive of list(object(mesh).primitives)) {
       const p = object(primitive),
         attrs = object(p.attributes);
-      vertices += at(accessors, attrs.POSITION);
+      const position = integer(attrs.POSITION);
+      const count = at(accessors, position);
+      requireValid(count <= limits.maxVertices);
+      if (!positions.has(position)) {
+        positions.add(position);
+        vertices += count;
+      }
       requireValid(++primitives <= limits.maxPrimitives && vertices <= limits.maxVertices);
       for (const id of Object.values(attrs)) at(accessors, id);
       if (p.indices !== undefined) at(accessors, p.indices);
@@ -457,9 +483,12 @@ function checkPayload(root: JsonObject, bin: Uint8Array | undefined, limits: typ
   }
   for (const skin of list(root.skins)) {
     const ids = list(object(skin).joints);
-    joints += ids.length;
-    requireValid(joints <= limits.maxJoints);
-    for (const id of ids) object(at(list(root.nodes), id));
+    requireValid(ids.length <= limits.maxJoints && new Set(ids).size === ids.length);
+    for (const id of ids) {
+      object(at(list(root.nodes), id));
+      joints.add(integer(id));
+      requireValid(joints.size <= limits.maxJoints);
+    }
   }
   const images = list(root.images),
     textures = list(root.textures);

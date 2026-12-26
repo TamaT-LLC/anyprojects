@@ -10,32 +10,33 @@ stateDiagram-v2
   class lg1 teal
   s0: 切替中 1
   s1: 読込済み 1
-  s2: 切替中 2
-  s3: 読込済み 2
-  s4: 切替中 3
-  s5: 決裁済み 1
+  s2: 決裁済み 1
+  s3: 切替中 2
+  s4: 読込済み 2
+  s5: 切替中 3
   s6: 読込済み 3
   s7: 決裁済み 2
   s8: 決裁済み 3
   [*] --> s0
-  s0 --> s1: 受信
-  s0 --> s2: 部屋選択
-  s1 --> s2: 部屋選択
-  s1 --> s5: 決裁
-  s2 --> s3: 受信
-  s2 --> s4: 部屋選択
-  s3 --> s4: 部屋選択
-  s3 --> s7: 決裁
-  s4 --> s6: 受信
-  s5 --> s2: 部屋選択
+  s0 --> s1: Next
+  s1 --> s2: 決裁
+  s0 --> s3: Next
+  s1 --> s3: Next
+  s3 --> s4: Next
+  s3 --> s5: Next
+  s2 --> s3: Next
+  s4 --> s7: 決裁
+  s4 --> s5: Next
+  s5 --> s6: Next
   s6 --> s8: 決裁
-  s7 --> s4: 部屋選択
+  s7 --> s5: Next
+  s8 --> s0: Next
   class s0 blue
   class s1 blue
-  class s2 blue
+  class s2 teal
   class s3 blue
   class s4 blue
-  class s5 teal
+  class s5 blue
   class s6 blue
   class s7 teal
   class s8 teal
