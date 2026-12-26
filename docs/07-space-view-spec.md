@@ -14,6 +14,8 @@ Project Room を4列の固定グリッドに配置する。前回の slots を�
 
 中央の Command Desk は Coordinator 専用とする。git の Worktree Desk は Worker ごとに設ける。レビュー担当（role: review）の reviewOf を reviewOfThreadId として投影し、対象の隣に置く。例えば Codex の横に Claude を置く。running / ready の ArenaGroup は Compare Booth に候補を順に並べ、通常席と二重表示しない。YOU はフォーカス中の部屋に移動し、その部屋で選択した机に立つ。
 
+3D では未選択でも先頭の部屋に YOU が立つ。矢印キーで部屋や通路を歩き、部屋や担当者を再選択するとその位置に戻る。
+
 ## 3. Folder Studio と同期（INV-SPC-006）
 
 SessionManager の FolderTurnLocks は rootPath ごとに書き手を1人に直列化する。主 repoId、sharedWrite: true、additionalWriteRepoIds による書込先すべてを対象にする。folder ごとに LOCKED (1 writer) ランプと待機ソファを表示する。A を保持しながら B を待つ場合は両方に状態を反映する。
@@ -32,7 +34,7 @@ threadSummaries は任意の repoId、additionalWriteRepoIds、arenaGroupId、re
 
 ドラッグ＆ドロップ枠は Claude / anthropic、Codex / openai、Gemini / google、Grok / xai、YOU / you の5つ。個別モデル指定、ファミリー枠（欠落時は engine と model から推定）、同梱の自作ローポリ人型 GLB の順に解決する。同梱 .vrma は typing、hand_raise、walk、celebrate、idle の5種。
 
-既定の Live は前面の入力動作、レビューの頷き、挙手、歩行、祝福、カメラ移動・ズームを24〜30 FPSで再生する。着席時は SpringBone を休止し CPU を1 ms/frame 未満にする。全員 idle で操作・遷移がなければ0 FPS。ヘッダで Eco にすると running でも静止着席と CSS バッジを使い、1.5秒の状態遷移とカメラ操作だけ最大30 FPSで描画する。
+既定の Live は前面の入力動作、レビューの頷き、挙手、歩行、祝福、カメラ移動・ズームを24〜30 FPSで再生する。着席時は SpringBone を休止し CPU を1 ms/frame 未満にする。全員 idle で操作・遷移がなければ0 FPS。ヘッダで Eco にすると running でも静止着席と CSS バッジを使い、1.5秒の状態遷移、カメラ操作、YOU の歩行を最大30 FPSで描画する。キーを離すと歩行を止め、短押しの一歩や他の動作が残っていなければ即座に0 FPSに戻る。
 
 setTimeout / setInterval は使わず rAF(now) の時刻差で駆動する。非表示・document.hidden では即0 FPSとしテクスチャを保持する。離脱、Host 切替、webglcontextlost では dispose() で GPU 資源を解放し、表示継続時は2Dへ退避する。
 

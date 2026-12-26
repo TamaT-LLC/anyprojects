@@ -9,7 +9,7 @@ Choose **Space** at the top of the sidebar (`#ap-left [data-space-nav]`). Its ba
 ## Read the floor
 
 - **3D** is the desktop default. Switch with `[data-space-renderer-mode]` and check the active floor with `[data-space-renderer]`. Mobile Companion always uses **2D**. If WebGL fails, dismiss the notice or select **3D** to retry.
-- Use the 3D HUD to choose a room or agent, zoom or recenter. Arrow keys pan, +/− zoom and Home recenters the camera.
+- Use the 3D HUD to choose a room or agent, zoom or recenter. Arrow keys move YOU, Shift+Arrow pans, +/− zoom and Home recenters the camera.
 - Open **Avatars** (`[data-space-open-avatars]`) locally. Drop a VRM on one of five `[data-space-slot]` targets (Claude, Codex, Gemini, Grok, YOU). Model overrides (`[data-space-variant]`) take precedence. Remote hosts use bundled avatars.
 - `main[data-space-view="true"] [data-space-floor]` shows a room per active project. Select its name to focus it. Check `data-space-room-slot` and `data-space-desk-slot` across attention changes and Worker archival.
 - Look for the Coordinator at the Command Desk, Workers at worktree desks and Compare candidates in the booth. In Folder Studio, `[data-space-folder-locked="true"]` marks a writer and `[data-space-waiting-sofa]` lists waiting agents.
