@@ -292,12 +292,12 @@ async function desktop() {
   const projectCreated = vi.fn();
   const closeMoveDialog = vi.fn();
   const closed = () => false;
-  runtime.attachView({
-    focusThread: space.onNavigate(focus),
-    closePanels: space.onNavigate(noop),
-    projectCreated: space.onNavigate(projectCreated),
-    closeMoveDialog: space.onNavigate(closeMoveDialog),
-    openInbox: space.onNavigate(noop),
+  space.attachView(runtime, {
+    focusThread: focus,
+    closePanels: noop,
+    projectCreated,
+    closeMoveDialog,
+    openInbox: noop,
     settingsOpen: closed,
     hasPreview: closed,
     moveDialogOpen: closed,
@@ -371,6 +371,36 @@ it.each(["CreateProject", "MoveChat"] as const)(
     });
     expect(store.state.selectedThreadId).toBe(type === "CreateProject" ? "b" : "chat");
     expect(type === "CreateProject" ? projectCreated : closeMoveDialog).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  ["別のチャットを移動", false],
+  ["応答前に選択を変更", true],
+] as const)(
+  "MoveChat の移動先に追従しないときは Space のドロワーを保つ（%s）",
+  async (_, changeSelection) => {
+    const { space, store, commands, closeMoveDialog, agent, send, by } = await desktop();
+    if (changeSelection) agent("chat");
+    const commandId = "move";
+    store.trackPendingCommand({ commandId, type: "MoveChat" });
+    commands.pendingDraftSettlements.set(commandId, {
+      kind: "move",
+      projectId: "B",
+      threadId: "chat",
+      followAtVersion: store.state.selectedThreadId === "chat" ? store.getSelectionVersion() : null,
+    });
+    if (changeSelection) agent("worker");
+    const stamp = space.stamp();
+    expect(stamp?.itemThreadId).toBe(changeSelection ? "worker" : "a");
+    const drawer = by("data-space-thread-drawer");
+    send({ t: "command.ack", commandId, ok: true, seq: 2 });
+    expect(closeMoveDialog).toHaveBeenCalledOnce();
+    expect(space.open()).toBe(true);
+    expect(space.stamp()).toBe(stamp);
+    expect(by("data-space-thread-drawer")).toBe(drawer);
+    expect(store.state.projectId).toBe("A");
+    expect(store.state.selectedThreadId).toBe(stamp?.itemThreadId);
   },
 );
 

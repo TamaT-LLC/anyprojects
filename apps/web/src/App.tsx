@@ -555,23 +555,22 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   );
   if (store.state.composingChat) setFocusThreadId(chatDraftKey(store.state.projectId));
   onCleanup(
-    props.runtime.attachView({
-      focusThread: space.onNavigate((id) => setFocusThreadId(id)),
-      closePanels: space.onNavigate(() => panels.close()),
-      openInbox: space.onNavigate(() => openPanel("inspector")),
+    space.attachView(props.runtime, {
+      focusThread: setFocusThreadId,
+      closePanels: () => panels.close(),
+      openInbox: () => openPanel("inspector"),
       settingsOpen: () => panels.right() && rightTab() === "settings",
       hasPreview: () => previewTarget() !== null,
       moveDialogOpen: () => Boolean(moveSource()),
-      closeMoveDialog: space.onNavigate(() => setMoveSource(undefined)),
+      closeMoveDialog: () => setMoveSource(undefined),
       showMoveError: setMoveError,
       showProjectError: setProjectCreateError,
-      projectCreated: space.onNavigate((submittedName, submittedPath) =>
+      projectCreated: (submittedName, submittedPath) =>
         setProjectCreateReset((prev) => ({
           tick: (prev?.tick ?? 0) + 1,
           submittedName,
           submittedPath,
         })),
-      ),
       resetForHostSwitch() {
         setMoveSource(undefined);
         setMoveError(undefined);

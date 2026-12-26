@@ -4,6 +4,7 @@ import {
   type ProjectThreadSummary,
 } from "@anyprojects/contracts";
 import { batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import type { HostRuntime } from "../host-runtime.js";
 import type { WorkspaceStore } from "../store.js";
 import { loadSpaceMotion, type SpaceMotionMode, saveSpaceMotion } from "../ui-session-storage.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
@@ -75,6 +76,16 @@ export function createSpaceController(
       if (open()) close();
       navigate(...args);
     };
+  }
+  function attachView(runtime: HostRuntime, view: Parameters<HostRuntime["attachView"]>[0]) {
+    // MoveChat はダイアログを常に閉じる。移動先に追従するときだけ closePanels が呼ばれる。
+    return runtime.attachView({
+      ...view,
+      focusThread: onNavigate(view.focusThread),
+      closePanels: onNavigate(view.closePanels),
+      openInbox: onNavigate(view.openInbox),
+      projectCreated: onNavigate(view.projectCreated),
+    });
   }
   createEffect(
     on(
@@ -221,7 +232,7 @@ export function createSpaceController(
     open,
     enter,
     close,
-    onNavigate,
+    attachView,
     select,
     motion,
     changeMotion,
