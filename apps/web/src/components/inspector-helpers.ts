@@ -9,6 +9,7 @@ import {
   isUntrustedPermission,
   type MaxRepairAttempts,
   type Permission,
+  type PermissionEscalationReason,
   type PermissionMode,
   type Project,
   type RemoteAuthContext,
@@ -135,6 +136,30 @@ export function describeUntrustedPermission(
         p0: source,
         p1: perm.toolName,
       });
+  }
+}
+
+/** 承認を求めた理由。新しいホストから届いた未知のコードは表示しない。 */
+export function describeEscalationReason(reason: PermissionEscalationReason): string | null {
+  switch (reason.code) {
+    case "unassigned_local_folder":
+      return reason.folderName
+        ? tr("Touches another connected folder ({p0})", { p0: reason.folderName })
+        : tr("Touches another connected folder");
+    case "outside_worktree":
+      return tr("Could not confirm it stays inside the assigned work area");
+    case "auto_worktree_rejected":
+      return tr("Could not confirm this command is safe and limited to the work area");
+    case "privileged_command":
+      return tr("Requests administrator privileges");
+    case "untrusted_turn":
+      return tr("Comes from an untrusted turn");
+    case "standard_mode":
+      return tr("The current permission mode asks before this kind of action");
+    case "mcp_validation_required":
+      return tr("Could not verify the MCP server or its arguments");
+    default:
+      return null;
   }
 }
 

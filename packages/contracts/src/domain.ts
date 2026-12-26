@@ -1,6 +1,7 @@
 import type { EngineErrorKind, EngineId } from "./engines.js";
 import type { HtmlArtifactSummary } from "./html-artifact.js";
 import type { LibraryState } from "./library.js";
+import type { PermissionEscalationReason } from "./permission-escalation.js";
 import type {
   ModelFamily,
   RoutingPreset,
@@ -546,6 +547,8 @@ export interface Permission {
   readonly origin?: PermissionOrigin;
   /** Set when the originating turn was triggered by a Subscription. */
   readonly subscriptionId?: string | null;
+  /** 承認を求めた理由。記録前の行では省略される。 */
+  readonly escalationReason?: PermissionEscalationReason | null;
 }
 
 /** `true` when this request must be surfaced as an untrusted human approval gate. */

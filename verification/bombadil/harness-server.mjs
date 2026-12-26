@@ -489,6 +489,7 @@ function createInitialState(origin) {
     status: "pending",
     createdAt: now - 42_000,
     resolvedAt: null,
+    escalationReason: { code: "standard_mode" },
   };
 
   const seedElicitation = {
@@ -839,6 +840,7 @@ function createInitialState(origin) {
     trustLevel: "untrusted",
     origin: "mcp_spawn_worker",
     subscriptionId: DEFAULT_FIXTURE.seedSubscriptionPrId,
+    escalationReason: { code: "untrusted_turn" },
   };
 
   const subscriptions = {

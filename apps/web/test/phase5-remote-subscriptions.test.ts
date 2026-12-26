@@ -3,6 +3,7 @@ import {
   type DaemonStatusSnapshot,
   LOCAL_AUTH_CONTEXT,
   type PairedDeviceRecord,
+  PERMISSION_ESCALATION_CODES,
   type Permission,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
   type RemoteAuthContext,
@@ -17,6 +18,7 @@ import {
   resolveComposerBlockedReason,
   SUPERVISOR_COMPOSER_BLOCKED_REASON,
 } from "../src/App.js";
+import { describeEscalationReason } from "../src/components/inspector-helpers.js";
 import {
   buildPairingQuickUrl,
   resolvePairedDeviceStatus,
@@ -668,6 +670,15 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
       appendPairingTokenToWsUrl("wss://other.example/ws", "apd_tok", { allowTailscaleWss: true }),
     ).toBe("wss://other.example/ws");
   });
+});
+
+it("承認理由をすべて文言にし、未知のコードは表示しない", () => {
+  for (const code of PERMISSION_ESCALATION_CODES)
+    expect(describeEscalationReason({ code }), code).toBeTruthy();
+  expect(describeEscalationReason({ code: "unassigned_local_folder", folderName: "docs" })).toBe(
+    "Touches another connected folder (docs)",
+  );
+  expect(describeEscalationReason({ code: "future_code" as never })).toBeNull();
 });
 
 it("describes the actual permission and keeps unknown tool names visible", () => {

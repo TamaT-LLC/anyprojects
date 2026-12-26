@@ -184,6 +184,32 @@ After checking protected secrets and built-in MCP, inspect command positions for
 
 Always deny non-read host operations for Coordinator and readOnly threads. Keep strict checks on untrusted turns from external Subscriptions and on unspecified trust. Route mutations, execution and external MCP for approval. Section 2 governs built-in MCP Worker launches.
 
+#### Fixed Claude permission mode
+Always run Claude ACP sessions in `default` (Manual) so the `PermissionMode` above is the only authority. Ignore `permissions.defaultMode` in `~/.claude/settings.json` and the adapter's built-in `auto` default.
+
+* When `initialize` advertises `sessionCapabilities.options`, send `mode = "default"` in `configOptions` on `session/new` and `session/load`, including fast fork.
+* When a response, `current_mode_update` or `config_option_update` reports another mode, restore it with `session/set_mode`. On `-32601`, change the advertised `mode` option with `session/set_config_option`.
+* Record notifications per session ID in arrival order. A `default` in a response must not cancel out a notification that arrived while waiting for it. This includes notifications that arrive before the `session/new` or `session/load` response. While waiting for that response, also record up to 64 unknown sessions and never drop a record of another mode. If those records alone exceed the limit, fail the start.
+* Restore the mode during a turn as well. Keep `plan` until the next turn so plan approval still works.
+* If the mode cannot be restored, stop before starting the session or sending `session/prompt`. During a turn, send `session/cancel` and discard the agent process without waiting for a reply. Fail the turn once the process has stopped. If the turn's response arrives first, do not end the turn until the restore result is known. Even when that response is an error, a failed restore takes precedence and the process is discarded. For a Coordinator turn, inspect the dedicated worktree after the process has stopped, revert any changes and record the violation.
+* While waiting for the mode to be restored before `session/prompt`, only a cancel for the same session applies. After such a cancel, do not send the prompt or mark the contract or Shared Context as injected.
+* Send nothing to adapters that report no mode.
+
+#### Why approval was requested (`escalationReason`)
+When the policy escalates a request, record the branch that decided it in `Permission.escalationReason` and in the Decision's `evidence.escalationReason`. This does not change the outcome. Show no reason for older data without one or for unknown codes.
+
+| `code` | Why the request was escalated |
+| :--- | :--- |
+| `unassigned_local_folder` | It touches a connected folder that is not assigned. `folderRepoId` and `folderName` identify it |
+| `outside_worktree` | The target is outside the work area, or could not be confirmed to be inside it |
+| `auto_worktree_rejected` | In `auto_worktree`, the command could not be confirmed as safe and limited to the work area |
+| `privileged_command` | A privileged command was detected |
+| `untrusted_turn` | The turn is untrusted or has no trust level. Includes `spawn_worker` / `fork_arena` from untrusted turns |
+| `standard_mode` | The current mode does not auto-allow this kind of action, such as `fetch` in `auto_worktree` |
+| `mcp_validation_required` | The MCP server is contradictory, or its arguments could not be parsed |
+
+Supervisors receive this data too, so `folderName` holds only the last path segment and never an absolute path. Both `/` and `\` count as separators on every OS. Values containing a separator, `..`, a drive letter or control characters are dropped when recorded and when read from the DB.
+
 #### Standard file operations and approval requests
 * **Auto-allow (`trusted` turns)** reads and writes under the assigned `worktree_path` or private Workspace and `"anyprojects"` MCP tools.
 * **Asynchronous human approval** via UI Permission Tray and OS notifications covers writes outside `worktree_path`, `git push`, destructive commands, outbound network traffic and **file changes and external communication in `trustLevel = "untrusted"` turns including Workers from approved external Subscriptions**. Humans or predefined rules authorize to prevent circular waits on synchronous Coordinator approval.

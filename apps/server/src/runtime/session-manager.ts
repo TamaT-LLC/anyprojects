@@ -17,6 +17,7 @@ import {
   isStructuredMcpTool,
   type McpServerStdioConfig,
   matchesMcpServerToolPrefix,
+  PermissionModeRecoveryError,
   ProcessCrashedError,
   QuotaExceededError,
 } from "@anyprojects/acp-adapters";
@@ -64,7 +65,10 @@ import {
   isPlaceholderToolSummary,
   matchesExtraAllowedCommands,
   normalizeToolCallDisplay,
+  type PermissionEscalationCode,
+  type PermissionEscalationReason,
   type PermissionMode,
+  pathDisplayName,
   redactSecretElicitationContent,
   requestsPrivilegeEscalation,
   resolveEffectivePermissionMode,
@@ -1081,7 +1085,7 @@ function targetsProtectedFolder(
   return false;
 }
 
-export function evaluatePermissionPolicy(params: {
+export interface PermissionPolicyParams {
   readonly mcpServerConflict?: boolean;
   readonly invalidWrapperArguments?: boolean;
   readonly engine?: EngineId;
@@ -1098,6 +1102,8 @@ export function evaluatePermissionPolicy(params: {
   readonly worktreePath: string | null;
   readonly additionalReadableRoots?: readonly string[];
   readonly protectedFolderRoots?: readonly string[];
+  /** 承認理由に付ける、`protectedFolderRoots` の各フォルダの ID。 */
+  readonly protectedFolderRepoIds?: ReadonlyMap<string, string>;
   readonly secretsDir?: string;
   readonly toolCwd?: string;
   readonly readOnly?: boolean;
@@ -1105,7 +1111,53 @@ export function evaluatePermissionPolicy(params: {
   readonly trustLevel?: TrustLevel;
   /** Extra shell-free commands approved on a running `ExecutionPlan.permissionEnvelope`. */
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
-}): PermissionPolicyOutcome {
+}
+
+export type PermissionPolicyResult =
+  | { readonly outcome: Exclude<PermissionPolicyOutcome, "escalate"> }
+  | { readonly outcome: "escalate"; readonly escalationReason: PermissionEscalationReason };
+
+export function evaluatePermissionPolicy(params: PermissionPolicyParams): PermissionPolicyOutcome {
+  return evaluatePermissionPolicyDetailed(params).outcome;
+}
+
+const AUTO_ALLOW: PermissionPolicyResult = { outcome: "auto_allow" };
+const DENY_COORDINATOR: PermissionPolicyResult = { outcome: "deny_coordinator" };
+
+function escalate(code: PermissionEscalationCode): PermissionPolicyResult {
+  return { outcome: "escalate", escalationReason: { code } };
+}
+
+/** 保護フォルダに触れた要求について、どのフォルダかを特定する。 */
+function describeProtectedFolderEscalation(
+  params: PermissionPolicyParams,
+  roots: readonly string[],
+): PermissionPolicyResult {
+  const touches = (candidates: readonly string[]) =>
+    targetsProtectedFolder(
+      params.rawInput,
+      params.toolKind === "execute",
+      params.worktreePath,
+      candidates,
+    );
+  // 対象のパスを解決できない要求は、保護フォルダがなくても一致する。触れたとは断定しない。
+  const root = touches([]) ? undefined : roots.find((candidate) => touches([candidate]));
+  if (root === undefined) return escalate("outside_worktree");
+  const folderRepoId = params.protectedFolderRepoIds?.get(root);
+  const folderName = pathDisplayName(root);
+  return {
+    outcome: "escalate",
+    escalationReason: {
+      code: "unassigned_local_folder",
+      ...(folderRepoId !== undefined ? { folderRepoId } : {}),
+      ...(folderName !== undefined ? { folderName } : {}),
+    },
+  };
+}
+
+export function evaluatePermissionPolicyDetailed(
+  params: PermissionPolicyParams,
+): PermissionPolicyResult {
   const hasExplicitToolName = params.hasExplicitToolName !== false;
   const mcpServer = resolvePermissionMcpServer({
     toolName: params.toolName,
@@ -1136,7 +1188,7 @@ export function evaluatePermissionPolicy(params: {
       true,
     )
   )
-    return "deny_secret";
+    return { outcome: "deny_secret" };
 
   const eager = params.engine === "antigravity" && params.toolName.startsWith(EAGER_PREFIX);
   if (
@@ -1148,18 +1200,22 @@ export function evaluatePermissionPolicy(params: {
       mcpServer !== undefined &&
       mcpServer !== ANYPROJECTS_MCP_SERVER_NAME)
   )
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("mcp_validation_required");
   const builtin = eager
     ? eagerBuiltin && (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
     : isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName);
   if (builtin) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
-    return "auto_allow";
+    return AUTO_ALLOW;
   }
 
   // カタログ外の名前を信頼済み外部 MCP として再許可しない。
   if (eager && mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("mcp_validation_required");
 
   const privileged =
     params.privileged ??
@@ -1168,19 +1224,21 @@ export function evaluatePermissionPolicy(params: {
       params.toolKind === "execute" ? params.title : undefined,
     );
   if (privileged)
-    return params.role === "coordinator" || params.readOnly ? "deny_coordinator" : "escalate";
+    return params.role === "coordinator" || params.readOnly
+      ? DENY_COORDINATOR
+      : escalate("privileged_command");
 
   if (params.role === "coordinator") {
     if (mcpServer !== undefined) {
       // Only explicitly trusted turns auto-allow external MCP tools (fail-closed when omitted or untrusted),
       // matching Lean `untrusted_external_mcp_requires_approval` and docs §3.1(3).
-      return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
+      return params.trustLevel === "trusted" ? AUTO_ALLOW : escalate("untrusted_turn");
     }
-    return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? "auto_allow" : "deny_coordinator";
+    return COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind) ? AUTO_ALLOW : DENY_COORDINATOR;
   }
 
   if (params.readOnly === true && !COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
-    return "deny_coordinator";
+    return DENY_COORDINATOR;
   }
 
   if (
@@ -1194,11 +1252,11 @@ export function evaluatePermissionPolicy(params: {
       params.protectedFolderRoots,
     )
   )
-    return "escalate";
+    return describeProtectedFolderEscalation(params, params.protectedFolderRoots);
 
   if (mcpServer !== undefined) {
     // External MCP tools for workers/chat also fail closed unless explicitly trusted.
-    return params.trustLevel === "trusted" ? "auto_allow" : "escalate";
+    return params.trustLevel === "trusted" ? AUTO_ALLOW : escalate("untrusted_turn");
   }
 
   if (
@@ -1206,38 +1264,37 @@ export function evaluatePermissionPolicy(params: {
     !params.readOnly &&
     (params.role === "worker" || params.role === "chat")
   ) {
-    if (params.permissionMode === "auto_trusted") return "auto_allow";
+    if (params.permissionMode === "auto_trusted") return AUTO_ALLOW;
     if (
       params.permissionMode === "auto_worktree" &&
       params.toolKind === "execute" &&
       params.worktreePath &&
       isLocalWorktreeCommand(params.rawInput, params.worktreePath)
     )
-      return "auto_allow";
+      return AUTO_ALLOW;
   }
 
   // Worker policy (docs/03 §3.2):
   // - 書き込みの自動許可は自身の作業ツリー内に限定する
   // - Escalate writes outside worktreePath, execute (git push / destructive cmds), fetch, or unknown
   if (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind)) {
-    if (!params.worktreePath || params.trustLevel !== "trusted") {
-      // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
-      return "escalate";
-    }
+    // Untrusted turns (Lean `evaluateToolPolicy .worker .untrusted .write`) require a human.
+    if (params.trustLevel !== "trusted") return escalate("untrusted_turn");
+    if (!params.worktreePath) return escalate("outside_worktree");
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
     if (paths.length > 0 && areAllPathsInsideDirectory(paths, params.worktreePath)) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
-    return "escalate";
+    return escalate("outside_worktree");
   }
 
   if (COORDINATOR_ALLOWED_TOOL_KINDS.has(params.toolKind)) {
     const paths = extractCandidatePathsFromRawInput(params.rawInput);
     if (paths.length === 0) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
     if (params.worktreePath && areAllPathsInsideDirectory(paths, params.worktreePath)) {
-      return "auto_allow";
+      return AUTO_ALLOW;
     }
     if (
       (params.role === "worker" || params.role === "chat") &&
@@ -1254,9 +1311,9 @@ export function evaluatePermissionPolicy(params: {
           return roots.some((root) => areAllPathsInsideDirectory([target], root));
         })
       )
-        return "auto_allow";
+        return AUTO_ALLOW;
     }
-    return "escalate";
+    return escalate("outside_worktree");
   }
 
   if (
@@ -1268,10 +1325,15 @@ export function evaluatePermissionPolicy(params: {
     matchesExtraAllowedCommands(params.rawInput, params.extraAllowedCommands) &&
     areCommandRawInputPathsWithinWorktree(params.rawInput, params.worktreePath)
   ) {
-    return "auto_allow";
+    return AUTO_ALLOW;
   }
 
-  return "escalate";
+  if (params.trustLevel !== "trusted") return escalate("untrusted_turn");
+  return escalate(
+    params.permissionMode === "auto_worktree" && params.toolKind === "execute"
+      ? "auto_worktree_rejected"
+      : "standard_mode",
+  );
 }
 
 // 確認画面では切り詰めず、方向制御文字や不可視の空白を明示する。
@@ -5263,6 +5325,36 @@ export class SessionManager {
     return disposal;
   }
 
+  /**
+   * ターンの途中で信頼できなくなったセッションを破棄する。`sessions` からの除外と破棄の追跡を
+   * 同期的に行い、後続のターンや Worktree の削除が必ず停止を待つようにする。
+   */
+  private discardTurnSession(turnCtx: ActiveTurnContext, session: SessionHandle): Promise<void> {
+    const { threadId, turnId } = turnCtx;
+    void session.client.cancel().catch(() => undefined);
+    if (this.sessions.get(threadId) === session) {
+      this.sessions.delete(threadId);
+    }
+    const remaining = this.deferredSessionDisposals
+      .get(turnId)
+      ?.filter((handle) => handle !== session);
+    if (remaining?.length) {
+      this.deferredSessionDisposals.set(turnId, remaining);
+    } else {
+      this.deferredSessionDisposals.delete(turnId);
+    }
+    if (!this.shuttingDown) {
+      try {
+        // Mark the discarded session crashed so the next turn starts a fresh session/new
+        // with deterministic crash_recovery rehydration instead of reloading a wedged session.
+        this.mainDb.markEngineSessionCrashedIfActive(session.engineSessionId);
+      } catch {
+        // ignore if DB closed
+      }
+    }
+    return this.trackSessionDisposal(session);
+  }
+
   private async disposeSessionHandle(handle: SessionHandle): Promise<void> {
     if (handle.capabilityToken) {
       this.udsMcpServer?.revokeToken(handle.capabilityToken);
@@ -5385,6 +5477,7 @@ export class SessionManager {
   ): Promise<void> {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
     let dispatchedEngine: EngineId | null = null;
+    let coordinatorWorktreePath: string | null = null;
 
     const requeueDeferredInbox = async (): Promise<boolean> => {
       // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
@@ -5617,6 +5710,9 @@ export class SessionManager {
         repo?.rootPath ??
         folder?.rootPath ??
         (await ensureWorkspace(this.dataDir, thread));
+      if (thread.role === "coordinator" && repo && worktree && cwd === worktree.worktreePath) {
+        coordinatorWorktreePath = cwd;
+      }
 
       // Clear any previous finish marker on this worker thread at start of a new turn
       if (thread.role === "worker") {
@@ -5922,14 +6018,13 @@ export class SessionManager {
       }
 
       // Coordinator Layer 2 post-turn defense: inspect & auto-revert any dirty edits in coordinator-ro only (never main checkout)
-      if (
-        thread.role === "coordinator" &&
-        repo &&
-        worktree &&
-        cwd === worktree.worktreePath &&
-        existsSync(cwd)
-      ) {
-        await this.enforceCoordinatorCleanWorktree(projectId, threadId, turnId, cwd);
+      if (coordinatorWorktreePath && existsSync(coordinatorWorktreePath)) {
+        await this.enforceCoordinatorCleanWorktree(
+          projectId,
+          threadId,
+          turnId,
+          coordinatorWorktreePath,
+        );
       }
 
       const wasCancelled =
@@ -5942,7 +6037,13 @@ export class SessionManager {
         const cancelSemantics = promptRes.cancelSemantics ?? session.client.getCancelSemantics();
         // Respect Grok `cancelSemantics === "rewind"`: do NOT advance `synced_through_seq`
         // or contract/context injection markers because the engine rewound its history.
-        if (!composed.preambleDeferred && !promptRes.rewound && cancelSemantics !== "rewind") {
+        // 送信前に中断したプロンプトも、エンジンが受け取っていないため同じ扱いにする。
+        if (
+          promptRes.promptSent &&
+          !composed.preambleDeferred &&
+          !promptRes.rewound &&
+          cancelSemantics !== "rewind"
+        ) {
           const latestSeq = this.mainDb.readLatestSeq(projectId);
           session.syncedThroughSeq = latestSeq;
           session.contractVersionInjected = composed.injectedContractVersion;
@@ -6152,48 +6253,41 @@ export class SessionManager {
         );
       }
     } catch (err) {
-      const timedOut = err instanceof AcpEngineError && err.timedOut;
-      if (timedOut && !this.abortedForCrashTest && turnCtx.sessionHandle?.unsubscribeEvents) {
-        // Stop queueing new ACP notifications while draining already-queued events in eventChain.
-        turnCtx.sessionHandle.unsubscribeEvents();
-        turnCtx.sessionHandle.unsubscribeEvents = null;
-      }
+      // 応答しない、または危険な権限モードのまま動きうるプロセスは再利用せずに止める。
+      const discardSession =
+        err instanceof PermissionModeRecoveryError ||
+        (err instanceof AcpEngineError && err.timedOut);
+      const disposal =
+        discardSession && !this.abortedForCrashTest && turnCtx.sessionHandle
+          ? this.discardTurnSession(turnCtx, turnCtx.sessionHandle)
+          : undefined;
+      // Drain already-queued events before settling the turn.
       await turnCtx.eventChain.catch(() => undefined);
-      if (timedOut && turnCtx.sessionHandle) {
+      if (disposal) {
         turnCtx.finished = true;
+        this.clearPendingPermissionsForTurn(turnId, true);
+        this.clearPendingElicitationsForTurn(turnId, true);
+        // 停止前に FailTurn を確定すると、同じ作業領域で次のターンが並行して始まりうる。
+        await disposal;
       }
 
       if (this.abortedForCrashTest) {
         return;
       }
 
-      if (timedOut && turnCtx.sessionHandle) {
-        const staleSession = turnCtx.sessionHandle;
-        this.clearPendingPermissionsForTurn(turnId, true);
-        this.clearPendingElicitationsForTurn(turnId, true);
-        await staleSession.client.cancel().catch(() => undefined);
-        if (this.sessions.get(threadId) === staleSession) {
-          this.sessions.delete(threadId);
-        }
-        const deferred = this.deferredSessionDisposals.get(turnId);
-        if (deferred) {
-          const remaining = deferred.filter((handle) => handle !== staleSession);
-          if (remaining.length > 0) {
-            this.deferredSessionDisposals.set(turnId, remaining);
-          } else {
-            this.deferredSessionDisposals.delete(turnId);
-          }
-        }
-        if (!this.shuttingDown) {
-          try {
-            // Mark the timed-out session crashed so the next turn starts a fresh session/new
-            // with deterministic crash_recovery rehydration instead of reloading a wedged session.
-            this.mainDb.markEngineSessionCrashedIfActive(staleSession.engineSessionId);
-          } catch {
-            // ignore if DB closed
-          }
-        }
-        void this.trackSessionDisposal(staleSession);
+      // 別の権限モードで変更した可能性があるため、停止後に成功時と同じ検査と復元を行う。
+      if (
+        err instanceof PermissionModeRecoveryError &&
+        disposal &&
+        coordinatorWorktreePath &&
+        existsSync(coordinatorWorktreePath)
+      ) {
+        await this.enforceCoordinatorCleanWorktree(
+          projectId,
+          threadId,
+          turnId,
+          coordinatorWorktreePath,
+        );
       }
 
       if (
@@ -8501,9 +8595,10 @@ export class SessionManager {
                   isCurrentLocalFolder(folder),
               )
             : undefined;
-        const policy = attachmentViolation
-          ? "deny_coordinator"
-          : evaluatePermissionPolicy({
+        const unassignedFolders = localFolders.filter((folder) => folder.id !== assignedFolder?.id);
+        const policyResult: PermissionPolicyResult = attachmentViolation
+          ? DENY_COORDINATOR
+          : evaluatePermissionPolicyDetailed({
               engine: session.engine,
               catalogRole: session.catalogRole,
               mcpServerConflict: event.mcpServerConflict === true,
@@ -8521,9 +8616,10 @@ export class SessionManager {
                 ? { hasExplicitToolName: event.hasExplicitToolName }
                 : {}),
               additionalReadableRoots,
-              protectedFolderRoots: localFolders
-                .filter((folder) => folder.id !== assignedFolder?.id)
-                .map((folder) => folder.rootPath),
+              protectedFolderRoots: unassignedFolders.map((folder) => folder.rootPath),
+              protectedFolderRepoIds: new Map(
+                unassignedFolders.map((folder) => [folder.rootPath, folder.id]),
+              ),
               worktreePath:
                 role === "chat"
                   ? session.cwd
@@ -8534,6 +8630,8 @@ export class SessionManager {
               trustLevel: activeTurnTrust,
               ...(extraAllowedCommands ? { extraAllowedCommands } : {}),
             });
+
+        const policy = policyResult.outcome;
 
         if (policy === "auto_allow") {
           recordDecision("approved");
@@ -8622,6 +8720,9 @@ export class SessionManager {
             ...(privileged ? { privileged: true } : {}),
             trustLevel: activeTurnTrust,
             origin: "acp",
+            ...(policyResult.outcome === "escalate"
+              ? { escalationReason: policyResult.escalationReason }
+              : {}),
           },
         });
         break;

@@ -9,6 +9,7 @@ import {
   type PushPlatform,
   type PushPrivacyMode,
   type PushSubscriptionFilter,
+  parsePermissionEscalationReason,
   type RemoteScope,
   type RemoteSleepPolicy,
   resolveSubscriptionConfigTrustLevel,
@@ -341,12 +342,23 @@ export function mapCompanionSettingsRow(row: RawCompanionSettingsRow): Companion
   };
 }
 
-/** Optional Phase 5 permission metadata columns (absent on Phase 1-4 rows). */
+function parseEscalationReasonJson(raw: string | null | undefined) {
+  if (!raw) return null;
+  try {
+    return parsePermissionEscalationReason(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/** Optional permission metadata columns (absent on rows written before each column existed). */
 export function mapPermissionPhase5Fields(row: {
   readonly trust_level?: string | null;
   readonly origin?: string | null;
   readonly subscription_id?: string | null;
-}): Pick<Permission, "trustLevel" | "origin" | "subscriptionId"> {
+  readonly escalation_reason_json?: string | null;
+}): Pick<Permission, "trustLevel" | "origin" | "subscriptionId" | "escalationReason"> {
+  const escalationReason = parseEscalationReasonJson(row.escalation_reason_json);
   return {
     ...(row.trust_level === "trusted" || row.trust_level === "untrusted"
       ? { trustLevel: row.trust_level }
@@ -357,5 +369,6 @@ export function mapPermissionPhase5Fields(row: {
     ...(typeof row.subscription_id === "string" && row.subscription_id.length > 0
       ? { subscriptionId: row.subscription_id }
       : {}),
+    ...(escalationReason ? { escalationReason } : {}),
   };
 }

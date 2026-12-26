@@ -66,6 +66,7 @@ import {
   type ProjectRepository,
   type ProofMode,
   type PullRequestInfo,
+  parsePermissionEscalationReason,
   parseRoutingUpdatePatch,
   parseSlotRouteOverrideInput,
   projectContextCuration,
@@ -8852,6 +8853,7 @@ export function decide(
       const permissionSubscriptionId =
         command.subscriptionId ??
         (permissionTrustLevel === "untrusted" ? findTurnSubscriptionId(state, turn.id) : null);
+      const escalationReason = parsePermissionEscalationReason(command.escalationReason);
       const permission: Permission = {
         id: command.permissionId,
         threadId: command.threadId,
@@ -8870,6 +8872,7 @@ export function decide(
           : {}),
         ...(command.origin !== undefined ? { origin: command.origin } : {}),
         ...(permissionSubscriptionId ? { subscriptionId: permissionSubscriptionId } : {}),
+        ...(escalationReason ? { escalationReason } : {}),
       };
       events.push(
         {
@@ -11170,6 +11173,7 @@ export function decide(
           trustLevel: "untrusted",
           origin: "mcp_spawn_worker",
           ...(spawnSubscriptionId ? { subscriptionId: spawnSubscriptionId } : {}),
+          escalationReason: { code: "untrusted_turn" },
         };
         events.push({
           eventId: ctx.nextId(),
@@ -12419,6 +12423,7 @@ export function decide(
           trustLevel: "untrusted",
           origin: "mcp_fork_arena",
           ...(arenaSubscriptionId ? { subscriptionId: arenaSubscriptionId } : {}),
+          escalationReason: { code: "untrusted_turn" },
         };
         events.push({
           eventId: ctx.nextId(),

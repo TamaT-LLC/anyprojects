@@ -60,6 +60,7 @@ import type {
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
 import type { MediaArtifact } from "./media.js";
+import type { PermissionEscalationReason } from "./permission-escalation.js";
 import type { PrivilegedCommandFailure, PrivilegedCommandRequest } from "./privileged-command.js";
 import type { RemoteScope } from "./remote.js";
 import type {
@@ -313,6 +314,7 @@ export interface RequestPermissionCommand {
   /** Omitted = `"acp"`. */
   readonly origin?: PermissionOrigin;
   readonly subscriptionId?: string | null;
+  readonly escalationReason?: PermissionEscalationReason | null;
 }
 
 export interface ResolvePermissionCommand {

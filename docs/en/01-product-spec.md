@@ -158,7 +158,7 @@ An authorized command has root privileges and cannot be forcibly stopped once ex
 | Below project name | Open Goal in **Context** from the shared goal heading. Search Goal, Architecture, Decisions and Discoveries and jump to matches. Review pending **Suggested updates** individually. |
 | End of Coordinator conversation | **Progress** shows active, waiting, in-review and completed work. Avoid counting assigned Workers and Arena candidates again as standalone jobs. Select a row to open the thread or task list. |
 | Above composer | Suggest one Coordinator action in priority order of approval, quota handoff, input, comparison, change review and shared proposals. Chats and Workers show approvals and handoffs for the open conversation. |
-| **Inbox** | Collect human approvals, engine handoffs, input requests, comparisons, task reviews and shared proposals. Exclude internal `coordinator_inbox` counts. Show action meaning, origin, thread and actual input. Approve external input individually. Bulk approval covers trusted requests only. Deny all includes external input. |
+| **Inbox** | Collect human approvals, engine handoffs, input requests, comparisons, task reviews and shared proposals. Exclude internal `coordinator_inbox` counts. Show action meaning, origin, thread, actual input and why the request was not approved automatically. Approve external input individually. Bulk approval covers trusted requests only. Deny all includes external input. |
 | Left **Chats** and **Projects** | Switch between unfiled and filed chats, Coordinator, individual Workers, comparisons, reminders and archives. **Past comparisons** groups adopted and discarded runs. The Worker header returns to Coordinator. |
 
 ### 3.3 Inspecting and managing work

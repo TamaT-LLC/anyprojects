@@ -2551,6 +2551,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
             stopReason: "cancelled",
             cancelSemantics: this.getCancelSemantics(),
             rewound: false,
+            promptSent: true,
             rawResult: { stopReason: "cancelled" },
           };
         })
@@ -2861,6 +2862,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
             stopReason: "cancelled",
             cancelSemantics: this.getCancelSemantics(),
             rewound: false,
+            promptSent: true,
             rawResult: { stopReason: "cancelled" },
           };
         })
@@ -3013,6 +3015,7 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
             stopReason: "cancelled",
             cancelSemantics: this.getCancelSemantics(),
             rewound: true,
+            promptSent: true,
             rawResult: { stopReason: "cancelled" },
           };
         })

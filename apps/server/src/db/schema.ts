@@ -599,7 +599,8 @@ CREATE TABLE IF NOT EXISTS permissions (
   resolved_at INTEGER,
   trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
   origin TEXT,
-  subscription_id TEXT
+  subscription_id TEXT,
+  escalation_reason_json TEXT
 );
 
 -- 5. Coordinator Durable Inbox
@@ -968,7 +969,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity', 'kind')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name = 'privileged') +
+                 (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name IN ('privileged','escalation_reason_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('html_artifacts')
                   WHERE name IN ('id','project_id','thread_id','turn_id','ordinal','title','byte_length','sha256','untrusted','created_at','kind','surface_id','revision','schema_json','submitted_revision')) +
                  (SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name IN ('output_summary','failure_attribution_json')) +

@@ -356,7 +356,8 @@ CREATE TABLE permissions (
   resolved_at INTEGER,
   trust_level TEXT CHECK (trust_level IN ('trusted', 'untrusted')),
   origin TEXT,
-  subscription_id TEXT
+  subscription_id TEXT,
+  escalation_reason_json TEXT -- v25 で追加。旧データは NULL のまま理由の記録なしとして扱う。
 );
 
 -- 5. Coordinator Durable Inbox
