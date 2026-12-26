@@ -41,6 +41,7 @@ import {
   type PushSubscriptionFilter,
   parseMobilePairingQrPayload,
   REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+  type RecentRoutingOutcomesSummary,
   type RemoteScope,
   type RemoteSleepPolicy,
   type RepositoryDirectory,
@@ -409,6 +410,17 @@ function isServerFrame(value: unknown): value is ServerFrame {
       typeof usage === "object" &&
       usage !== null &&
       "engines" in usage
+    );
+  }
+  if (t === "routingOutcomes") {
+    const f = value as Partial<Extract<ServerFrame, { t: "routingOutcomes" }>>;
+    return (
+      typeof f.requestId === "string" &&
+      typeof f.projectId === "string" &&
+      (f.summary === null ||
+        (typeof f.summary?.maxSamplesPerSlot === "number" &&
+          Array.isArray(f.summary.slots) &&
+          f.summary.slots.every((slot) => Array.isArray(slot?.generations))))
     );
   }
   if (t === "arenaPreview") {
@@ -1135,6 +1147,24 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         )
       )
         cancel();
+    });
+  }
+  type RoutingOutcomesReply = Extract<ServerFrame, { t: "routingOutcomes" }>;
+  const routingOutcomeRequests = new Map<string, (reply: RoutingOutcomesReply | null) => void>();
+  /** 購読中のプロジェクトの実績を取得する。拒否、切断、時間切れでは `null` を返す。 */
+  function requestRoutingOutcomes(projectId: string): Promise<RecentRoutingOutcomesSummary | null> {
+    const requestId = ulid();
+    return new Promise((resolve) => {
+      const timeout = AbortSignal.timeout(15000);
+      const cancel = () => finish(null);
+      function finish(reply: RoutingOutcomesReply | null) {
+        timeout.removeEventListener("abort", cancel);
+        routingOutcomeRequests.delete(requestId);
+        resolve(reply?.projectId === projectId ? reply.summary : null);
+      }
+      timeout.addEventListener("abort", cancel);
+      routingOutcomeRequests.set(requestId, finish);
+      if (!sendFrame({ t: "requestRoutingOutcomes", requestId, projectId })) cancel();
     });
   }
   // 要求IDと操作の識別情報だけを保持し、入力を含む action は送信後に参照しない。
@@ -2124,6 +2154,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     rejectPendingMediaRequests("WebSocket connection closed.");
     for (const finish of guideRequests.values()) finish(null);
     for (const finish of verificationRequests.values()) finish(null);
+    for (const finish of routingOutcomeRequests.values()) finish(null);
     clearHtmlRequests();
     for (const finish of filePreviewRequests.values()) finish(null);
     inFlightThreadHistoryRequests.clear();
@@ -2604,6 +2635,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "verificationCatalog" || parsed.t === "verificationArtifact") {
         verificationRequests.get(parsed.requestId)?.(parsed);
+        return;
+      }
+      if (parsed.t === "routingOutcomes") {
+        routingOutcomeRequests.get(parsed.requestId)?.(parsed);
         return;
       }
       if (parsed.t === "surfaceDraft") {
@@ -4304,6 +4339,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     requestTimelinePage,
     reviewGuides,
     requestVerification,
+    requestRoutingOutcomes,
     requestHtmlArtifact,
     requestHtmlDocument,
     openSurfaceDraft,

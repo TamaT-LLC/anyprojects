@@ -630,6 +630,8 @@ CREATE TABLE routing_outcomes (
 * `AC-801`（Ephemeral Integration Train & プラン複数依存 Fan-in 解禁）: 同一リポジトリで個別 `full_adoptable` 合格済みの複数 Worker チェックポイントを `git merge-tree` で多段合成し、合成ツリーに対して再度 `full_adoptable` 検証が合格したときのみ統合 PR / 一括マージおよび複数依存 `audit` ノードを解禁する。
 * `AC-802`（Cross-Repo 連動プラン）: `ExecutionPlan` ノードの複数 `repoId` 指定により、API リポの `contract` 合格をバリアとして Web / API 両リポの `implement` を並列実行し、連動 PR セットを生成する。
 * `AC-803`（Outcome-fed Routing 推薦）: 十分な標本数が蓄積されたスロットに対して、`routing_outcomes` から交絡を分離した実績スコアを算出し、人間承認付きのプリセット推薦として提示する。
+  * Project Settings は、スロットごとに直近 50 件の実績を、プロファイルと実際に動いたモデルの世代別に表示する。検証 1 回を 1 件とし、修復後の再検証も数える。`firstPassRate`、`passRate`、`cleanReviewRate` の分母は `finalVerified` が確定した件数で、未確定だけなら `null` にする。初回以外の検証は `firstPassVerified` が `null` なので、初回合格には数えない。`cleanReviewRate` は `request_changes` が記録されていない割合で、レビューを受けたことは示さない。
+  * 推薦の計算に使う世代を `isCurrentGeneration` とし、画面では「現行世代」と「旧世代」に分ける。判定には直近 50 件より前の実績も使う。
 * `AC-804`（Red→Green バグ再現証明 & Non-Git マニフェスト整合）: バグ修正タスクで「同一再現テストが `baseSha` で Fail し `mergedTreeHash` で Pass した」ことを刻む Red→Green 証拠種別、および Non-Git Workspace 専用の別ラベル（SHA-256 マニフェスト束縛）検証を追加する。
 
 #### Phase 9：Media Artifact 基盤（「生成メディア・Playwright 失敗録画・リモート閲覧を一気通貫で確認できる」）

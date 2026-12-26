@@ -82,10 +82,7 @@ import {
   hasInflightVerificationForThread,
   resolveThreadTrustLevel,
 } from "../orchestrator/evidence.js";
-import {
-  RECENT_ROUTING_OUTCOMES_PER_SLOT,
-  summarizeRecentRoutingOutcomes,
-} from "../orchestrator/routing-recommendations.js";
+import { summarizeRecentRoutingOutcomes } from "../orchestrator/routing-recommendations.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -3938,10 +3935,10 @@ export class UdsMcpServer {
           ...(group?.efforts ? { efforts: group.efforts } : {}),
         };
       }),
-      recentOutcomes: {
-        maxSamplesPerSlot: RECENT_ROUTING_OUTCOMES_PER_SLOT,
-        slots: summarizeRecentRoutingOutcomes(Object.values(state.routingOutcomes), project.id),
-      },
+      recentOutcomes: summarizeRecentRoutingOutcomes(
+        Object.values(state.routingOutcomes),
+        project.id,
+      ),
     };
   }
 

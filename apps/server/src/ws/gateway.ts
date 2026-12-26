@@ -32,6 +32,7 @@ import {
   type EngineUsageSnapshot,
   type ExecutionPlan,
   type FilePreviewResult,
+  GLOBAL_SCOPE,
   type IntegrationTrain,
   type IssuedDeviceToken,
   isClientFrameAllowedForAuthContext,
@@ -89,6 +90,7 @@ import type { AttachmentStore } from "../attachments.js";
 import type { MainDb } from "../db/main-db.js";
 import { runWithConcurrency } from "../git/checkpoint.js";
 import { assertSafeSegment, resolveProjectFolderOrRepository } from "../git/worktree.js";
+import { summarizeRecentRoutingOutcomes } from "../orchestrator/routing-recommendations.js";
 import { OrchestratorError, type OrchestratorState } from "../orchestrator/state-machine.js";
 import {
   DEFAULT_WS_FRAGMENT_BYTES,
@@ -1369,6 +1371,12 @@ function isClientFrame(value: unknown): value is ClientFrame {
       (refresh === undefined || typeof refresh === "boolean") &&
       (force === undefined || typeof force === "boolean") &&
       (engine === undefined || VALID_ENGINE_IDS.has(engine))
+    );
+  }
+  if (obj.t === "requestRoutingOutcomes") {
+    return (
+      isValidMediaRequestId(obj.requestId) &&
+      isValidMediaRequestId((value as { projectId?: unknown }).projectId)
     );
   }
   if (obj.t === "requestReviewGuide" || obj.t === "requestReviewGuideFile") {
@@ -3595,6 +3603,9 @@ export class WsGateway {
       case "requestEngineUsage":
         void this.handleEngineUsage(client, parsed);
         break;
+      case "requestRoutingOutcomes":
+        this.handleRoutingOutcomes(client, parsed);
+        break;
       case "subscribe":
         this.handleSubscribe(client, parsed);
         break;
@@ -3933,6 +3944,29 @@ export class WsGateway {
       return;
     }
     this.sendFrame(client.ws, { t: "engineUsage", requestId: frame.requestId, usage });
+  }
+
+  private handleRoutingOutcomes(
+    client: ClientSubscriptionState,
+    { requestId, projectId }: Extract<ClientFrame, { t: "requestRoutingOutcomes" }>,
+  ): void {
+    const { projects, routingOutcomes } = this.commandQueue.getState();
+    const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+    const allowed =
+      client.subscribed &&
+      client.projectId === projectId &&
+      projectId !== CHAT_SCOPE &&
+      projectId !== GLOBAL_SCOPE &&
+      project !== undefined &&
+      !isHidden(project);
+    this.sendFrame(client.ws, {
+      t: "routingOutcomes",
+      requestId,
+      projectId,
+      summary: allowed
+        ? summarizeRecentRoutingOutcomes(Object.values(routingOutcomes), projectId)
+        : null,
+    });
   }
 
   private async handleCommandCatalog(

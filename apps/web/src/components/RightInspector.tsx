@@ -254,6 +254,7 @@ export interface RightInspectorProps {
   readonly desktopUpdate?: DesktopUpdateStatus | null;
   readonly reviewGuides?: ReviewGuides;
   readonly requestVerification?: VerificationRequest;
+  readonly requestRoutingOutcomes?: import("../ws-client.js").WorkspaceWsClient["requestRoutingOutcomes"];
   readonly onStartVerificationOnboarding?: StartVerificationOnboarding;
   readonly verificationOnboardingDisabledReason?: string | undefined;
   readonly onHarnessDetected?: () => void;
@@ -1310,6 +1311,9 @@ export function RightInspector(props: RightInspectorProps) {
                           circuitNowMs={props.circuitNowMs}
                           canEditProjectSettings={canEditProjectSettings()}
                           modelHistory={props.modelHistory}
+                          connected={props.isConnected}
+                          visible={props.visible}
+                          requestRoutingOutcomes={props.requestRoutingOutcomes}
                           canEditVerificationSpec={
                             props.isConnected && isAllowed("UpdateRepositoryVerificationSpec")
                           }

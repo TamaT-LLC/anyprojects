@@ -622,6 +622,7 @@ describe("Coordinator からの Routing 提案", () => {
         id: `o${index}`,
         projectId: "p",
         slot: "implement",
+        profileId: "impl-codex-high",
         finalVerified,
         recordedAt: index,
       } as unknown as RoutingOutcome;
@@ -665,15 +666,19 @@ describe("Coordinator からの Routing 提案", () => {
       expect.objectContaining({ engine: "grok", installed: false, models: [] }),
     ]);
     const summary = (payload["recentOutcomes"] as { slots: unknown[] }).slots;
-    expect(summary).toContainEqual({
-      slot: "implement",
-      sampleSize: 4,
-      verdictCount: 3,
-      verifiedCount: 2,
-      passRate: 2 / 3,
-      generations: [expect.objectContaining({ actualModel: null, sampleSize: 4, passRate: 2 / 3 })],
-      omittedGenerations: 0,
-    });
+    expect(summary).toContainEqual(
+      expect.objectContaining({
+        slot: "implement",
+        sampleSize: 4,
+        verdictCount: 3,
+        verifiedCount: 2,
+        passRate: 2 / 3,
+        generations: [
+          expect.objectContaining({ actualModel: null, sampleSize: 4, passRate: 2 / 3 }),
+        ],
+        omittedGenerations: 0,
+      }),
+    );
     expect(summary).toContainEqual(
       expect.objectContaining({ slot: "review", sampleSize: 0, passRate: null }),
     );
@@ -1636,7 +1641,15 @@ describe("実際に動いたモデルごとの実績", () => {
           passRate: 0,
           avgReviewRejects: 0,
         }),
-        expect.objectContaining({ actualModel: "gpt-6", passRate: 1, avgReviewRejects: 1 }),
+        expect.objectContaining({
+          profileId: "impl-codex-high",
+          actualModel: "gpt-6",
+          isCurrentGeneration: true,
+          passRate: 1,
+          firstPassRate: 0,
+          cleanReviewRate: 0,
+          avgReviewRejects: 1,
+        }),
       ]),
     });
   });

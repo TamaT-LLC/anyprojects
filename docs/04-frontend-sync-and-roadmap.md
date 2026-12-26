@@ -57,6 +57,7 @@
 * Server -> Client（`ServerFrame`）
   * `{ t: "snapshot", epoch, seq, state }`: 初回接続・`epoch`（サーバー起動世代）不一致・大ギャップ時に送信。`better-sqlite3` の同期読み取りと同一イベントループ tick 内でメモリ上の live `stream` テキストをマージ済みの自己完結スナップショット。各アクティブスレッドのタイムラインは末尾 `DEFAULT_SNAPSHOT_TIMELINE_LIMIT`（既定 80 件）に有界化し、`timelinePagination[threadId] = { hasMore, oldestOrdinal, olderUserMessageIds?, hasMoreUserMessages? }` を加算的に付与する（`requestTimelinePage` 未対応の v0.3.2 モバイル等の旧クライアントは `timelinePagination` を無視して直近 80 件のみ表示し、軽量化の恩恵をそのまま受けられる）。進行中（`streaming`）メッセージ・実行中（`running`）ツール呼び出し・未解決（`pending`）承認/入力要求、およびそれらとウィンドウ内アイテム・検証記録が参照するターン、アクティブ Compare（Arena）スレッドの全ターンと最新ターンのツール呼び出し、ならびに各スレッドの最新ターンは必ず含める。
   * `{ t: "timelinePage", requestId, threadId, itemIds, items, turns, elicitations?, permissions?, hasMore, oldestOrdinal, error? }`: `requestTimelinePage` に対する遡り履歴ページ応答。`ordinal` 昇順のアイテムと参照ターン・関連する確定済み入力要求/権限を返し（サーバー側の `sentOff` は進めない）、購読外・非表示/アーカイブ/ゴミ箱・`@global` 等の不正要求には空配列と `error: "NOT_FOUND"` で拒否する。
+  * `{ t: "routingOutcomes", requestId, projectId, summary }`: `requestRoutingOutcomes` への応答。未購読、`@global`、`@chats`、非表示のプロジェクトへの要求では `summary` を `null` にする。スナップショットと差分には実績を含めない。
   * `{ t: "delta", prevSeq, seq, ops }`: `event_log.seq` は全プロジェクト共通のグローバル連番であるため、単一 Project 購読時の欠落を正確に検知できるよう「この Project の直前 `seq`」である `prevSeq` を必ず含める。
   * `{ t: "stream", mid, off, text }`: クライアントが `liveThreads` で購読宣言している表示中スレッドの進行中メッセージにのみ配信する。非表示 Worker の稼働プレビューは 1Hz の軽量サマリ更新のみとする。
   * `{ t: "stream.reset", mid, text }`: 表示スレッド切替時や一時切断からの delta catch-up 再接続時に、進行中メッセージの最新全文を一発で同期する（複雑な途中 offset 再開分岐を持たない）。
@@ -69,6 +70,7 @@
   * `{ t: "subscribe", projectId, epoch?, lastSeq?, liveThreads }`
   * `{ t: "requestBody", mid }`
   * `{ t: "requestTimelinePage", requestId, threadId, beforeOrdinal, limit? }`: 現在購読中の `projectId`（`@chats` を含む、`@global` は拒否）に属するアクティブかつ非表示でないスレッドについて、`ordinal < beforeOrdinal` の過去履歴を最大 `MAX_TIMELINE_PAGE_LIMIT`（200 件）まで遡り取得する（リモートの `supervisor` スコープでも購読範囲内のみ許可）。
+  * `{ t: "requestRoutingOutcomes", requestId, projectId }`: 購読中のプロジェクトの Routing 実績を取得する。Project Settings を開くたび（閉じて開き直した場合も含む）、表示中に再接続したとき、更新ボタンを押したときに送る（リモートの `supervisor` スコープでも許可）。
   * `{ t: "requestArenaPreview", requestId, arenaId }` と `{ t: "releaseArenaPreview", requestId }` は一時的な要求。待ち受けポートを開くのはローカル接続だけ。遅れて届いた古い応答・解放要求は無視する。
   * `{ t: "media.issueTicket", requestId, target }`（`local` / `direct_remote` 専用、`e2ee` ではサーバー拒否）および `{ t: "media.open", requestId, artifactId, preferMp4? }` / `{ t: "media.readChunk", requestId, transferId, offset, length }` / `{ t: "media.close", transferId }`（`e2ee` チャンク転送用、リモートの `supervisor` スコープでも閲覧可）。
   * `{ t: "clientPresence", foreground }`: モバイルシェル等のフォアグラウンド／バックグラウンド状態をサーバーへ通知し、Push 配信抑止の判断に用いる。
