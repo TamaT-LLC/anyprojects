@@ -1004,17 +1004,20 @@ function createInitialState(origin) {
     testGlobs: defaultTestGlobs,
   });
 
-  const verificationSpecs = {
-    [DEFAULT_FIXTURE.repoId]: {
-      repoId: DEFAULT_FIXTURE.repoId,
-      projectId: DEFAULT_FIXTURE.projectId,
-      commands: defaultCommands,
-      surfaceGlobs: defaultSurfaceGlobs,
-      testGlobs: defaultTestGlobs,
-      specHash: defaultSpecHash,
-      updatedAt: now - 58_000,
-    },
-  };
+  const verificationSpecs = Object.fromEntries(
+    [repository, secondRepo].map((repo) => [
+      repo.id,
+      {
+        repoId: repo.id,
+        projectId: repo.projectId,
+        commands: defaultCommands,
+        surfaceGlobs: defaultSurfaceGlobs,
+        testGlobs: defaultTestGlobs,
+        specHash: defaultSpecHash,
+        updatedAt: now - 58_000,
+      },
+    ]),
+  );
 
   const partialThread = {
     id: DEFAULT_FIXTURE.seedPartialThreadId,

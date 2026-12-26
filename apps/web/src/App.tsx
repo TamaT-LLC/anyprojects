@@ -542,24 +542,36 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
   const desktopHostsOpen = pool?.managerOpen ?? legacyOpen;
   const setDesktopHostsOpen = pool?.setManagerOpen ?? setLegacyOpen;
 
+  const isWorkspaceCurrent = () =>
+    isConnected() && wsClient.isMobileWorkspaceCurrent() && !wsClient.spaceRequest();
+  const space = createSpaceController(
+    store,
+    wsClient,
+    props.runtime.hostId,
+    isWorkspaceCurrent,
+    () => {
+      if (rightTab() === "thread") setRightTab("inspector");
+    },
+  );
   if (store.state.composingChat) setFocusThreadId(chatDraftKey(store.state.projectId));
   onCleanup(
     props.runtime.attachView({
-      focusThread: setFocusThreadId,
-      closePanels: () => panels.close(),
-      openInbox: () => openPanel("inspector"),
+      focusThread: space.onNavigate((id) => setFocusThreadId(id)),
+      closePanels: space.onNavigate(() => panels.close()),
+      openInbox: space.onNavigate(() => openPanel("inspector")),
       settingsOpen: () => panels.right() && rightTab() === "settings",
       hasPreview: () => previewTarget() !== null,
       moveDialogOpen: () => Boolean(moveSource()),
-      closeMoveDialog: () => setMoveSource(undefined),
+      closeMoveDialog: space.onNavigate(() => setMoveSource(undefined)),
       showMoveError: setMoveError,
       showProjectError: setProjectCreateError,
-      projectCreated: (submittedName, submittedPath) =>
+      projectCreated: space.onNavigate((submittedName, submittedPath) =>
         setProjectCreateReset((prev) => ({
           tick: (prev?.tick ?? 0) + 1,
           submittedName,
           submittedPath,
         })),
+      ),
       resetForHostSwitch() {
         setMoveSource(undefined);
         setMoveError(undefined);
@@ -1173,17 +1185,6 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     wsClient?.requestEngineUsage({ refresh: true, force: true, ...(engine ? { engine } : {}) });
   };
 
-  const isWorkspaceCurrent = () =>
-    isConnected() && wsClient.isMobileWorkspaceCurrent() && !wsClient.spaceRequest();
-  const space = createSpaceController(
-    store,
-    wsClient,
-    props.runtime.hostId,
-    isWorkspaceCurrent,
-    () => {
-      if (rightTab() === "thread") setRightTab("inspector");
-    },
-  );
   const exitSpace = () => {
     space.close();
     panels.closeOverlay();
@@ -1456,6 +1457,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
         return;
       }
       setPendingDeepLink(null);
+      space.close();
       const target = resolveDeepLinkTarget(event, {
         projects: store.state.projects,
         threads: store.state.threads,

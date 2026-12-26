@@ -890,6 +890,31 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 同じ Project に戻っても、直前の購読で受け取ったデータを再利用しない。
   let spaceActive = false;
   const [spaceRequest, setSpaceRequest] = createSignal<string>();
+  // 旧デーモンは requestId を返さない。同じ接続で全量を要求した分だけ応答を数える。
+  // 差分購読は応答が 0 件の場合もあるので含めない。
+  const pendingSnapshots: string[] = [];
+  let echoesSnapshotId = false;
+  function acceptsSnapshot(
+    frame: Extract<ServerFrame, { t: "snapshot" }>,
+    expectedId: string | undefined,
+  ) {
+    if (frame.requestId !== undefined) {
+      echoesSnapshotId = true;
+      if (expectedId || frame.requestId.startsWith("space-")) return frame.requestId === expectedId;
+      return true;
+    }
+    if (expectedId && echoesSnapshotId) return false;
+    const projectId = frame.redirectedFrom ?? frame.state.projectId;
+    const index = pendingSnapshots.findIndex((id) => !id || id === projectId);
+    if (index < 0) return !expectedId;
+    // 末尾は最新の要求。古い応答が残る間は、同じ Project の余分な
+    // snapshot が届いても最新の要求まで消費しない。
+    if (expectedId && pendingSnapshots.length > 1 && index === pendingSnapshots.length - 1)
+      return false;
+    pendingSnapshots.splice(index, 1);
+    return !expectedId || (pendingSnapshots.length === 0 && projectId === activeProjectId);
+  }
+
   function sendSubscribe(forceFullSnapshot = false, requestId?: string): boolean {
     if (untrack(spaceRequest) || (spaceActive && forceFullSnapshot)) {
       requestId ??= `space-${ulid()}`;
@@ -904,6 +929,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (sent) {
       skipStoreFallbackOnNextSubscribe = false;
       if (frame.t === "subscribe") {
+        if (frame.lastSeq === undefined) pendingSnapshots.push(frame.projectId);
         lastSentSubscriptionSocket = socket;
         lastSentSubscriptionKey = normalizeSubscriptionKey(
           frame.projectId,
@@ -2526,6 +2552,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      pendingSnapshots.length = 0;
+      echoesSnapshotId = false;
       desktopTokenRefreshedForAttempt = false;
       if (hasDisconnectedOnce) {
         hasDisconnectedOnce = false;
@@ -2568,12 +2596,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
       const spaceRequestId = spaceRequest();
       if (parsed.t === "snapshot") {
-        if (
-          (spaceRequestId ||
-            (typeof parsed.requestId === "string" && parsed.requestId.startsWith("space-"))) &&
-          parsed.requestId !== spaceRequestId
-        )
-          return;
+        if (!acceptsSnapshot(parsed, spaceRequestId)) return;
       } else if (
         spaceRequestId &&
         (parsed.t === "delta" || parsed.t === "stream" || parsed.t === "stream.reset")
@@ -2813,6 +2836,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         store.applyFrame(parsed);
         if (parsed.t === "snapshot") {
           needsReconnectSnapshot = false;
+          if (parsed.requestId !== undefined) pendingSnapshots.length = 0;
           setSpaceRequest(undefined);
         }
         if (

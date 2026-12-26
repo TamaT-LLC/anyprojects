@@ -1,9 +1,16 @@
 import { resolve } from "node:path";
-import { type ClientFrame, newConversation } from "@anyprojects/contracts";
+import {
+  type ClientFrame,
+  type DesktopNavigateRequest,
+  newConversation,
+} from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import type { HostRuntime } from "../src/host-runtime.js";
+import type { createHostSessionPool } from "../src/host-session-pool.js";
 import type { SpaceController } from "../src/space/controller.js";
+import type { WorkspaceStore } from "../src/store.js";
 import {
   collectNodes,
   findOne,
@@ -15,12 +22,18 @@ import {
 interface Harness {
   root: TestNode;
   space: SpaceController;
+  store: WorkspaceStore;
   send: (data: unknown) => void;
   subscriptions: Extract<ClientFrame, { t: "subscribe" }>[];
   setHost: (id: string) => void;
   dispose: () => void;
 }
-let mount: (resolvePermission: (id: string, decision: string) => void) => Harness;
+let mount: (
+  resolvePermission: (id: string, decision: string) => void,
+  runtime?: HostRuntime,
+) => Harness;
+let createPool: typeof createHostSessionPool;
+let pool: ReturnType<typeof createHostSessionPool> | undefined;
 let ui: Harness | undefined;
 beforeAll(async () => {
   const renderer = "virtual:space-renderer";
@@ -35,7 +48,8 @@ beforeAll(async () => {
     import {SpaceStage} from "/src/components/space/SpaceStage.tsx";
     import {SpaceThreadDrawer} from "/src/components/space/SpaceThreadDrawer.tsx";
     import {setLocalePreference} from "/src/i18n/index.ts";
-    export function mount(onResolvePermission){
+    export {createHostSessionPool as createPool} from "/src/host-session-pool.ts";
+    export function mount(onResolvePermission,runtime){
       setLocalePreference("en");
       const root=createElement("div");
       const noop=()=>{};
@@ -46,9 +60,9 @@ beforeAll(async () => {
         const frame=JSON.parse(raw);
         if(frame.t==="subscribe")subscriptions.push(frame);
       }};
-      const store=createWorkspaceStore({requestBody:noop,resubscribe:noop});
-      const ws=createWorkspaceWsClient({store,initialProjectId:"A",createSocket:()=>socket});
-      socket.onopen({});
+      const store=runtime?.store??createWorkspaceStore({requestBody:noop,resubscribe:noop});
+      const ws=runtime?.ws??createWorkspaceWsClient({store,initialProjectId:"A",createSocket:()=>socket});
+      if(!runtime)socket.onopen({});
       let space;
       const unmount=render(()=>{
         space=createSpaceController(store,ws,host,()=>ws.status()==="connected",()=>setDrawer(false));
@@ -66,11 +80,12 @@ beforeAll(async () => {
           }}),
         ];
       },root);
-      return {root,space,subscriptions,setHost,send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();ws.dispose();store.dispose()}};
+      return {root,space,store,subscriptions,setHost,send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();if(!runtime){ws.dispose();store.dispose()}}};
     }
   `;
   const result = await build({
     root: resolve(import.meta.dirname, ".."),
+    worker: { format: "es" },
     configFile: false,
     logLevel: "silent",
     resolve: { conditions: ["browser"] },
@@ -91,12 +106,16 @@ beforeAll(async () => {
       },
       solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
     ],
-    build: { write: false, lib: { entry, formats: ["es"], fileName: "entry" } },
+    build: {
+      write: false,
+      lib: { entry, formats: ["es"], fileName: "entry" },
+      rollupOptions: { output: { inlineDynamicImports: true } },
+    },
   });
   const output = Array.isArray(result) ? result[0] : result;
   const chunk = output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
   if (chunk?.type !== "chunk") throw new Error("Space のテスト用ビルドに失敗しました");
-  ({ mount } = await import(
+  ({ mount, createPool } = await import(
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   ));
 }, 20000);
@@ -104,6 +123,8 @@ beforeAll(async () => {
 afterEach(() => {
   ui?.dispose();
   ui = undefined;
+  pool?.dispose();
+  pool = undefined;
   vi.unstubAllGlobals();
 });
 
@@ -165,10 +186,10 @@ function snapshot(projectId: string, requestId?: string) {
 }
 const click = (node: TestNode) =>
   (node.props.onClick as (event: { detail: number }) => void)({ detail: 1 });
-function setup() {
+function setup(runtime?: HostRuntime) {
   const resolve = vi.fn();
-  ui = mount(resolve);
-  ui.send(snapshot("A"));
+  ui = mount(resolve, runtime);
+  if (!runtime) ui.send(snapshot("A"));
   const { root } = ui;
   const by = (key: string, value = "true") => findOne(root, (n) => n.props[key] === value);
   const agent = (id: string) => click(by("data-space-thread-id", id));
@@ -177,6 +198,181 @@ function setup() {
   const approve = () => findOne(root, (n) => n.tag === "button" && getText(n) === "Approve");
   return { ...ui, resolve, by, agent, approve, decisions };
 }
+
+async function desktop() {
+  const noop = () => {};
+  let notify!: (request: DesktopNavigateRequest) => void;
+  let socket!: Socket;
+  class Socket {
+    readyState = 0;
+    onopen?: () => void;
+    onmessage?: (e: { data: string }) => void;
+    send = noop;
+    close = noop;
+    constructor() {
+      socket = this;
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  vi.stubGlobal(
+    "document",
+    Object.assign(new EventTarget(), { documentElement: {}, hidden: false, hasFocus: () => true }),
+  );
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      location: new URL("file:///index.html"),
+      crypto: globalThis.crypto,
+    }),
+  );
+  const endpoint = {
+    hostId: "local",
+    hostName: "Local",
+    isLocal: true,
+    connectionGen: 1,
+    wsUrl: "ws://127.0.0.1:43120/ws",
+    localToken: null,
+    pairingToken: null,
+    trustedWsOrigins: [],
+    allowTailscaleWss: false,
+    tunnelState: "not_applicable",
+  } as const;
+  pool = createPool({
+    getHosts: async () => ({
+      activeHostId: "local",
+      endpoint,
+      snapshotSeq: 1,
+      hosts: [
+        {
+          id: "local",
+          name: "Local",
+          isLocal: true,
+          authKind: "none",
+          hasStoredToken: false,
+          createdAt: 0,
+          updatedAt: 0,
+          transport: { kind: "local" },
+        },
+      ],
+      connections: [{ hostId: "local", phase: "ready", connectionGen: 1 }],
+    }),
+    onNavigate: (listener) => {
+      notify = listener;
+      return noop;
+    },
+    selectConnectedHost: async () => ({ ok: true }),
+    onHostsChanged: () => noop,
+    onOpenHostsManager: () => noop,
+    getLocalWsToken: vi.fn(),
+    getHostEndpoint: vi.fn(),
+    selectHost: vi.fn(),
+    connectHost: vi.fn(),
+    disconnectHost: vi.fn(),
+    reconnectHost: vi.fn(),
+    upsertHost: vi.fn(),
+    removeHost: vi.fn(),
+  });
+  await Promise.resolve();
+  const runtime = pool.activeRuntime();
+  if (!runtime) throw new Error("HostRuntime の作成に失敗しました");
+  runtime.store.selectProjectThread("A", "a");
+  socket.readyState = 1;
+  socket.onopen?.();
+  const initial = snapshot("A");
+  const worker = { ...initial.state.threads.a, role: "worker", id: "worker", title: "Worker" };
+  const chat = { ...initial.state.threads.a, role: "chat", id: "chat", title: "Chat" };
+  const send = (frame: unknown) => socket.onmessage?.({ data: JSON.stringify(frame) });
+  send({
+    ...initial,
+    state: { ...initial.state, threads: { ...initial.state.threads, worker, chat } },
+  });
+  const view = setup(runtime);
+  const { space, agent } = view;
+  const focus = vi.fn();
+  const projectCreated = vi.fn();
+  const closeMoveDialog = vi.fn();
+  const closed = () => false;
+  runtime.attachView({
+    focusThread: space.onNavigate(focus),
+    closePanels: space.onNavigate(noop),
+    projectCreated: space.onNavigate(projectCreated),
+    closeMoveDialog: space.onNavigate(closeMoveDialog),
+    openInbox: space.onNavigate(noop),
+    settingsOpen: closed,
+    hasPreview: closed,
+    moveDialogOpen: closed,
+    showMoveError: noop,
+    showProjectError: noop,
+    resetForHostSwitch: noop,
+    mobileHostsOpen: closed,
+    openMobileHosts: noop,
+    setMobileScanError: noop,
+  });
+  space.enter();
+  agent("a");
+  expect(space.stamp()?.itemThreadId).toBe("a");
+  return {
+    ...view,
+    send,
+    notify,
+    focus,
+    projectCreated,
+    closeMoveDialog,
+    commands: runtime.commands,
+  };
+}
+
+it.each(["a", "worker"])(
+  "同じ Host の OS 通知でドロワーから %s の通常画面に移る",
+  async (threadId) => {
+    const { notify, focus, store, space, root } = await desktop();
+    notify({ hostId: "local", projectId: "A", threadId, notificationId: "desktop" });
+    await Promise.resolve();
+    expect(space.open()).toBe(false);
+    expect(store.state.selectedThreadId).toBe(threadId);
+    expect(focus).toHaveBeenCalledWith(threadId);
+    expect(collectNodes(root, (n) => !!n.props["data-space-thread-drawer"])).toHaveLength(0);
+  },
+);
+
+it.each(["CreateProject", "MoveChat"] as const)(
+  "%s の成功応答で Space を閉じて移動する",
+  async (type) => {
+    const { space, store, commands, projectCreated, closeMoveDialog, agent, send } =
+      await desktop();
+    if (type === "MoveChat") agent("chat");
+    const commandId = "command";
+    store.trackPendingCommand({ commandId, type });
+    commands.pendingDraftSettlements.set(
+      commandId,
+      type === "CreateProject"
+        ? {
+            kind: "project",
+            projectId: "B",
+            primaryThreadId: "b",
+            submittedName: "Beta",
+            submittedPath: "/beta",
+          }
+        : {
+            kind: "move",
+            projectId: "B",
+            threadId: "chat",
+            followAtVersion: store.getSelectionVersion(),
+          },
+    );
+    send({ t: "command.ack", commandId, ok: true, seq: 2 });
+    expect(space.open()).toBe(false);
+    expect(store.state.projectId).toBe("B");
+    const destination = snapshot("B");
+    const chat = { ...destination.state.threads.b, role: "chat", id: "chat" };
+    send({
+      ...destination,
+      state: { ...destination.state, threads: { ...destination.state.threads, chat } },
+    });
+    expect(store.state.selectedThreadId).toBe(type === "CreateProject" ? "b" : "chat");
+    expect(type === "CreateProject" ? projectCreated : closeMoveDialog).toHaveBeenCalledOnce();
+  },
+);
 
 it("Focus in Space、Host 別の Live / Eco、フロアの決裁禁止と全画面への復帰", () => {
   const values = new Map<string, string>();
@@ -290,4 +486,105 @@ it("B の応答前に A に戻っても残存データでドロワーを開か�
   send(snapshot("A", a?.requestId));
   expect(space.activeSubGen()).toBe(3);
   expect(decisions(root)).toHaveLength(2);
+});
+
+it.each(["newChat", "selectArena", "selectProject", "selectThread", "selectSurface"] as const)(
+  "Space 外からの %s で通常画面に戻る",
+  (action) => {
+    const { store, space, agent } = setup();
+    space.enter();
+    agent("a");
+    if (action === "selectSurface") store.selectSurface("A", "a", "surface");
+    else store[action]("B");
+    expect(space.open()).toBe(false);
+  },
+);
+
+it.each([true, false])("A₁ → B₂ → A₃ の古い全量応答を採用しない（requestId あり %s）", (echo) => {
+  const { space, agent, send, subscriptions, root, decisions, by } = setup();
+  space.enter();
+  agent("b");
+  send(snapshot("B", echo ? subscriptions.at(-1)?.requestId : undefined));
+  expect(space.stamp()?.itemThreadId).toBe("b");
+  const select = (id: string) => {
+    agent(id);
+    const requestId = subscriptions.at(-1)?.requestId;
+    expect(requestId).toBeTruthy();
+    return snapshot(id.toUpperCase(), echo ? requestId : undefined);
+  };
+  const oldA = select("a");
+  const b = select("b");
+  const latest = select("a");
+  oldA.state.items.msg.text = "old";
+  send(oldA);
+  expect(decisions(root)).toHaveLength(0);
+  send(b);
+  expect(by("data-space-drawer-syncing")).toBeDefined();
+  expect(decisions(root)).toHaveLength(0);
+  if (echo) {
+    send(snapshot("A"));
+    expect(decisions(root)).toHaveLength(0);
+  }
+  send(latest);
+  expect(space.stamp()?.itemThreadId).toBe("a");
+  expect(getText(by("data-space-message", "msg"))).not.toContain("old");
+  expect(decisions(root)).toHaveLength(2);
+});
+
+it("旧デーモンの B の応答待ちに余分な A が届いても最後の A を待つ", () => {
+  const { space, agent, send, root, decisions } = setup();
+  space.enter();
+  agent("a");
+  agent("b");
+  agent("a");
+  send(snapshot("A"));
+  expect(decisions(root)).toHaveLength(0);
+  send(snapshot("B"));
+  expect(decisions(root)).toHaveLength(0);
+  send(snapshot("A"));
+  expect(space.stamp()?.itemGen).toBe(3);
+  expect(decisions(root)).toHaveLength(2);
+});
+
+it("選択中の Worker が横断一覧でアーカイブされたら古いカードと同期表示を外す", () => {
+  const { space, agent, send, root, decisions, approve, resolve } = setup();
+  const worker = { ...snapshot("A").state.threads.a, role: "worker" };
+  const initial = snapshot("A");
+  send({ ...initial, state: { ...initial.state, threads: { a: worker } } });
+  space.enter();
+  agent("a");
+  const stale = approve();
+  send({ t: "threadSummaries", summaries: [{ ...worker, status: "archived" }] });
+  expect(space.open()).toBe(true);
+  expect(space.selectedThreadId()).toBeNull();
+  expect(decisions(root)).toHaveLength(0);
+  expect(collectNodes(root, (n) => !!n.props["data-space-drawer-syncing"])).toHaveLength(0);
+  click(stale);
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+it("購読先の snapshot で対象スレッドが消えていても同期表示を残さない", () => {
+  const { space, agent, send, root, subscriptions } = setup();
+  space.enter();
+  agent("b");
+  const next = snapshot("B", subscriptions.at(-1)?.requestId);
+  send({ ...next, state: { ...next.state, threads: {} } });
+  expect(space.open()).toBe(true);
+  expect(space.targetProjectId()).toBe("B");
+  expect(space.selectedThreadId()).toBeNull();
+  expect(collectNodes(root, (n) => !!n.props["data-space-drawer-syncing"])).toHaveLength(0);
+});
+
+it("移動中の Project がゴミ箱に入ったら部屋と選択を解除する", () => {
+  const { space, agent, send, root } = setup();
+  space.enter();
+  agent("b");
+  send({
+    t: "threadSummaries",
+    projects: [{ id: "B", name: "Beta", library: { status: "trashed" } }],
+    summaries: [],
+  });
+  expect(space.targetProjectId()).toBeNull();
+  expect(space.selectedThreadId()).toBeNull();
+  expect(collectNodes(root, (n) => !!n.props["data-space-drawer-syncing"])).toHaveLength(0);
 });

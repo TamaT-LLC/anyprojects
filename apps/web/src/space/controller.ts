@@ -1,4 +1,8 @@
-import { buildSpaceFloorViewModel, canExecuteSpaceDrawerAction } from "@anyprojects/contracts";
+import {
+  buildSpaceFloorViewModel,
+  canExecuteSpaceDrawerAction,
+  type ProjectThreadSummary,
+} from "@anyprojects/contracts";
 import { batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { WorkspaceStore } from "../store.js";
 import { loadSpaceMotion, type SpaceMotionMode, saveSpaceMotion } from "../ui-session-storage.js";
@@ -9,6 +13,17 @@ interface Selection {
   projectId: string;
   threadId: string | null;
   generation: number;
+}
+
+function isActiveThread(
+  thread: Pick<ProjectThreadSummary, "projectId" | "status" | "library"> | undefined,
+  projectId: string,
+) {
+  return (
+    thread?.projectId === projectId &&
+    thread.status !== "archived" &&
+    (!thread.library || thread.library.status === "active")
+  );
 }
 
 export function createSpaceController(
@@ -54,6 +69,12 @@ export function createSpaceController(
     setSelection(undefined);
     ws.setSpaceActive(false);
     resetTab();
+  }
+  function onNavigate<Args extends unknown[]>(navigate: (...args: Args) => void) {
+    return (...args: Args) => {
+      if (open()) close();
+      navigate(...args);
+    };
   }
   createEffect(
     on(
@@ -107,18 +128,50 @@ export function createSpaceController(
       return null;
     return item.generation;
   });
-  const available = createMemo(() => {
-    const id = selectedThreadId();
-    const thread = id && state.threads[id];
-    const project = thread && state.projects[thread.projectId];
-    return (
-      !!thread &&
-      !!project &&
-      (!project.library || project.library.status === "active") &&
-      thread.projectId === targetProjectId() &&
-      thread.status !== "archived" &&
-      (!thread.library || thread.library.status === "active")
-    );
+  // 外部からの選択と、Space が要求した購読で既定のスレッドが決まる場合を区別する。
+  createEffect(
+    on(
+      () => ({
+        open: open(),
+        generation: latestReqGen(),
+        project: state.projectId,
+        thread: state.selectedThreadId,
+        composing: state.composingChat,
+        arena: state.selectedArenaId,
+        surface: store.surfaceTarget(),
+        pending: ws.spaceRequest(),
+      }),
+      (next, prev) => {
+        if (!next.open || !prev?.open || next.generation !== prev.generation) return;
+        const settling = prev.pending && !next.pending && next.project === targetProjectId();
+        if (
+          next.project !== prev.project ||
+          (next.thread !== prev.thread && !settling) ||
+          (next.composing && !prev.composing) ||
+          (next.arena !== null && next.arena !== prev.arena) ||
+          (next.surface && next.surface !== prev.surface)
+        )
+          close();
+      },
+    ),
+  );
+  const unavailable = createMemo(() => {
+    const item = selection();
+    if (!item) return null;
+    const project = state.projects[item.projectId];
+    if (!project || (project.library && project.library.status !== "active")) return "project";
+    if (!item.threadId) return null;
+    if (!isActiveThread(state.threadSummaries[item.threadId], item.projectId)) return "thread";
+    // 切替中の threads は別の Project のものなので、同期後にだけ照合する。
+    if (activeSubGen() !== null && !isActiveThread(state.threads[item.threadId], item.projectId))
+      return "thread";
+    return null;
+  });
+  createEffect(() => {
+    const item = selection();
+    const missing = unavailable();
+    if (!item || !missing) return;
+    setSelection(missing === "project" ? undefined : { ...item, threadId: null });
   });
   const stamp = createMemo(() => {
     const item = selection();
@@ -127,7 +180,7 @@ export function createSpaceController(
       !item?.threadId ||
       itemGen === null ||
       state.selectedThreadId !== item.threadId ||
-      !available()
+      unavailable()
     )
       return;
     return {
@@ -168,6 +221,7 @@ export function createSpaceController(
     open,
     enter,
     close,
+    onNavigate,
     select,
     motion,
     changeMotion,
