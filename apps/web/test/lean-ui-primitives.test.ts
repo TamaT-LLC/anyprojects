@@ -7,7 +7,7 @@ import { getText, type TestNode, universalRendererSource } from "./universal-ren
 let render: (
   name: string,
   props?: Record<string, unknown>,
-) => { node: TestNode; setOpen: (value: boolean) => void };
+) => { node: TestNode; dispose: () => void; setOpen: (value: boolean) => void };
 beforeAll(async () => {
   const entry = "virtual:lean-entry";
   const renderer = "virtual:lean-renderer";
@@ -32,10 +32,10 @@ beforeAll(async () => {
 import * as ui from "/src/components/ui/index.ts";
 import {createRoot,createSignal,createComponent} from "solid-js";
 export function render(name,props={}) {
-return createRoot(()=>{
+return createRoot((dispose)=>{
 const [open,setOpen]=createSignal(props.open);
 const node=createComponent(ui[name],name==="Dialog"?{...props,get open(){return open()}}:props);
-return {node,setOpen};
+return {node,setOpen,dispose};
 });
 }`;
           return null;
@@ -72,15 +72,36 @@ it("Button は明示時のみ送信し、処理中は再入を防ぐ", async () 
     class: "ap-ui-button flex",
     "data-test": "save",
   });
-  const click = node.props.onClick as () => Promise<void>;
-  const first = click();
-  await click();
+  const click = node.props.onClick as (event: { detail: number }) => Promise<void>;
+  const first = click({ detail: 1 });
+  await click({ detail: 1 });
   expect(onClick).toHaveBeenCalledTimes(1);
   expect(node.props.disabled).toBe(true);
   resolve();
   await first;
   expect(node.props.disabled).toBe(false);
   expect(render("Button", { type: "submit" }).node.props.type).toBe("submit");
+});
+
+it("singleClick は同期の連続クリックを除外し、キーボード入力を許可する", async () => {
+  const onClick = vi.fn();
+  const { node } = render("Button", { singleClick: true, onClick });
+  const click = node.props.onClick as (event: { detail: number }) => Promise<void>;
+  await click({ detail: 1 });
+  await click({ detail: 2 });
+  expect(onClick).toHaveBeenCalledTimes(1);
+  await click({ detail: 0 });
+  expect(onClick).toHaveBeenCalledTimes(2);
+});
+
+it("singleClick は失敗後に再試行できる", async () => {
+  const onClick = vi.fn().mockRejectedValueOnce(new Error("失敗")).mockResolvedValueOnce(undefined);
+  const { node } = render("Button", { singleClick: true, onClick });
+  const click = node.props.onClick as (event: { detail: number }) => Promise<void>;
+  await expect(click({ detail: 1 })).rejects.toThrow("失敗");
+  expect(node.props.disabled).toBe(false);
+  await click({ detail: 1 });
+  expect(onClick).toHaveBeenCalledTimes(2);
 });
 
 it("Card は特権と出所を本文の外側に分離する", () => {
@@ -107,7 +128,7 @@ it("Card は特権と出所を本文の外側に分離する", () => {
 
 it("Dialog の開閉、Escape と背景クリック", () => {
   const onClose = vi.fn();
-  const { node, setOpen } = render("Dialog", {
+  const { node, setOpen, dispose } = render("Dialog", {
     open: false,
     onClose,
     ref: (el: HTMLDialogElement) =>
@@ -127,11 +148,24 @@ it("Dialog の開閉、Escape と背景クリック", () => {
   (node.props.onCancel as (e: unknown) => void)({ preventDefault: cancel });
   expect(cancel).toHaveBeenCalledOnce();
   const click = node.props["on:click"] as (e: unknown) => void;
-  click({ target: node, clientX: 15, clientY: 15 });
+  const down = node.props["on:pointerdown"] as (e: unknown) => void;
+  const inside = { target: node, clientX: 15, clientY: 15 };
+  const outside = { target: node, clientX: 0, clientY: 0 };
+  down(outside);
+  click(inside);
+  down(inside);
+  click(outside);
+  down({ ...outside, target: {} });
+  click(outside);
   expect(onClose).toHaveBeenCalledOnce();
-  click({ target: node, clientX: 0, clientY: 0 });
+  down(outside);
+  click(outside);
   expect(onClose).toHaveBeenCalledTimes(2);
   setOpen(false);
+  expect(node).toHaveProperty("open", false);
+  setOpen(true);
+  expect(node).toHaveProperty("open", true);
+  dispose();
   expect(node).toHaveProperty("open", false);
 });
 

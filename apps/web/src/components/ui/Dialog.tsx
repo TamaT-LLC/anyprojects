@@ -1,4 +1,4 @@
-import { createEffect, createUniqueId, type JSX, Show, splitProps } from "solid-js";
+import { createEffect, createUniqueId, type JSX, onCleanup, Show, splitProps } from "solid-js";
 export interface DialogProps
   extends Omit<
     JSX.DialogHtmlAttributes<HTMLDialogElement>,
@@ -29,7 +29,22 @@ export function Dialog(props: DialogProps) {
   ]);
   const titleId = createUniqueId();
   let dialog!: HTMLDialogElement;
+  let pressedBackdrop = false;
+  function isBackdrop(event: MouseEvent) {
+    if (event.target !== dialog) return false;
+    const rect = dialog.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX >= rect.right ||
+      event.clientY < rect.top ||
+      event.clientY >= rect.bottom
+    );
+  }
+  onCleanup(() => {
+    if (dialog?.open) dialog.close();
+  });
   createEffect(() => {
+    pressedBackdrop = false;
     if (p.open && !dialog.open) dialog.showModal();
     else if (!p.open && dialog.open) dialog.close();
   });
@@ -54,16 +69,13 @@ export function Dialog(props: DialogProps) {
       onClose={() => {
         if (p.open && !dialog.open) p.onClose();
       }}
+      on:pointerdown={(event) => {
+        pressedBackdrop = isBackdrop(event);
+      }}
       on:click={(event) => {
-        if (event.target !== dialog || p.closeOnBackdrop === false) return;
-        const rect = dialog.getBoundingClientRect();
-        if (
-          event.clientX < rect.left ||
-          event.clientX >= rect.right ||
-          event.clientY < rect.top ||
-          event.clientY >= rect.bottom
-        )
-          p.onClose();
+        const startedOutside = pressedBackdrop;
+        pressedBackdrop = false;
+        if (startedOutside && p.closeOnBackdrop !== false && isBackdrop(event)) p.onClose();
       }}
     >
       <Show when={p.title}>{(title) => <h2 id={titleId}>{title()}</h2>}</Show>

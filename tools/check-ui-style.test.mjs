@@ -38,3 +38,18 @@ test("既存上限の削減、新規ファイルと未登録 CSS の拒否", t=>
   assert.ok(result.errors.some(error=>error.includes("old.css:2:")));
   assert.deepEqual(result.ledger,lower.ledger);
 });
+
+test("任意値のバリアント・重要指定・負号を検出し、添字と属性を除外する", () => {
+  for (const token of ["hover:bg-[var(--x)]", "sm:w-[1rem]", "!text-[13px]", "-mt-[2px]",
+    "grid-cols-[1fr_2fr]", "top-[0]", "md:hover:!-translate-x-[8px]"]) {
+    assert.equal(violations("view.tsx", 'class="' + token + '"').length, 1, token);
+  }
+  assert.deepEqual(violations("view.ts", 'items[i] [data-foo="bar"] list[index-1]'), []);
+});
+
+test("inline-size の両側と複数の幅条件を検査する", () => {
+  const css = "@container workspace (400px <= inline-size < 800px) {}\n" +
+    "@media (max-inline-size: 640px) and (width < 1060px) {}\n" +
+    "@container workspace (401px < inline-size <= 799px) and\n(min-width: 601px) {}";
+  assert.deepEqual(violations("a.css", css), ["a.css:3: 401px","a.css:3: 799px","a.css:4: 601px"]);
+});

@@ -20,6 +20,7 @@ export function Button(props: ButtonProps) {
   const click: NonNullable<ButtonProps["onClick"]> = async (event) => {
     if (p.disabled || busy()) return;
     if (!p.singleClick) return p.onClick?.(event);
+    if (event.detail > 1) return;
     setBusy(true);
     try {
       await p.onClick?.(event);

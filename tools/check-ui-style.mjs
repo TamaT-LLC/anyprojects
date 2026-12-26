@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const raw = /(?<![\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b|\b(?:rgba?|hsla?|oklch)\s*\(/gi;
-const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|\b(?:text|bg|border|p[xytrbl]?|m[xytrbl]?|gap|w|h|min-w|min-h|max-w|max-h|rounded|leading|tracking|font)-\[[^\]]+\]/g;
+const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|(?:^|[\s"'`])!?-?(?:[\w-]+:)*!?-?[a-z][\w-]*-\[[^\]]+\]/g;
 const reason = /(?:\/\/|\/\*)\s*ap-ui-ignore:\s*([^*]*)(?:\*\/|$)/;
 
 export function violations(file, source) {
@@ -21,7 +21,7 @@ export function violations(file, source) {
   if (css) {
     for (const query of source.matchAll(/@(media|container)\b[^{;]+/gi)) {
       const allowed = query[1].toLowerCase() === "media" ? ["640px","1060px"] : ["400px","600px","800px"];
-      for (const condition of query[0].matchAll(/\([^()]*\bwidth\b[^()]*\)/gi)) {
+      for (const condition of query[0].matchAll(/\([^()]*\b(?:width|inline-size)\b[^()]*\)/gi)) {
         for (const number of condition[0].matchAll(/(?:\d*\.)?\d+[\w%]*/g)) {
           if (!allowed.includes(number[0])) report(source.slice(0,query.index+condition.index+number.index).split("\n").length-1,number[0]);
         }

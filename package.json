@@ -34,7 +34,8 @@
     "verify:lean:write": "node verification/lean/verify-lean.mjs --write",
     "verify:ui": "node verification/bombadil/run-bombadil.mjs",
     "verify:ui:typecheck": "tsc -p verification/bombadil/tsconfig.json --noEmit",
-    "verify": "node tools/check-ui-style.mjs && pnpm graph:scan && pnpm verify:tla && pnpm verify:lean && pnpm verify:ui:typecheck",
+    "verify:ui-style": "node tools/check-ui-style.mjs",
+    "verify": "pnpm verify:ui-style && pnpm graph:scan && pnpm verify:tla && pnpm verify:lean && pnpm verify:ui:typecheck",
     "check": "pnpm lint && pnpm lint:oxlint && pnpm typecheck && pnpm test && pnpm test:tools && pnpm --filter @anyprojects/web build && pnpm verify"
   },
   "devDependencies": {
