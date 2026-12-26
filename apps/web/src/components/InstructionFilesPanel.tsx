@@ -11,6 +11,7 @@ import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { repositoryName } from "./RepositoryControls.js";
+import { Badge, Button, Card, Notice } from "./ui/index.js";
 
 export type RequestProjectInstructions = (
   projectId: string,
@@ -58,12 +59,23 @@ function EngineCoverage(props: {
           };
           return (
             <li data-engine={engine} data-support={support()} title={label()}>
-              <ProviderIcon engine={engine} size={13} />
-              <span aria-hidden="true">
-                {ENGINE_META[engine].shortLabel}{" "}
-                {support() === "native" ? "✓" : support() === "conditional" ? "△" : "–"}
-              </span>
-              <span class="sr-only">{label()}</span>
+              <Badge
+                class="items-center gap-1"
+                tone={
+                  support() === "native"
+                    ? "success"
+                    : support() === "conditional"
+                      ? "privileged"
+                      : "neutral"
+                }
+              >
+                <ProviderIcon engine={engine} size={13} />
+                <span aria-hidden="true">
+                  {ENGINE_META[engine].shortLabel}{" "}
+                  {support() === "native" ? "✓" : support() === "conditional" ? "△" : "–"}
+                </span>
+                <span class="sr-only">{label()}</span>
+              </Badge>
             </li>
           );
         }}
@@ -123,7 +135,7 @@ function RepositoryInstructionList(props: {
           when={props.item.files.length > 0 || props.item.skills.length > 0}
           fallback={<p>{tr("No instruction files or Skills found.")}</p>}
         >
-          <ul class="ap-instruction-list">
+          <ul class="ap-instruction-list grid gap-2.5">
             <For each={props.item.files}>
               {(file) => (
                 <li data-instruction-file={file.path}>
@@ -233,54 +245,56 @@ export function InstructionFilesPanel(props: {
   };
 
   return (
-    <details
-      class="ap-instructions"
-      data-instruction-files
-      onToggle={(ev) => setOpen(ev.currentTarget.open)}
-    >
-      <summary>{tr("Instruction Files & Skills")}</summary>
-      <div class="ap-instructions-body" aria-busy={loading()}>
-        <div class="ap-instructions-tip">
-          <p>
-            {tr(
-              "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
-            )}
-          </p>
-          <EngineCoverage source="sharedContext" />
-        </div>
-        <Show
-          when={props.repositories.length > 0}
-          fallback={<p>{tr("Connect a repository or folder to check its files.")}</p>}
-        >
-          <Show when={!props.isConnected}>
-            <p role="status">{tr("Offline. Files are checked again after you reconnect.")}</p>
-          </Show>
-          <Show when={failed()}>
-            <p role="alert">{tr("Couldn't check the files. Refresh to try again.")}</p>
-          </Show>
-          <Show when={loading() && !results()}>
-            <p role="status">{tr("Checking files…")}</p>
-          </Show>
-          <For each={results()}>
-            {(item) => <RepositoryInstructionList item={item} name={nameOf(item.repoId)} />}
-          </For>
-          <div class="ap-instructions-footer">
+    <Card padding="sm">
+      <details
+        class="ap-instructions"
+        data-instruction-files
+        onToggle={(ev) => setOpen(ev.currentTarget.open)}
+      >
+        <summary>{tr("Instruction Files & Skills")}</summary>
+        <div class="grid gap-3 pt-2.5" aria-busy={loading()}>
+          <div class="ap-instructions-tip">
             <p>
               {tr(
-                "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.",
+                "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
               )}
             </p>
-            <button
-              type="button"
-              data-refresh-instructions
-              disabled={!props.isConnected || loading()}
-              onClick={() => void load()}
-            >
-              {loading() ? tr("Checking files…") : tr("Refresh")}
-            </button>
+            <EngineCoverage source="sharedContext" />
           </div>
-        </Show>
-      </div>
-    </details>
+          <Show
+            when={props.repositories.length > 0}
+            fallback={<p>{tr("Connect a repository or folder to check its files.")}</p>}
+          >
+            <Show when={!props.isConnected}>
+              <Notice>{tr("Offline. Files are checked again after you reconnect.")}</Notice>
+            </Show>
+            <Show when={failed()}>
+              <Notice tone="danger">{tr("Couldn't check the files. Refresh to try again.")}</Notice>
+            </Show>
+            <Show when={loading() && !results()}>
+              <Notice>{tr("Checking files…")}</Notice>
+            </Show>
+            <For each={results()}>
+              {(item) => <RepositoryInstructionList item={item} name={nameOf(item.repoId)} />}
+            </For>
+            <div class="flex items-end justify-between gap-3">
+              <p>
+                {tr(
+                  "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.",
+                )}
+              </p>
+              <Button
+                class="shrink-0 whitespace-nowrap"
+                data-refresh-instructions
+                disabled={!props.isConnected || loading()}
+                onClick={() => void load()}
+              >
+                {loading() ? tr("Checking files…") : tr("Refresh")}
+              </Button>
+            </div>
+          </Show>
+        </div>
+      </details>
+    </Card>
   );
 }

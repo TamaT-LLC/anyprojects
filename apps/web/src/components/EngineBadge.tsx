@@ -13,12 +13,12 @@ import claudeIcon from "../assets/providers/claude.png";
 import grokIcon from "../assets/providers/grok.png";
 import openaiIcon from "../assets/providers/openai.png";
 import { t as tr } from "../i18n/index.js";
+import { Badge } from "./ui/index.js";
 
 export interface EngineMeta {
   readonly id: EngineId;
   readonly label: string;
   readonly shortLabel: string;
-  readonly badgeClass: string;
   readonly icon: string;
 }
 
@@ -27,28 +27,24 @@ export const ENGINE_META: Record<EngineId, EngineMeta> = {
     id: "claude",
     label: "Claude Code",
     shortLabel: "claude",
-    badgeClass: "bg-amber-500/15 text-amber-300 border border-amber-500/30",
     icon: claudeIcon,
   },
   codex: {
     id: "codex",
     label: "OpenAI Codex",
     shortLabel: "codex",
-    badgeClass: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
     icon: openaiIcon,
   },
   antigravity: {
     id: "antigravity",
     label: "Antigravity",
     shortLabel: "agy",
-    badgeClass: "bg-sky-500/15 text-sky-300 border border-sky-500/30",
     icon: antigravityIcon,
   },
   grok: {
     id: "grok",
     label: "Grok Build",
     shortLabel: "grok",
-    badgeClass: "bg-violet-500/15 text-violet-300 border border-violet-500/30",
     icon: grokIcon,
   },
 };
@@ -76,116 +72,68 @@ export function ProviderIcon(props: { engine: EngineId; size?: number }) {
 export function EngineBadge(props: { engine: EngineId; compact?: boolean }) {
   const meta = () => ENGINE_META[props.engine];
   return (
-    <span
-      class={`inline-flex items-center gap-1.5 rounded-md font-mono font-medium tracking-tight ${
-        props.compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
-      } ${meta().badgeClass}`}
-    >
+    <Badge class="items-center gap-1.5 font-mono tracking-tight" tone="neutral">
       <ProviderIcon engine={props.engine} size={props.compact ? 14 : 16} />
       {props.compact ? meta().shortLabel : meta().label}
-    </span>
+    </Badge>
   );
 }
 
-export function ThreadStatusDot(props: { status: ThreadStatus }) {
-  const dotClass = () => {
-    switch (props.status) {
-      case "running":
-        return "bg-sky-400 animate-pulse";
-      case "awaiting_permission":
-        return "bg-amber-400 animate-pulse";
-      case "queued":
-        return "bg-indigo-400";
-      case "completed":
-        return "bg-emerald-400";
-      case "failed":
-      case "blocked":
-        return "bg-rose-400";
-      case "needs_input":
-        return "bg-amber-300";
-      case "reminded":
-        return "bg-violet-400";
-      default:
-        return "bg-zinc-600";
-    }
-  };
+const statusTones = {
+  running: "accent",
+  streaming: "accent",
+  dispatched: "accent",
+  requested: "accent",
+  pending: "privileged",
+  interrupted: "privileged",
+  completed: "success",
+  approved: "success",
+  failed: "danger",
+  denied: "danger",
+  cancelled: "neutral",
+  expired: "neutral",
+} as const;
 
+const threadColors: Partial<Record<ThreadStatus, string>> = {
+  running: "var(--accent-fg)",
+  queued: "var(--accent-border)",
+  awaiting_permission: "var(--privileged-fg)",
+  needs_input: "var(--privileged-fg)",
+  completed: "var(--success-fg)",
+  failed: "var(--danger-fg)",
+  blocked: "var(--danger-fg)",
+  reminded: "var(--accent-fg)",
+};
+
+export function ThreadStatusDot(props: { status: ThreadStatus }) {
   return (
     <span
       title={tr(props.status)}
-      class={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass()}`}
+      class="inline-block size-2 shrink-0 rounded-full"
+      classList={{
+        "animate-pulse": props.status === "running" || props.status === "awaiting_permission",
+      }}
+      style={{ background: threadColors[props.status] ?? "var(--fg-subtle)" }}
     />
   );
 }
 
+function StatusBadge(props: { status: TurnStatus | ToolCallStatus | PermissionStatus }) {
+  return (
+    <Badge tone={statusTones[props.status]} class="font-mono uppercase">
+      {tr(props.status)}
+    </Badge>
+  );
+}
+
 export function TurnStatusPill(props: { status: TurnStatus }) {
-  const style = () => {
-    switch (props.status) {
-      case "streaming":
-        return "bg-sky-500/15 text-sky-300 border-sky-500/30";
-      case "dispatched":
-      case "requested":
-        return "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
-      case "completed":
-        return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
-      case "interrupted":
-        return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-      case "failed":
-        return "bg-rose-500/15 text-rose-300 border-rose-500/30";
-    }
-  };
-  return (
-    <span
-      class={`inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider ${style()}`}
-    >
-      {tr(props.status)}
-    </span>
-  );
+  return <StatusBadge status={props.status} />;
 }
-
 export function ToolCallStatusBadge(props: { status: ToolCallStatus }) {
-  const style = () => {
-    switch (props.status) {
-      case "running":
-        return "text-sky-300 bg-sky-500/10 border-sky-500/30";
-      case "completed":
-        return "text-emerald-300 bg-emerald-500/10 border-emerald-500/30";
-      case "failed":
-        return "text-rose-300 bg-rose-500/10 border-rose-500/30";
-      case "cancelled":
-        return "text-zinc-400 bg-zinc-800 border-zinc-700";
-    }
-  };
-  return (
-    <span
-      class={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${style()}`}
-    >
-      {tr(props.status)}
-    </span>
-  );
+  return <StatusBadge status={props.status} />;
 }
-
 export function PermissionStatusBadge(props: { status: PermissionStatus }) {
-  const style = () => {
-    switch (props.status) {
-      case "pending":
-        return "text-amber-300 bg-amber-500/15 border-amber-500/30";
-      case "approved":
-        return "text-emerald-300 bg-emerald-500/15 border-emerald-500/30";
-      case "denied":
-        return "text-rose-300 bg-rose-500/15 border-rose-500/30";
-      case "cancelled":
-      case "expired":
-        return "text-zinc-400 bg-zinc-800 border-zinc-700";
-    }
-  };
-  return (
-    <span
-      class={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${style()}`}
-    >
-      {tr(props.status)}
-    </span>
-  );
+  return <StatusBadge status={props.status} />;
 }
 
 export function collectConflictFiles(
@@ -240,14 +188,14 @@ export function ConflictBadge(props: {
   return (
     <Show when={summary()}>
       {(text) => (
-        <span
+        <Badge
           title={text()}
-          class={`inline-flex max-w-full items-center truncate rounded border border-rose-500/40 bg-rose-500/15 font-mono font-medium text-rose-300 ${
-            props.compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
-          }`}
+          tone="danger"
+          class="max-w-full font-mono"
+          classList={{ "px-2": !props.compact }}
         >
           <span class="truncate">{text()}</span>
-        </span>
+        </Badge>
       )}
     </Show>
   );
