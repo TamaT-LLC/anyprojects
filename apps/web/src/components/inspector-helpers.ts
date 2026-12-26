@@ -24,6 +24,7 @@ import {
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 import { t as tr } from "../i18n/index.js";
+import type { BadgeProps } from "./ui/index.js";
 
 export function permissionWait(createdAt: number, now: number) {
   const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
@@ -244,14 +245,14 @@ export function formatCircuitStateLabel(state: CircuitBreakerState): string {
   }
 }
 
-export function circuitPillClass(state: CircuitBreakerState): string {
+export function circuitPillTone(state: CircuitBreakerState): NonNullable<BadgeProps["tone"]> {
   switch (state) {
     case "open":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+      return "danger";
     case "half_open":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+      return "privileged";
     default:
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+      return "success";
   }
 }
 
