@@ -828,8 +828,7 @@ export function RightInspector(props: RightInspectorProps) {
       >
         <For each={tabs()}>
           {(tab, index) => (
-            <Button
-              size="sm"
+            <button
               type="button"
               role="tab"
               id={`tab-${tab.id}`}
@@ -874,7 +873,7 @@ export function RightInspector(props: RightInspectorProps) {
                   }
                 />
               </Show>
-            </Button>
+            </button>
           )}
         </For>
       </div>

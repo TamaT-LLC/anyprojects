@@ -617,11 +617,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
           </p>
           <For each={matches()}>
             {(hit) => (
-              <Button size="sm" type="button" onClick={() => selectMatch(hit)}>
+              <button type="button" onClick={() => selectMatch(hit)}>
                 <span>{SHARED_CONTEXT_DOC_LABELS[hit.doc]}</span>
                 <strong>{hit.title}</strong>
                 <span>{hit.snippet}</span>
-              </Button>
+              </button>
             )}
           </For>
         </div>
@@ -883,8 +883,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
             {(docName) => {
               const active = () => selectedDoc() === docName;
               return (
-                <Button
-                  size="sm"
+                <button
                   type="button"
                   aria-pressed={active()}
                   data-context-doc={docName}
@@ -908,7 +907,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       />
                     </Show>
                   </span>
-                </Button>
+                </button>
               );
             }}
           </For>

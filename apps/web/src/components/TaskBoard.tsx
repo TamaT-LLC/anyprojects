@@ -424,8 +424,7 @@ export function TaskBoard(props: TaskBoardProps) {
           class="ap-switch-track grid grid-cols-2 gap-1 rounded-md border border-(--border-subtle) bg-(--bg-canvas) p-0.5"
           style={{ "--column": viewMode() === "kanban" ? 0 : 1 }}
         >
-          <Button
-            size="sm"
+          <button
             type="button"
             aria-label={tr("Kanban View")}
             aria-pressed={viewMode() === "kanban"}
@@ -437,9 +436,8 @@ export function TaskBoard(props: TaskBoardProps) {
             }`}
           >
             {tr("Kanban")}
-          </Button>
-          <Button
-            size="sm"
+          </button>
+          <button
             type="button"
             aria-label={tr("List View")}
             aria-pressed={viewMode() === "list"}
@@ -451,7 +449,7 @@ export function TaskBoard(props: TaskBoardProps) {
             }`}
           >
             {tr("List")}
-          </Button>
+          </button>
         </div>
       </div>
 
@@ -550,7 +548,7 @@ export function TaskBoard(props: TaskBoardProps) {
             const assignments = () => board().groups.get(arena.id) ?? [];
             return (
               <section class="ap-task-comparison">
-                <Button size="sm" type="button" onClick={() => props.onSelectArena(arena.id)}>
+                <button type="button" onClick={() => props.onSelectArena(arena.id)}>
                   <strong>{arena.title}</strong>
                   <span>
                     {arena.status === "ready"
@@ -561,7 +559,7 @@ export function TaskBoard(props: TaskBoardProps) {
                     </Show>{" "}
                     →
                   </span>
-                </Button>
+                </button>
                 <Show when={assignments().length}>
                   <details>
                     <summary>{tr("Individual tasks ({p0})", { p0: assignments().length })}</summary>

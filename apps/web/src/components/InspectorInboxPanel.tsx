@@ -1320,18 +1320,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         <For each={props.activity.waiting}>
           {(thread) => (
             <div class="flex items-center">
-              <Button
-                size="sm"
+              <button
                 type="button"
-                variant="ghost"
-                class="min-w-0 h-auto py-1.5 whitespace-normal text-left flex-1"
+                class="min-w-0 flex-1"
                 onClick={() => props.onSelectThread(thread.id)}
               >
                 <span>{waitingThreadLabel(thread)}</span>
                 {thread.title}
                 <Icon name={ArrowUpRight} size={16} />
-              </Button>
-              <div class="shrink-0 empty:hidden mr-3">
+              </button>
+              <div class="mr-3 shrink-0 empty:hidden [&>button]:w-auto! [&>button]:min-h-8! [&>button]:pointer-coarse:min-h-11! [&>button]:rounded-full! [&>button]:bg-(--accent-surface) [&>button]:px-3! [&>button]:py-1!">
                 <ResumeButton threadId={thread.id} />
               </div>
             </div>
@@ -1339,17 +1337,16 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         </For>
         <For each={props.activity.ready}>
           {(arena) => (
-            <Button size="sm" type="button" onClick={() => props.onSelectArena(arena.id)}>
+            <button type="button" onClick={() => props.onSelectArena(arena.id)}>
               <span>{tr("Compare {p0} versions", { p0: arena.workerThreadIds.length })}</span>
               {arena.title}
               <Icon name={ArrowUpRight} size={16} />
-            </Button>
+            </button>
           )}
         </For>
         <For each={props.activity.review}>
           {(task) => (
-            <Button
-              size="sm"
+            <button
               type="button"
               onClick={() =>
                 task.assignedThreadId && props.activity.byId.has(task.assignedThreadId)
@@ -1360,12 +1357,12 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               <span>{tr("Ready for review")}</span>
               {task.title}
               <Icon name={ArrowUpRight} size={16} />
-            </Button>
+            </button>
           )}
         </For>
         <Show when={props.activity.proposals.length}>
           {(count) => (
-            <Button size="sm" type="button" onClick={props.onToggleProposals}>
+            <button type="button" onClick={props.onToggleProposals}>
               <span>{tr("Shared context")}</span>
               {tr(
                 count() === 1
@@ -1374,7 +1371,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                 { count: count() },
               )}
               <Icon name={ArrowUpRight} size={16} />
-            </Button>
+            </button>
           )}
         </Show>
       </div>

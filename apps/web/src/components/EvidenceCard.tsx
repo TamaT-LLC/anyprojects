@@ -137,11 +137,7 @@ export function EvidenceCard(props: EvidenceCardProps) {
               size="sm"
               type="button"
               variant="ghost"
-              class="min-w-0 h-auto py-1.5 whitespace-normal text-left ap-link"
-              classList={{
-                "rounded-md bg-(--accent-surface) px-2 py-1 text-(--accent-fg)":
-                  !!run()?.testDelta?.verificationSurfaceTouched,
-              }}
+              class={`min-w-0 h-auto whitespace-normal text-left ap-link ${run()?.testDelta?.verificationSurfaceTouched ? "rounded-md bg-(--accent-surface) px-2 py-1 text-(--accent-fg)" : "py-1.5"}`}
               onClick={() => props.onOpenFormalVerification?.()}
             >
               {tr("Formal specs")}
