@@ -10,6 +10,7 @@ import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidenc
 import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { EvidenceCard } from "./EvidenceCard.js";
+import { Button, CodeWell, FieldLabel, Notice, Select } from "./ui/index.js";
 
 export function ArenaDecision(props: {
   entry: ArenaWorkerEntry | undefined;
@@ -53,7 +54,7 @@ export function ArenaDecision(props: {
     <ConfirmationDialog title={title()} onClose={props.onClose}>
       <Show when={props.repositoryPath}>
         {(path) => (
-          <p class="break-all text-sm text-zinc-300">
+          <p class="break-all">
             {tr("Repository ·")} <code>{path()}</code>
           </p>
         )}
@@ -84,9 +85,9 @@ export function ArenaDecision(props: {
         <Show when={props.entry}>
           {(entry) => (
             <>
-              <p class="ap-review-outcome">{outcome(entry())}</p>
+              <CodeWell class="max-h-52 whitespace-pre-wrap">{outcome(entry())}</CodeWell>
               <For each={reviewCautions(entry(), props.checks)}>
-                {(item) => <p class="ap-caution">{item.detail}</p>}
+                {(item) => <Notice tone="caution">{item.detail}</Notice>}
               </For>
               <Show when={props.evidence}>
                 {(ev) => (
@@ -101,22 +102,22 @@ export function ArenaDecision(props: {
                 )}
               </Show>
               <Show when={props.attached}>
-                <p class="ap-caution">
+                <Notice tone="caution">
                   {tr(
                     "You attached your own preview. Check that it matches this version’s branch.",
                   )}
-                </p>
+                </Notice>
               </Show>
               <Show when={predatesRun()}>
-                <p class="ap-caution">
+                <Notice tone="caution">
                   {tr(
                     "The preview was created before this run. Check the latest changes before proceeding.",
                   )}
-                </p>
+                </Notice>
               </Show>
-              <label>
+              <FieldLabel>
                 {tr("How should this version be applied?")}
-                <select
+                <Select
                   aria-label={tr("Adoption Strategy")}
                   value={strategy()}
                   onChange={(ev) => setStrategy(ev.currentTarget.value === "pr" ? "pr" : "merge")}
@@ -125,8 +126,8 @@ export function ArenaDecision(props: {
                     {tr("Merge into {p0}", { p0: props.branch || tr("the base branch") })}
                   </option>
                   <option value="pr">{tr("Create or update a pull request")}</option>
-                </select>
-              </label>
+                </Select>
+              </FieldLabel>
               <p>
                 {strategy() === "merge"
                   ? tr(
@@ -141,15 +142,15 @@ export function ArenaDecision(props: {
         </Show>
       </Show>
       <Show when={!props.valid}>
-        <p role="alert">{tr("This comparison changed. Cancel and review it again.")}</p>
+        <Notice tone="danger">{tr("This comparison changed. Cancel and review it again.")}</Notice>
       </Show>
-      <footer>
-        <button type="button" class="ap-compare-button" onClick={props.onClose}>
+      <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+        <Button type="button" onClick={props.onClose}>
           {tr("Cancel")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          class={props.discard && !props.close ? "ap-danger" : "ap-choose"}
+          variant={props.discard && !props.close ? "danger" : "primary"}
           data-confirm-arena={props.discard ? "discard" : "adopt"}
           disabled={!props.valid || !adoptAllowedByEvidence()}
           onClick={() => props.onConfirm(strategy())}
@@ -163,7 +164,7 @@ export function ArenaDecision(props: {
                 : strategy() === "merge"
                   ? tr("Confirm merge")
                   : tr("Confirm pull request")}
-        </button>
+        </Button>
       </footer>
     </ConfirmationDialog>
   );

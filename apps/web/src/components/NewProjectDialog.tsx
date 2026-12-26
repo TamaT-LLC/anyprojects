@@ -14,6 +14,7 @@ import type {
 } from "../ws-client.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
+import { Button, Dialog, FieldLabel, Input, Notice, Select } from "./ui/index.js";
 
 export type ProjectFolder = Pick<RepositoryDirectory, "path" | "isRepository">;
 
@@ -43,7 +44,6 @@ export interface NewProjectDialogProps {
 }
 
 export function NewProjectDialog(props: NewProjectDialogProps) {
-  let dialog!: HTMLDialogElement;
   let projectNameInput: HTMLInputElement | undefined;
   let addRepoButton: HTMLButtonElement | undefined;
   const [picking, setPicking] = createSignal(false);
@@ -207,48 +207,52 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
   }
 
   onMount(() => {
-    dialog.showModal();
-    if (props.focusPath && !atLimit()) {
-      if (props.pickDirectories) addRepoButton?.focus();
-      else void browse("");
-    } else {
-      projectNameInput?.focus();
-    }
+    queueMicrotask(() => {
+      if (!mounted) return;
+      if (props.focusPath && !atLimit()) {
+        if (props.pickDirectories) addRepoButton?.focus();
+        else void browse("");
+      } else {
+        projectNameInput?.focus();
+      }
+    });
     onCleanup(() => {
       mounted = false;
       request++;
-      if (dialog.open) dialog.close();
     });
   });
 
   return (
-    <dialog
-      ref={dialog}
+    <Dialog
+      open
+      onClose={props.onClose}
+      closeOnBackdrop={false}
       class="ap-project-dialog ap-scroll"
       aria-labelledby="new-project-title"
-      onCancel={(ev) => {
-        ev.preventDefault();
-        props.onClose();
-      }}
     >
       <form onSubmit={props.onSubmit} aria-busy={props.creatingProject}>
         <div class="flex items-center gap-3">
-          <Icon name={FolderOpen} size={21} class="text-sky-300" />
-          <h2 id="new-project-title" class="text-lg font-semibold">
+          <Icon name={FolderOpen} size={21} />
+          <h2
+            id="new-project-title"
+            style={{ "font-size": "var(--text-lg)", "font-weight": "var(--weight-semibold)" }}
+          >
             {tr("New project")}
           </h2>
-          <button
+          <Button
             type="button"
-            class="ap-icon ml-auto"
+            size="icon"
+            variant="ghost"
+            class="ml-auto"
             aria-label={tr("Close new project")}
             onClick={props.onClose}
           >
             <Icon name={X} size={18} />
-          </button>
+          </Button>
         </div>
         <fieldset disabled={props.creatingProject}>
-          <label for="repo-name">{tr("Project name")}</label>
-          <input
+          <FieldLabel for="repo-name">{tr("Project name")}</FieldLabel>
+          <Input
             ref={projectNameInput}
             id="repo-name"
             type="text"
@@ -256,56 +260,56 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             value={props.projectName}
             onInput={(ev) => props.onProjectNameInput(ev.currentTarget.value)}
           />
-          <section aria-label={tr("Repositories")} class="mt-5 grid min-w-0 gap-2 text-sm">
+          <section aria-label={tr("Repositories")} class="mt-5 grid min-w-0 gap-2">
             <div>
-              {tr("Repositories and local folders")}{" "}
-              <span class="text-zinc-400">{tr("(optional)")}</span>
+              {tr("Repositories and local folders")} <span>{tr("(optional)")}</span>
             </div>
             <For each={props.paths}>
               {(repo) => (
-                <div class="flex min-w-0 items-center gap-2 rounded-lg border border-white/10 p-2">
-                  <Icon name={FolderOpen} size={17} class="text-sky-300" />
+                <div class="flex min-w-0 items-center gap-2 p-2">
+                  <Icon name={FolderOpen} size={17} />
                   <div class="min-w-0 flex-1">
                     <div class="truncate">{props.inferName(repo.path)}</div>
-                    <div class="truncate text-xs text-zinc-400" title={repo.path}>
+                    <div class="truncate" title={repo.path}>
                       {repo.path}
                     </div>
                   </div>
                   <Show when={!repo.isRepository}>
-                    <span class="text-xs text-zinc-400">{tr("Local folder")}</span>
+                    <span>{tr("Local folder")}</span>
                   </Show>
                   <Show
                     when={repo === props.paths[0]}
                     fallback={
-                      <button
+                      <Button
                         type="button"
-                        class="ap-small"
+                        size="sm"
                         onClick={() =>
                           props.onPathsChange([repo, ...props.paths.filter((p) => p !== repo)])
                         }
                       >
                         {tr("Make primary")}
-                      </button>
+                      </Button>
                     }
                   >
-                    <span class="text-xs text-sky-300">{tr("Primary")}</span>
+                    <span>{tr("Primary")}</span>
                   </Show>
-                  <button
+                  <Button
                     type="button"
-                    class="ap-icon"
+                    size="icon"
+                    variant="ghost"
                     aria-label={tr("Remove {p0}", { p0: repo.path })}
                     onClick={() => props.onPathsChange(props.paths.filter((p) => p !== repo))}
                   >
                     <Icon name={X} size={15} />
-                  </button>
+                  </Button>
                 </div>
               )}
             </For>
             <div class="flex items-center gap-2">
-              <button
+              <Button
                 ref={addRepoButton}
                 type="button"
-                class="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/25 py-2 text-sky-300 hover:bg-white/5"
+                class="flex flex-1 items-center justify-center gap-1.5 py-2"
                 aria-expanded={picking()}
                 disabled={
                   atLimit() || picking() || nativePicking() || !props.isConnected || !props.canEdit
@@ -314,27 +318,30 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
               >
                 <Icon name={FolderOpen} size={15} />
                 <span>{nativePicking() ? tr("Choosing folder…") : tr("+ Add repository")}</span>
-              </button>
+              </Button>
               <Show when={props.pickDirectories && !picking() && !atLimit()}>
-                <button
+                <Button
                   type="button"
-                  class="ap-small shrink-0"
+                  size="sm"
+                  class="shrink-0"
                   disabled={nativePicking() || !props.isConnected || !props.canEdit}
                   onClick={() => void browse(directory()?.parent ?? "")}
                 >
                   {tr("Enter path")}
-                </button>
+                </Button>
               </Show>
             </div>
-            <Show when={pickError()}>{(message) => <p role="alert">{message()}</p>}</Show>
+            <Show when={pickError()}>
+              {(message) => <Notice tone="danger">{message()}</Notice>}
+            </Show>
             <Show when={atLimit()}>
               <p>{tr("Add more repositories in Settings after creating the project.")}</p>
             </Show>
             <Show when={picking()}>
-              <div class="min-w-0 rounded-xl border border-white/15 px-3 pb-3">
-                <label for="repo-path">{tr("Folder on daemon host")}</label>
+              <div class="min-w-0 px-3 pb-3">
+                <FieldLabel for="repo-path">{tr("Folder on daemon host")}</FieldLabel>
                 <div class="flex gap-2">
-                  <input
+                  <Input
                     class="min-w-0"
                     id="repo-path"
                     placeholder="/path/to/repository"
@@ -358,23 +365,23 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                       }
                     }}
                   />
-                  <button type="button" class="ap-small" onClick={() => void browse(path())}>
+                  <Button type="button" size="sm" onClick={() => void browse(path())}>
                     {tr("Open")}
-                  </button>
+                  </Button>
                 </div>
                 <Show when={loading()}>
                   <p role="status">{tr("Loading folders…")}</p>
                 </Show>
                 <Show when={failed()}>
-                  <p role="alert">
+                  <Notice tone="danger">
                     {tr("Cannot list folders. Check the path or enter it manually.")}
-                  </p>
+                  </Notice>
                 </Show>
                 <Show when={directory()}>
                   {(dir) => (
                     <>
                       <p class="flex items-center gap-2">
-                        <span class="min-w-0 truncate font-medium text-zinc-100" title={dir().path}>
+                        <span class="min-w-0 truncate" title={dir().path}>
                           {props.inferName(dir().path) || dir().path}
                         </span>
                         <span class="shrink-0">
@@ -384,25 +391,25 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                       <div class="ap-scroll mt-2 max-h-44 overflow-y-auto">
                         <Show when={dir().parent}>
                           {(parent) => (
-                            <button
+                            <Button
                               type="button"
-                              class="block w-full rounded p-1.5 text-left text-zinc-400 hover:bg-white/10"
+                              class="block w-full p-1.5 text-left"
                               onClick={() => void browse(parent())}
                             >
                               {tr("↑ Parent folder")}
-                            </button>
+                            </Button>
                           )}
                         </Show>
                         <For each={dir().folders}>
                           {(folder) => (
-                            <button
+                            <Button
                               type="button"
-                              class="flex w-full items-center gap-2 rounded p-1.5 text-left hover:bg-white/10"
+                              class="flex w-full items-center gap-2 p-1.5 text-left"
                               onClick={() => void browse(folder.path)}
                             >
-                              <Icon name={FolderOpen} size={15} class="text-sky-300" />
+                              <Icon name={FolderOpen} size={15} />
                               <span class="truncate">{folder.name}</span>
-                            </button>
+                            </Button>
                           )}
                         </For>
                       </div>
@@ -410,20 +417,20 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                   )}
                 </Show>
                 <Show when={duplicate()}>
-                  <p role="alert">{tr("Already selected.")}</p>
+                  <Notice tone="danger">{tr("Already selected.")}</Notice>
                 </Show>
                 <div class="mt-3 flex justify-end gap-2">
-                  <button type="button" class="ap-small" onClick={closePicker}>
+                  <Button type="button" size="sm" onClick={closePicker}>
                     {tr("Back")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    class="ap-small"
+                    size="sm"
                     disabled={!path().trim() || atLimit() || loading() || duplicate() || failed()}
                     onClick={add}
                   >
                     {tr("Add this folder")}
-                  </button>
+                  </Button>
                 </div>
               </div>
             </Show>
@@ -436,7 +443,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
           <details>
             <summary>
               <span>{hasGit() ? tr("Engines and base branch") : tr("Engines")}</span>
-              <span class="ml-auto min-w-0 truncate text-xs text-zinc-400">
+              <span class="ml-auto min-w-0 truncate">
                 {ENGINE_META[props.coordEngine].shortLabel} /{" "}
                 {ENGINE_META[props.workerEngine].shortLabel}{" "}
                 {hasGit() && `· ${props.baseBranch || "main"}`}
@@ -445,8 +452,8 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             </summary>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label for="new-project-coordinator-engine">Coordinator</label>
-                <select
+                <FieldLabel for="new-project-coordinator-engine">Coordinator</FieldLabel>
+                <Select
                   id="new-project-coordinator-engine"
                   value={props.coordEngine}
                   onChange={(ev) => props.onCoordEngineChange(ev.currentTarget.value as EngineId)}
@@ -454,11 +461,11 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                   <For each={ALL_ENGINE_IDS}>
                     {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
                   </For>
-                </select>
+                </Select>
               </div>
               <div>
-                <label for="new-project-worker-engine">Worker</label>
-                <select
+                <FieldLabel for="new-project-worker-engine">Worker</FieldLabel>
+                <Select
                   id="new-project-worker-engine"
                   value={props.workerEngine}
                   onChange={(ev) => props.onWorkerEngineChange(ev.currentTarget.value as EngineId)}
@@ -466,16 +473,16 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                   <For each={ALL_ENGINE_IDS}>
                     {(id) => <option value={id}>{ENGINE_META[id].label}</option>}
                   </For>
-                </select>
+                </Select>
               </div>
             </div>
             <Show when={hasGit()}>
-              <label for="new-project-branch">
+              <FieldLabel for="new-project-branch">
                 {props.paths.filter((p) => p.isRepository).length > 1
                   ? tr("Base branch for all repositories")
                   : tr("Base branch")}
-              </label>
-              <input
+              </FieldLabel>
+              <Input
                 type="text"
                 id="new-project-branch"
                 placeholder="main"
@@ -485,17 +492,19 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             </Show>
           </details>
         </fieldset>
-        <Show when={props.projectCreateError}>{(error) => <p role="alert">{error()}</p>}</Show>
+        <Show when={props.projectCreateError}>
+          {(error) => <Notice tone="danger">{error()}</Notice>}
+        </Show>
         <Show when={!props.isConnected}>
           <p role="status">{tr("Waiting for connection…")}</p>
         </Show>
         <div class="mt-5 flex items-center justify-end gap-3">
-          <button type="button" class="ap-small" onClick={props.onClose}>
+          <Button type="button" size="sm" onClick={props.onClose}>
             {props.creatingProject ? tr("Close") : tr("Cancel")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="submit"
-            class="ap-primary"
+            variant="primary"
             disabled={
               picking() ||
               nativePicking() ||
@@ -506,9 +515,9 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
             }
           >
             {props.creatingProject ? tr("Creating…") : tr("Create Project")}
-          </button>
+          </Button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }

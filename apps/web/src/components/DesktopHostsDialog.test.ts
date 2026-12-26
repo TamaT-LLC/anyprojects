@@ -179,7 +179,7 @@ describe("DesktopHostsDialog helpers", () => {
               return `
                 import { createRenderer } from "solid-js/universal";
                 const renderer = createRenderer({
-                  createElement(tag) { return { kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
+                  createElement(tag) { return { showModal() { this.open = true; }, close() { this.open = false; }, kind: "element", tag, props: {}, text: "", children: [], parent: null }; },
                   createTextNode(value) { return { kind: "text", props: {}, text: String(value), children: [], parent: null }; },
                   replaceText(node, value) { node.text = String(value); },
                   setProperty(node, name, value) { node.props[name] = value; },
@@ -346,7 +346,7 @@ describe("DesktopHostsDialog helpers", () => {
             node.tag === "button" &&
             node.props["type"] === "button" &&
             typeof node.props["onClick"] === "function" &&
-            node.props["class"]?.toString().includes("px-3.5"),
+            node.props["data-save-host"] === "true",
         );
       expect(saveBtn).toBeDefined();
       (saveBtn?.props["onClick"] as (() => void) | undefined)?.();

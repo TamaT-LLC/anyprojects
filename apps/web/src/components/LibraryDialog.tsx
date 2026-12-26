@@ -13,11 +13,11 @@ import {
 import { Archive, Blocks, Folder, GitCompare, MessageSquare, Trash2 } from "lucide";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
-import "../library.css";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import type { MovableChat } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import { LibraryMenu } from "./LibraryMenu.js";
+import { Button, FieldLabel, Input, Notice } from "./ui/index.js";
 
 interface Selection {
   readonly projectId: string;
@@ -104,7 +104,7 @@ export function LibraryDialog(props: {
   };
   const notice = () => (
     <Show when={message()}>
-      <p role="alert">{message()}</p>
+      <Notice tone="danger">{message()}</Notice>
     </Show>
   );
 
@@ -171,14 +171,14 @@ export function LibraryDialog(props: {
                 <For
                   each={entries()}
                   fallback={
-                    <li class="ap-library-empty">
+                    <li class="grid place-items-center gap-3 py-6 text-center">
                       <Icon name={trash ? Trash2 : Archive} size={24} />
                       {trash ? tr("Trash is empty") : tr("No archived chats or projects")}
                     </li>
                   }
                 >
                   {(entry) => (
-                    <li class="ap-library-row">
+                    <li class="flex items-center gap-2 py-3">
                       <Icon
                         name={
                           entry.target.kind === "project"
@@ -192,11 +192,11 @@ export function LibraryDialog(props: {
                         size={17}
                       />
                       <div class="min-w-0 flex-1">
-                        <div class="truncate font-medium" title={entry.name}>
+                        <div class="truncate" title={entry.name}>
                           {entry.name}
                         </div>
-                        <small>
-                          <span class="truncate" title={context(entry)}>
+                        <small class="block mt-1">
+                          <span class="block truncate" title={context(entry)}>
                             {context(entry)}
                           </span>
                           <span>
@@ -209,38 +209,42 @@ export function LibraryDialog(props: {
                           </span>
                         </small>
                       </div>
-                      <button
+                      <Button
                         type="button"
-                        class="ap-small"
+                        size="sm"
+                        data-library-action="restore"
                         aria-label={tr("Restore {p0}", { p0: entry.name })}
                         disabled={disabled()}
                         onClick={() => submit(selection(entry), { kind: "restore" })}
                       >
                         {tr("Restore")}
-                      </button>
+                      </Button>
                       <Show when={trash}>
-                        <button
+                        <Button
                           type="button"
-                          class="ap-icon ap-library-delete"
+                          variant="danger"
+                          size="icon"
+                          data-library-action="delete"
                           title={tr("Delete permanently")}
                           aria-label={tr("Delete {p0} permanently", { p0: entry.name })}
                           disabled={disabled()}
                           onClick={() => go({ kind: "delete", item: selection(entry) })}
                         >
                           <Icon name={Trash2} size={15} />
-                        </button>
+                        </Button>
                       </Show>
                       <Show when={!trash}>
-                        <button
+                        <Button
                           type="button"
-                          class="ap-icon ap-library-delete"
+                          variant="danger"
+                          size="icon"
                           title={tr("Move to trash")}
                           aria-label={tr("Move {p0} to trash", { p0: entry.name })}
                           disabled={disabled()}
                           onClick={() => go({ kind: "trash", item: selection(entry) })}
                         >
                           <Icon name={Trash2} size={15} />
-                        </button>
+                        </Button>
                       </Show>
                     </li>
                   )}
@@ -257,18 +261,19 @@ export function LibraryDialog(props: {
             <ConfirmationDialog title={tr("Delete permanently")} onClose={back}>
               <p>{tr("Delete “{p0}” permanently? This cannot be undone.", { p0: item.name })}</p>
               {notice()}
-              <footer>
-                <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+              <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+                <Button type="button" disabled={busy()} onClick={back}>
                   {tr("Cancel")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  class="ap-danger"
+                  variant="danger"
                   disabled={disabled()}
+                  data-library-action="confirm-delete"
                   onClick={() => submit(item, { kind: "delete" })}
                 >
                   {tr("Delete permanently")}
-                </button>
+                </Button>
               </footer>
             </ConfirmationDialog>
           );
@@ -296,9 +301,9 @@ export function LibraryDialog(props: {
                   if (!invalid()) submit(item, { kind: "rename", name: name().trim() });
                 }}
               >
-                <label>
+                <FieldLabel>
                   {project ? tr("Project name") : tr("Chat name")}
-                  <input
+                  <Input
                     type="text"
                     ref={input}
                     required
@@ -307,15 +312,15 @@ export function LibraryDialog(props: {
                     disabled={busy()}
                     onInput={(event) => setName(event.currentTarget.value)}
                   />
-                </label>
+                </FieldLabel>
                 {notice()}
-                <footer>
-                  <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+                <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+                  <Button type="button" disabled={busy()} onClick={back}>
                     {tr("Cancel")}
-                  </button>
-                  <button type="submit" class="ap-primary" disabled={invalid()}>
+                  </Button>
+                  <Button type="submit" variant="primary" disabled={invalid()}>
                     {busy() ? tr("Saving…") : tr("Save")}
-                  </button>
+                  </Button>
                 </footer>
               </form>
             </ConfirmationDialog>
@@ -327,17 +332,18 @@ export function LibraryDialog(props: {
             title={project ? tr("Move project to trash?") : tr("Move chat to trash?")}
             onClose={back}
           >
-            <p class="ap-library-explainer">
+            <p class="ap-library-explainer wrap-anywhere">
               {tr("You can restore")} <strong>{item.name}</strong> {tr("for 30 days.")}{" "}
               {project
                 ? tr("Git repositories, worktrees and local files stay on disk.")
                 : tr("Your local files stay on disk.")}
             </p>
             <Show when={project}>
-              <fieldset class="ap-library-options" disabled={busy()}>
-                <legend>{tr("Chats in this project")}</legend>
-                <label>
+              <fieldset class="grid min-w-0 gap-3" disabled={busy()}>
+                <legend class="mb-2">{tr("Chats in this project")}</legend>
+                <FieldLabel class="flex items-start gap-3 cursor-pointer">
                   <input
+                    class="mt-1 shrink-0"
                     type="radio"
                     name="chats"
                     checked={chats() === "keep"}
@@ -345,15 +351,16 @@ export function LibraryDialog(props: {
                   />
                   <span>
                     {tr("Keep chats")}
-                    <small>
+                    <small class="block mt-1">
                       {tr(
                         "Move chats out of this project. They’ll stay separate if you restore it.",
                       )}
                     </small>
                   </span>
-                </label>
-                <label>
+                </FieldLabel>
+                <FieldLabel class="flex items-start gap-3 cursor-pointer">
                   <input
+                    class="mt-1 shrink-0"
                     type="radio"
                     name="chats"
                     checked={chats() === "trash"}
@@ -361,26 +368,28 @@ export function LibraryDialog(props: {
                   />
                   <span>
                     {tr("Move chats to trash too")}
-                    <small>{tr("Restore the project to bring its chats back with it.")}</small>
+                    <small class="block mt-1">
+                      {tr("Restore the project to bring its chats back with it.")}
+                    </small>
                   </span>
-                </label>
+                </FieldLabel>
               </fieldset>
             </Show>
             {notice()}
-            <footer>
-              <button type="button" class="ap-compare-button" disabled={busy()} onClick={back}>
+            <footer class="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <Button type="button" disabled={busy()} onClick={back}>
                 {tr("Cancel")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                class="ap-danger"
+                variant="danger"
                 disabled={disabled()}
                 onClick={() =>
                   submit(item, project ? { kind: "trash", chats: chats() } : { kind: "trash" })
                 }
               >
                 {busy() ? tr("Moving…") : tr("Move to trash")}
-              </button>
+              </Button>
             </footer>
           </ConfirmationDialog>
         );
