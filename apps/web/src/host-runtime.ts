@@ -655,6 +655,11 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   >(initialSession.ruleDraftsByProject ?? {});
   // Mobile の下書きは端末に保存しないため、ホストを切り替える間は RAM に退避する。
   const mobileRuleDraftsByHost = new Map<string, Record<string, RuleDraftState>>();
+  const stashMobileRuleDrafts = (hostId: string) => {
+    const dirty = Object.entries(ruleDraftsByProject()).filter(([, d]) => isRuleDraftDirty(d));
+    if (dirty.length > 0) mobileRuleDraftsByHost.set(hostId, Object.fromEntries(dirty));
+    else mobileRuleDraftsByHost.delete(hostId);
+  };
   const [savingRuleProjects, setSavingRuleProjects] = createSignal<ReadonlySet<string>>(new Set());
   const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>(
     initialSession.prDraftsByKey ?? {},
@@ -1089,6 +1094,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     requestedStaleBodyByThread.clear();
     verificationHarnessTracker.clear();
     mediaRestoreListeners.clear();
+    mobileRuleDraftsByHost.clear();
     unregisterMediaLifecycle();
     mediaSession.disposeAll();
     wsClient?.dispose();
@@ -1140,6 +1146,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       onCleanup(() => document.removeEventListener("visibilitychange", refreshPermission));
     });
     let receivedHostStateEvent = false;
+    const initialHostId = mobileBridge.getActiveHostId();
     const syncPushSettingsForHost = (hostId: string | null) => {
       const reqSeq = ++pushSettingsRequestSeq;
       if (!hostId || hostId === DEMO_HOST_ID) {
@@ -1159,7 +1166,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
 
     Promise.all([
       Promise.resolve(mobileBridge.getHosts()),
-      Promise.resolve(mobileBridge.getActiveHostId()),
+      Promise.resolve(initialHostId),
       Promise.resolve(mobileBridge.getActiveRouteLabel()),
       Promise.resolve(mobileBridge.getActiveWsUrl?.() ?? null),
     ])
@@ -1197,8 +1204,19 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       });
 
     const unsubHostState = mobileBridge.onHostStateChanged((snapshot) => {
+      const firstEvent = !receivedHostStateEvent;
       receivedHostStateEvent = true;
       const previousHostId = mobileActiveHostId();
+      // 初期値の反映より先に最初の通知が届いても、入力済みの下書きの持ち主を特定する。
+      const draftHostId =
+        previousHostId ??
+        (firstEvent
+          ? typeof initialHostId === "string"
+            ? initialHostId
+            : snapshot.hostSwitched
+              ? null
+              : snapshot.activeHostId
+          : null);
       const hostChanged =
         snapshot.hostSwitched === true || snapshot.activeHostId !== previousHostId;
       const hostPrefs =
@@ -1218,15 +1236,17 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           setRecentModels(hostPrefs?.recentModels ?? []);
           setMobilePushSettings(null);
 
-          if (previousHostId) mobileRuleDraftsByHost.set(previousHostId, ruleDraftsByProject());
+          if (draftHostId) stashMobileRuleDrafts(draftHostId);
           resetForHostSwitch();
           if (snapshot.activeHostId)
             setRuleDraftsByProject(mobileRuleDraftsByHost.get(snapshot.activeHostId) ?? {});
         }
-        // 登録を解除したホストの下書きは残さない。
-        for (const hostId of mobileRuleDraftsByHost.keys()) {
-          if (!snapshot.hosts.some((host) => host.hostId === hostId))
-            mobileRuleDraftsByHost.delete(hostId);
+        // 登録を解除したホストの下書きは残さない。デモ中の一覧には、登録済みのホストが含まれない。
+        if (snapshot.activeHostId !== DEMO_HOST_ID) {
+          for (const hostId of mobileRuleDraftsByHost.keys()) {
+            if (!snapshot.hosts.some((host) => host.hostId === hostId))
+              mobileRuleDraftsByHost.delete(hostId);
+          }
         }
       });
       if (hostChanged) {

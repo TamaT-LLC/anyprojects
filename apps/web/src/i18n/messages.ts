@@ -446,16 +446,21 @@ export const en = {
   "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
     "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
   "{p0} reads this": "{p0} reads this",
-  "{p0} reads CLAUDE.md instead of this file": "{p0} reads CLAUDE.md instead of this file",
+  "{p0} reads {p1} instead of this file": "{p0} reads {p1} instead of this file",
+  "{p0} may read {p1} instead of this file. The link wasn't checked.":
+    "{p0} may read {p1} instead of this file. The link wasn't checked.",
+  "{p0} may read this. The link wasn't checked.": "{p0} may read this. The link wasn't checked.",
+  "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.":
+    "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.",
   "{p0} does not read this automatically": "{p0} does not read this automatically",
   "This folder couldn't be checked. Check its location, then refresh.":
     "This folder couldn't be checked. Check its location, then refresh.",
   "Offline. Files are checked again after you reconnect.":
     "Offline. Files are checked again after you reconnect.",
-  "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.":
-    "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.",
-  "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.":
-    "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.",
+  "Claude Code skips AGENTS.md because this repository has {p0}.":
+    "Claude Code skips AGENTS.md because this repository has {p0}.",
+  "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.":
+    "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.",
   "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
     "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.",
   "This section ID is already used. Enter another one or leave it blank.":
@@ -472,8 +477,8 @@ export const en = {
   "Couldn't check the files. Refresh to try again.":
     "Couldn't check the files. Refresh to try again.",
   "Checking files\u2026": "Checking files\u2026",
-  "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.":
-    "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.",
+  "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.":
+    "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.",
   Architecture: "Architecture",
   "Project Goal": "Project Goal",
   "Goal Heading": "Goal Heading",
@@ -2913,17 +2918,22 @@ export const ja = {
   "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
     "Shared Context に保存したルールは4つのエンジンすべてに届きます。リポジトリ内のファイルは、一部のエンジンにしか届かない場合があります。",
   "{p0} reads this": "{p0} が読み込みます",
-  "{p0} reads CLAUDE.md instead of this file":
-    "{p0} は CLAUDE.md を優先し、このファイルは読みません",
+  "{p0} reads {p1} instead of this file": "{p0} は {p1} を優先し、このファイルは読みません",
+  "{p0} may read {p1} instead of this file. The link wasn't checked.":
+    "{p0} は {p1} を優先し、このファイルを読まない可能性があります（リンクは未確認）",
+  "{p0} may read this. The link wasn't checked.":
+    "{p0} が読み込む可能性があります（リンクは未確認）",
+  "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.":
+    "{p0} はリンクで、リンク先を確認していません。Claude Code は AGENTS.md を読まない可能性があります。",
   "{p0} does not read this automatically": "{p0} は自動では読み込みません",
   "This folder couldn't be checked. Check its location, then refresh.":
     "このフォルダを確認できませんでした。場所を確かめてから更新してください。",
   "Offline. Files are checked again after you reconnect.":
     "オフラインです。再接続すると、もう一度確認します。",
-  "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.":
-    "このリポジトリには CLAUDE.md があるため、Claude Code は AGENTS.md を読みません。",
-  "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.":
-    "CLAUDE.md か CLAUDE.local.md を追加すると、Claude Code はこのファイルを読まなくなります。",
+  "Claude Code skips AGENTS.md because this repository has {p0}.":
+    "このリポジトリには {p0} があるため、Claude Code は AGENTS.md を読みません。",
+  "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.":
+    "CLAUDE.md、.claude/CLAUDE.md、CLAUDE.local.md のいずれかを追加すると、Claude Code はこのファイルを読まなくなります。",
   "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
     "Antigravity が読む .gemini はホームフォルダのものだけです。リポジトリでは GEMINI.md か .agents/skills を使ってください。",
   "This section ID is already used. Enter another one or leave it blank.":
@@ -2940,8 +2950,8 @@ export const ja = {
   "Couldn't check the files. Refresh to try again.":
     "ファイルを確認できませんでした。更新してやり直してください。",
   "Checking files\u2026": "ファイルを確認中…",
-  "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.":
-    "✓ 読み込む · △ CLAUDE.md があるため読まない · – 自動では読まない（既定設定の場合）",
+  "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.":
+    "✓ 読み込む · △ CLAUDE.md やリンクのため、読まないことがある · – 自動では読まない（既定設定の場合）",
   Architecture: "アーキテクチャ",
   "Project Goal": "プロジェクトの目標",
   "Goal Heading": "目標の見出し",

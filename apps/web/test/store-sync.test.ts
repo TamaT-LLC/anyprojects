@@ -1124,16 +1124,23 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect(store.state.staleBodyMessagesByThread[arenaWorker.id]).toBeUndefined();
 
     // onBody clears the delivered message ID and repairs text, keeping remaining stale IDs
-    store.onBody({ t: "body", mid: "m-bg-1", text: "full text for background message 1" });
-    expect((store.state.items["m-bg-1"] as MessageItem).text).toBe(
-      "full text for background message 1",
-    );
+    store.onBody({ t: "body", mid: "m-bg-1", text: "b".repeat(30) });
+    expect((store.state.items["m-bg-1"] as MessageItem).text).toBe("b".repeat(30));
     expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-2"]);
 
     expect(incomplete(["m-bg-1", "m-bg-2"])).toEqual(["m-bg-2"]);
 
     // Clearing the final message removes the thread key cleanly
-    store.onBody({ t: "body", mid: "m-bg-2", text: "full text for background message 2" });
+    // 確定した長さと違う本文は表示に使うが、長さが一致するまで未確定のままにする
+    for (const [length, remaining] of [
+      [39, ["m-bg-2"]],
+      [41, ["m-bg-2"]],
+      [40, []],
+    ] as const) {
+      store.onBody({ t: "body", mid: "m-bg-2", text: "c".repeat(length) });
+      expect((store.state.items["m-bg-2"] as MessageItem).text).toHaveLength(length);
+      expect(incomplete(["m-bg-2"])).toEqual(remaining);
+    }
     expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toBeUndefined();
 
     // Record another stale background message and verify onSnapshot clears staleBodyMessagesByThread

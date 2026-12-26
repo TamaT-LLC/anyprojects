@@ -8,7 +8,11 @@ import {
   type HostRuntime,
 } from "../src/host-runtime.js";
 import { disposeAllRegisteredMediaSessions } from "../src/media-session.js";
-import type { MobileHostStateSnapshot, MobilePlatformBridge } from "../src/mobile-bridge.js";
+import {
+  DEMO_HOST_ID,
+  type MobileHostStateSnapshot,
+  type MobilePlatformBridge,
+} from "../src/mobile-bridge.js";
 import { loadDesktopModelPreferences } from "../src/ui-session-storage.js";
 
 // Node 版では createEffect が動かないため、実際のブラウザ用 root と signal で検証する。
@@ -374,7 +378,7 @@ it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホ
   expect(unsubReconnect).toHaveBeenCalledOnce();
 });
 
-it("Mobile でホストを切り替えても、ルールの下書きをホストごとに RAM に残す", () => {
+function mobileRules(getActiveHostId: MobilePlatformBridge["getActiveHostId"] = () => null) {
   let receive!: (snapshot: MobileHostStateSnapshot) => void;
   const values = new Map<string, string>();
   const storage = {
@@ -382,10 +386,13 @@ it("Mobile でホストを切り替えても、ルールの下書きをホスト
     setItem: (key: string, value: string) => void values.set(key, value),
     removeItem: (key: string) => void values.delete(key),
   };
-  const bridge = mobileBridge((cb) => {
-    receive = cb;
-    return vi.fn();
-  });
+  const bridge = {
+    ...mobileBridge((cb) => {
+      receive = cb;
+      return vi.fn();
+    }),
+    getActiveHostId,
+  };
   vi.stubGlobal(
     "window",
     Object.assign(new EventTarget(), {
@@ -397,14 +404,15 @@ it("Mobile でホストを切り替えても、ルールの下書きをホスト
   vi.stubGlobal("document", new EventTarget());
   vi.stubGlobal("localStorage", storage);
   vi.stubGlobal("sessionStorage", storage);
-  const { drafts } = start();
+  const { drafts, dispose } = start();
   const host = (hostId: string) => ({ hostId, hostName: hostId });
-  const switchTo = (activeHostId: string, hosts = ["a", "b"]) =>
+  const switchTo = (activeHostId: string, hosts = ["a", "b"], hostSwitched = false) =>
     receive({
       hosts: hosts.map(host),
       activeHostId,
       activeRouteLabel: null,
       activeWsUrl: `ws://127.0.0.1/${activeHostId}`,
+      ...(hostSwitched && { hostSwitched }),
     } as unknown as MobileHostStateSnapshot);
   const draft = (body: string) => ({
     destination: "decisions" as const,
@@ -413,6 +421,11 @@ it("Mobile でホストを切り替えても、ルールの下書きをホスト
     body,
     sourceThreadId: null,
   });
+  return { drafts, dispose, switchTo, draft, values };
+}
+
+it("Mobile でホストを切り替えても、ルールの下書きをホストごとに RAM に残す", () => {
+  const { drafts, switchTo, draft, values } = mobileRules();
   switchTo("a");
   drafts.handleRuleDraftChange("p", draft("a の下書き"));
   switchTo("b");
@@ -426,6 +439,55 @@ it("Mobile でホストを切り替えても、ルールの下書きをホスト
   switchTo("a");
   expect(drafts.ruleDraftsByProject()).toEqual({});
   expect([...values.values()].join()).not.toContain("の下書き");
+});
+
+it("Mobile の最初の通知より前に入力したルールの下書きを、元のホストに残す", () => {
+  // 最初の通知が、起動時のホストを知らせるだけの場合。
+  for (const initial of ["a", null, Promise.resolve("a")]) {
+    const { drafts, dispose, switchTo, draft } = mobileRules(() => initial);
+    drafts.handleRuleDraftChange("p", draft("起動直後"));
+    switchTo("a");
+    expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("起動直後") });
+    switchTo("b");
+    expect(drafts.ruleDraftsByProject()).toEqual({});
+    switchTo("a");
+    expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("起動直後") });
+    dispose();
+  }
+  // 最初の通知が、別のホストへの切り替えの場合。
+  const { drafts, switchTo, draft } = mobileRules(() => "a");
+  drafts.handleRuleDraftChange("p", draft("a の下書き"));
+  switchTo("b", undefined, true);
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  switchTo("a", undefined, true);
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("a の下書き") });
+});
+
+it("Mobile の空の下書きは退避せず、デモの間は残し、破棄したら消す", () => {
+  const { drafts, dispose, switchTo, draft } = mobileRules();
+  const blank = { ...draft(" "), title: "" };
+  switchTo("a");
+  drafts.handleRuleDraftChange("p", draft("残す"));
+  drafts.handleRuleDraftChange("q", blank);
+  switchTo("b");
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("残す") });
+  // 空に戻した下書きは、前に退避した内容も消す。
+  drafts.handleRuleDraftChange("p", blank);
+  switchTo("b");
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+
+  drafts.handleRuleDraftChange("p", draft("デモの前"));
+  switchTo(DEMO_HOST_ID, [DEMO_HOST_ID]);
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("デモの前") });
+
+  switchTo("b");
+  dispose();
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
 });
 
 it("保存できない Desktop では、ルールの下書きを破棄前の確認対象にする", () => {

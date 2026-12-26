@@ -58,7 +58,7 @@ export type ProjectInstructionsReply = {
     }
 );
 
-/** `conditional` は、同じリポジトリの他のファイルや設定によっては読み込まれないもの。 */
+/** `conditional` は、同じリポジトリの他のファイルや、未確認のリンク先によっては読み込まれないもの。 */
 export type InstructionSupport = "native" | "conditional" | "none";
 export type InstructionSource = "sharedContext" | InstructionFilePath | SkillRootPath;
 
@@ -66,6 +66,7 @@ export type InstructionSource = "sharedContext" | InstructionFilePath | SkillRoo
  * 各エンジンの既定設定で、リポジトリ内のファイルが自動で読まれるかどうか。
  * 2026-12 時点の公式ドキュメントに記載があるものだけを `native` とする。
  * - Claude: https://code.claude.com/docs/en/memory.md#agents-md
+ *   （`CLAUDE.md` のリンクは、リンク先がネットワーク上のパスのときなどに読まれない）
  *   （`CLAUDE.local.md` があるときも `AGENTS.md` を読まないが、個人用のため検出しない）
  * - Codex: https://developers.openai.com/codex/guides/agents-md, https://developers.openai.com/codex/skills
  * - Antigravity: https://antigravity.google/docs/customization-discovery/
@@ -88,17 +89,25 @@ export const INSTRUCTION_ENGINE_SUPPORT: Readonly<
   ".gemini/skills": { claude: "none", codex: "none", antigravity: "none", grok: "none" },
 };
 
-/** Claude は `CLAUDE.md` がないリポジトリでだけ `AGENTS.md` を読むため、検出結果から確定する。 */
+/**
+ * Claude が `AGENTS.md` の代わりに読むファイル。実ファイルを優先する。
+ * `byteSize` が `null` ならリンク先を確認していないため、`AGENTS.md` を読まないとは断定できない。
+ */
+export function findClaudeOverride(files: readonly InstructionFile[]): InstructionFile | null {
+  const found = files.filter(({ path }) => path === "CLAUDE.md" || path === ".claude/CLAUDE.md");
+  return found.find((file) => file.byteSize !== null) ?? found[0] ?? null;
+}
+
+/** 検出結果から、読み込みを確定できないものを `conditional` とする。 */
 export function resolveInstructionSupport(
   source: InstructionSource,
   engine: EngineId,
-  files: readonly Pick<InstructionFile, "path">[],
+  files: readonly InstructionFile[],
 ): InstructionSupport {
   const support = INSTRUCTION_ENGINE_SUPPORT[source][engine];
-  if (support !== "conditional") return support;
-  return files.some((file) => file.path === "CLAUDE.md" || file.path === ".claude/CLAUDE.md")
-    ? "conditional"
-    : "native";
+  if (support === "none") return "none";
+  if (files.some((file) => file.path === source && file.byteSize === null)) return "conditional";
+  return support === "conditional" && !findClaudeOverride(files) ? "native" : support;
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>

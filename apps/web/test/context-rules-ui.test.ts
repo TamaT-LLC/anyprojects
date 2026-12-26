@@ -177,6 +177,54 @@ it("ルールを追記している間は、そのセクションの編集を始�
   expect(disabled()).toEqual([false, false]);
 });
 
+it("Claude が AGENTS.md を読まない理由を、実際に見つかったファイルで示す", async () => {
+  const agents = { path: "AGENTS.md", byteSize: 4 } as const;
+  const cases: [RepositoryInstructions["files"], string, string][] = [
+    [[agents], "native", "stops reading this if you add CLAUDE.md, .claude/CLAUDE.md"],
+    [
+      [agents, { path: "CLAUDE.md", byteSize: 1 }],
+      "conditional",
+      "skips AGENTS.md because this repository has CLAUDE.md.",
+    ],
+    [
+      [agents, { path: ".claude/CLAUDE.md", byteSize: 1 }],
+      "conditional",
+      "skips AGENTS.md because this repository has .claude/CLAUDE.md.",
+    ],
+    [
+      [agents, { path: "CLAUDE.md", byteSize: null }],
+      "conditional",
+      "CLAUDE.md is a link that wasn't checked. Claude Code may skip AGENTS.md",
+    ],
+    [
+      [agents, { path: "CLAUDE.md", byteSize: null }, { path: ".claude/CLAUDE.md", byteSize: 1 }],
+      "conditional",
+      "skips AGENTS.md because this repository has .claude/CLAUDE.md.",
+    ],
+  ];
+  for (const [files, support, note] of cases) {
+    const { root } = setup(async () => [{ ...repository, files }]);
+    const details = findOne(root, (node) => "data-instruction-files" in node.props);
+    (details.props.onToggle as (event: unknown) => void)({ currentTarget: { open: true } });
+    await vi.waitFor(() => expect(getText(details)).toContain(note));
+    const badge = (path: string, engine: string) =>
+      findOne(
+        findOne(details, (node) => node.props["data-instruction-file"] === path),
+        (node) => node.props["data-engine"] === engine,
+      );
+    expect(badge("AGENTS.md", "claude").props["data-support"]).toBe(support);
+    expect(badge("AGENTS.md", "codex").props["data-support"]).toBe("native");
+    const override = files.find((file) => file.path === "CLAUDE.md");
+    if (override) {
+      const checked = override.byteSize !== null;
+      const { props } = badge("CLAUDE.md", "claude");
+      expect(props["data-support"]).toBe(checked ? "native" : "conditional");
+      expect(String(props.title).includes("The link wasn't checked.")).toBe(!checked);
+    }
+    ui?.dispose();
+  }
+});
+
 it("適用状況を開いたまま切断すると状態を示し、再接続で自動的に確認し直す", async () => {
   const replies: ((value: readonly RepositoryInstructions[] | null) => void)[] = [];
   const request = vi.fn<RequestProjectInstructions>(

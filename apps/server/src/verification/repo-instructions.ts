@@ -27,17 +27,25 @@ const SCAN_TIMEOUT_MS = 4000;
 const SAFE_SKILL_NAME_RE = /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u;
 
 type ScanTarget = Pick<ProjectRepository, "id" | "rootPath" | "kind" | "checkoutIdentity">;
+/** ルートから対象までの各階層。途中のフォルダだけが差し替わった場合も検出する。 */
+type DirectoryChain = readonly [BigIntStats, ...BigIntStats[]];
 
-const unavailable = (repoId: string): RepositoryInstructions => ({
-  repoId,
+interface RootScan {
+  readonly identity: string;
+  readonly found: Omit<RepositoryInstructions, "repoId">;
+}
+
+const UNAVAILABLE: RootScan["found"] = {
   available: false,
   files: [],
   skills: [],
   skillsTruncated: false,
-});
+};
 
-const sameEntry = (a: BigIntStats, b: BigIntStats | null) =>
-  b !== null && a.dev === b.dev && a.ino === b.ino;
+const sameChain = (a: DirectoryChain, b: DirectoryChain | null) =>
+  b !== null &&
+  a.length === b.length &&
+  a.every((info, index) => info.dev === b[index]?.dev && info.ino === b[index]?.ino);
 
 /** 公開中の Project に接続されたリポジトリだけを返す。`@chats` と `@global` は Project ではない。 */
 export function instructionRepositories(
@@ -51,34 +59,30 @@ export function instructionRepositories(
 }
 
 /** ルートから 1 階層ずつ、リンクではない実ディレクトリであることを確認する。 */
-async function verifiedDirectory(root: string, path: string): Promise<BigIntStats | null> {
+async function verifiedDirectory(root: string, path: string): Promise<DirectoryChain | null> {
+  const inspect = async (dir: string) => {
+    const info = await lstat(dir, { bigint: true }).catch(() => null);
+    return info?.isDirectory() ? info : null;
+  };
+  const first = await inspect(root);
+  if (!first) return null;
+  const chain: [BigIntStats, ...BigIntStats[]] = [first];
   let current = root;
-  let info: BigIntStats | null = null;
-  for (const segment of path === "." ? [""] : path.split("/")) {
+  for (const segment of path === "." ? [] : path.split("/")) {
     current = join(current, segment);
-    info = await lstat(current, { bigint: true }).catch(() => null);
-    if (!info?.isDirectory()) return null;
+    const info = await inspect(current);
+    if (!info) return null;
+    chain.push(info);
   }
-  return (await realpath(current).catch(() => null)) === current ? info : null;
+  return (await realpath(current).catch(() => null)) === current ? chain : null;
 }
 
-/**
- * 登録時に確定した実体のパスだけを受け付ける。ルートやその親がリンクに置き換わった場合と、
- * フォルダが別のものに差し替わった場合は、範囲外を見せないため開かない。
- */
-async function verifiedRoot(repo: ScanTarget) {
-  const path = resolve(repo.rootPath);
+/** 登録時に確定した実体のパスだけを受け付ける。ルートやその親がリンクに置き換わったら開かない。 */
+async function verifiedRoot(path: string) {
   const root = await resolveCanonicalRoot(path, { rejectSymlinkRoot: true });
   if (!root || relative(root, path) !== "") return null;
-  const info = await verifiedDirectory(root, ".");
-  if (!info) return null;
-  if (
-    repo.kind === "folder" &&
-    repo.checkoutIdentity &&
-    repo.checkoutIdentity !== localFolderIdentity(info)
-  )
-    return null;
-  return { root, info };
+  const chain = await verifiedDirectory(root, ".");
+  return chain && { root, chain };
 }
 
 /** 存在とサイズだけを確認する。開いたハンドルから本文は読まない。 */
@@ -99,15 +103,14 @@ async function inspectFile(
   if (opened.ok) await opened.handle.close().catch(() => undefined);
   else if (opened.reason !== "symlink" && opened.reason !== "hardlink") return null;
   // 確認中に親が差し替わった場合は、範囲外のファイルを見た可能性がある。
-  if (!sameEntry(parent, await verifiedDirectory(root, parentPath))) return null;
+  if (!sameChain(parent, await verifiedDirectory(root, parentPath))) return null;
   // リンクはリポジトリ内に名前があることだけを伝え、リンク先の有無やサイズは返さない。
   return { byteSize: opened.ok ? opened.stat.size : null };
 }
 
 async function skillFolders(root: string, path: string) {
-  const none = { names: [], truncated: false };
-  const before = await verifiedDirectory(root, path);
-  if (!before) return none;
+  const chain = await verifiedDirectory(root, path);
+  if (!chain) return null;
   const names: string[] = [];
   let truncated = false;
   try {
@@ -130,96 +133,119 @@ async function skillFolders(root: string, path: string) {
     }
   } catch {
     // 読めないディレクトリは検出なしとする。
-    return none;
+    return null;
   }
-  if (!sameEntry(before, await verifiedDirectory(root, path))) return none;
-  return { names: names.sort(), truncated };
+  return { chain, names: names.sort(), truncated };
 }
 
-async function scan(
-  repo: ScanTarget,
+async function scanRoot(
+  { root, chain }: NonNullable<Awaited<ReturnType<typeof verifiedRoot>>>,
   dataDir: string | undefined,
-  signal: AbortSignal | undefined,
-): Promise<RepositoryInstructions> {
-  const verified = await verifiedRoot(repo);
-  if (!verified) return unavailable(repo.id);
-  const { root, info } = verified;
+  signal: AbortSignal,
+): Promise<RootScan | null> {
   if (dataDir) {
     const realDataDir = await realpath(dataDir).catch(() => dataDir);
-    if (overlapsDaemonSecrets(root, realDataDir)) return unavailable(repo.id);
+    if (overlapsDaemonSecrets(root, realDataDir)) return null;
   }
 
   const files: InstructionFile[] = [];
   for (const path of INSTRUCTION_FILE_PATHS) {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const found = await inspectFile(root, path);
     if (found) files.push({ path, byteSize: found.byteSize });
   }
 
   const skills: InstructionSkillGroup[] = [];
-  let skillsTruncated = false;
   let remaining = MAX_INSTRUCTION_SKILLS_PER_REPOSITORY;
+  let skillsTruncated = false;
   for (const skillRoot of SKILL_ROOT_PATHS) {
+    signal.throwIfAborted();
     const folders = await skillFolders(root, skillRoot);
-    skillsTruncated ||= folders.truncated;
+    if (!folders) continue;
     const names: string[] = [];
+    let truncated = folders.truncated;
     for (const name of folders.names) {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       const found = await inspectFile(root, `${skillRoot}/${name}/SKILL.md`);
       // 一覧では「未確認」と示せないため、リンクの SKILL.md は数えない。
       if (!found || found.byteSize === null) continue;
-      if (remaining === 0) {
-        skillsTruncated = true;
+      if (names.length === remaining) {
+        truncated = true;
         break;
       }
-      remaining -= 1;
       names.push(name);
     }
+    // 一覧の取得から SKILL.md の確認までに差し替わったものは、別のフォルダの結果が混ざる。
+    if (!sameChain(folders.chain, await verifiedDirectory(root, skillRoot))) continue;
+    skillsTruncated ||= truncated;
+    remaining -= names.length;
     if (names.length > 0) skills.push({ root: skillRoot, names });
   }
-  const current = await verifiedRoot(repo);
-  if (current?.root !== root || !sameEntry(info, current.info)) return unavailable(repo.id);
-  return { repoId: repo.id, available: true, files, skills, skillsTruncated };
+  const current = await verifiedRoot(root);
+  if (!sameChain(chain, current?.chain ?? null)) return null;
+  return {
+    identity: localFolderIdentity(chain[0]),
+    found: { available: true, files, skills, skillsTruncated },
+  };
 }
 
-export async function scanRepositoryInstructions(
-  repo: ScanTarget,
-  dataDir?: string,
-  signal?: AbortSignal,
-): Promise<RepositoryInstructions> {
-  try {
-    return await scan(repo, dataDir, signal);
-  } catch {
-    return unavailable(repo.id);
-  }
+const whenAborted = (signal: AbortSignal) =>
+  new Promise<null>((done) => {
+    signal.addEventListener("abort", () => done(null), { once: true });
+  });
+
+interface ActiveScan {
+  /** OS の呼び出しがすべて戻ると決まる。 */
+  readonly running: Promise<RootScan | null>;
+  /** 期限を過ぎると `null` に決まる。 */
+  readonly outcome: Promise<RootScan | null>;
 }
 
 /**
- * 期限後も OS の呼び出しが戻らないルート。ファイル操作は取り消せず、再走査を重ねると
- * libuv のスレッドを使い切るため、戻るまで新しい走査を始めない。
+ * 走査中のルート。ファイル操作は取り消せず、応答しないフォルダへの走査を重ねると libuv の
+ * スレッドを使い切る。そのため接続や登録が違っても共有し、期限後も OS の呼び出しが戻るまで残す。
  */
-const stalledRoots = new Set<string>();
+const activeScans = new Map<string, ActiveScan>();
 
-function scanBeforeDeadline(
-  repo: ScanTarget,
+function sharedRootScan(
+  rootPath: string,
   dataDir: string | undefined,
-  signal: AbortSignal,
-): Promise<RepositoryInstructions> {
-  const { id, rootPath } = repo;
-  if (signal.aborted || stalledRoots.has(rootPath)) return Promise.resolve(unavailable(id));
-  const running = scanRepositoryInstructions(repo, dataDir, signal);
-  return new Promise((done) => {
-    const expire = () => {
-      stalledRoots.add(rootPath);
-      void running.finally(() => stalledRoots.delete(rootPath));
-      done(unavailable(id));
-    };
-    signal.addEventListener("abort", expire, { once: true });
-    void running.then((result) => {
-      signal.removeEventListener("abort", expire);
-      done(result);
+  timeoutMs: number,
+): Promise<RootScan | null> {
+  const path = resolve(rootPath);
+  const keyOf = (root: string) => JSON.stringify([root, dataDir]);
+  const active = activeScans.get(keyOf(path));
+  if (active) return active.outcome;
+
+  const signal = AbortSignal.timeout(timeoutMs);
+  const keys = new Set([keyOf(path)]);
+  const run = async () => {
+    const verified = await verifiedRoot(path);
+    if (!verified) return null;
+    signal.throwIfAborted();
+    // Windows では表記の違うパスが同じルートを指すため、実体のパスでも照合する。
+    const key = keyOf(verified.root);
+    const other = activeScans.get(key);
+    if (other && other !== entry) return other.running;
+    activeScans.set(key, entry);
+    keys.add(key);
+    return scanRoot(verified, dataDir, signal);
+  };
+  const running = run()
+    .catch(() => null)
+    .finally(() => {
+      for (const key of keys) activeScans.delete(key);
     });
-  });
+  const entry: ActiveScan = { running, outcome: Promise.race([running, whenAborted(signal)]) };
+  activeScans.set(keyOf(path), entry);
+  return entry.outcome;
+}
+
+/** 共有した結果でも、接続時と別のフォルダに差し替わったかは登録ごとに確認する。 */
+function describeRepository(repo: ScanTarget, scan: RootScan | null): RepositoryInstructions {
+  const replaced =
+    repo.kind === "folder" && repo.checkoutIdentity && repo.checkoutIdentity !== scan?.identity;
+  return { repoId: repo.id, ...(scan && !replaced ? scan.found : UNAVAILABLE) };
 }
 
 export async function scanProjectInstructions(
@@ -228,9 +254,13 @@ export async function scanProjectInstructions(
   timeoutMs = SCAN_TIMEOUT_MS,
 ): Promise<readonly RepositoryInstructions[]> {
   const signal = AbortSignal.timeout(timeoutMs);
+  const deadline = whenAborted(signal);
   const results = new Map<string, RepositoryInstructions>();
   await runWithConcurrency(repositories, REPOSITORY_SCAN_CONCURRENCY, async (repo) => {
-    results.set(repo.id, await scanBeforeDeadline(repo, dataDir, signal));
+    const scan = signal.aborted
+      ? null
+      : await Promise.race([sharedRootScan(repo.rootPath, dataDir, timeoutMs), deadline]);
+    results.set(repo.id, describeRepository(repo, scan));
   });
   return repositories.flatMap((repo) => results.get(repo.id) ?? []);
 }

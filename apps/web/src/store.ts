@@ -2999,9 +2999,12 @@ export function createWorkspaceStore(
     const fallbackThreadId = existing?.kind === "message" ? existing.threadId : undefined;
     batch(() => {
       clearStaleBodyMessage(frame.mid, fallbackThreadId);
-      setIncompleteBody(frame.mid, null);
       if (existing?.kind !== "message") {
         return;
+      }
+      // 完了時の長さと違う本文は確定とみなさず、ルールへの昇格を止めたままにする。
+      if (frame.text.length === state.incompleteBodyLengths[frame.mid]) {
+        setIncompleteBody(frame.mid, null);
       }
       if (existing.text !== frame.text) {
         setMessageField(frame.mid, "text", frame.text);

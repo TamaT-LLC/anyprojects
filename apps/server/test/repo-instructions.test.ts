@@ -29,13 +29,14 @@ import { CommandQueue } from "../src/runtime/command-queue.js";
 import {
   instructionRepositories,
   scanProjectInstructions,
-  scanRepositoryInstructions,
 } from "../src/verification/repo-instructions.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 // 走査の途中で、フォルダの差し替えや応答停止を起こすための差し込み口。
 const hooks = vi.hoisted(() => ({
   opendir: undefined as undefined | ((path: string) => Promise<void>),
+  open: undefined as undefined | ((path: string) => Promise<void>),
+  lstat: undefined as undefined | ((path: string) => void),
 }));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
@@ -45,6 +46,15 @@ vi.mock("node:fs/promises", async (original) => {
       const dir = await actual.opendir(path);
       await hooks.opendir?.(path);
       return dir;
+    },
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      await hooks.open?.(String(args[0]));
+      return handle;
+    },
+    lstat: (...args: Parameters<typeof actual.lstat>) => {
+      hooks.lstat?.(String(args[0]));
+      return actual.lstat(...args);
     },
   };
 });
@@ -57,7 +67,7 @@ beforeEach(async () => {
   await mkdir(root);
 });
 afterEach(async () => {
-  hooks.opendir = undefined;
+  Object.assign(hooks, { opendir: undefined, open: undefined, lstat: undefined });
   await rm(base, { recursive: true, force: true });
 });
 
@@ -67,8 +77,23 @@ async function put(path: string, text = "") {
   await writeFile(target, text);
 }
 const repo = () => ({ id: "r", rootPath: root, kind: "git" as const });
-const scan = (dataDir?: string) => scanRepositoryInstructions(repo(), dataDir);
+type Target = Parameters<typeof scanProjectInstructions>[0][number];
+async function scanOne(target: Target, dataDir?: string) {
+  const [result] = await scanProjectInstructions([target], dataDir);
+  if (!result) throw new Error("走査の結果がありません");
+  return result;
+}
+const scan = (dataDir?: string) => scanOne(repo(), dataDir);
 const nothing = { files: [], skills: [], skillsTruncated: false };
+
+/** 応答しないファイルシステムの代わりに、`release` まで処理を止める。 */
+function barrier() {
+  let release = () => {};
+  const promise = new Promise<void>((done) => {
+    release = done;
+  });
+  return { promise, release };
+}
 
 /** 範囲外に、名前とサイズが分かるルールファイルと Skill を用意する。 */
 async function outsideRepository() {
@@ -155,7 +180,7 @@ describe("ルールファイルと Skills の走査", () => {
 
   it("ない場所とデーモンの secrets は走査しない", async () => {
     const missing = { ...repo(), rootPath: join(base, "missing") };
-    expect(await scanRepositoryInstructions(missing)).toMatchObject({ available: false });
+    expect(await scanOne(missing)).toMatchObject({ available: false });
     await put("secrets/token", "x");
     await put("AGENTS.md");
     expect(await scan(root)).toMatchObject({ available: false, files: [] });
@@ -173,12 +198,12 @@ describe("ルールファイルと Skills の走査", () => {
     const parent = join(base, "parent");
     await mkdir(join(parent, "repo"), { recursive: true });
     const nested = { ...repo(), rootPath: join(parent, "repo") };
-    expect(await scanRepositoryInstructions(nested)).toMatchObject({ available: true });
+    expect(await scanOne(nested)).toMatchObject({ available: true });
     await rm(parent, { recursive: true });
     await mkdir(join(base, "moved"));
     await rename(outside, join(base, "moved", "repo"));
     await symlink(join(base, "moved"), parent);
-    expect(await scanRepositoryInstructions(nested)).toEqual({
+    expect(await scanOne(nested)).toEqual({
       repoId: "r",
       available: false,
       ...nothing,
@@ -189,10 +214,10 @@ describe("ルールファイルと Skills の走査", () => {
     await put("AGENTS.md");
     const checkoutIdentity = localFolderIdentity(await lstat(root, { bigint: true }));
     const folder = { ...repo(), kind: "folder" as const, checkoutIdentity };
-    expect(await scanRepositoryInstructions(folder)).toMatchObject({ available: true });
+    expect(await scanOne(folder)).toMatchObject({ available: true });
     await rename(root, join(base, "previous"));
     await rename(await outsideRepository(), root);
-    expect(await scanRepositoryInstructions(folder)).toMatchObject({ available: false, files: [] });
+    expect(await scanOne(folder)).toMatchObject({ available: false, files: [] });
   });
 
   it.each([
@@ -255,10 +280,7 @@ describe("ルールファイルと Skills の走査", () => {
     const other = join(base, "other");
     await mkdir(other);
     await writeFile(join(other, "AGENTS.md"), "rule");
-    let release = () => {};
-    const gate = new Promise<void>((done) => {
-      release = done;
-    });
+    const { promise: gate, release } = barrier();
     const opened = vi.fn();
     hooks.opendir = async (path) => {
       opened(path);
@@ -279,6 +301,109 @@ describe("ルールファイルと Skills の走査", () => {
       expect(await scanProjectInstructions([repo()])).toMatchObject([
         { available: true, skills: [{ names: ["slow"] }] },
       ]),
+    );
+  });
+
+  it.each(["opendir", "open"] as const)(
+    "%s の途中で中間フォルダだけが差し替わった結果は捨てる",
+    async (operation) => {
+      await put("AGENTS.md", "rule");
+      await put(".agents/skills/inside/SKILL.md");
+      const parent = join(root, ".agents");
+      const skills = join(parent, "skills");
+      hooks[operation] = async (path) => {
+        if (!path.startsWith(skills)) return;
+        hooks[operation] = undefined;
+        // 末端の skills は同じ実体のまま、親の .agents だけを別のフォルダにする。
+        await rename(parent, join(root, "previous"));
+        await mkdir(parent);
+        await rename(join(root, "previous", "skills"), skills);
+      };
+      expect(await scan()).toEqual({
+        repoId: "r",
+        available: true,
+        ...nothing,
+        files: [{ path: "AGENTS.md", byteSize: 4 }],
+      });
+      expect(hooks[operation]).toBeUndefined();
+      expect(await scan()).toMatchObject({ skills: [{ names: ["inside"] }] });
+    },
+  );
+
+  it("同じルートへの並行要求は、接続や登録が違っても1回の走査を共有する", async () => {
+    await put(".agents/skills/shared/SKILL.md");
+    const { promise: gate, release } = barrier();
+    const opened = vi.fn();
+    hooks.opendir = async (path) => {
+      opened(path);
+      await gate;
+    };
+    const checkoutIdentity = localFolderIdentity(await lstat(root, { bigint: true }));
+    const folder = { ...repo(), kind: "folder" as const };
+    const first = scanProjectInstructions([
+      repo(),
+      { ...repo(), id: "slash", rootPath: `${root}/` },
+      { ...folder, id: "same", checkoutIdentity },
+    ]);
+    const second = scanProjectInstructions([
+      { ...repo(), id: "dots", rootPath: `${base}/other/../repo` },
+      { ...folder, id: "replaced", checkoutIdentity: "以前のフォルダ" },
+    ]);
+    await vi.waitFor(() => expect(opened).toHaveBeenCalled());
+    release();
+    const found = {
+      available: true,
+      ...nothing,
+      skills: [{ root: ".agents/skills", names: ["shared"] }],
+    };
+    expect(await first).toEqual([
+      { repoId: "r", ...found },
+      { repoId: "slash", ...found },
+      { repoId: "same", ...found },
+    ]);
+    // 結果を共有しても、接続時と別のフォルダなら登録ごとに拒否する。
+    expect(await second).toEqual([
+      { repoId: "dots", ...found },
+      { repoId: "replaced", available: false, ...nothing },
+    ]);
+    expect(opened).toHaveBeenCalledTimes(1);
+
+    // 完了後の要求は、前の結果を使い回さない。
+    await put(".agents/skills/added/SKILL.md");
+    expect(await scan()).toMatchObject({ skills: [{ names: ["added", "shared"] }] });
+  });
+
+  it("期限後も OS の処理が戻るまで、並行要求と別表記の登録で走査を増やさない", async () => {
+    await put(".agents/skills/slow/SKILL.md");
+    const { promise: gate, release } = barrier();
+    const opened = vi.fn();
+    hooks.opendir = async (path) => {
+      opened(path);
+      await gate;
+    };
+    const alias = { ...repo(), id: "alias", rootPath: `${root}/.` };
+    const unavailable = (repoId: string) => ({ repoId, available: false, ...nothing });
+    expect(
+      await Promise.all([
+        scanProjectInstructions([repo(), alias], undefined, 150),
+        scanProjectInstructions([alias], undefined, 150),
+      ]),
+    ).toEqual([[unavailable("r"), unavailable("alias")], [unavailable("alias")]]);
+
+    const touched = vi.fn();
+    hooks.lstat = touched;
+    expect(
+      await Promise.all([
+        scanProjectInstructions([repo()], undefined, 60_000),
+        scanProjectInstructions([alias], undefined, 60_000),
+      ]),
+    ).toEqual([[unavailable("r")], [unavailable("alias")]]);
+    expect(touched).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledTimes(1);
+
+    release();
+    await vi.waitFor(async () =>
+      expect(await scan()).toMatchObject({ available: true, skills: [{ names: ["slow"] }] }),
     );
   });
 
@@ -383,9 +508,12 @@ it.each([
     send({ t: "requestProjectInstructions", requestId: "first", projectId });
     expect(await ask("second", projectId)).toMatchObject({ ok: false, code: "BUSY" });
     expect(await ask("other", "another")).toMatchObject({ ok: false, code: "NOT_FOUND" });
-    send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
-    for (const id of [CHAT_SCOPE, GLOBAL_SCOPE, projectId])
-      expect(await ask(`scope-${id}`, id)).toMatchObject({ ok: false, code: "NOT_FOUND" });
+    // 予約名はフレームの検証で捨てず、購読の有無によらず NOT_FOUND を返す。
+    for (const scope of [CHAT_SCOPE, GLOBAL_SCOPE]) {
+      send({ t: "subscribe", projectId: scope, liveThreads: [] });
+      for (const id of [CHAT_SCOPE, GLOBAL_SCOPE, projectId])
+        expect(await ask(`${scope}-${id}`, id)).toMatchObject({ ok: false, code: "NOT_FOUND" });
+    }
     const count = frames.length;
     send({ t: "requestProjectInstructions", requestId: "", projectId });
     send({ t: "requestProjectInstructions", requestId: "x" });

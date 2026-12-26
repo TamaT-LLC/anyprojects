@@ -1,5 +1,6 @@
 import {
   ALL_ENGINE_IDS,
+  findClaudeOverride,
   type InstructionFile,
   type InstructionSource,
   type ProjectRepository,
@@ -37,8 +38,20 @@ function EngineCoverage(props: {
             switch (support()) {
               case "native":
                 return tr("{p0} reads this", { p0: name });
-              case "conditional":
-                return tr("{p0} reads CLAUDE.md instead of this file", { p0: name });
+              case "conditional": {
+                const override =
+                  props.source === "AGENTS.md" && engine === "claude"
+                    ? findClaudeOverride(props.files ?? NO_FILES)
+                    : null;
+                if (!override)
+                  return tr("{p0} may read this. The link wasn't checked.", { p0: name });
+                return override.byteSize === null
+                  ? tr("{p0} may read {p1} instead of this file. The link wasn't checked.", {
+                      p0: name,
+                      p1: override.path,
+                    })
+                  : tr("{p0} reads {p1} instead of this file", { p0: name, p1: override.path });
+              }
               case "none":
                 return tr("{p0} does not read this automatically", { p0: name });
             }
@@ -66,10 +79,23 @@ function SourceNote(props: {
 }) {
   const note = () => {
     switch (props.source) {
-      case "AGENTS.md":
-        return resolveInstructionSupport("AGENTS.md", "claude", props.files) === "conditional"
-          ? tr("Claude Code skips AGENTS.md because this repository has a CLAUDE.md.")
-          : tr("Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.");
+      case "AGENTS.md": {
+        const override = findClaudeOverride(props.files);
+        if (!override)
+          return tr(
+            "Claude Code stops reading this if you add CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.",
+          );
+        return override.byteSize === null
+          ? tr(
+              "{p0} is a link that wasn't checked. Claude Code may skip AGENTS.md because of it.",
+              {
+                p0: override.path,
+              },
+            )
+          : tr("Claude Code skips AGENTS.md because this repository has {p0}.", {
+              p0: override.path,
+            });
+      }
       case ".gemini/GEMINI.md":
       case ".gemini/skills":
         return tr(
@@ -241,7 +267,7 @@ export function InstructionFilesPanel(props: {
           <div class="ap-instructions-footer">
             <p>
               {tr(
-                "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.",
+                "✓ reads · △ may skip because of CLAUDE.md or a link · – not automatic. Based on default settings.",
               )}
             </p>
             <button

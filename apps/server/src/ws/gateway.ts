@@ -3976,10 +3976,9 @@ export class WsGateway {
     const { projects, routingOutcomes } = this.commandQueue.getState();
     const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
     const allowed =
+      !isReservedScope(projectId) &&
       client.subscribed &&
       client.projectId === projectId &&
-      projectId !== CHAT_SCOPE &&
-      projectId !== GLOBAL_SCOPE &&
       project !== undefined &&
       !isHidden(project);
     this.sendFrame(client.ws, {
@@ -4423,7 +4422,7 @@ export class WsGateway {
       !this.clients.has(client.ws) ||
       !this.isClientStillAuthorized(client) ||
       !client.projectId ||
-      client.projectId === "@global"
+      client.projectId === GLOBAL_SCOPE
     ) {
       return null;
     }

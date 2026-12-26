@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CHAT_SCOPE, GLOBAL_SCOPE, isReservedScope } from "./domain.js";
 import {
+  findClaudeOverride,
   INSTRUCTION_FILE_PATHS,
   isProjectInstructionsReply,
   resolveInstructionSupport,
@@ -27,11 +28,33 @@ describe("ルールファイルの対応表", () => {
   });
 
   it("Claude は CLAUDE.md がないときだけ AGENTS.md を読む", () => {
-    expect(readers("AGENTS.md", [{ path: "AGENTS.md" }])).toEqual(engines);
-    for (const path of ["CLAUDE.md", ".claude/CLAUDE.md"] as const) {
-      expect(resolveInstructionSupport("AGENTS.md", "claude", [{ path }])).toBe("conditional");
-      expect(resolveInstructionSupport("AGENTS.md", "codex", [{ path }])).toBe("native");
-    }
+    const agents = { path: "AGENTS.md", byteSize: 1 } as const;
+    expect(readers("AGENTS.md", [agents])).toEqual(engines);
+    expect(findClaudeOverride([agents, { path: "GEMINI.md", byteSize: 1 }])).toBeNull();
+    for (const path of ["CLAUDE.md", ".claude/CLAUDE.md"] as const)
+      for (const byteSize of [0, 1, null]) {
+        const files = [agents, { path, byteSize }];
+        expect(resolveInstructionSupport("AGENTS.md", "claude", files)).toBe("conditional");
+        expect(resolveInstructionSupport("AGENTS.md", "codex", files)).toBe("native");
+        expect(findClaudeOverride(files)).toEqual({ path, byteSize });
+      }
+  });
+
+  it("CLAUDE.md がリンクでも、.claude/CLAUDE.md の実ファイルがあればそちらを根拠にする", () => {
+    const link = { path: "CLAUDE.md", byteSize: null } as const;
+    const file = { path: ".claude/CLAUDE.md", byteSize: 1 } as const;
+    expect(findClaudeOverride([link, file])).toBe(file);
+    expect(findClaudeOverride([link, { ...file, byteSize: null }])).toBe(link);
+  });
+
+  it("リンク先を確認していないファイルは、読み込むと断定しない", () => {
+    const files = [{ path: "CLAUDE.md", byteSize: null }] as const;
+    expect(engines.map((engine) => resolveInstructionSupport("CLAUDE.md", engine, files))).toEqual([
+      "conditional",
+      "none",
+      "none",
+      "conditional",
+    ]);
   });
 });
 
