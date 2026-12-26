@@ -144,6 +144,24 @@ describe("Permission Mode", () => {
     );
   });
 
+  it("初回承認でフォルダを確保し、競合・確定失敗時は既存ロックのみを維持する", () => {
+    const locks = new FolderTurnLocks();
+    locks.tryAcquire("chat", "a");
+    locks.tryAcquire("worker", "c");
+    expect(() => locks.claimForApproval("chat", ["a", "b", "c"])).toThrow(/Another turn/);
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.release("worker");
+    const undo = locks.claimForApproval("chat", ["a", "b"]);
+    expect(locks.tryAcquire("worker", "b")).toBe(false);
+    undo();
+    expect(locks.tryAcquire("worker", "a")).toBe(false);
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+    locks.release("worker");
+    locks.claimForApproval("chat", ["b"]);
+    expect(locks.tryAcquire("worker", "b")).toBe(false);
+    locks.release("chat");
+    expect(locks.tryAcquire("worker", "b")).toBe(true);
+  });
   it("待機中の中断で先に取得したロックを解放し、後から取得しない", async () => {
     const locks = new FolderTurnLocks();
     const controller = new AbortController();

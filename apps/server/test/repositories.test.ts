@@ -709,6 +709,31 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
     expect((await call({ ...review, repoId: "a" })).isError).toBe(true);
     const retry = await call({ ...review, retryOf: second.structuredContent?.workerThreadId });
     expect(retry.structuredContent?.repoId).toBe("b");
+    for (const repoId of ["docs", "images", "notes"])
+      await send(
+        {
+          type: "AttachRepository",
+          projectId: "p",
+          repoId,
+          kind: "folder",
+          rootPath: join(dir, repoId),
+        },
+        repoId,
+      );
+    const spawn = async (additionalWriteRepoIds?: string[]) =>
+      (await call({ repoId: "docs", additionalWriteRepoIds })).structuredContent?.workerThreadId;
+    const original = await spawn();
+    expect(original).toBeDefined();
+    expect(await spawn([])).toBe(original);
+    expect(await spawn(["docs"])).toBe(original);
+    const expanded = await spawn(["notes", "images"]);
+    expect(expanded).toBeDefined();
+    expect(expanded).not.toBe(original);
+    expect(await spawn(["images", "docs", "notes", "notes"])).toBe(expanded);
+    expect((await call({ repoId: "a", additionalWriteRepoIds: ["a"] })).isError).toBe(true);
+    expect(
+      (await call({ repoId: "docs", role: "explore", additionalWriteRepoIds: ["docs"] })).isError,
+    ).toBe(true);
   });
 
   it("ワークスペースを分離し、パスの逸脱と Git 以外の接続を拒否する", async () => {

@@ -20,6 +20,7 @@ import {
   toPairedDeviceRecord,
 } from "../src/remote/pairing.js";
 import { CommandQueue, normalizeClientCommand } from "../src/runtime/command-queue.js";
+import { evaluatePermissionPolicyDetailed } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
 import {
   type RemoteAuthenticator,
@@ -676,6 +677,27 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
     expect(h.commandQueue.getState().threads["mode-worker"]?.permissionMode).toBe("auto_trusted");
 
     const folderId = "folder-perm";
+    const root = mkdtempSync(join(tmpdir(), "ap-folder-"));
+    tempDirs.push(root);
+    const docs = join(root, "docs");
+    mkdirSync(docs);
+    const result = evaluatePermissionPolicyDetailed({
+      role: "worker",
+      toolKind: "edit",
+      toolName: "edit",
+      rawInput: { path: join(docs, "file") },
+      worktreePath: root,
+      trustLevel: "untrusted",
+      permissionMode: "auto_trusted",
+      protectedFolderRoots: [docs],
+      protectedFolderRepoIds: new Map([[docs, "docs"]]),
+    });
+    if (result.outcome !== "escalate") throw new Error("Expected approval");
+    expect(result.escalationReason).toEqual({
+      code: "unassigned_local_folder",
+      folderRepoId: "docs",
+      folderName: "docs",
+    });
     await h.commandQueue.enqueue({
       source: "runtime",
       command: {
@@ -689,7 +711,8 @@ describe("WsGateway Phase 5 remote authentication and scope enforcement", () => 
         toolName: "edit",
         toolKind: "edit",
         inputSummary: "edit docs",
-        escalationReason: { code: "unassigned_local_folder", folderRepoId: "docs" },
+        trustLevel: "untrusted",
+        escalationReason: result.escalationReason,
       },
     });
     const decisionId = `decision:perm:${folderId}`;

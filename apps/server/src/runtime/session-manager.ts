@@ -398,6 +398,7 @@ interface ActiveTurnContext {
 }
 
 interface PendingPermissionRoute {
+  readonly folders: readonly ProjectRepository[];
   readonly recordDecision: (decision: "approved" | "denied") => void;
   readonly permissionId: string;
   readonly threadId: string;
@@ -811,12 +812,30 @@ export class FolderTurnLocks {
       if (signal?.aborted) this.release(turnId);
     }
   }
+  // 承認の確定前に全対象を確認し、競合時には待機も部分取得もしない。
+  claimForApproval(turnId: string, keys: readonly string[]) {
+    const pending = [...new Set(keys)]
+      .sort()
+      .filter((key) => this.owners.get(key)?.turnId !== turnId);
+    if (pending.some((key) => this.owners.has(key)))
+      throw new OrchestratorError(
+        "THREAD_BUSY",
+        "Another turn is writing to this folder. Retry approval after it finishes.",
+      );
+    for (const key of pending) this.tryAcquire(turnId, key);
+    return () => {
+      for (const key of pending) this.releaseKey(turnId, key);
+    };
+  }
+  private releaseKey(turnId: string, key: string) {
+    const owner = this.owners.get(key);
+    if (owner?.turnId === turnId) {
+      this.owners.delete(key);
+      owner.release();
+    }
+  }
   release(turnId: string) {
-    for (const [key, owner] of this.owners)
-      if (owner.turnId === turnId) {
-        this.owners.delete(key);
-        owner.release();
-      }
+    for (const key of this.owners.keys()) this.releaseKey(turnId, key);
   }
 }
 
@@ -1323,7 +1342,6 @@ export function evaluatePermissionPolicyDetailed(
   }
 
   if (
-    params.trustLevel === "trusted" &&
     params.protectedFolderRoots?.length &&
     (WORKER_FILE_WRITE_TOOL_KINDS.has(params.toolKind) || params.toolKind === "execute") &&
     targetsProtectedFolder(
@@ -5186,34 +5204,47 @@ export class SessionManager {
   }
 
   private claimPermissionsBeforeCommit(events: readonly DomainEvent[]): (() => void) | undefined {
-    const claimed: PendingPermissionRoute[] = [];
-    for (const event of events) {
-      if (event.eventType !== "PermissionResolved") {
-        continue;
-      }
-      const route = this.pendingPermissions.get(event.payload.permissionId);
-      if (!route) {
-        continue;
-      }
-      if (!route.sessionHandle.client.claimPendingPermission(route.acpRequestId)) {
-        for (const prev of claimed) {
-          prev.sessionHandle.client.releaseClaimedPermission(prev.acpRequestId);
-        }
-        throw new OrchestratorError(
-          "INVALID_STATE",
-          `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
-        );
-      }
-      claimed.push(route);
-    }
-    if (claimed.length === 0) {
-      return undefined;
-    }
-    return () => {
-      for (const route of claimed) {
-        route.sessionHandle.client.releaseClaimedPermission(route.acpRequestId);
-      }
+    const rollbacks: (() => void)[] = [];
+    const rollback = () => {
+      for (const undo of rollbacks.reverse()) undo();
     };
+    try {
+      for (const event of events) {
+        if (event.eventType !== "PermissionResolved") continue;
+        const route = this.pendingPermissions.get(event.payload.permissionId);
+        if (!route) continue;
+        if (event.payload.decision === "approved" && route.folders.length) {
+          const { repositories } = this.commandQueue.getState();
+          const keys = route.folders.map((folder) => {
+            const current = repositories[folder.id];
+            if (
+              current?.kind !== "folder" ||
+              current.rootPath !== folder.rootPath ||
+              current.projectId !== folder.projectId ||
+              current.checkoutIdentity !== folder.checkoutIdentity ||
+              !isCurrentLocalFolder(folder)
+            )
+              throw new OrchestratorError(
+                "INVALID_STATE",
+                "Local folder is disconnected or has been replaced",
+              );
+            return folder.rootPath;
+          });
+          rollbacks.push(this.folderWriters.claimForApproval(route.turnId, keys));
+        }
+        const client = route.sessionHandle.client;
+        if (!client.claimPendingPermission(route.acpRequestId))
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            `Permission ${event.payload.permissionId} is no longer pending on the active ACP session`,
+          );
+        rollbacks.push(() => client.releaseClaimedPermission(route.acpRequestId));
+      }
+      return rollbacks.length ? rollback : undefined;
+    } catch (error) {
+      rollback();
+      throw error;
+    }
   }
 
   async resolveElicitationFromClient(
@@ -8649,7 +8680,6 @@ export class SessionManager {
           }
         }
         const localFolders =
-          activeTurnTrust === "trusted" &&
           thread &&
           thread.projectId !== CHAT_SCOPE &&
           (thread.role === "worker" || thread.role === "chat")
@@ -8658,7 +8688,8 @@ export class SessionManager {
                 .filter((r) => r.kind === "folder")
             : [];
         const additionalReadableRoots: string[] =
-          event.toolKind === "read" || event.toolKind === "search"
+          activeTurnTrust === "trusted" &&
+          (event.toolKind === "read" || event.toolKind === "search")
             ? localFolders.filter(isCurrentLocalFolder).map((folder) => folder.rootPath)
             : [];
         if (
@@ -8792,6 +8823,17 @@ export class SessionManager {
         }
         const permissionId = this.nextId();
         this.pendingPermissions.set(permissionId, {
+          folders:
+            WORKER_FILE_WRITE_TOOL_KINDS.has(event.toolKind) || event.toolKind === "execute"
+              ? unassignedFolders.filter((folder) =>
+                  targetsProtectedFolder(
+                    event.rawInput,
+                    event.toolKind === "execute",
+                    session.cwd,
+                    [folder.rootPath],
+                  ),
+                )
+              : [],
           recordDecision,
           permissionId,
           threadId,

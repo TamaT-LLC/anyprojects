@@ -1551,11 +1551,18 @@ export class UdsMcpServer {
     const rawIds = args.additionalWriteRepoIds;
     if (
       rawIds !== undefined &&
-      (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== "string"))
+      (!Array.isArray(rawIds) ||
+        (rawIds.length > 0 && (role === "review" || role === "explore")) ||
+        rawIds.some(
+          (id) =>
+            typeof id !== "string" ||
+            stateSnapshot.repositories[id]?.projectId !== grant.projectId ||
+            stateSnapshot.repositories[id]?.kind !== "folder",
+        ))
     )
       throw new OrchestratorError("INVALID_INPUT", "Expected folder IDs");
     const additionalWriteRepoIds =
-      rawIds === undefined ? undefined : [...new Set<string>(rawIds)].sort();
+      rawIds === undefined ? [] : [...new Set<string>(rawIds)].filter((id) => id !== repoId).sort();
     const baseIntent = buildNormalizedSpawnIntentKey({
       repoId,
       role,
@@ -1567,7 +1574,7 @@ export class UdsMcpServer {
       reviewOfThreadId: requestedReviewOf,
       retryOfThreadId,
     });
-    const dedupIntentKey = additionalWriteRepoIds
+    const dedupIntentKey = additionalWriteRepoIds.length
       ? JSON.stringify([baseIntent, additionalWriteRepoIds])
       : baseIntent;
     const dedupKey = buildSpawnDedupKey(
@@ -1686,7 +1693,7 @@ export class UdsMcpServer {
           source: "external",
           command: {
             type: "SpawnWorkerFromMcp",
-            ...(additionalWriteRepoIds ? { additionalWriteRepoIds } : {}),
+            ...(additionalWriteRepoIds.length ? { additionalWriteRepoIds } : {}),
             repoId,
             projectId: grant.projectId,
             coordinatorThreadId: grant.threadId,
