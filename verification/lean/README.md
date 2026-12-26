@@ -118,6 +118,18 @@ Target: `docs/02-backend-and-data-spec.md` (§7), `docs/04-frontend-sync-and-roa
 
 ---
 
+### 7. `SpaceSafetyInvariants.lean` (`out/space-safety/`)
+
+SpaceSafety.spaceSafety_invariants combines six lemmas on URIs, bounds and humanoids, local access, stable seats, lock redaction, decision generations and render suspension.
+
+- `SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm`
+- `SpaceSafety.avatar_cas_strictly_local_only`
+- `SpaceSafety.stable_slots_preserve_active_positions`
+- `SpaceSafety.folder_lock_projection_redacts_paths_and_hidden_threads`
+- `SpaceSafety.drawer_action_guard_blocks_project_or_gen_mismatch`
+- `SpaceSafety.render_loop_zero_fps_when_hidden_or_idle`
+- `SpaceSafety.spaceSafety_invariants`
+
 ## Audit Architecture (`verify-lean.mjs`)
 
 1. **Serialize the first run.** Finish the first `statechart` target before starting the others so they cannot race on `mise install`. Run the remaining targets and the Lean environment audit in parallel.

@@ -34,4 +34,5 @@ This directory contains English editions of the [canonical Japanese specificatio
    - Reducing cognitive load across `P` projects without a higher-level LLM or tokens, with `INV-PRI-001` through `INV-PRI-005`
    - Bounded `@global` projection with monotonic `global_portfolio_cursor` and server-side exclusion of hidden items, cross-project four-point board, two-stage risk-based Global Decision Inbox via `classifyGlobalDecisionActionMode` and approval safeguards via `ResolveDecision.projectId`
    - Partially unique Project `@alias` slugs, line-initial `@alias` section parsing to isolate project text and non-interrupting `EnqueueProjectIntake` turn-boundary delivery preventing `_pendingNotifications` leaks
-7. [Mobile store submission guide](./07-mobile-store-release-guide.md)
+7. [07-space-view-spec.md](./07-space-view-spec.md) — Space View specification
+8. [Mobile store submission guide](./07-mobile-store-release-guide.md)

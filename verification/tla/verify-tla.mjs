@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "space-subscription-and-lock-sync",
+    spec: "SpaceSubscriptionAndLockSync.tla",
+    config: "SpaceSubscriptionAndLockSync.cfg",
+    view: "SpaceSubscriptionAndLockSync.view.mjs",
+  },
+  {
     name: "privileged-command-lifecycle",
     spec: "PrivilegedCommandLifecycle.tla",
     config: "PrivilegedCommandLifecycle.cfg",

@@ -431,6 +431,12 @@ export function newConversation(
 }
 
 export interface ProjectThreadSummary {
+  readonly repoId?: string | null;
+  readonly additionalWriteRepoIds?: readonly string[];
+  readonly arenaGroupId?: string | null;
+  readonly reviewOfThreadId?: string | null;
+  readonly modelFamily?: ModelFamily | null;
+  readonly executionModel?: string | null;
   readonly library?: LibraryState;
   readonly id: string;
   readonly projectId: string;

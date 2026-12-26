@@ -1,0 +1,57 @@
+# 07 Space View 設計仕様書
+
+[English](./en/07-space-view-spec.md) · [仕様索引](./README.md)
+
+## 1. 目的と境界（INV-SPC-005）
+
+AnyProjects の Space は、全アクティブ Project の作業と判断待ちを等角投影のオフィスで見渡す画面である。左サイドバー上端の固定ナビから全体を開き、Project ヘッダの Focus in Space から対象の部屋に寄る。新たなエージェントを起動せず、既存の状態から純粋関数で配置を求める。
+
+1 Host = 1 WebSocket = 1 active project subscription を守る。ランドマークは既存の `<aside>` 2個（#ap-left、#ap-right）に限る。フロアの入力は Host ごとの projects、threadSummaries、repositorySummaries、arenaSummaries、folderLocks に限る。単一 Project の onSnapshot は横断カタログを保持し、その repositories、threads、arenas をフロアに流用しない。
+
+## 2. 空間への対応（INV-SPC-007）
+
+Project Room を4列の固定グリッドに配置する。前回の slots を次の投影に渡し、残る ID の位置を先に確保してから新規 ID を入力順で最小の空き番号へ割り当てる。部屋と部屋内の机に同じ規則を使う。注意が必要な部屋は琥珀色のビーコンを灯す。注意の変化や隣の Worker のアーカイブで詰め直さない。
+
+中央の Command Desk は Coordinator 専用とする。git の Worktree Desk は Worker ごとに設ける。レビュー担当（role: review）の reviewOf を reviewOfThreadId として投影し、対象の隣に置く。例えば Codex の横に Claude を置く。running / ready の ArenaGroup は Compare Booth に候補を順に並べ、通常席と二重表示しない。YOU はフォーカス中の部屋に移動し、その部屋で選択した机に立つ。
+
+## 3. Folder Studio と同期（INV-SPC-006）
+
+SessionManager の FolderTurnLocks は rootPath ごとに書き手を1人に直列化する。主 repoId、sharedWrite: true、additionalWriteRepoIds による書込先すべてを対象にする。folder ごとに LOCKED (1 writer) ランプと待機ソファを表示する。A を保持しながら B を待つ場合は両方に状態を反映する。
+
+WsGateway は初回・再接続・ロックまたは可視範囲変更時に space.folderLocks の {epoch, revision, byRepoId} を全量送信する。DB と event_log には書き込まない。接続で確定した epoch が変われば空に戻し、同一 epoch の新しい revision のみ全置換する。旧接続のフレームは破棄する。実パスと非表示・アーカイブ済みの登録を除外し、不可視の保持者は held: true、ownerThreadId: null とする。待機列も可視 ID に絞り、supervisor には held のみを送る。
+
+threadSummaries は任意の repoId、additionalWriteRepoIds、arenaGroupId、reviewOfThreadId、modelFamily、executionModel を持つ。横断フレームに任意の repositorySummaries と arenaSummaries を追加する。実パス・プロンプトを含めず、旧送信元での欠落は空の初期値で扱う。
+
+## 4. Thread ドロワー（INV-SPC-001）
+
+部屋・人物の選択で `<main data-space-view="true">` を維持し、HostRuntime を targetProjectId に切り替える。RightInspector（#ap-right、asides[1]）の Thread タブでライブ本文、正規の PermissionCard、SecretInputBroker、質問回答を扱う。Open full thread の1クリックで自由入力と InteractiveSurface を使える通常画面へ移る。フロア上の Approve / Deny ボタンは常に0個とする。
+
+要求ごとに latestReqGen を増やし、旧カードを外す。loadedProjectId と targetProjectId、activeSubGen と latestReqGen がそれぞれ一致するまで決裁を無効にする。実行直前にもカードの Host、Project、Thread、購読世代を照合する。A₁ → B₂ → A₃ では A₁ の遅延応答も古いクリックも破棄する。
+
+## 5. アバターと描画予算（INV-SPC-003、INV-SPC-008）
+
+ドラッグ＆ドロップ枠は Claude / anthropic、Codex / openai、Gemini / google、Grok / xai、YOU / you の5つ。個別モデル指定、ファミリー枠（欠落時は engine と model から推定）、同梱の自作ローポリ人型 GLB の順に解決する。同梱 .vrma は typing、hand_raise、walk、celebrate、idle の5種。
+
+既定の Live は前面の入力動作、レビューの頷き、挙手、歩行、祝福、カメラ移動・ズームを24〜30 FPSで再生する。着席時は SpringBone を休止し CPU を1 ms/frame 未満にする。全員 idle で操作・遷移がなければ0 FPS。ヘッダで Eco にすると running でも静止着席と CSS バッジを使い、1.5秒の状態遷移とカメラ操作だけ最大30 FPSで描画する。
+
+setTimeout / setInterval は使わず rAF(now) の時刻差で駆動する。非表示・document.hidden では即0 FPSとしテクスチャを保持する。離脱、Host 切替、webglcontextlost では dispose() で GPU 資源を解放し、表示継続時は2Dへ退避する。
+
+antialias: false、面積制限付き DPR ≤ 1.5、アセット GPU メモリ < 36 MiB を守る。OffscreenCanvas で512×512以内に縮小し ImageBitmap.close() を呼ぶ。独立 VRM 間で BufferGeometry と Texture を参照カウント共有する。YOU、選択、要対応、稼働中、フォーカス部屋、残りの順に最大10体を割り当て、11体目以降はモデル色のインスタンス化オーブにする。
+
+## 6. バイナリ検査と保存（INV-SPC-002、INV-SPC-004）
+
+登録・削除・割当・生バイナリ取得は authContext.mode === "local" に限定する。リモート Desktop は同梱素体、Mobile Companion は2Dを使う。full を含め Tailscale / E2EE で生 VRM を転送しない。
+
+サーバーは GLB 2.0 の magic、全長、4バイト境界、先頭 JSON（厳密 UTF-8、4 MiB、深さ64まで）、バッファがあれば必須の単一 BIN を検査する。重複チャンク、余剰バイト、外部・相対・data:・blob: を含む全 uri、通常の GLB を拒否する。VRM 1.0 の VRMC_vrm または 0.x の VRM で hips と head が別々の有効ノードを参照することを要求する。
+
+bufferView と accessor の参照・範囲・ストライドを検査する。上限は512プリミティブ、30万頂点、256関節、画像・テクスチャ各64、PNG / JPEG の各辺4096。疎アクセサと展開後の容量を検証できない圧縮拡張（EXT_meshopt_compression、KHR_draco_mesh_compression）を拒否する。描画時も Three.js LoadingManager で外部 URI を既定拒否する。
+
+検査後に `<dataDir>/avatars/<sha256>.bin` へ原子的に保存する（ディレクトリ0700、ファイル0600、O_NOFOLLOW）。1件50 MiB、総量500 MiB、20件以内とし未参照のみを回収する。SQLite v27 の avatar_assets と avatar_slots で管理し、event_log にバイナリを入れない。
+
+## 7. 検証と導入順
+
+Layer 1 は depgraph でブラウザ境界を守る。Layer 2 は space-subscription-and-lock-sync で購読・ロック・描画の有限遷移を検査する。Layer 3 は SpaceSafetyInvariants.lean で6つの抽象契約を証明する。Layer 4 は UI 導入時に Bombadil で aside 数、フロアの決裁禁止、世代切替、非表示時の停止を検査する。
+
+第1波（PR-1）は本仕様、純粋契約、形式検証を導入する。第2波は PR-2A（横断配信とロック）と PR-2B（CAS と同梱資産）を並行実装する。第3波の PR-3 で2Dとドロワーを接続し、第4波で3Dと省電力を検証する。
+
+PR-3 は日英 UI と Feature Map、Live / Eco 切替、Bombadil の `spaceShellAndDrawerIntegrity` と `exercisesSpaceView` を含む。PR-4 は Three.js と @pixiv/three-vrm を動的 import() し、初期バンドル増分を0 KBに保つ。Electron の file:// と Mobile ビルドを確認し、共有ローダ、LOD、5枠とモデル別の設定を導入する。
