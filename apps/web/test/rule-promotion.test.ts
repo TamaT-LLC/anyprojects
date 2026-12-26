@@ -103,6 +103,7 @@ describe("ルールにできるメッセージ", () => {
     thread: { projectId: "p" },
     project: { id: "p" },
     untrustedWorker: false,
+    bodyIncomplete: false,
   } as const;
 
   it("Project 内の信頼済みで完了したメッセージだけを許可する", () => {
@@ -121,6 +122,7 @@ describe("ルールにできるメッセージ", () => {
       { project: { id: "@chats" }, thread: { projectId: "@chats" } },
       { project: { id: "@global" }, thread: { projectId: "@global" } },
       { untrustedWorker: true },
+      { bodyIncomplete: true },
     ])
       expect(canPromoteMessage({ ...base, ...override })).toBe(false);
   });

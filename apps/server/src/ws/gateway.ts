@@ -44,6 +44,7 @@ import {
   isMediaTicketTarget,
   isPermissionMode,
   isPrivilegedRequestFrame,
+  isReservedScope,
   isSurfaceId,
   isSurfaceSubmission,
   isSurfaceValues,
@@ -4063,6 +4064,7 @@ export class WsGateway {
     { requestId, projectId }: Extract<ClientFrame, { t: "requestProjectInstructions" }>,
   ) {
     const lookup = () =>
+      !isReservedScope(projectId) &&
       client.subscribed &&
       client.projectId === projectId &&
       this.clients.has(client.ws) &&

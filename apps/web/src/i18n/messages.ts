@@ -83,8 +83,8 @@ export const en = {
   "Connection error. Check the SSH tunnel.": "Connection error. Check the SSH tunnel.",
   "Discard unsent attachments on {p0} and open another conversation?":
     "Discard unsent attachments on {p0} and open another conversation?",
-  "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?":
-    "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?",
+  "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?":
+    "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?",
   "Failed to load hosts.": "Failed to load hosts.",
   "This host has been removed.": "This host has been removed.",
   "This host is not connected.": "This host is not connected.",
@@ -446,10 +446,20 @@ export const en = {
   "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
     "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.",
   "{p0} reads this": "{p0} reads this",
-  "{p0} reads CLAUDE.md instead by default": "{p0} reads CLAUDE.md instead by default",
+  "{p0} reads CLAUDE.md instead of this file": "{p0} reads CLAUDE.md instead of this file",
   "{p0} does not read this automatically": "{p0} does not read this automatically",
-  "This folder could not be opened. Check its location.":
-    "This folder could not be opened. Check its location.",
+  "This folder couldn't be checked. Check its location, then refresh.":
+    "This folder couldn't be checked. Check its location, then refresh.",
+  "Offline. Files are checked again after you reconnect.":
+    "Offline. Files are checked again after you reconnect.",
+  "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.":
+    "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.",
+  "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.":
+    "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.",
+  "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
+    "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.",
+  "This section ID is already used. Enter another one or leave it blank.":
+    "This section ID is already used. Enter another one or leave it blank.",
   "No instruction files or Skills found.": "No instruction files or Skills found.",
   "Link \u00b7 contents not checked": "Link \u00b7 contents not checked",
   "{count} Skill": "{count} Skill",
@@ -462,8 +472,8 @@ export const en = {
   "Couldn't check the files. Refresh to try again.":
     "Couldn't check the files. Refresh to try again.",
   "Checking files\u2026": "Checking files\u2026",
-  "Based on each engine's default settings and the files in the connected folder.":
-    "Based on each engine's default settings and the files in the connected folder.",
+  "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.":
+    "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.",
   Architecture: "Architecture",
   "Project Goal": "Project Goal",
   "Goal Heading": "Goal Heading",
@@ -2538,8 +2548,8 @@ export const ja = {
   "Connection error. Check the SSH tunnel.": "接続エラーです。SSH トンネルを確認してください。",
   "Discard unsent attachments on {p0} and open another conversation?":
     "{p0} の未送信の添付ファイルを破棄して、別の会話を開きますか？",
-  "Discard unsent attachments, Worker form input, surface changes and draft answers on {p0}?":
-    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、操作画面の変更、質問への回答の下書きを破棄しますか？",
+  "Discard unsent attachments, Worker form input, surface changes, draft answers and rule drafts on {p0}?":
+    "{p0} の未送信の添付ファイル、Worker 作成フォームの入力、操作画面の変更、質問への回答とルールの下書きを破棄しますか？",
   "Failed to load hosts.": "ホスト一覧を読み込めませんでした。",
   "This host has been removed.": "このホストは削除されています。",
   "This host is not connected.": "このホストは未接続です。",
@@ -2903,11 +2913,21 @@ export const ja = {
   "Rules saved in Shared Context reach all 4 engines. Files in a repository may reach only some of them.":
     "Shared Context に保存したルールは4つのエンジンすべてに届きます。リポジトリ内のファイルは、一部のエンジンにしか届かない場合があります。",
   "{p0} reads this": "{p0} が読み込みます",
-  "{p0} reads CLAUDE.md instead by default":
-    "{p0} は既定で CLAUDE.md を優先し、このファイルは読みません",
+  "{p0} reads CLAUDE.md instead of this file":
+    "{p0} は CLAUDE.md を優先し、このファイルは読みません",
   "{p0} does not read this automatically": "{p0} は自動では読み込みません",
-  "This folder could not be opened. Check its location.":
-    "このフォルダを開けませんでした。場所を確認してください。",
+  "This folder couldn't be checked. Check its location, then refresh.":
+    "このフォルダを確認できませんでした。場所を確かめてから更新してください。",
+  "Offline. Files are checked again after you reconnect.":
+    "オフラインです。再接続すると、もう一度確認します。",
+  "Claude Code skips AGENTS.md because this repository has a CLAUDE.md.":
+    "このリポジトリには CLAUDE.md があるため、Claude Code は AGENTS.md を読みません。",
+  "Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.":
+    "CLAUDE.md か CLAUDE.local.md を追加すると、Claude Code はこのファイルを読まなくなります。",
+  "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.":
+    "Antigravity が読む .gemini はホームフォルダのものだけです。リポジトリでは GEMINI.md か .agents/skills を使ってください。",
+  "This section ID is already used. Enter another one or leave it blank.":
+    "この ID は使われています。別の ID を入力するか、空欄にしてください。",
   "No instruction files or Skills found.": "ルールファイルと Skills は見つかりませんでした。",
   "Link \u00b7 contents not checked": "リンク · 内容は未確認",
   "{count} Skill": "{count} 件の Skill",
@@ -2920,8 +2940,8 @@ export const ja = {
   "Couldn't check the files. Refresh to try again.":
     "ファイルを確認できませんでした。更新してやり直してください。",
   "Checking files\u2026": "ファイルを確認中…",
-  "Based on each engine's default settings and the files in the connected folder.":
-    "各エンジンの既定設定と、接続中のフォルダにあるファイルに基づく表示です。",
+  "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.":
+    "✓ 読み込む · △ CLAUDE.md があるため読まない · – 自動では読まない（既定設定の場合）",
   Architecture: "アーキテクチャ",
   "Project Goal": "プロジェクトの目標",
   "Goal Heading": "目標の見出し",

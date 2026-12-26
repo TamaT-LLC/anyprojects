@@ -69,12 +69,13 @@ Compare actual outputs and results from different approaches or engines under id
   * **Rules from a conversation**
     * Project conversations show **Save as project rule** on user messages and completed replies. It opens a draft in the `Context` tab without using an LLM turn.
     * Save to a new `decisions` entry, which is the default, or add to a new or existing `architecture` section.
-    * Keep this draft separate from the manual forms. When a draft already has text, append to it instead of replacing it.
-    * Only `local` and `full` scopes can use it. Hide it for turns triggered by external input (`untrusted`), Workers that have ever run such a turn, and messages whose trust cannot be confirmed.
+    * Keep this draft separate from the manual forms. When a draft already has text, append to it instead of replacing it. Mobile, which does not store drafts on the device, keeps them in memory for each host.
+    * New sections get an unused ID, and the manual form rejects an ID that is already used.
+    * Only `local` and `full` scopes can use it. Hide it for turns triggered by external input (`untrusted`), Workers that have ever run such a turn, messages whose trust cannot be confirmed, and messages still waiting for their full text.
   * **Instruction files and Skills**
     * For each connected repository and folder, the `Context` tab lists `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.gemini/GEMINI.md` and the Skill names under `.agents/skills`, `.claude/skills` and `.gemini/skills`, up to 50 Skills per repository.
-    * Each item shows which of the 4 engines read it automatically with default settings. The table follows each engine's official documentation, and `INSTRUCTION_ENGINE_SUPPORT` in `@anyprojects/contracts` is authoritative. Claude reads `AGENTS.md` only in repositories without a `CLAUDE.md`.
-    * The server returns only existence, size and Skill folder names. It never reads file contents or follows symbolic links. The `supervisor` scope receives `REMOTE_SCOPE_FORBIDDEN`.
+    * Each item shows which of the 4 engines read it automatically with default settings. The table follows each engine's official documentation, and `INSTRUCTION_ENGINE_SUPPORT` in `@anyprojects/contracts` is authoritative. Claude reads `AGENTS.md` only when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`. Antigravity reads `.gemini` only in the home folder, and no engine documents reading `.gemini/GEMINI.md` or `.gemini/skills` in a repository.
+    * The server returns only existence, size and Skill folder names. It never reads file contents or follows links, and returns only the name when a root file is a link. It does not open a root or intermediate folder that has been replaced by a link, or a non-Git root that has been replaced by a different folder since it was connected. Scans stop after 4 seconds, and folders that could not be checked are reported separately. The `supervisor` scope receives `REMOTE_SCOPE_FORBIDDEN`.
 * **Shared Task Board**
   * List and Kanban views cover all project tasks (`queued` / `in_progress` / `review` / `merged` / `cancelled`).
   * Cards show the engine icon, latest `checkpoint` summary and **file conflicts with other Workers including uncommitted changes**. Open the assigned thread's diff and PR form there. Approval requests collect in Inbox.

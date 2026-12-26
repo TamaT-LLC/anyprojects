@@ -66,6 +66,7 @@ export type InstructionSource = "sharedContext" | InstructionFilePath | SkillRoo
  * 各エンジンの既定設定で、リポジトリ内のファイルが自動で読まれるかどうか。
  * 2026-12 時点の公式ドキュメントに記載があるものだけを `native` とする。
  * - Claude: https://code.claude.com/docs/en/memory.md#agents-md
+ *   （`CLAUDE.local.md` があるときも `AGENTS.md` を読まないが、個人用のため検出しない）
  * - Codex: https://developers.openai.com/codex/guides/agents-md, https://developers.openai.com/codex/skills
  * - Antigravity: https://antigravity.google/docs/customization-discovery/
  *   （`.gemini/` 以下はホームディレクトリ側だけを読む）

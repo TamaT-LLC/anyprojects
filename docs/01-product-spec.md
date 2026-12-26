@@ -67,12 +67,13 @@ Coordinator と議論中に思いついた別件の修正や調査を、Coordina
   * 会話からのルール追加
     * Project 内の会話で、ユーザーのメッセージと完了した返信に「案件ルールに追加」を表示する。押すと `Context` タブに下書きを開く。LLM のターンは使わない。
     * 保存先は `decisions` への追加（既定）か、`architecture` の新規または既存セクションへの追記から選ぶ。
-    * 下書きは手入力用のフォームと分けて保持する。入力中の下書きがあるときは、上書きせず末尾に追記する。
-    * `local` / `full` スコープだけが使える。外部起因（`untrusted`）のターン、一度でもそのターンを実行した Worker、信頼度を確認できないメッセージには表示しない。
+    * 下書きは手入力用のフォームと分けて保持する。入力中の下書きがあるときは、上書きせず末尾に追記する。端末に保存しない Mobile では、ホストごとに RAM に保持する。
+    * 新しいセクションには使われていない ID を割り当て、手入力のフォームでも使用中の ID は受け付けない。
+    * `local` / `full` スコープだけが使える。外部起因（`untrusted`）のターン、一度でもそのターンを実行した Worker、信頼度を確認できないメッセージ、全文の再取得を待っているメッセージには表示しない。
   * ルールファイルと Skills の適用状況
     * `Context` タブで、接続中の各リポジトリとフォルダにある `AGENTS.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`GEMINI.md`、`.gemini/GEMINI.md` と、`.agents/skills`、`.claude/skills`、`.gemini/skills` の Skill 名を表示する。Skill は1リポジトリにつき最大50件とする。
-    * ファイルごとに、4エンジンが既定設定で自動的に読むかを示す。対応表は各エンジンの公式ドキュメントに基づき、`@anyprojects/contracts` の `INSTRUCTION_ENGINE_SUPPORT` を正本とする。Claude は `CLAUDE.md` がないリポジトリでだけ `AGENTS.md` を読む。
-    * サーバーは存在、サイズ、Skill のフォルダ名だけを返し、本文は読まない。シンボリックリンクは辿らない。`supervisor` スコープには `REMOTE_SCOPE_FORBIDDEN` を返す。
+    * ファイルごとに、4エンジンが既定設定で自動的に読むかを示す。対応表は各エンジンの公式ドキュメントに基づき、`@anyprojects/contracts` の `INSTRUCTION_ENGINE_SUPPORT` を正本とする。Claude は `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md` のいずれもないときだけ `AGENTS.md` を読む。Antigravity が読む `.gemini` はホームフォルダのものだけで、リポジトリ内の `.gemini/GEMINI.md` と `.gemini/skills` を読むと明記したエンジンはない。
+    * サーバーは存在、サイズ、Skill のフォルダ名だけを返し、本文は読まない。リンクは辿らず、ルートのファイルがリンクの場合は名前だけを返す。ルートや途中のフォルダがリンクに置き換わった場合と、Git ではないフォルダのルートが接続時と別のフォルダに置き換わった場合は開かない。走査は4秒で打ち切り、確認できなかったフォルダを区別して返す。`supervisor` スコープには `REMOTE_SCOPE_FORBIDDEN` を返す。
 * Shared Task Board
   * プロジェクト内の全タスク（`queued` / `in_progress` / `review` / `merged` / `cancelled`）をカンバンおよびリスト形式で可視化。
   * 各カードに担当エンジンアイコン、進捗要約（最新 `checkpoint`）、他 Worker との未コミット込みファイル競合バッジを表示する。担当スレッドの差分と PR 作成画面を開くことができ、承認依頼は Inbox にまとめる。

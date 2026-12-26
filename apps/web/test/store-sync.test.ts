@@ -1099,6 +1099,15 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
 
     expect(requestBody).toHaveBeenCalledTimes(1);
     expect(requestBody).toHaveBeenCalledWith("m-sel");
+    // 表示中・背景のどちらでも、全文が届くまで本文は未確定とする。
+    const incomplete = (ids: string[]) => ids.filter(store.isMessageBodyIncomplete);
+    expect(incomplete(["m-sel", "m-bg-1", "m-bg-2", "m-arena"])).toEqual([
+      "m-sel",
+      "m-bg-1",
+      "m-bg-2",
+    ]);
+    store.onBody({ t: "body", mid: "m-sel", text: "x".repeat(25) });
+    expect(incomplete(["m-sel", "m-bg-1"])).toEqual(["m-bg-1"]);
     expect(store.state.staleBodyMessagesByThread[coord.id]).toBeUndefined();
     expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-1", "m-bg-2"]);
 
@@ -1120,6 +1129,8 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       "full text for background message 1",
     );
     expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-2"]);
+
+    expect(incomplete(["m-bg-1", "m-bg-2"])).toEqual(["m-bg-2"]);
 
     // Clearing the final message removes the thread key cleanly
     store.onBody({ t: "body", mid: "m-bg-2", text: "full text for background message 2" });
@@ -1153,6 +1164,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
       }),
     });
     expect(store.state.staleBodyMessagesByThread).toEqual({});
+    expect(store.state.incompleteBodyLengths).toEqual({});
 
     // Verify resetForHostSwitch also clears staleBodyMessagesByThread
     store.onDelta({
@@ -1167,6 +1179,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     expect(store.state.staleBodyMessagesByThread[bgWorker.id]).toEqual(["m-bg-4"]);
     store.resetForHostSwitch();
     expect(store.state.staleBodyMessagesByThread).toEqual({});
+    expect(store.state.incompleteBodyLengths).toEqual({});
 
     store.dispose();
   });

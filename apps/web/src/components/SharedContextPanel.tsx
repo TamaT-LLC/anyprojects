@@ -39,7 +39,7 @@ import {
   isGoalDraftDirty,
   type ReplaceContextSectionInput,
   resolveGoalDraftForProject,
-  slugifySectionId,
+  unusedSectionId,
 } from "./shared-context-drafts.js";
 
 export {
@@ -311,6 +311,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
   const newSectionIdDraft = () => currentArchNewDraft().sectionId;
   const newSectionHeadingDraft = () => currentArchNewDraft().heading;
   const newSectionBodyDraft = () => currentArchNewDraft().body;
+  // 保存は同じ ID のセクションを置き換えるため、新規作成では使用中の ID を受け付けない。
+  const newSectionIdTaken = () => {
+    const id = newSectionIdDraft().trim();
+    return id !== "" && (archDoc()?.sections ?? []).some((section) => section.sectionId === id);
+  };
 
   const updateArchNewDraft = (next: ArchNewSectionDraftState | null) => {
     const pid = activeProjectKey();
@@ -453,6 +458,12 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     }
   };
 
+  // 追記の反映前に編集を始めると、古い本文の保存で追記を消してしまう。
+  const savingRuleTo = (sectionId: string) =>
+    props.rule?.saving === true &&
+    props.rule.draft?.destination === "architecture" &&
+    props.rule.draft.sectionId === sectionId;
+
   const startEditArchSection = (section: SharedContextSection) => {
     if (addingArchSection()) {
       updateArchNewDraft({ ...currentArchNewDraft(), open: false });
@@ -490,10 +501,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
     ev.preventDefault();
     const heading = newSectionHeadingDraft().trim();
     const body = newSectionBodyDraft().trim();
-    if (!props.isConnected || !heading) {
+    if (!props.isConnected || !heading || newSectionIdTaken()) {
       return;
     }
-    const sectionId = newSectionIdDraft().trim() || slugifySectionId(heading);
+    const sectionId =
+      newSectionIdDraft().trim() || unusedSectionId(heading, archDoc()?.sections ?? []);
     const expectedVersion = archDoc()?.version ?? 0;
     props.onReplaceContextSection({
       docName: "architecture",
@@ -1067,9 +1079,15 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         })
                       }
                       disabled={!props.isConnected}
+                      aria-invalid={newSectionIdTaken()}
                       class="w-full rounded border border-zinc-700/80 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300 placeholder-zinc-400 outline-none focus:border-sky-500"
                     />
                   </details>
+                  <Show when={newSectionIdTaken()}>
+                    <p role="alert" class="text-xs text-amber-200">
+                      {tr("This section ID is already used. Enter another one or leave it blank.")}
+                    </p>
+                  </Show>
                   <textarea
                     rows={3}
                     aria-label={tr("New Section Body")}
@@ -1087,7 +1105,11 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                   />
                   <button
                     type="submit"
-                    disabled={!props.isConnected || newSectionHeadingDraft().trim().length === 0}
+                    disabled={
+                      !props.isConnected ||
+                      newSectionHeadingDraft().trim().length === 0 ||
+                      newSectionIdTaken()
+                    }
                     class="w-full rounded-lg bg-sky-600 px-3 py-1 text-[11.5px] font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                   >
                     {tr("Save section")}
@@ -1130,7 +1152,7 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   <button
                                     type="button"
                                     aria-label={tr("Edit Section {p0}", { p0: section.heading })}
-                                    disabled={!props.isConnected}
+                                    disabled={!props.isConnected || savingRuleTo(section.sectionId)}
                                     onClick={() => startEditArchSection(section)}
                                     class="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                                   >

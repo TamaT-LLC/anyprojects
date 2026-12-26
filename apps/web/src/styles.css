@@ -543,6 +543,10 @@
   background: #ffffff12;
   opacity: 1;
 }
+/* 吹き出しは範囲外を描画しないので、フォーカス枠を内側に出す。 */
+.ap-bubble .ap-promote-rule:focus-visible {
+  outline-offset: -2px;
+}
 @media (hover: hover) {
   [data-message-id]:not(:hover, :focus-within) > div > .ap-promote-rule {
     opacity: 0;
@@ -554,11 +558,13 @@
     height: 36px;
     margin-block: -8px;
   }
+  /* タッチ操作のボタンは高さ 44px。1行の吹き出しにも収まる高さを確保する。 */
   .ap-bubble:has(.ap-promote-rule) {
+    min-height: 44px;
     padding-right: 48px;
   }
   .ap-bubble .ap-promote-rule {
-    top: 4px;
+    top: 0;
     right: 6px;
   }
 }

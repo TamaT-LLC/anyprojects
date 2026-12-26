@@ -2139,6 +2139,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
       thread: store.state.threads[message.threadId],
       project: activeProject(),
       untrustedWorker: untrustedWorker(),
+      bodyIncomplete: store.isMessageBodyIncomplete(message.id),
     });
   const promoteRule = (message: MessageItem) => {
     const projectId = activeProject()?.id;

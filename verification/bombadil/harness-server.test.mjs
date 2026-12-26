@@ -841,7 +841,7 @@ test("ルールファイルの走査は購読中の Project と full 以上に�
   const repo = reply.repositories.find((item) => item.repoId === repoId);
   assert.deepEqual(
     repo.files.map((file) => file.path),
-    ["AGENTS.md", "CLAUDE.md"],
+    ["AGENTS.md", "CLAUDE.md", ".gemini/GEMINI.md"],
   );
   assert.equal((await ask(local, "chat", "@chats")).code, "NOT_FOUND");
   await local.snapshot("@chats");

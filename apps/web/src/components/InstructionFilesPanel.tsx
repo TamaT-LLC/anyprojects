@@ -38,7 +38,7 @@ function EngineCoverage(props: {
               case "native":
                 return tr("{p0} reads this", { p0: name });
               case "conditional":
-                return tr("{p0} reads CLAUDE.md instead by default", { p0: name });
+                return tr("{p0} reads CLAUDE.md instead of this file", { p0: name });
               case "none":
                 return tr("{p0} does not read this automatically", { p0: name });
             }
@@ -59,6 +59,29 @@ function EngineCoverage(props: {
   );
 }
 
+/** バッジだけでは誤解しやすい条件を、タッチ操作でも読めるよう本文で示す。 */
+function SourceNote(props: {
+  readonly source: InstructionSource;
+  readonly files: readonly InstructionFile[];
+}) {
+  const note = () => {
+    switch (props.source) {
+      case "AGENTS.md":
+        return resolveInstructionSupport("AGENTS.md", "claude", props.files) === "conditional"
+          ? tr("Claude Code skips AGENTS.md because this repository has a CLAUDE.md.")
+          : tr("Claude Code stops reading this if you add a CLAUDE.md or CLAUDE.local.md.");
+      case ".gemini/GEMINI.md":
+      case ".gemini/skills":
+        return tr(
+          "Antigravity reads .gemini only in your home folder. In a repository, use GEMINI.md or .agents/skills.",
+        );
+      default:
+        return null;
+    }
+  };
+  return <Show when={note()}>{(text) => <p class="ap-instruction-note">{text()}</p>}</Show>;
+}
+
 function RepositoryInstructionList(props: {
   readonly item: RepositoryInstructions;
   readonly name: string;
@@ -68,7 +91,7 @@ function RepositoryInstructionList(props: {
       <h4>{props.name}</h4>
       <Show
         when={props.item.available}
-        fallback={<p>{tr("This folder could not be opened. Check its location.")}</p>}
+        fallback={<p>{tr("This folder couldn't be checked. Check its location, then refresh.")}</p>}
       >
         <Show
           when={props.item.files.length > 0 || props.item.skills.length > 0}
@@ -89,6 +112,7 @@ function RepositoryInstructionList(props: {
                     </span>
                   </div>
                   <EngineCoverage source={file.path} files={props.item.files} />
+                  <SourceNote source={file.path} files={props.item.files} />
                 </li>
               )}
             </For>
@@ -111,6 +135,7 @@ function RepositoryInstructionList(props: {
                     </Show>
                   </p>
                   <EngineCoverage source={group.root} files={props.item.files} />
+                  <SourceNote source={group.root} files={props.item.files} />
                 </li>
               )}
             </For>
@@ -135,6 +160,7 @@ export function InstructionFilesPanel(props: {
   const [failed, setFailed] = createSignal(false);
   const [results, setResults] = createSignal<readonly RepositoryInstructions[]>();
   let generation = 0;
+  let checked = false;
   onCleanup(() => {
     generation += 1;
   });
@@ -147,23 +173,31 @@ export function InstructionFilesPanel(props: {
     if (current !== generation) return;
     setLoading(false);
     setFailed(next === null);
-    if (next) setResults(next);
+    if (!next) return;
+    checked = true;
+    setResults(next);
+  }
+  // 応答待ちの走査を捨て、次に表示できるときに確認し直す。
+  function invalidate() {
+    generation += 1;
+    checked = false;
+    setLoading(false);
+    setFailed(false);
   }
 
   const target = () =>
     JSON.stringify([props.projectId, props.repositories.map((repo) => [repo.id, repo.rootPath])]);
   createEffect(
     on(target, () => {
-      generation += 1;
-      setLoading(false);
-      setFailed(false);
+      invalidate();
       setResults(undefined);
     }),
   );
   // 閉じている間は走査しない。
   createEffect(
     on([open, () => props.isConnected, target], ([isOpen, connected]) => {
-      if (isOpen && connected && !results()) void load();
+      if (!connected) invalidate();
+      else if (isOpen && !checked) void load();
     }),
   );
 
@@ -192,6 +226,9 @@ export function InstructionFilesPanel(props: {
           when={props.repositories.length > 0}
           fallback={<p>{tr("Connect a repository or folder to check its files.")}</p>}
         >
+          <Show when={!props.isConnected}>
+            <p role="status">{tr("Offline. Files are checked again after you reconnect.")}</p>
+          </Show>
           <Show when={failed()}>
             <p role="alert">{tr("Couldn't check the files. Refresh to try again.")}</p>
           </Show>
@@ -203,7 +240,9 @@ export function InstructionFilesPanel(props: {
           </For>
           <div class="ap-instructions-footer">
             <p>
-              {tr("Based on each engine's default settings and the files in the connected folder.")}
+              {tr(
+                "✓ reads · △ skips while CLAUDE.md exists · – not automatic. Based on default settings.",
+              )}
             </p>
             <button
               type="button"

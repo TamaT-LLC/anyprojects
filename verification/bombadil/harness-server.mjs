@@ -6533,6 +6533,7 @@ export async function startHarnessServer(options = {}) {
                 files: [
                   { path: "AGENTS.md", byteSize: 2048 },
                   { path: "CLAUDE.md", byteSize: 640 },
+                  { path: ".gemini/GEMINI.md", byteSize: 320 },
                 ],
                 skills: [{ root: ".agents/skills", names: ["release-check", "ui-review"] }],
                 skillsTruncated: false,

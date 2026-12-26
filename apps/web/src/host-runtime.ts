@@ -37,6 +37,7 @@ import {
   buildContextEntryDraftKey,
   type ContextEntryDraftState,
   type GoalDraftState,
+  isRuleDraftDirty,
   type RuleDraftState,
   shouldClearArchEditSectionDraftOnAck,
   shouldClearArchNewSectionDraftOnAck,
@@ -652,6 +653,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const [ruleDraftsByProject, setRuleDraftsByProject] = createSignal<
     Record<string, RuleDraftState>
   >(initialSession.ruleDraftsByProject ?? {});
+  // Mobile の下書きは端末に保存しないため、ホストを切り替える間は RAM に退避する。
+  const mobileRuleDraftsByHost = new Map<string, Record<string, RuleDraftState>>();
   const [savingRuleProjects, setSavingRuleProjects] = createSignal<ReadonlySet<string>>(new Set());
   const [prDraftsByKey, setPrDraftsByKey] = createSignal<Record<string, PullRequestDraftState>>(
     initialSession.prDraftsByKey ?? {},
@@ -1215,7 +1218,15 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           setRecentModels(hostPrefs?.recentModels ?? []);
           setMobilePushSettings(null);
 
+          if (previousHostId) mobileRuleDraftsByHost.set(previousHostId, ruleDraftsByProject());
           resetForHostSwitch();
+          if (snapshot.activeHostId)
+            setRuleDraftsByProject(mobileRuleDraftsByHost.get(snapshot.activeHostId) ?? {});
+        }
+        // 登録を解除したホストの下書きは残さない。
+        for (const hostId of mobileRuleDraftsByHost.keys()) {
+          if (!snapshot.hosts.some((host) => host.hostId === hostId))
+            mobileRuleDraftsByHost.delete(hostId);
         }
       });
       if (hostChanged) {
@@ -2109,6 +2120,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       });
   };
 
+  const hasRuleDraft = () => Object.values(ruleDraftsByProject()).some(isRuleDraftDirty);
   return {
     hostId,
     store,
@@ -2117,13 +2129,14 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     setForeground,
     updateEndpoint,
     restoredSavedSelection,
-    hasVolatileInput,
+    // 端末に保存できない環境では、切断や削除でルールの下書きも失われる。
+    hasVolatileInput: () => hasVolatileInput() || (!desktopDraftsPersisted() && hasRuleDraft()),
     hasSurfaceDraft,
     setViewDirty,
     hasUnsaved: () =>
       hasVolatileInput() ||
       (!desktopDraftsPersisted() &&
-        (viewDirty() || Object.values(draftsByThread()).some((d) => d.trim()))),
+        (viewDirty() || hasRuleDraft() || Object.values(draftsByThread()).some((d) => d.trim()))),
     attachView,
     dispose,
     isConnected,

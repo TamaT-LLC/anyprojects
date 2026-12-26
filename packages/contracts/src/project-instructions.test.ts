@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CHAT_SCOPE, GLOBAL_SCOPE, isReservedScope } from "./domain.js";
 import {
   INSTRUCTION_FILE_PATHS,
   isProjectInstructionsReply,
@@ -32,6 +33,11 @@ describe("ルールファイルの対応表", () => {
       expect(resolveInstructionSupport("AGENTS.md", "codex", [{ path }])).toBe("native");
     }
   });
+});
+
+it("Project ID に使えない予約名を区別する", () => {
+  expect([CHAT_SCOPE, GLOBAL_SCOPE].map(isReservedScope)).toEqual([true, true]);
+  expect(["p", "", "chats", "@other"].some(isReservedScope)).toBe(false);
 });
 
 it("local と full だけに走査を許可する", () => {

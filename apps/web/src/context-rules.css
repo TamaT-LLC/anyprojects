@@ -175,6 +175,10 @@
 .ap-engine-coverage > li[data-support="none"] [data-provider-icon] {
   opacity: 0.45;
 }
+.ap-instructions .ap-instruction-note {
+  margin-top: 5px;
+  font-size: 11.5px;
+}
 .ap-instructions-footer {
   display: flex;
   align-items: flex-end;

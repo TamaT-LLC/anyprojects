@@ -180,6 +180,8 @@ export interface WorkspaceStoreState {
   omittedHistoryThreads: Record<string, boolean>;
   loadingThreadHistory: Record<string, boolean>;
   staleBodyMessagesByThread: Record<string, string[]>;
+  /** 完了時の長さと本文が一致せず、全文の再取得を待つメッセージ。値は確定した長さ。 */
+  incompleteBodyLengths: Record<string, number>;
   worktrees: Record<string, ThreadWorktreeInfo>;
   conflicts: Record<string, ThreadConflictInfo[]>;
   prs: Record<string, PullRequestInfo[]>;
@@ -928,6 +930,7 @@ function createInitialState(): WorkspaceStoreState {
     omittedHistoryThreads: {},
     loadingThreadHistory: {},
     staleBodyMessagesByThread: {},
+    incompleteBodyLengths: {},
     worktrees: {},
     conflicts: {},
     prs: {},
@@ -1234,6 +1237,27 @@ export function createWorkspaceStore(
     } else {
       setState("staleBodyMessagesByThread", threadId, nextList);
     }
+  }
+
+  function setIncompleteBody(messageId: string, expectedLength: number | null): void {
+    if (expectedLength !== null) {
+      setState("incompleteBodyLengths", messageId, expectedLength);
+    } else if (state.incompleteBodyLengths[messageId] !== undefined) {
+      setState(
+        "incompleteBodyLengths",
+        produce((draft) => {
+          delete draft[messageId];
+        }),
+      );
+    }
+  }
+
+  /** 履歴の取得など別の経路で全文が届いた場合も、長さの一致で確定とみなす。 */
+  function isMessageBodyIncomplete(messageId: string): boolean {
+    const expected = state.incompleteBodyLengths[messageId];
+    if (expected === undefined) return false;
+    const item = state.items[messageId];
+    return item?.kind !== "message" || item.text.length !== expected;
   }
 
   function recordStaleBodyMessage(threadId: string, messageId: string): void {
@@ -1910,6 +1934,7 @@ export function createWorkspaceStore(
           break;
         }
         const lengthMatches = existing.text.length === op.len;
+        setIncompleteBody(op.id, lengthMatches ? null : op.len);
         if (op.model !== undefined && existing.model !== op.model)
           setMessageField(op.id, "model", op.model);
         // Zero-flicker invariant: NEVER touch `text` when length matches; only flip `status`.
@@ -2720,6 +2745,7 @@ export function createWorkspaceStore(
         | "omittedHistoryThreads"
         | "loadingThreadHistory"
         | "staleBodyMessagesByThread"
+        | "incompleteBodyLengths"
         | "worktrees"
         | "conflicts"
         | "prs"
@@ -2785,6 +2811,7 @@ export function createWorkspaceStore(
       applyRecord("omittedHistoryThreads", nextOmittedHistoryThreads);
       applyRecord("loadingThreadHistory", {});
       applyRecord("staleBodyMessagesByThread", {});
+      applyRecord("incompleteBodyLengths", {});
       bumpTimelineVersion();
       applyRecord("worktrees", nextWorktrees);
       applyRecord("conflicts", nextConflicts);
@@ -2972,6 +2999,7 @@ export function createWorkspaceStore(
     const fallbackThreadId = existing?.kind === "message" ? existing.threadId : undefined;
     batch(() => {
       clearStaleBodyMessage(frame.mid, fallbackThreadId);
+      setIncompleteBody(frame.mid, null);
       if (existing?.kind !== "message") {
         return;
       }
@@ -3801,6 +3829,7 @@ export function createWorkspaceStore(
     state,
     circuitNowMs,
     timelineVersion,
+    isMessageBodyIncomplete,
     setTrackRunningTurns,
     setPrivilegedDeadline,
     clearPrivilegedTerminals() {

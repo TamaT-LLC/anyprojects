@@ -1,5 +1,5 @@
 import {
-  CHAT_SCOPE,
+  isReservedScope,
   type MessageItem,
   type Project,
   type Thread,
@@ -29,12 +29,12 @@ export function canPromoteMessage(input: {
   readonly thread: Pick<Thread, "projectId"> | undefined;
   readonly project: Pick<Project, "id"> | undefined;
   readonly untrustedWorker: boolean;
+  /** 本文の再取得を待っている間は `true`。途中までの文章をルールにしない。 */
+  readonly bodyIncomplete: boolean;
 }): boolean {
   const { message, turn, thread, project } = input;
+  if (!project || isReservedScope(project.id) || input.bodyIncomplete) return false;
   return (
-    project !== undefined &&
-    project.id !== CHAT_SCOPE &&
-    project.id !== "@global" &&
     thread?.projectId === project.id &&
     (message.role === "user" || message.role === "assistant") &&
     message.status === "complete" &&

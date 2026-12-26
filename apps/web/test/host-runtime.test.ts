@@ -297,11 +297,10 @@ it("画面の解除後も ACK は送信時と同じ下書きだけを消し、�
   expect(focus).not.toHaveBeenCalled();
 });
 
-it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホスト切替時だけ状態を消す", () => {
-  let receive!: (snapshot: MobileHostStateSnapshot) => void;
-  const unsubscribe = vi.fn();
-  const unsubReconnect = vi.fn();
-  const bridge: MobilePlatformBridge = {
+function mobileBridge(
+  onHostStateChanged: MobilePlatformBridge["onHostStateChanged"],
+): MobilePlatformBridge {
+  return {
     platform: "ios",
     getHosts: () => [],
     getActiveHostId: () => null,
@@ -314,13 +313,22 @@ it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホ
     updateHostSettings: vi.fn(),
     haptic: vi.fn(),
     onDeepLink: vi.fn(),
-    onHostStateChanged(cb) {
-      receive = cb;
-      return unsubscribe;
-    },
-    onReconnectRequested: () => unsubReconnect,
+    onHostStateChanged,
     getPushSettings: vi.fn(),
     updatePushSettings: vi.fn(),
+  };
+}
+
+it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホスト切替時だけ状態を消す", () => {
+  let receive!: (snapshot: MobileHostStateSnapshot) => void;
+  const unsubscribe = vi.fn();
+  const unsubReconnect = vi.fn();
+  const bridge: MobilePlatformBridge = {
+    ...mobileBridge((cb) => {
+      receive = cb;
+      return unsubscribe;
+    }),
+    onReconnectRequested: () => unsubReconnect,
   };
   vi.stubGlobal("window", Object.assign(new EventTarget(), { __ANYPROJECTS_MOBILE__: bridge }));
   vi.stubGlobal("document", new EventTarget());
@@ -364,4 +372,84 @@ it("Mobile の同一ホストの生体認証ロックでは再接続せず、ホ
   runtime.dispose();
   expect(unsubscribe).toHaveBeenCalledOnce();
   expect(unsubReconnect).toHaveBeenCalledOnce();
+});
+
+it("Mobile でホストを切り替えても、ルールの下書きをホストごとに RAM に残す", () => {
+  let receive!: (snapshot: MobileHostStateSnapshot) => void;
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  };
+  const bridge = mobileBridge((cb) => {
+    receive = cb;
+    return vi.fn();
+  });
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      __ANYPROJECTS_MOBILE__: bridge,
+      localStorage: storage,
+      sessionStorage: storage,
+    }),
+  );
+  vi.stubGlobal("document", new EventTarget());
+  vi.stubGlobal("localStorage", storage);
+  vi.stubGlobal("sessionStorage", storage);
+  const { drafts } = start();
+  const host = (hostId: string) => ({ hostId, hostName: hostId });
+  const switchTo = (activeHostId: string, hosts = ["a", "b"]) =>
+    receive({
+      hosts: hosts.map(host),
+      activeHostId,
+      activeRouteLabel: null,
+      activeWsUrl: `ws://127.0.0.1/${activeHostId}`,
+    } as unknown as MobileHostStateSnapshot);
+  const draft = (body: string) => ({
+    destination: "decisions" as const,
+    sectionId: "",
+    title: "ルール",
+    body,
+    sourceThreadId: null,
+  });
+  switchTo("a");
+  drafts.handleRuleDraftChange("p", draft("a の下書き"));
+  switchTo("b");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  drafts.handleRuleDraftChange("p", draft("b の下書き"));
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("a の下書き") });
+  switchTo("b");
+  expect(drafts.ruleDraftsByProject()).toEqual({ p: draft("b の下書き") });
+  switchTo("b", ["b"]);
+  switchTo("a");
+  expect(drafts.ruleDraftsByProject()).toEqual({});
+  expect([...values.values()].join()).not.toContain("の下書き");
+});
+
+it("保存できない Desktop では、ルールの下書きを破棄前の確認対象にする", () => {
+  const env = desktop();
+  const runtime = start();
+  const draft = {
+    destination: "decisions",
+    sectionId: "",
+    title: "",
+    body: "未保存",
+    sourceThreadId: null,
+  } as const;
+  runtime.drafts.handleRuleDraftChange("p", draft);
+  env.window.dispatchEvent(new Event("pagehide"));
+  expect(runtime.persistence.desktopDraftsPersisted()).toBe(true);
+  expect(runtime.hasVolatileInput()).toBe(false);
+  env.window.localStorage.setItem = () => {
+    throw new Error("quota");
+  };
+  runtime.drafts.handleRuleDraftChange("p", { ...draft, body: "保存に失敗" });
+  env.window.dispatchEvent(new Event("pagehide"));
+  expect(runtime.persistence.desktopDraftsPersisted()).toBe(false);
+  expect(runtime.hasVolatileInput()).toBe(true);
+  expect(runtime.hasUnsaved()).toBe(true);
+  runtime.drafts.handleRuleDraftChange("p", null);
+  expect(runtime.hasVolatileInput()).toBe(false);
 });
