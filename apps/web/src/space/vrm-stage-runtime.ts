@@ -561,7 +561,10 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
         slot: "you",
         review: false,
         asset: asset(state?.slots.you),
-        x: destination ? destination.x + 2.13 * destination.scale : center.x + 2.1,
+        x: destination
+          ? destination.x +
+            (selected && selected.x < destination.x ? -2.13 : 2.13) * destination.scale
+          : center.x + 2.1,
         z: destination ? destination.z + 0.65 * destination.scale : center.z + 1.4,
         scale: selected?.scale ?? 1,
         full: MAX_SPACE_FULL_AVATARS > 0,
@@ -1048,15 +1051,10 @@ export function createSpaceStage(
     advanceYou(ms);
     if (labelsDirty) {
       const next =
-        walking > 0 && destination
+        destination && (walking > 0 || destination.threadId)
           ? destination
-          : resolveSpaceProximity(
-              destination ?? proximate,
-              { x: you.x, z: you.y },
-              office.people,
-              office.rooms,
-            );
-      if (!walking) destination = null;
+          : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms);
+      if (!walking && !destination?.threadId) destination = null;
       if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId) {
         proximate = next;
         input?.onProximity?.(next);
@@ -1131,6 +1129,14 @@ export function createSpaceStage(
   }
   function update(next: StageInput, layout: Layout) {
     if (signal.aborted) return;
+    // 明示した担当者は歩行開始まで固定する。退席済みの対象は解除する。
+    if (
+      destination?.threadId &&
+      !layout.people.some(
+        (a) => a.threadId === destination?.threadId && a.projectId === destination?.projectId,
+      )
+    )
+      destination = null;
     const explicitSelect = input !== undefined && input.selectionToken !== next.selectionToken;
     const refocus =
       !input ||

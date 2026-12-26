@@ -128,8 +128,9 @@ export function Space3DStage(p: Space3DStageProps) {
       bumpSelection((n) => n + 1);
     });
   };
+  const jumpRequest = createMemo(() => p.jumpTarget?.());
   createEffect(() => {
-    const target = p.jumpTarget?.();
+    const target = jumpRequest();
     const current = stage();
     if (target && current) {
       origin = "jump";

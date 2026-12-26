@@ -523,6 +523,7 @@ import {render} from "solid-js/web";
 import {createSignal} from "solid-js";
 import {SpaceAvatarSettingsDialog} from "./components/space/SpaceAvatarSettingsDialog";
 import {WorkspaceHeader} from "./components/WorkspaceHeader";
+import {createStore} from "solid-js/store";
 import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
 import {setLocalePreference} from "./i18n/index";
 import {Space3DStage} from "./components/space/Space3DStage";
@@ -530,7 +531,7 @@ import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
 const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
-const [jump,setJump]=createSignal();
+let pairTarget=null;const [jump,setJump]=createSignal();
 const [opened,setOpened]=createSignal(false);
 if(visual.includes("-")){
 if(visual.startsWith("drawer"))initial.summariesById.lead.pendingInteractiveCount=1;initial.readyArenas=new Set(["ab"]);initial.locale=ja?"ja":"en";setLocalePreference(initial.locale);
@@ -573,8 +574,8 @@ for (const key of ["drawElements","deleteBuffer"]) {
   }
 }
 const dispose=render(()=><>
-  <Space3DStage jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:step===1?"ask":"lead"})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
-    onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>selected=t}/>
+  <Space3DStage jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+    onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>{selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
   <SpaceAvatarSettingsDialog locale="en" open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
     onStateChange={s=>{changes.push(s);setSaved(s)}}/>
@@ -751,7 +752,14 @@ function checkYouWalk(){
     const panel=document.createElement("aside");
     panel.id="ap-right";panel.tabIndex=-1;panel.innerHTML="<button>Approve</button>";document.body.append(panel);
     tap("Enter");assert(document.activeElement===panel,"decision focus");panel.remove();setOpened(false);
-    lead.click();settle();setJump(undefined);
+    for(const id of ["code","one"]){
+pairTarget=id;
+get('[data-space-thread-id="'+id+'"]').click();settle();
+assert(dock().includes(id),"click drift "+id+" "+dock());
+lead.click();settle();get("canvas").focus();tap("n");
+assert(dock().includes(id),"jump drift "+id+" "+dock());
+}
+lead.click();settle();setJump(undefined);pairTarget=null;
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
@@ -831,18 +839,27 @@ async function run(){
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
   assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
-  if(visual.includes("-")){
-    if(visual.startsWith("drawer")){
-      const t=initial.summariesById.lead;
+  if(!visual||visual.startsWith("drawer")){
+      const t={...initial.summariesById.lead,pendingInteractiveCount:1};
       const msg={id:"msg",kind:"message",role:"assistant",threadId:"lead",turnId:"turn",status:"complete",text:ja?"### 検証結果\\n**12 件**のテストが通りました。\\n- 検索結果を確認\\n- 配色を確認":"### Verification results\\n**12 tests** passed.\\n- Check search results\\n- Review contrast"};
       const tools=Array.from({length:16},(_,i)=>({kind:"toolCall",id:"tool"+i,threadId:"lead",status:"completed",toolName:"test"}));
       const items=[msg,{...msg,id:"note",role:"thought"},...tools];
-      const state={threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}};
+      const [state,update]=createStore({threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}});
       const panel=document.createElement("aside");panel.id="ap-right";panel.className="p-4";panel.style.cssText="width:380px;background:var(--bg-panel)";
-      document.body.style.display="flex";get("#root").style.flex="1";document.body.append(panel);
-      render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+      if(visual){document.body.style.display="flex";get("#root").style.flex="1"}
+      document.body.append(panel);
+      const closeDrawer=render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
       assert(get("[data-space-stop-reason]")&&get("[data-space-timeline] .ap-md-heading")&&panel.querySelectorAll("details").length>=2,"drawer groups");
-    }
+    if(!visual){
+const expanded=[...panel.querySelectorAll("details")];expanded.forEach(el=>el.open=true);
+update("items","msg","text","Updated");
+update("items","next",{...msg,id:"next",status:"streaming"});
+update("timeline","lead",ids=>[...ids,"next"]);
+assert(expanded.every(el=>el.isConnected&&el.open)&&get('[data-space-message="next"]'),"details remounted");
+closeDrawer();panel.remove();
+}
+}
+if(visual.includes("-")){
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     assert(get("[data-space-context-dock]"),"dock");
     if(visual.startsWith("overview"))for(const id of ["ask","orb0"]){

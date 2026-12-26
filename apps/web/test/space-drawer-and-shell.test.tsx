@@ -469,6 +469,53 @@ it("要対応の移動は購読を変えず、部屋の一覧から明示的に�
   click(by("data-space-roster-thread", "a"));
   expect(space.selectedThreadId()).toBe("a");
 });
+it("送信済み操作画面の後で失敗した場合は直近のエラーを表示する", () => {
+  const { space, agent, send, by, subscriptions } = setup();
+  space.enter();
+  agent("b");
+  const frame = snapshot("B", subscriptions.at(-1)?.requestId);
+  const surface = {
+    id: "old",
+    kind: "interactive",
+    threadId: "b",
+    projectId: "B",
+    surfaceId: "form",
+    revision: 2,
+    submittedRevision: 2,
+    title: "Old form",
+  };
+  send({
+    ...frame,
+    state: {
+      ...frame.state,
+      permissions: {},
+      threads: { b: { ...frame.state.threads.b, status: "failed" } },
+      threadSummaries: {
+        ...frame.state.threadSummaries,
+        b: {
+          ...frame.state.threadSummaries.b,
+          status: "failed",
+          pendingInteractiveCount: 0,
+          pendingPermissionCount: 0,
+        },
+      },
+      timeline: { b: ["old"] },
+      items: { old: surface },
+      turns: {
+        latest: {
+          id: "latest",
+          threadId: "b",
+          status: "failed",
+          startedAt: 10,
+          errorDetail: "Build failed",
+        },
+      },
+    },
+  });
+  const notice = getText(by("data-space-stop-reason"));
+  expect(notice).toContain("Build failed");
+  expect(notice).not.toMatch(/Old form|interactive surface/);
+});
 it.each(["failed", "interactive"])("停止理由を同期後に表示する %s", (kind) => {
   const { space, agent, send, by, subscriptions } = setup();
   space.enter();

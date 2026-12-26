@@ -1,9 +1,14 @@
-import type { PermissionDecision, TimelineItem } from "@anyprojects/contracts";
+import {
+  type PermissionDecision,
+  pendingInteractiveSurfaces,
+  type TimelineItem,
+} from "@anyprojects/contracts";
 import { createEffect, createMemo, For, on, onCleanup, Show } from "solid-js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
 import type { SpaceController } from "../../space/controller.js";
 import { isPrivilegedTerminal, type WorkspaceStore } from "../../store.js";
+import { groupCompletedSteps } from "../../timeline-groups.js";
 import type { WorkspaceWsClient } from "../../ws-client.js";
 import {
   ElicitationPromptDock,
@@ -213,28 +218,33 @@ export function SpaceThreadDrawer(props: {
                 return entry?.threadId === tid ? [entry] : [];
               }),
             );
-            const groups = createMemo(() => {
-              const result: (TimelineItem | TimelineItem[])[] = [];
-              for (const entry of entries()) {
-                if (entry.kind === "toolCall" && entry.status === "completed") {
-                  const previous = result.at(-1);
-                  if (Array.isArray(previous)) previous.push(entry);
-                  else result.push([entry]);
-                } else if (entry.kind === "message" || entry.kind === "toolCall")
-                  result.push(entry);
-              }
-              return result.slice(-12);
+            const groups = createMemo(() =>
+              groupCompletedSteps(state.timeline[tid] ?? [], state.items),
+            );
+            const visible = createMemo(() =>
+              groups()
+                .visible.filter((id) => {
+                  const item = state.items[id];
+                  return (
+                    item?.threadId === tid && (item.kind === "message" || item.kind === "toolCall")
+                  );
+                })
+                .slice(-12),
+            );
+            const surface = createMemo(() => {
+              const pending = new Set(pendingInteractiveSurfaces(entries()));
+              return entries().findLast((e) => e.kind === "interactive" && pending.has(e));
             });
-            const surface = createMemo(() => entries().findLast((e) => e.kind === "interactive"));
             const reason = () => {
               const s = status(tid)?.state;
               const interactive = surface();
-              if (interactive || summary(tid)?.pendingInteractiveCount)
+              if ((summary(tid)?.pendingInteractiveCount ?? 0) > 0)
                 return (
                   tr("An interactive surface needs input.") +
                   " " +
                   ((interactive?.kind === "interactive" ? interactive.title : undefined) ??
-                    summary(tid)?.pendingInteractive?.[0]?.title ??
+                    pendingInteractiveSurfaces(summary(tid)?.pendingInteractive ?? []).at(-1)
+                      ?.title ??
                     "")
                 );
               if (s === "waiting_lock")
@@ -405,17 +415,26 @@ export function SpaceThreadDrawer(props: {
                   )}
                 </Show>
                 <div class="grid min-w-0 gap-2" data-space-timeline={tid}>
-                  <For each={groups()}>
-                    {(group) =>
-                      Array.isArray(group) ? (
-                        <details>
-                          <summary>{tr("{p0} completed tool calls", { p0: group.length })}</summary>
-                          <For each={group}>{(entry) => <PreviewItem item={entry} />}</For>
-                        </details>
-                      ) : (
-                        <PreviewItem item={group} />
-                      )
-                    }
+                  <For each={visible()}>
+                    {(id) => (
+                      <Show
+                        when={groups().groups.get(id)}
+                        fallback={
+                          <Show when={state.items[id]}>
+                            {(entry) => <PreviewItem item={entry()} />}
+                          </Show>
+                        }
+                      >
+                        {(group) => (
+                          <details>
+                            <summary>
+                              {tr("{p0} completed tool calls", { p0: group().length })}
+                            </summary>
+                            <For each={group()}>{(entry) => <PreviewItem item={entry} />}</For>
+                          </details>
+                        )}
+                      </Show>
+                    )}
                   </For>
                 </div>
               </div>
