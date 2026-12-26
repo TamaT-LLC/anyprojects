@@ -31,6 +31,8 @@ interface Harness {
 let mount: (
   resolvePermission: (id: string, decision: string) => void,
   runtime?: HostRuntime,
+  mobile?: boolean,
+  target?: string,
 ) => Harness;
 let createPool: typeof createHostSessionPool;
 let pool: ReturnType<typeof createHostSessionPool> | undefined;
@@ -49,7 +51,7 @@ beforeAll(async () => {
     import {SpaceThreadDrawer} from "/src/components/space/SpaceThreadDrawer.tsx";
     import {setLocalePreference} from "/src/i18n/index.ts";
     export {createHostSessionPool as createPool} from "/src/host-session-pool.ts";
-    export function mount(onResolvePermission,runtime){
+    export function mount(onResolvePermission,runtime,mobile=false,target){
       setLocalePreference("en");
       const root=createElement("div");
       const noop=()=>{};
@@ -65,7 +67,7 @@ beforeAll(async () => {
       if(!runtime)socket.onopen({});
       let space;
       const unmount=render(()=>{
-        space=createSpaceController(store,ws,host,()=>ws.status()==="connected",()=>setDrawer(false));
+        space=createSpaceController(store,target?{...ws,getSpaceAvatarsHttpTarget:()=>({url:target,headers:{"X-Test":host()}})}:ws,host,()=>ws.status()==="connected",()=>setDrawer(false),mobile);
         return [
           createComponent(WorkspaceHeader,{
             space,panels:{left:()=>true,right:drawer},projectName:"Alpha",connected:true,
@@ -94,14 +96,28 @@ beforeAll(async () => {
         name: "space-harness",
         enforce: "pre",
         resolveId(id) {
+          if (id.endsWith("/Space3DStage.js")) return "\0stage";
           if (id.endsWith("/Icon.js")) return "\0icon";
           if (id.endsWith(entry)) return `\0${entry}`;
           return id === renderer ? `\0${renderer}` : null;
         },
         load(id) {
+          if (id === "\0stage")
+            return `
+            import {createElement} from "${renderer}";
+            import {createEffect} from "solid-js";
+            export function Space3DStage(props){
+              const el=createElement("canvas");
+              createEffect(()=>{el.props.avatars=props.avatarState});
+              el.props.onClick=()=>props.onWebGlFallback("webgl-unavailable");
+              return el;
+            }
+          `;
           if (id === "\0icon") return "export const Icon=()=>null";
           if (id === `\0${entry}`) return source;
-          return id === `\0${renderer}` ? universalRendererSource : null;
+          return id === `\0${renderer}`
+            ? universalRendererSource.replace('kind: "element"', 'showModal(){},kind: "element"')
+            : null;
         },
       },
       solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
@@ -154,7 +170,10 @@ function snapshot(projectId: string, requestId?: string) {
       threads: { [id]: threads.find((t) => t.id === id) },
       turns: {},
       threadSummaries: Object.fromEntries(
-        threads.map((t) => [t.id, { ...t, pendingPermissionCount: 1, conflictCount: 0 }]),
+        threads.map((t) => [
+          t.id,
+          { ...t, executionModel: "test-model", pendingPermissionCount: 1, conflictCount: 0 },
+        ]),
       ),
       timeline: { [id]: ["msg"] },
       items: {
@@ -186,9 +205,10 @@ function snapshot(projectId: string, requestId?: string) {
 }
 const click = (node: TestNode) =>
   (node.props.onClick as (event: { detail: number }) => void)({ detail: 1 });
-function setup(runtime?: HostRuntime) {
+function setup(runtime?: HostRuntime, mode: "2d" | "3d" | "mobile" = "2d", target?: string) {
   const resolve = vi.fn();
-  ui = mount(resolve, runtime);
+  ui = mount(resolve, runtime, mode === "mobile", target);
+  if (mode === "2d") ui.space.changeRenderer("2d");
   if (!runtime) ui.send(snapshot("A"));
   const { root } = ui;
   const by = (key: string, value = "true") => findOne(root, (n) => n.props[key] === value);
@@ -617,4 +637,83 @@ it("移動中の Project がゴミ箱に入ったら部屋と選択を解除す�
   expect(space.targetProjectId()).toBeNull();
   expect(space.selectedThreadId()).toBeNull();
   expect(collectNodes(root, (n) => !!n.props["data-space-drawer-syncing"])).toHaveLength(0);
+});
+
+it("3D が既定で Host 別に表示を保存し、WebGL 障害の通知を閉じて再試行できる", () => {
+  const values = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (k: string) => values.get(k),
+    setItem: (k: string, v: string) => values.set(k, v),
+  });
+  const { space, by, setHost, root } = setup(undefined, "3d");
+  space.enter();
+  expect(space.effectiveRenderer()).toBe("3d");
+  click(by("data-space-renderer-mode", "2d"));
+  expect(space.effectiveRenderer()).toBe("2d");
+  setHost("second");
+  expect(space.effectiveRenderer()).toBe("3d");
+  setHost("local");
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(by("data-space-renderer-mode", "3d"));
+  click(findOne(root, (n) => n.tag === "canvas"));
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(findOne(by("data-space-webgl-notice"), (n) => n.tag === "button"));
+  expect(collectNodes(root, (n) => !!n.props["data-space-webgl-notice"])).toHaveLength(0);
+  expect(space.effectiveRenderer()).toBe("2d");
+  click(by("data-space-renderer-mode", "3d"));
+  expect(space.effectiveRenderer()).toBe("3d");
+});
+it("Mobile Companion は 2D に固定し切替を表示しない", () => {
+  const { space, root } = setup(undefined, "mobile");
+  space.enter();
+  space.changeRenderer("3d");
+  expect(space.effectiveRenderer()).toBe("2d");
+  expect(collectNodes(root, (n) => !!n.props["data-space-renderer-mode"])).toHaveLength(0);
+});
+it("ローカルのモデル割当を投影し、Host 切替で古い取得と設定を破棄する", async () => {
+  const url = "http://localhost/api/space/avatars";
+  const data = { ok: true, assets: [], slots: {}, variants: { "test-model": "first" } };
+  const get = vi.fn(async (_url: string, init: RequestInit) =>
+    Response.json(
+      init.method === "PUT"
+        ? { ok: true, state: { ...data, variants: { "test-model": "next" } } }
+        : data,
+    ),
+  );
+  vi.stubGlobal("fetch", get);
+  const { space, setHost, send, root, by } = setup(undefined, "3d", url);
+  space.enter();
+  await vi.waitFor(() => expect(space.avatarState()?.variants).toEqual(data.variants));
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(get).toHaveBeenCalledWith(
+    url,
+    expect.objectContaining({ headers: { "X-Test": "local" } }),
+  );
+  click(by("data-space-open-avatars"));
+  expect(collectNodes(root, (n) => !!n.props["data-space-slot"])).toHaveLength(5);
+  expect(get).toHaveBeenCalledTimes(1);
+  const select = findOne(by("data-space-variant", "test-model"), (n) => n.tag === "select");
+  (select.props.onChange as (event: { currentTarget: { value: string } }) => void)({
+    currentTarget: { value: "next" },
+  });
+  await vi.waitFor(() =>
+    expect(findOne(root, (n) => n.tag === "canvas").props.avatars).toMatchObject({
+      variants: { "test-model": "next" },
+    }),
+  );
+  expect(space.floor().rooms[1]?.commandDesk[0]?.slot).toBe("next");
+
+  setHost("second");
+  expect(space.avatarsOpen()).toBe(false);
+  expect(space.avatarState()).toBeNull();
+  expect(get.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+  const snap = snapshot("A");
+  send({
+    ...snap,
+    state: { ...snap.state, authContext: { mode: "remote", scope: "full", deviceId: "other" } },
+  });
+  expect(space.avatarTarget()).toBeNull();
+  space.close();
+  space.enter();
+  expect(get).toHaveBeenCalledTimes(3);
 });

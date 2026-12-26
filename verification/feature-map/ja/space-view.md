@@ -8,6 +8,9 @@
 
 ## フロアを見る
 
+- デスクトップの既定は **3D**。`[data-space-renderer-mode]` で切り替え、`[data-space-renderer]` で現在の表示を確認する。Mobile Companion は **2D** 固定。WebGL が使えない場合は通知を閉じるか、**3D** で再試行する。
+- 3D の操作パネルから部屋や担当者を選び、拡大縮小や中央への移動ができる。矢印キーで移動、＋と－で拡大縮小、Home で中央に戻る。
+- ローカルで **アバター**（`[data-space-open-avatars]`）を開き、Claude、Codex、Gemini、Grok、YOU の5枠（`[data-space-slot]`）に VRM をドロップする。モデル別の指定（`[data-space-variant]`）が優先される。リモートでは同梱の素体を使う。
 - `main[data-space-view="true"] [data-space-floor]` にアクティブなプロジェクトごとの部屋が並ぶ。部屋の名前で移動する。要対応状態の変化や Worker のアーカイブの前後で `data-space-room-slot` と `data-space-desk-slot` を確認できる。
 - 指揮デスクには Coordinator、Worktree の机には Worker、Compare ブースには比較候補がいる。フォルダスタジオでは `[data-space-folder-locked="true"]` が書き込み中の状態を示し、`[data-space-waiting-sofa]` に待機中のエージェントが並ぶ。
 - `[data-space-motion-mode]` で **Live**（既定）か **Eco** を選ぶ。押されたボタンが現在のモードを示し、ブラウザのセッション内で Host ごとに保持する。2D フロアではどちらのモードでも完了を一時表示する。

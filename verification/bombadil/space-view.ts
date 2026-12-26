@@ -74,13 +74,15 @@ export function inspectSpace(doc: Document) {
       : doc.querySelector("#ap-left[hidden]")
         ? 'button[aria-controls="ap-left"]'
         : "[data-space-nav]"
-    : !visit.eco
-      ? '[data-space-motion-mode="eco"]'
-      : !live
-        ? '[data-space-motion-mode="live"]'
-        : drawer
-          ? "[data-space-open-full-thread]"
-          : "[data-space-zone=command-desk] [data-space-thread-id]";
+    : main.querySelector('[data-space-renderer-mode="2d"][aria-pressed="false"]')
+      ? '[data-space-renderer-mode="2d"]'
+      : !visit.eco
+        ? '[data-space-motion-mode="eco"]'
+        : !live
+          ? '[data-space-motion-mode="live"]'
+          : drawer
+            ? "[data-space-open-full-thread]"
+            : "[data-space-zone=command-desk] [data-space-thread-id]";
   return { valid, returned: visit.returned, next };
 }
 
@@ -90,6 +92,8 @@ const activateSpace = registerCustomAction("activateSpace", async (doc, _win, se
 });
 export const spaceStep = (selector: string) => actions(() => [activateSpace(selector)]);
 export const spaceControls = actions(() => [
+  activateSpace('[data-space-renderer-mode="3d"]'),
+  activateSpace('[data-space-renderer-mode="2d"]'),
   activateSpace('[data-space-nav="true"]'),
   activateSpace('[data-focus-in-space="true"]'),
   activateSpace('[data-space-motion-mode="eco"]'),

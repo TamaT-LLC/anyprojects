@@ -5,6 +5,9 @@ export const en = {
   "Focus in Space": "Focus in Space",
   Live: "Live",
   Eco: "Eco",
+  Avatars: "Avatars",
+  "Floor view": "Floor view",
+  "WebGL is unavailable. Select 3D to retry.": "WebGL is unavailable. Select 3D to retry.",
   Motion: "Motion",
   "Open full thread": "Open full thread",
   "Select an agent in Space to view its thread.": "Select an agent in Space to view its thread.",
@@ -2516,6 +2519,10 @@ export const ja = {
   "Focus in Space": "Space で表示",
   Live: "Live",
   Eco: "Eco",
+  Avatars: "アバター",
+  "Floor view": "フロア表示",
+  "WebGL is unavailable. Select 3D to retry.":
+    "WebGL を利用できないため、2D で表示しています。3D を選ぶと再試行できます。",
   Motion: "モーション",
   "Open full thread": "スレッドを全画面で開く",
   "Select an agent in Space to view its thread.":

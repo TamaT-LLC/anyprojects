@@ -1,8 +1,11 @@
 import { type ProjectThreadSummary, SPACE_TRANSITION_DURATION_MS } from "@anyprojects/contracts";
-import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
-import { locale } from "../../i18n/index.js";
+import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { locale, t as tr } from "../../i18n/index.js";
 import type { SpaceController } from "../../space/controller.js";
-import { Space2DFloor } from "./Space2DFloor.js";
+import { Button, Notice } from "../ui/index.js";
+import { Space2DFloor, type Space2DFloorProps } from "./Space2DFloor.js";
+import { Space3DStage } from "./Space3DStage.js";
+import { SpaceAvatarSettingsDialog } from "./SpaceAvatarSettingsDialog.js";
 
 export function SpaceStage(props: {
   space: SpaceController;
@@ -62,27 +65,79 @@ export function SpaceStage(props: {
       document.removeEventListener("visibilitychange", visibilityChanged);
     });
   });
+  const shared: Space2DFloorProps = {
+    get floor() {
+      return space.floor();
+    },
+    get live() {
+      return visible() && space.motion() === "live";
+    },
+    get summariesById() {
+      return props.summaries;
+    },
+    get locale() {
+      return locale();
+    },
+    get focusedProjectId() {
+      return space.targetProjectId();
+    },
+    get selectedThreadId() {
+      return space.selectedThreadId();
+    },
+    get recentCompletedUntilByThreadId() {
+      return until();
+    },
+    get nowMs() {
+      return performance.now();
+    },
+    onSelectRoom: (id) => space.select(id, null),
+    onSelectAgent: (id, tid) => {
+      space.select(id, tid);
+      props.onOpenDrawer();
+    },
+  };
   return (
     <div
       ref={stage}
       class="ap-scroll min-h-0 flex-1 overflow-auto"
       data-space-motion={space.motion()}
+      data-space-renderer={space.effectiveRenderer()}
     >
-      <Space2DFloor
-        floor={space.floor()}
-        live={visible() && space.motion() === "live"}
-        summariesById={props.summaries}
-        locale={locale()}
-        focusedProjectId={space.targetProjectId()}
-        selectedThreadId={space.selectedThreadId()}
-        recentCompletedUntilByThreadId={until()}
-        nowMs={performance.now()}
-        onSelectRoom={(id) => space.select(id, null)}
-        onSelectAgent={(id, tid) => {
-          space.select(id, tid);
-          props.onOpenDrawer();
-        }}
-      />
+      <Show when={space.showFallback()}>
+        <Notice
+          class="flex flex-wrap items-center justify-between gap-2"
+          data-space-webgl-notice="true"
+        >
+          {tr("WebGL is unavailable. Select 3D to retry.")}
+          <Button size="sm" onClick={space.dismissFallback}>
+            {tr("Dismiss")}
+          </Button>
+        </Notice>
+      </Show>
+      <Show when={space.effectiveRenderer() === "3d"} fallback={<Space2DFloor {...shared} />}>
+        <Space3DStage
+          {...shared}
+          hostId={space.currentHostId() ?? ""}
+          avatarTarget={space.avatarTarget()}
+          avatarState={space.avatarState()}
+          visible={visible()}
+          motionMode={space.motion()}
+          onWebGlFallback={space.onWebGlFallback}
+        />
+      </Show>
+      <Show when={space.avatarsOpen()}>
+        <SpaceAvatarSettingsDialog
+          open
+          onClose={() => space.setAvatarsOpen(false)}
+          locale={locale()}
+          authContext={space.authContext()}
+          avatarTarget={
+            space.avatarsOpen() && !space.avatarsLoading() ? space.avatarTarget() : null
+          }
+          initialState={space.avatarState()}
+          onStateChange={space.updateAvatars}
+        />
+      </Show>
     </div>
   );
 }

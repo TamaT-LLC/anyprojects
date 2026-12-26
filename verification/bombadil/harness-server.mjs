@@ -6919,6 +6919,11 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      if (pathname === "/api/space/avatars") {
+        sendJson(res, 200, { ok: true, assets: [], slots: {}, variants: {} });
+        return;
+      }
+
       if (pathname.startsWith("/media/")) {
         const targetId = pathname.slice("/media/".length);
         if (!targetId || targetId.includes("/")) {

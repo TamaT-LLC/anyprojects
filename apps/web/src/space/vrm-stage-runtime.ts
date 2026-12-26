@@ -726,7 +726,15 @@ export function createSpaceStage(
   fallback: (reason: string) => void,
   onAvatarFallback?: (reasons: ReadonlySet<SpaceAvatarFallback>) => void,
 ) {
+  // Three.js はコンテキスト生成失敗をコンソールに出力するため、先に可用性を確認する。
+  const context = canvas.getContext("webgl2", {
+    antialias: false,
+    powerPreference: "low-power",
+    alpha: false,
+  });
+  if (!context || context.isContextLost()) throw new Error("WebGL unavailable");
   const renderer = new THREE.WebGLRenderer({
+    context,
     canvas,
     antialias: false,
     powerPreference: "low-power",

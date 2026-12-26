@@ -15,6 +15,7 @@ import { formatSpaceSlotLabel } from "./space-meta.js";
 export type { SpaceAvatarState, SpaceAvatarTarget };
 export interface SpaceAvatarSettingsDialogProps {
   open: boolean;
+  initialState?: SpaceAvatarState | null;
   onClose: () => void;
   locale: UiLocale;
   authContext: { mode: string };
@@ -59,7 +60,11 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
     setDragging("");
     setBusy(false);
     setError("");
-    if (connection) untrack(() => void request());
+    if (connection)
+      untrack(() => {
+        if (p.initialState) setState(p.initialState);
+        else void request();
+      });
   });
 
   function message(code: string) {
