@@ -626,17 +626,11 @@
   .ap-hint-subtle::placeholder {
     color: var(--fg-subtle);
   }
-  .ap-hover-fill-accent-surface:hover {
-    background-color: color-mix(in srgb, var(--accent-surface), var(--accent-fg) 10%);
-  }
   .ap-hover-fill-danger-surface:hover {
     background-color: color-mix(in srgb, var(--danger-surface), var(--danger-fg) 10%);
   }
   .ap-hover-fill-panel:hover {
     background-color: color-mix(in srgb, var(--bg-panel), var(--fg-default) 10%);
-  }
-  .ap-hover-fill-privileged-surface:hover {
-    background-color: color-mix(in srgb, var(--privileged-surface), var(--privileged-fg) 10%);
   }
   .ap-hover-fill-raised:hover {
     background-color: color-mix(in srgb, var(--bg-raised), var(--fg-default) 10%);

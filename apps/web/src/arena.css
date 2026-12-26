@@ -145,7 +145,7 @@
 }
 .ap-comparison article:nth-child(4) {
   --accent: var(--privileged-fg);
-  --tint: color-mix(in srgb, var(--danger-fg) 13.3%, transparent);
+  --tint: color-mix(in srgb, var(--privileged-fg) 13.3%, transparent);
 }
 .ap-comparison article[data-arena-winner="true"] {
   border-color: color-mix(in srgb, var(--success-fg) 43.1%, transparent);

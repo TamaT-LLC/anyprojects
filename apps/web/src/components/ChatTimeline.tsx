@@ -136,7 +136,7 @@ import { PermissionCard } from "./PermissionCard.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { TourButton } from "./Tour.js";
-import { CodeWell } from "./ui/index.js";
+import { Badge, type BadgeProps, Button, Card, CodeWell, Notice } from "./ui/index.js";
 
 const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
@@ -706,28 +706,22 @@ function CoordinatorViolationCard(props: {
   const isBlocked = () => props.violation.kind === "disallowed_tool";
   const isWorkerReadOnly = () => isBlocked() && props.threadRole === "worker";
   return (
-    <div
+    <Notice
+      tone={isBlocked() ? "danger" : "caution"}
       role="alert"
       data-coordinator-violation={props.violation.id}
       data-violation-kind={props.violation.kind}
-      class={`my-2 rounded-lg border px-3.5 py-2.5 text-xs ${
-        isBlocked()
-          ? "ap-line-danger ap-fill-danger-surface ap-ink-danger"
-          : "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged"
-      }`}
+      class="my-2 px-3.5 py-2.5 text-xs"
     >
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <span
-              class={`rounded px-1.5 py-0.5 font-mono text-xs font-semibold uppercase ${
-                isBlocked()
-                  ? "ap-fill-danger-surface ap-ink-danger"
-                  : "ap-fill-privileged-surface ap-ink-privileged"
-              }`}
+            <Badge
+              tone={isBlocked() ? "danger" : "privileged"}
+              class="font-mono font-semibold uppercase"
             >
               {props.violation.kind}
-            </span>
+            </Badge>
             <span class="font-semibold">
               {formatCoordinatorViolationHeading(props.violation, props.threadRole)}
             </span>
@@ -747,90 +741,90 @@ function CoordinatorViolationCard(props: {
         </div>
         <Show when={props.onDismiss}>
           {(onDismiss) => (
-            <button
+            <Button
+              size="sm"
               type="button"
               aria-label={tr("Dismiss policy notice")}
               onClick={() => onDismiss()(props.violation.id)}
-              class={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                isBlocked()
-                  ? "ap-ink-danger ap-hover-fill-danger-surface"
-                  : "ap-ink-privileged ap-hover-fill-privileged-surface"
-              }`}
+              variant="ghost"
+              class="shrink-0"
             >
               {tr("Dismiss")}
-            </button>
+            </Button>
           )}
         </Show>
       </div>
-    </div>
+    </Notice>
   );
 }
 
 function SettledElicitationCard(props: { readonly elicitation: Elicitation }) {
   const summary = createMemo(() => formatSettledElicitationSummary(props.elicitation));
-  const badgeClass = () => {
+  const badgeTone = (): NonNullable<BadgeProps["tone"]> => {
     switch (summary().statusTone) {
       case "emerald":
-        return "ap-line-success ap-fill-success-surface ap-ink-success";
+        return "success";
       case "amber":
-        return "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged";
+        return "privileged";
       case "rose":
-        return "ap-line-danger ap-fill-danger-surface ap-ink-danger";
+        return "danger";
       case "zinc":
-        return "ap-line-strong ap-fill-raised ap-ink-default";
+        return "neutral";
     }
   };
   return (
-    <div
+    <Card
+      padding="sm"
       data-settled-elicitation={props.elicitation.id}
       data-elicitation-status={props.elicitation.status}
       data-elicitation-delivery-status={props.elicitation.deliveryStatus}
-      class="my-1.5 rounded-lg border ap-line-subtle ap-fill-panel px-3 py-2 text-xs space-y-1.5"
+      class="my-1.5 ap-line-subtle ap-fill-panel text-xs"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="truncate font-medium ap-ink-default">
-          {props.elicitation.message || tr("Agent question")}
-        </span>
-        <span
-          class={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-xs font-semibold uppercase ${badgeClass()}`}
-        >
-          {summary().statusLabel}
-        </span>
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="truncate font-medium ap-ink-default">
+            {props.elicitation.message || tr("Agent question")}
+          </span>
+          <Badge tone={badgeTone()} class="shrink-0 font-mono font-semibold uppercase">
+            {summary().statusLabel}
+          </Badge>
+        </div>
+        <Show when={summary().rows.length > 0}>
+          <dl class="space-y-1 border-t ap-line-subtle pt-1.5 text-xs">
+            <For each={summary().rows}>
+              {(row) => (
+                <div class="flex flex-wrap items-baseline gap-1.5">
+                  <dt class="ap-ink-muted">{row.label}:</dt>
+                  <dd
+                    data-elicitation-answer={row.key}
+                    data-redacted={row.isRedacted ? "true" : undefined}
+                    class={
+                      row.isRedacted
+                        ? "font-mono text-xs ap-ink-privileged"
+                        : "font-medium ap-ink-default break-words"
+                    }
+                  >
+                    {row.valueText}
+                  </dd>
+                </div>
+              )}
+            </For>
+          </dl>
+        </Show>
+        <Show when={summary().deliveryNotice}>
+          {(notice) => (
+            <Notice
+              tone="caution"
+              role="note"
+              data-elicitation-delivery-notice="true"
+              class="px-2 py-1 text-xs"
+            >
+              {notice()}
+            </Notice>
+          )}
+        </Show>
       </div>
-      <Show when={summary().rows.length > 0}>
-        <dl class="space-y-1 border-t ap-line-subtle pt-1.5 text-xs">
-          <For each={summary().rows}>
-            {(row) => (
-              <div class="flex flex-wrap items-baseline gap-1.5">
-                <dt class="ap-ink-muted">{row.label}:</dt>
-                <dd
-                  data-elicitation-answer={row.key}
-                  data-redacted={row.isRedacted ? "true" : undefined}
-                  class={
-                    row.isRedacted
-                      ? "font-mono text-xs ap-ink-privileged"
-                      : "font-medium ap-ink-default break-words"
-                  }
-                >
-                  {row.valueText}
-                </dd>
-              </div>
-            )}
-          </For>
-        </dl>
-      </Show>
-      <Show when={summary().deliveryNotice}>
-        {(notice) => (
-          <p
-            role="note"
-            data-elicitation-delivery-notice="true"
-            class="rounded border ap-line-privileged ap-fill-privileged-surface px-2 py-1 text-xs ap-ink-privileged"
-          >
-            {notice()}
-          </p>
-        )}
-      </Show>
-    </div>
+    </Card>
   );
 }
 
@@ -953,15 +947,16 @@ function ToolCallCard(props: {
         {(label) => (
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-2 px-2 pb-2 text-xs">
             <span class="break-words ap-ink-danger">{label()}</span>
-            <button
+            <Button
+              size="sm"
               type="button"
               data-copy-diagnostic=""
-              class="rounded border ap-line-strong px-2 py-1 ap-ink-default ap-hover-fill-raised"
+              class="shrink-0"
               aria-live="polite"
               onClick={copy}
             >
               {tr(feedback() ?? "Copy diagnostic")}
-            </button>
+            </Button>
           </div>
         )}
       </Show>
@@ -974,22 +969,22 @@ function ToolCallCard(props: {
   );
 }
 
-function btwStatusBadgeClass(status: ThreadStatus): string {
+function btwStatusBadgeTone(status: ThreadStatus): NonNullable<BadgeProps["tone"]> {
   switch (status) {
     case "running":
-      return "ap-line-accent ap-fill-accent-surface ap-ink-accent";
+      return "accent";
     case "completed":
-      return "ap-line-success ap-fill-success-surface ap-ink-success";
+      return "success";
     case "awaiting_permission":
     case "needs_input":
-      return "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged";
+      return "privileged";
     case "failed":
     case "blocked":
-      return "ap-line-danger ap-fill-danger-surface ap-ink-danger";
+      return "danger";
     case "reminded":
-      return "ap-line-accent ap-fill-accent-surface ap-ink-accent";
+      return "accent";
     default:
-      return "ap-line-strong ap-fill-raised ap-ink-default";
+      return "neutral";
   }
 }
 
@@ -1003,7 +998,8 @@ function BtwChipCard(props: {
   const status = (): ThreadStatus => props.workerThread?.status ?? props.chip.status ?? "queued";
 
   return (
-    <button
+    <Button
+      size="sm"
       type="button"
       data-timeline-item-id={props.chip.id}
       data-btw-chip-id={props.chip.id}
@@ -1011,28 +1007,24 @@ function BtwChipCard(props: {
       data-btw-readonly={readOnly() ? "true" : "false"}
       aria-label={tr("Open /btw thread: {p0}", { p0: props.chip.title })}
       onClick={() => props.onSelectThread(props.chip.workerThreadId)}
-      class="group flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl border ap-line-accent ap-fill-accent-surface px-3 py-1.5 text-left text-xs ap-ink-accent transition-colors ap-hover-line-accent ap-hover-fill-accent-surface"
+      class="group h-auto w-fit max-w-full flex-wrap justify-start gap-2 py-1.5 whitespace-normal text-left ap-line-accent ap-fill-accent-surface ap-ink-accent"
     >
-      <span class="rounded ap-fill-accent-surface px-1.5 py-0.5 font-mono text-xs font-semibold uppercase ap-ink-accent">
+      <Badge tone="accent" class="font-mono uppercase">
         /btw
-      </span>
+      </Badge>
       <Show when={engine()}>{(eng) => <EngineBadge engine={eng()} compact />}</Show>
       <Show when={readOnly()}>
-        <span class="rounded border ap-line-accent ap-fill-accent-surface px-1.5 py-0.5 font-mono text-xs font-semibold uppercase ap-ink-accent">
+        <Badge tone="accent" class="font-mono uppercase">
           {tr("read-only")}
-        </span>
+        </Badge>
       </Show>
       <span class="max-w-80 truncate font-medium ap-ink-default">{props.chip.title}</span>
-      <span
-        class={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-xs uppercase ${btwStatusBadgeClass(
-          status(),
-        )}`}
-      >
+      <Badge tone={btwStatusBadgeTone(status())} class="gap-1 font-mono uppercase">
         <ThreadStatusDot status={status()} />
         {tr(status())}
-      </span>
+      </Badge>
       <span class="ap-ink-accent transition-transform group-hover:translate-x-0.5">→</span>
-    </button>
+    </Button>
   );
 }
 
@@ -1712,14 +1704,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const composerModeSummary = createMemo<{
     readonly label: string;
-    readonly badgeClass: string;
+    readonly badgeTone: NonNullable<BadgeProps["tone"]>;
   } | null>(() => {
     const exact = exactSlashHint();
     if (exact) {
       if (liveSlashValidationError()) {
         return {
           label: tr("Invalid {p0} args", { p0: exact.command }),
-          badgeClass: "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged",
+          badgeTone: "privileged",
         };
       }
       switch (exact.command) {
@@ -1728,28 +1720,28 @@ export function ChatTimeline(props: ChatTimelineProps) {
             get label() {
               return tr("Read-only /ask");
             },
-            badgeClass: "ap-line-accent ap-fill-accent-surface ap-ink-accent",
+            badgeTone: "accent",
           };
         case "/btw":
           return {
             get label() {
               return tr("Side Worker /btw");
             },
-            badgeClass: "ap-line-accent ap-fill-accent-surface ap-ink-accent",
+            badgeTone: "accent",
           };
         case "/fork":
           return {
             get label() {
               return tr("Fork Worker /fork");
             },
-            badgeClass: "ap-line-accent ap-fill-accent-surface ap-ink-accent",
+            badgeTone: "accent",
           };
         case "/arena":
           return {
             get label() {
               return tr("Parallel /arena");
             },
-            badgeClass: "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged",
+            badgeTone: "privileged",
           };
       }
     }
@@ -1757,7 +1749,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     if (partial) {
       return {
         label: tr("Plain prompt (Tab → {p0})", { p0: partial.command }),
-        badgeClass: "ap-line-strong ap-fill-panel ap-ink-default",
+        badgeTone: "neutral",
       };
     }
     return null;
@@ -2613,15 +2605,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
       {/* Autonomous Loop Paused Guard Banner */}
       <Show when={!isChat() && props.autonomousPaused}>
-        <div
+        <Notice
+          tone="caution"
           role="status"
           aria-label={tr("Autonomous Loop Paused")}
-          class="flex items-center justify-between gap-3 border-b ap-line-privileged ap-fill-privileged-surface px-4 py-2 text-xs ap-ink-privileged"
+          class="flex items-center justify-between gap-3 border-b px-4 py-2 text-xs"
         >
           <div class="flex min-w-0 items-center gap-2">
-            <span class="shrink-0 rounded ap-fill-privileged-surface px-1.5 py-0.5 font-mono text-xs font-bold uppercase ap-ink-privileged">
+            <Badge tone="privileged" class="font-mono uppercase">
               {tr("Autonomous Loop Paused")}
-            </span>
+            </Badge>
             <span class="truncate ap-ink-privileged">
               {props.autonomousPauseReason ??
                 tr(
@@ -2630,39 +2623,43 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 )}
             </span>
           </div>
-          <button
+          <Button
+            size="sm"
             type="button"
             disabled={!props.isConnected}
             onClick={props.onResumeAutonomousLoop}
-            class="shrink-0 rounded-md border ap-line-privileged ap-fill-privileged-surface px-2.5 py-1 text-xs font-semibold ap-ink-privileged transition-colors ap-hover-fill-privileged-surface disabled:opacity-50"
+            class="h-auto max-w-full py-1.5 whitespace-normal text-left"
           >
             {tr("Resume Autonomous Loop")}
-          </button>
-        </div>
+          </Button>
+        </Notice>
       </Show>
 
       {/* Command Error Banner */}
       <Show when={props.lastError}>
         {(err) => (
-          <div
+          <Notice
+            tone="danger"
             role="alert"
             data-command-error="true"
-            class="flex items-center justify-between border-b ap-line-danger ap-fill-danger-surface px-4 py-2 text-xs ap-ink-danger"
+            class="flex items-center justify-between border-b px-4 py-2 text-xs"
           >
             <div class="flex items-center gap-2 min-w-0">
-              <span class="rounded ap-fill-danger-surface px-1.5 py-0.5 font-mono text-xs uppercase ap-ink-danger">
+              <Badge tone="danger" class="font-mono uppercase">
                 {err().code}
-              </span>
+              </Badge>
               <span class="truncate">{err().message}</span>
             </div>
-            <button
+            <Button
+              size="sm"
               type="button"
               onClick={props.onDismissError}
-              class="ml-3 shrink-0 rounded px-1.5 py-0.5 text-xs ap-ink-danger ap-hover-fill-danger-surface"
+              variant="ghost"
+              class="ml-3 shrink-0"
             >
               {tr("Dismiss")}
-            </button>
-          </div>
+            </Button>
+          </Notice>
         )}
       </Show>
 
@@ -2757,37 +2754,31 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 };
                 return (
                   <>
-                    <span
-                      data-routing-rationale="true"
-                      title={rationale()}
-                      class="rounded border ap-line-strong ap-fill-panel px-1.5 py-0.5 font-mono text-xs ap-ink-default"
-                    >
+                    <Badge data-routing-rationale="true" title={rationale()} class="font-mono">
                       {routing().slot}
-                    </span>
+                    </Badge>
                     <Show when={routing().skipped.length > 0}>
-                      <span
+                      <Badge
                         data-routing-fallback="true"
                         title={rationale()}
-                        class="rounded-full border ap-line-accent ap-fill-accent-surface px-2 py-0.5 font-mono text-xs ap-ink-accent"
+                        tone="accent"
+                        class="font-mono"
                       >
                         ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
                         {routing().skipped[0]?.reason})
-                      </span>
+                      </Badge>
                     </Show>
                     <Show when={routing().slot === "review" && routing().independence !== null}>
-                      <span
+                      <Badge
                         data-review-independence={routing().independence ?? "independent"}
                         title={rationale()}
-                        class={`rounded-full border px-2 py-0.5 font-mono text-xs font-semibold ${
-                          routing().independence === "independent"
-                            ? "ap-line-success ap-fill-success-surface ap-ink-success"
-                            : "ap-line-privileged ap-fill-privileged-surface ap-ink-privileged"
-                        }`}
+                        tone={routing().independence === "independent" ? "success" : "privileged"}
+                        class="font-mono font-semibold"
                       >
                         {routing().independence === "independent"
                           ? tr("Independent ✓")
                           : tr("⚠ Not independent")}
-                      </span>
+                      </Badge>
                     </Show>
                   </>
                 );
@@ -2845,50 +2836,55 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div class="ap-messages">
                 <Show when={hiddenOlderCount() > 0}>
                   <div class="flex justify-center pb-1">
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       data-load-older-messages="true"
                       onClick={loadOlderMessages}
-                      class="rounded-full border ap-line-strong ap-fill-panel px-3.5 py-1.5 text-xs font-medium ap-ink-default transition-colors ap-hover-line-strong ap-hover-fill-raised ap-hover-ink-default"
+                      class="h-auto max-w-full py-1.5 whitespace-normal text-left"
                     >
                       {tr("Show older messages ({count} hidden)", { count: hiddenOlderCount() })}
-                    </button>
+                    </Button>
                   </div>
                 </Show>
                 <Show when={hiddenOlderCount() === 0 && props.hasMoreHistory}>
                   <div class="flex flex-col items-center gap-1.5 pb-2">
                     <Show when={props.olderHistoryError}>
                       {(errorMessage) => (
-                        <div
+                        <Notice
+                          tone="danger"
                           role="alert"
                           data-older-history-error="true"
-                          class="flex items-center gap-2 rounded-lg border ap-line-danger ap-fill-danger-surface px-3 py-1.5 text-xs ap-ink-danger"
+                          class="flex items-center gap-2 px-3 py-1.5 text-xs"
                         >
                           <span>{errorMessage()}</span>
-                          <button
+                          <Button
+                            size="sm"
                             type="button"
                             data-retry-older-history="true"
                             disabled={!props.isConnected || Boolean(props.loadingOlderHistory)}
                             onClick={requestOlderHistoryPage}
-                            class="rounded border ap-line-danger ap-fill-danger-surface px-2 py-0.5 text-xs font-medium ap-ink-danger transition-colors ap-hover-fill-danger-surface disabled:opacity-50"
+                            variant="danger"
+                            class="shrink-0"
                           >
                             {tr("Retry")}
-                          </button>
-                        </div>
+                          </Button>
+                        </Notice>
                       )}
                     </Show>
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       data-load-older-history="true"
                       aria-busy={Boolean(props.loadingOlderHistory)}
                       disabled={Boolean(props.loadingOlderHistory) || !props.isConnected}
                       onClick={requestOlderHistoryPage}
-                      class="rounded-full border ap-line-strong ap-fill-panel px-3.5 py-1.5 text-xs font-medium ap-ink-default transition-colors ap-hover-line-strong ap-hover-fill-raised ap-hover-ink-default disabled:cursor-not-allowed disabled:opacity-60"
+                      class="h-auto max-w-full py-1.5 whitespace-normal text-left"
                     >
                       {props.loadingOlderHistory
                         ? tr("Loading earlier history…")
                         : tr("Load earlier history")}
-                    </button>
+                    </Button>
                   </div>
                 </Show>
                 <For each={windowedIds()}>
@@ -3112,10 +3108,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 shouldShowTurnFailureAlert(props.thread, props.activeTurn, props.newChat)
               }
             >
-              <div
+              <Notice
+                tone="danger"
                 role="alert"
                 data-turn-failure-alert="true"
-                class="mx-auto my-4 ap-chat-measure rounded-lg border ap-line-danger ap-fill-danger-surface px-4 py-3 text-sm ap-ink-danger"
+                class="mx-auto my-4 ap-chat-measure px-4 py-3 text-sm"
               >
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="min-w-0">
@@ -3138,7 +3135,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     )}
                   >
                     {(retryPrompt) => (
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
                         data-turn-retry-button="true"
                         disabled={
@@ -3148,14 +3146,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
-                        class="shrink-0 rounded-md border ap-line-danger ap-fill-danger-surface px-3 py-1 text-xs font-semibold ap-ink-danger ap-hover-fill-danger-surface disabled:opacity-50"
+                        variant="danger"
+                        class="shrink-0"
                       >
                         {tr("Retry")}
-                      </button>
+                      </Button>
                     )}
                   </Show>
                 </div>
-              </div>
+              </Notice>
             </Show>
             <Show
               when={
@@ -3163,10 +3162,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 shouldShowTurnInterruptedAlert(props.thread, props.activeTurn, props.newChat)
               }
             >
-              <div
+              <Notice
+                tone="caution"
                 role="status"
                 data-turn-interrupted-alert="true"
-                class="mx-auto my-4 ap-chat-measure rounded-lg border ap-line-privileged ap-fill-privileged-surface px-4 py-3 text-sm ap-ink-privileged"
+                class="mx-auto my-4 ap-chat-measure px-4 py-3 text-sm"
               >
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <div class="min-w-0">
@@ -3179,7 +3179,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       {tr("Resume from the saved worktree and latest progress.")}
                     </p>
                   </div>
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     data-turn-resume-button="true"
                     disabled={
@@ -3189,12 +3190,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
                       !!props.turnPending
                     }
                     onClick={() => props.onSendPrompt(RESUME_INTERRUPTED_TURN_PROMPT)}
-                    class="shrink-0 rounded-md border ap-line-privileged ap-fill-privileged-surface px-3 py-1 text-xs font-semibold ap-ink-privileged ap-hover-fill-privileged-surface disabled:opacity-50"
+                    class="shrink-0"
                   >
                     {tr("Resume")}
-                  </button>
+                  </Button>
                 </div>
-              </div>
+              </Notice>
             </Show>
             <Show
               when={
@@ -3211,10 +3212,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 )
               }
             >
-              <div
+              <Card
+                padding="sm"
                 role="status"
                 data-empty-turn-alert="true"
-                class="mx-auto my-4 ap-chat-measure rounded-lg border ap-line-strong ap-fill-panel px-4 py-3 text-sm ap-ink-default"
+                class="mx-auto my-4 ap-chat-measure ap-fill-panel text-sm"
               >
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <p class="font-medium">{tr("Turn completed with no assistant response.")}</p>
@@ -3226,7 +3228,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     )}
                   >
                     {(retryPrompt) => (
-                      <button
+                      <Button
+                        size="sm"
                         type="button"
                         data-turn-retry-button="true"
                         disabled={
@@ -3236,14 +3239,14 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           !!props.turnPending
                         }
                         onClick={() => props.onSendPrompt(retryPrompt())}
-                        class="shrink-0 rounded-md border ap-line-strong ap-fill-raised px-3 py-1 text-xs font-semibold ap-ink-default ap-hover-fill-raised disabled:opacity-50"
+                        class="shrink-0"
                       >
                         {tr("Retry")}
-                      </button>
+                      </Button>
                     )}
                   </Show>
                 </div>
-              </div>
+              </Card>
             </Show>
             <Show when={pendingThreadPermissions().length > 0}>
               <div class="ap-messages mt-3">
@@ -3302,17 +3305,18 @@ export function ChatTimeline(props: ChatTimelineProps) {
         <Show when={currentThreadPrivileged()}>
           {(command) => (
             <div class="ap-privileged-notice-wrap">
-              <button
+              <Button
+                size="sm"
                 type="button"
                 data-privileged-notice={command().operationId}
-                class="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border ap-line-privileged ap-fill-privileged-surface px-3 py-2 text-left text-xs ap-ink-privileged"
+                class="w-full min-w-0 justify-between gap-2 ap-line-privileged ap-fill-privileged-surface ap-ink-privileged"
                 onClick={() => props.onOpenPanel("inspector")}
               >
                 <span class="truncate">
                   {tr("Privileged command")} · {command().argv[0]}
                 </span>
                 <span class="shrink-0 font-semibold">{tr("Open inbox")}</span>
-              </button>
+              </Button>
             </div>
           )}
         </Show>
@@ -3416,7 +3420,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             {hint().description} · {hint().syntax}
                           </span>
                         </div>
-                        <button
+                        <Button
+                          size="sm"
                           type="button"
                           aria-label={tr("Clear slash command")}
                           onClick={() => {
@@ -3426,10 +3431,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
                             setSlashError(null);
                             composerTextarea?.focus();
                           }}
-                          class="rounded-md border ap-line-strong px-1.5 py-0.5 text-xs ap-ink-default ap-hover-fill-raised ap-hover-ink-default"
+                          class="shrink-0"
                         >
                           {tr("Clear")}
-                        </button>
+                        </Button>
                       </div>
                     )}
                   </Show>
@@ -3566,23 +3571,25 @@ export function ChatTimeline(props: ChatTimelineProps) {
           >
             <Show when={submissionBlockedReason()}>
               {(reason) => (
-                <div
+                <Notice
+                  tone="caution"
                   role="note"
                   data-composer-blocked="true"
-                  class="mb-2 rounded-lg border ap-line-privileged ap-fill-privileged-surface px-3 py-1.5 text-xs ap-ink-privileged"
+                  class="mb-2 px-3 py-1.5 text-xs"
                 >
                   {reason()}
-                </div>
+                </Notice>
               )}
             </Show>
             <Show when={displayedSlashError()}>
               {(err) => (
-                <div
+                <Notice
+                  tone="caution"
                   data-slash-error="true"
-                  class="mb-2 rounded-lg border ap-line-privileged ap-fill-privileged-surface px-3 py-1.5 font-mono text-xs ap-ink-privileged"
+                  class="mb-2 px-3 py-1.5 font-mono text-xs"
                 >
                   {err()}
-                </div>
+                </Notice>
               )}
             </Show>
           </div>
@@ -3843,12 +3850,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <div class="ap-actions ml-auto flex min-w-0 items-center gap-2">
                 <Show when={composerModeSummary()}>
                   {(mode) => (
-                    <span
+                    <Badge
                       data-composer-mode="true"
-                      class={`ap-config truncate rounded-md border px-2 py-0.5 ${mode().badgeClass}`}
+                      tone={mode().badgeTone}
+                      class="ap-config truncate"
                     >
                       {mode().label}
-                    </span>
+                    </Badge>
                   )}
                 </Show>
                 <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
