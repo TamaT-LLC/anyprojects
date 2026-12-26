@@ -65,12 +65,12 @@ export function Dialog(props: DialogProps) {
         p["aria-labelledby"] ?? (p.title && !p.ariaLabel && !p["aria-label"] ? titleId : undefined)
       }
       onCancel={(event) => {
-        if (disposed) return;
+        if (disposed || event.target !== dialog) return;
         event.preventDefault();
         p.onClose();
       }}
-      onClose={() => {
-        if (disposed) return;
+      onClose={(event) => {
+        if (disposed || event.target !== dialog) return;
         if (p.open && !dialog.open) p.onClose();
       }}
       on:pointerdown={(event) => {

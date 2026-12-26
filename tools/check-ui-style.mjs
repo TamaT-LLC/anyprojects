@@ -1,8 +1,9 @@
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const raw = /(?<![\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b|\b(?:rgba?|hsla?|oklch)\s*\(/gi;
-const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|(?:^|[\s"'`])!?-?(?:[\w-]+:)*!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\]/g;
+const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|-(?:white|black)(?=[/!\s"\x27\x60]|$)|(?:^|[\s"'\x60])!?(?:(?:[\w/-]*\[[^\]]+\][\w/-]*|[\w/-]+):)*!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\](?![:/])/g;
 const reason = /(?:\/\/|\/\*)\s*ap-ui-ignore:\s*([^*]*)(?:\*\/|$)/;
 
 export function violations(file, source) {
@@ -19,12 +20,33 @@ export function violations(file, source) {
     if (!css) for (const match of line.matchAll(utility)) report(i, match[0]);
   }
   if (css) {
-    for (const query of source.matchAll(/@(media|container)\b[^{;]+/gi)) {
-      const allowed = query[1].toLowerCase() === "media" ? ["640px","1060px"] : ["400px","600px","800px"];
-      for (const condition of query[0].matchAll(/\([^()]*\b(?:width|inline-size)\b[^()]*\)/gi)) {
-        for (const number of condition[0].matchAll(/(?:\d*\.)?\d+[\w%]*/g)) {
-          if (!allowed.includes(number[0])) report(source.slice(0,query.index+condition.index+number.index).split("\n").length-1,number[0]);
-        }
+    // コメントを空白に置換し、元の行番号を保つ。
+    const clean = source.replace(/\/\*[\s\S]*?\*\//g, text => text.replace(/[^\n]/g, " "));
+    for (const query of clean.matchAll(/@(media|container)\b[^{;]+/gi)) {
+      const container = query[1].toLowerCase() === "container";
+      const allowed = container ? ["400px","600px","800px"] : ["640px","1060px"];
+      const named = !container || /^@container\s+workspace\s*\(/.test(query[0]);
+      const stack = [];
+      // 内側の式を先に検査し、外側では式を単一の値として扱う。
+      for (const [offset, char] of query[0].split("").entries()) {
+        if (char === "(") {
+          stack.push({offset, text:""});
+        } else if (stack.length && char === ")") {
+          const part = stack.pop();
+          if (stack.length) stack.at(-1).text += "?";
+          const value = part.text.trim();
+          if (!/\b(?:width|inline-size)\b/i.test(value)) continue;
+          const range = /^(?:(\d+px)\s*([<>]=?)\s*)?(?:width|inline-size)(?:\s*([<>]=?)\s*(\d+px))?$/.exec(value);
+          const line = clean.slice(0,query.index+part.offset).split("\n").length-1;
+          if (!named || !range || (!range[1] && !range[4]) ||
+              (range[2] && range[3] && range[2][0] !== range[3][0])) {
+            report(line, query[0].slice(part.offset,offset+1));
+            continue;
+          }
+          for (const threshold of [range[1],range[4]]) {
+            if (threshold && !allowed.includes(threshold)) report(line,threshold);
+          }
+        } else if (stack.length) stack.at(-1).text += char;
       }
     }
   }
@@ -48,7 +70,7 @@ export function check(root, baseline, reset = false) {
   return {errors, ledger:{allowedCssFiles, counts}};
 }
 
-if (import.meta.main) {
+if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? "")) {
   const path = new URL("./ui-style-baseline.json", import.meta.url);
   const reset = process.argv.includes("--reset-baseline");
   const {errors,ledger} = check("apps/web/src",reset ? null : JSON.parse(readFileSync(path,"utf8")),reset);

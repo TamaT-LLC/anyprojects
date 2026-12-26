@@ -18,9 +18,11 @@ export function Button(props: ButtonProps) {
   ]);
   const [busy, setBusy] = createSignal(false);
   const click: NonNullable<ButtonProps["onClick"]> = async (event) => {
-    if (p.disabled || busy()) return;
+    if (p.disabled || busy() || (p.singleClick && event.detail > 1)) {
+      event.preventDefault();
+      return;
+    }
     if (!p.singleClick) return p.onClick?.(event);
-    if (event.detail > 1) return;
     setBusy(true);
     try {
       await p.onClick?.(event);
@@ -35,7 +37,8 @@ export function Button(props: ButtonProps) {
       class={`ap-ui-button ${p.class ?? ""}`}
       data-variant={p.variant ?? "secondary"}
       data-size={p.size ?? "md"}
-      disabled={p.disabled || busy()}
+      disabled={p.disabled || (p.type !== "submit" && busy())}
+      aria-busy={busy() || props["aria-busy"]}
       onClick={click}
     />
   );

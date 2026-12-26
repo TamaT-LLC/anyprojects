@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -51,5 +53,35 @@ test("inline-size の両側と複数の幅条件を検査する", () => {
   const css = "@container workspace (400px <= inline-size < 800px) {}\n" +
     "@media (max-inline-size: 640px) and (width < 1060px) {}\n" +
     "@container workspace (401px < inline-size <= 799px) and\n(min-width: 601px) {}";
-  assert.deepEqual(violations("a.css", css), ["a.css:3: 401px","a.css:3: 799px","a.css:4: 601px"]);
+  assert.deepEqual(violations("a.css", css), ["a.css:2: (max-inline-size: 640px)","a.css:3: 401px","a.css:3: 799px","a.css:4: (min-width: 601px)"]);
+});
+
+test("白黒と角括弧・スラッシュ付きバリアントを重複なく検出する", () => {
+  for (const token of ["bg-white","text-black","border-white/10","hover:bg-black/40",
+    "text-white","bg-black/50","bg-white/[0.04]","[&>svg]:w-[14px]",
+    "data-[state=open]:bg-zinc-900","data-[state=open]:w-[37px]","group-hover/item:text-[11px]"]) {
+    assert.equal(violations("a.tsx",token).length,1,token);
+  }
+});
+
+test("幅は workspace と viewport の固定ピクセル範囲だけを許可する", () => {
+  for (const query of ["@media (max-width: 640px)", "@media (width: 640px)",
+    "@container sidebar (width < 400px)", "@container (width < 400px)",
+    "@media (width > calc(700px + 1px))", "@media ((width < 40rem) and (pointer: coarse))",
+    "@container workspace (inline-size > var(--limit))","@media (640px < width > 1060px)"]) {
+    assert.equal(violations("a.css", ".shell { "+query+" {} }").length,1,query);
+  }
+  assert.deepEqual(violations("a.css","@media (pointer: coarse) and ((width < 640px) or (1060px <= width)) {}"),[]);
+});
+
+test("CLI を直接実行すると新規ファイルの違反で失敗する", t=>{
+  const cwd=mkdtempSync(join(tmpdir(),"lean-cli-"));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const src=join(cwd,"apps/web/src");
+  mkdirSync(src,{recursive:true});
+  writeFileSync(join(src,"new.ts"),"bg-white");
+  const script=fileURLToPath(new URL("./check-ui-style.mjs",import.meta.url));
+  const result=spawnSync(process.execPath,[script],{cwd,encoding:"utf8"});
+  assert.equal(result.status,1);
+  assert.match(result.stderr,/new\.ts:1:/);
 });

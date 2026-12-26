@@ -74,7 +74,9 @@ it("Button は明示時のみ送信し、処理中は再入を防ぐ", async () 
   });
   const click = node.props.onClick as (event: { detail: number }) => Promise<void>;
   const first = click({ detail: 1 });
-  await click({ detail: 1 });
+  const repeated = { detail: 1, preventDefault: vi.fn() };
+  await click(repeated);
+  expect(repeated.preventDefault).toHaveBeenCalledOnce();
   expect(onClick).toHaveBeenCalledTimes(1);
   expect(node.props.disabled).toBe(true);
   resolve();
@@ -88,10 +90,36 @@ it("singleClick は同期の連続クリックを除外し、キーボード入�
   const { node } = render("Button", { singleClick: true, onClick });
   const click = node.props.onClick as (event: { detail: number }) => Promise<void>;
   await click({ detail: 1 });
-  await click({ detail: 2 });
+  const double = { detail: 2, preventDefault: vi.fn() };
+  await click(double);
+  expect(double.preventDefault).toHaveBeenCalledOnce();
   expect(onClick).toHaveBeenCalledTimes(1);
   await click({ detail: 0 });
   expect(onClick).toHaveBeenCalledTimes(2);
+});
+
+it("submit は初回の既定動作を保ち、処理中と連続クリックの送信を取り消す", async () => {
+  let done!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    done = resolve;
+  });
+  const onClick = vi.fn(() => pending);
+  const { node } = render("Button", { type: "submit", singleClick: true, onClick });
+  const click = node.props.onClick as (event: {
+    detail: number;
+    preventDefault: () => void;
+  }) => Promise<void>;
+  const event = { detail: 1, preventDefault: vi.fn() };
+  const first = click(event);
+  expect(node.props.disabled).toBe(false);
+  expect(event.preventDefault).not.toHaveBeenCalled();
+  await click(event);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  done();
+  await first;
+  await click({ ...event, detail: 2 });
+  expect(event.preventDefault).toHaveBeenCalledTimes(2);
+  expect(onClick).toHaveBeenCalledOnce();
 });
 
 it("singleClick は失敗後に再試行できる", async () => {
@@ -138,7 +166,7 @@ it("Dialog の開閉、Escape と背景クリック", () => {
         },
         close: () => {
           el.open = false;
-          (node.props.onClose as () => void)();
+          (node.props.onClose as (e: unknown) => void)({ target: node });
         },
         getBoundingClientRect: () => ({ left: 10, right: 20, top: 10, bottom: 20 }),
       }),
@@ -146,7 +174,11 @@ it("Dialog の開閉、Escape と背景クリック", () => {
   setOpen(true);
   expect(node).toHaveProperty("open", true);
   const cancel = vi.fn();
-  (node.props.onCancel as (e: unknown) => void)({ preventDefault: cancel });
+  const child = { target: { type: "file" }, preventDefault: cancel };
+  (node.props.onCancel as (e: unknown) => void)(child);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  (node.props.onCancel as (e: unknown) => void)({ target: node, preventDefault: cancel });
   expect(cancel).toHaveBeenCalledOnce();
   const click = node.props["on:click"] as (e: unknown) => void;
   const down = node.props["on:pointerdown"] as (e: unknown) => void;
@@ -168,6 +200,7 @@ it("Dialog の開閉、Escape と背景クリック", () => {
   expect(node).toHaveProperty("open", true);
   onClose.mockClear();
   (node as TestNode & { close: () => void }).close();
+  (node.props.onClose as (e: unknown) => void)(child);
   expect(onClose).toHaveBeenCalledOnce();
   setOpen(false);
   setOpen(true);
@@ -175,8 +208,8 @@ it("Dialog の開閉、Escape と背景クリック", () => {
   onClose.mockClear();
   dispose();
   expect(node).toHaveProperty("open", false);
-  (node.props.onClose as () => void)();
-  (node.props.onCancel as (e: unknown) => void)({ preventDefault: cancel });
+  (node.props.onClose as (e: unknown) => void)({ target: node });
+  (node.props.onCancel as (e: unknown) => void)({ target: node, preventDefault: cancel });
   down(outside);
   click(outside);
   expect(onClose).not.toHaveBeenCalled();
