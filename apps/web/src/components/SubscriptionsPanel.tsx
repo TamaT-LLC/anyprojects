@@ -474,6 +474,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                 <Button
                   size="sm"
                   variant="ghost"
+                  class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
                   type="button"
                   data-cron-recipe={
                     recipe.draft.source === "cron" ? recipe.draft.schedule : undefined
@@ -547,7 +548,8 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                       {(repo) => (
                         <Button
                           size="sm"
-                          variant="ghost"
+                          variant={draft().repo === repo ? "primary" : "secondary"}
+                          class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
                           type="button"
                           aria-pressed={draft().repo === repo}
                           onClick={() => patchDraft({ repo })}
@@ -628,7 +630,8 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                       {([label, schedule]) => (
                         <Button
                           size="sm"
-                          variant="ghost"
+                          variant={draft().schedule === schedule ? "primary" : "secondary"}
+                          class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
                           type="button"
                           aria-pressed={draft().schedule === schedule}
                           onClick={() => patchDraft({ schedule })}

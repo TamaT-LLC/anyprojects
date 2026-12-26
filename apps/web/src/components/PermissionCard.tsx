@@ -198,16 +198,21 @@ export function PermissionCard(props: {
         <EscalationReasonLine reason={perm.escalationReason} />
         <Show when={props.onSelectThread}>
           {(select) => (
-            <Button variant="ghost" type="button" onClick={() => select()(perm.threadId)}>
-              {props.thread?.title ?? perm.threadId.slice(-6)}{" "}
-              <Icon name={ArrowUpRight} size={14} />
+            <Button
+              class="min-w-0 max-w-full"
+              variant="ghost"
+              type="button"
+              onClick={() => select()(perm.threadId)}
+            >
+              <span class="truncate">{props.thread?.title ?? perm.threadId.slice(-6)}</span>
+              <Icon class="shrink-0" name={ArrowUpRight} size={14} />
             </Button>
           )}
         </Show>
         <Show
           when={perm.privileged}
           fallback={
-            <CodeWell class="min-w-0 whitespace-pre-wrap wrap-anywhere">
+            <CodeWell class="max-h-40 min-w-0 whitespace-pre-wrap wrap-anywhere">
               {compact().primaryCommand}
             </CodeWell>
           }
@@ -218,7 +223,7 @@ export function PermissionCard(props: {
           <summary>{tr("Tool details")}</summary>
           <code>{[perm.toolName, perm.toolKind, perm.origin].filter(Boolean).join(" · ")}</code>
           <Show when={!perm.privileged && compact().hadPrefixStripped}>
-            <CodeWell class="min-w-0 whitespace-pre-wrap wrap-anywhere">
+            <CodeWell class="max-h-40 min-w-0 whitespace-pre-wrap wrap-anywhere">
               {compact().fullSummary}
             </CodeWell>
           </Show>
@@ -263,13 +268,13 @@ export function PermissionCard(props: {
           <Show when={grantFolder()}>
             {(folder) => (
               <Button
-                variant="primary"
+                variant="secondary"
                 type="button"
                 data-approve-folder-write={perm.id}
                 disabled={!props.canResolvePermissions}
                 singleClick
                 onClick={() => props.onGrantFolder?.(perm.id, folder().id)}
-                class="w-full"
+                class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
               >
                 {tr("Approve & allow writes to {p0} in this project", {
                   p0: folder().rootPath.split(/[\\/]/).at(-1) ?? folder().id,
@@ -279,13 +284,13 @@ export function PermissionCard(props: {
           </Show>
           <Show when={canSwitch()}>
             <Button
-              variant="primary"
+              variant="secondary"
               type="button"
               data-approve-auto-worktree={perm.id}
               disabled={!props.canResolvePermissions}
               singleClick
               onClick={() => props.onApproveAndEnableAutoWorktree?.(perm.id, perm.threadId)}
-              class="w-full"
+              class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
             >
               {tr("Approve & switch this thread to Auto (Worktree)")}
             </Button>
@@ -298,13 +303,13 @@ export function PermissionCard(props: {
             }
           >
             <Button
-              variant="primary"
+              variant="secondary"
               type="button"
               data-approve-auto-trusted={perm.id}
               disabled={!props.canResolvePermissions}
               singleClick
               onClick={() => props.onApproveAndEnableAutoTrusted?.(perm.id, perm.threadId)}
-              class="w-full"
+              class="w-full h-auto py-2 whitespace-normal text-left wrap-anywhere"
             >
               {tr("Approve & switch this thread to Auto (Trusted)")}
             </Button>
