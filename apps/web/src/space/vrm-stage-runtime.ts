@@ -426,6 +426,8 @@ interface Person extends Position {
   scale: number;
   state: ReturnType<typeof deriveSpaceAgentState>;
 }
+// 床面の重なり順は席数やアバター倍率に依存させない。
+export const YOU_MARKER_Y = 0.029;
 const ROOM_WIDTH = 16;
 const ROOM_DEPTH = 12;
 const familyColor: Record<Slot, number> = {
@@ -666,10 +668,10 @@ function buildFurniture(layout: Layout, c: Palette, links: ReturnType<typeof rev
   for (const [x, z, u, v, s] of links)
     box(
       (x + u) / 2,
-      0.115 * s,
+      0.024,
       (z + v) / 2,
       Math.hypot(u - x, v - z),
-      0.025 * s,
+      0.004,
       0.18 * s,
       c.muted,
       Math.atan2(z - v, u - x),
@@ -686,15 +688,14 @@ function buildFurniture(layout: Layout, c: Palette, links: ReturnType<typeof rev
     ) => box(x + dx * s, y * s, z + dz * s, w * s, h * s, d * s, color);
     const command = kind === "command",
       studio = kind === "studio";
-    part(
-      0,
-      command ? 0.05 : 0.012,
-      0,
-      4.48,
-      command ? 0.1 : 0.024,
-      3.22,
-      command ? c.wall : c.canvas,
-    );
+    part(0, 0.008, 0, 4.48, 0.016, 3.22, command ? c.wall : c.canvas);
+    if (command) {
+      part(0, 0.28, -1.42, 3.65, 0.56, 0.35, c.raised);
+      for (const side of [-1, 1]) {
+        part(0, 0.018, side * 1.56, 4.4, 0.004, 0.06, c.muted);
+        part(side * 2.17, 0.018, 0, 0.06, 0.004, 3.08, c.muted);
+      }
+    }
     for (const side of [-1, 1]) part(side * 1.4, 0.39, 0.24, 0.18, 0.78, 0.78, c.wall);
     part(0, 0.8, 0.43, command ? 4 : 3.5, 0.13, studio ? 1.15 : 0.7, c.muted);
     if (kind === "worktree") part(0, 0.92, 0.82, 3.7, 0.32, 0.09, c.wall);
@@ -752,13 +753,14 @@ export function createOfficeMeshes(scene: THREE.Scene, c = officePalette()) {
     geometry: () => THREE.BufferGeometry,
     capacity = parts.length,
   ) {
+    const needed = Math.max(1, parts.length, capacity);
     let mesh = batches.get(name);
-    if (!mesh || mesh.instanceMatrix.count < capacity) {
+    if (!mesh || mesh.instanceMatrix.count < needed) {
       if (mesh) releaseBatch(mesh);
       mesh = new THREE.InstancedMesh(
         geometry(),
         new THREE.MeshBasicMaterial(),
-        THREE.MathUtils.ceilPowerOfTwo(Math.max(1, capacity)),
+        THREE.MathUtils.ceilPowerOfTwo(needed),
       );
       batches.set(name, mesh);
       scene.add(mesh);
@@ -772,7 +774,7 @@ export function createOfficeMeshes(scene: THREE.Scene, c = officePalette()) {
     for (const a of layout.people) {
       if (!a.threadId) continue;
       const ring = (radius: number, color: number) =>
-        rings.push([a.x, 0.14 * a.scale, a.z, radius * a.scale, 1, radius * a.scale, color]);
+        rings.push([a.x, 0.032, a.z, radius * a.scale, 1, radius * a.scale, color]);
       if (a.threadId === selected) ring(0.88, c.accent);
       if (a.threadId === near) ring(0.71, c.accent);
       if (a.state.state !== "idle") ring(0.54, tones[a.state.state]);
@@ -852,9 +854,9 @@ export function createOfficeMeshes(scene: THREE.Scene, c = officePalette()) {
         color = [c.raised, c.muted, c.danger, c.amber][level] ?? c.wall;
       for (const side of [-1, 1]) {
         bars.push(
-          [x + side * 4.6, 0.025, z + 5.84 * side, 6.6, 0.05, 0.09, color],
-          [x + side * 4.6, 0.025, z - 5.84 * side, 6.6, 0.05, 0.09, color],
-          [x + 7.82 * side, 0.025, z, 0.09, 0.05, 11.7, color],
+          [x + side * 4.6, 0.009, z + 5.84 * side, 6.6, 0.018, 0.09, color],
+          [x + side * 4.6, 0.009, z - 5.84 * side, 6.6, 0.018, 0.09, color],
+          [x + 7.82 * side, 0.009, z, 0.09, 0.018, 11.7, color],
         );
       }
       if (level >= 2)
@@ -1015,7 +1017,7 @@ export function createSpaceStage(
       walking = Math.max(0, walking - ms);
       you.lerpVectors(from, to, ease(1 - walking / duration));
     }
-    marker.position.set(you.x, 0.025, you.y);
+    marker.position.set(you.x, YOU_MARKER_Y, you.y);
   }
   let input: StageInput | undefined;
   let office: Layout = { rooms: [], desks: [], people: [], rowCounts: new Map() };

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,6 +22,7 @@ import {
   layoutSpaceOffice,
   loadSpaceMotion,
   spacePixelRatio,
+  YOU_MARKER_Y,
 } from "../src/space/vrm-stage-runtime.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -451,6 +452,45 @@ function snapshot() {
     summariesById: Object.fromEntries(threads.map((t) => [t.id, t])),
   };
 }
+
+it("Command Desk と5人席の床よりレビュー帯、YOU、状態リングが高い", () => {
+  const input = snapshot();
+  const pair = input.floor.rooms[0]?.worktreeDesks.find((d) => d.threadId === "code");
+  if (!pair?.reviewers[0]) throw Error("review");
+  for (let i = 0; i < 3; i++) pair.reviewers.push({ ...pair.reviewers[0], threadId: `extra${i}` });
+  const layout = layoutSpaceOffice({ ...input, onSelectRoom: vi.fn(), onSelectAgent: vi.fn() });
+  expect(layout.people.find((a) => a.id === "review")?.scale).toBeCloseTo(0.6);
+  const scene = new THREE.Scene(),
+    meshes = createOfficeMeshes(scene);
+  meshes.update(layout, "lead", "review");
+  const mats: number[] = [],
+    bands: number[] = [],
+    rings: number[] = [];
+  for (const mesh of scene.children) {
+    if (!(mesh instanceof THREE.InstancedMesh)) continue;
+    expect(mesh.count).toBeLessThanOrEqual(mesh.instanceMatrix.count);
+    for (let i = 0; i < mesh.count; i++) {
+      const m = new THREE.Matrix4();
+      mesh.getMatrixAt(i, m);
+      const y = m.elements[13],
+        h = m.elements[5];
+      if (mesh.geometry instanceof THREE.RingGeometry) rings.push(y);
+      else if (mesh.geometry instanceof THREE.BoxGeometry) {
+        if (Math.abs(m.elements[0] - 4.48) < 0.001) mats.push(y + h / 2);
+        if (Math.abs(Math.hypot(m.elements[8], m.elements[10]) - 0.18 * 0.6) < 0.001)
+          bands.push(y + h / 2);
+      }
+    }
+  }
+  expect(mats).toHaveLength(layout.desks.length);
+  expect(Math.max(...mats)).toBeLessThanOrEqual(0.02);
+  expect(bands).toHaveLength(1);
+  expect(Math.min(...bands)).toBeGreaterThan(Math.max(...mats));
+  expect(Math.max(...bands)).toBeLessThan(YOU_MARKER_Y);
+  expect(rings.length).toBeGreaterThan(2);
+  expect(Math.min(...rings)).toBeGreaterThan(YOU_MARKER_Y);
+  meshes.dispose();
+});
 
 it("選択・近接・状態更新は家具を維持し、Compare と施錠の変更だけを反映する", () => {
   const input = {
@@ -894,12 +934,17 @@ async function checkFallback(){
   setAvatars(null);
   assert(!notice() && !fallback,"stale fallback after reset");
 }
+function checkAssignments(){
+ const labels=[...document.querySelectorAll("[data-space-slot] button[aria-label]")].map(b=>b.ariaLabel);
+ for(const name of ["Claude","Codex","Gemini","Grok","YOU"])assert(labels.includes(ja?name+" 用の .vrm をアップロード":"Upload .vrm for "+name),"upload "+name);
+ assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
+}
 async function run(){
   await wait(()=>renders>=24 || fallback,"VRM render");
   assert(!fallback,"fallback "+fallback);
   if(visual.startsWith("dialog")){
  window.fetch=async()=>Response.json({ok:true,slots:{openai:"a",google:"b"},variants:{"codex-dev":"a"},assets:["a","b"].map((id,i)=>({id,name:i?"Iris.vrm":"Nova.vrm",byteLength:3400000,vrmVersion:"1.0"}))});
- setLocal(true);setOpen(true);await wait(()=>saved(),"dialog");get("dialog input[list]").focus();return;
+ setLocal(true);setOpen(true);await wait(()=>saved(),"dialog");checkAssignments();get("dialog input[list]").focus();return;
  }
  if(visual==="startup"){
     assert(!selected&&get("[data-space-context-dock]")?.innerText.includes("ask"),"pending jump lost");
@@ -1035,6 +1080,7 @@ if(visual.includes("-")){
   get("dialog button[data-variant=primary]").click();
   await wait(()=>saved().variants["codex-dev"]==="google","model");
   assert(get("[data-space-asset=google]").innerText.includes("codex-dev"),"variant usage");
+  checkAssignments();
   if(location.hash==="#dialog")return;
   get("[data-space-variant] button").click();
   await wait(()=>!saved().variants["codex-dev"],"remove model");
@@ -1201,7 +1247,12 @@ it.skipIf(!chrome)(
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);
-    if (process.env.SPACE_SCREENSHOTS)
+    const screenshots =
+      process.env.SPACE_SCREENSHOTS === "1"
+        ? fileURLToPath(new URL("../../../out/space/", import.meta.url))
+        : process.env.SPACE_SCREENSHOTS;
+    if (screenshots) await mkdir(screenshots, { recursive: true });
+    if (screenshots)
       for (const name of [
         "dialog-en",
         "dialog-ja",
@@ -1212,12 +1263,7 @@ it.skipIf(!chrome)(
         "overview-ja",
         "drawer-ja",
       ]) {
-        await runChrome(
-          chrome ?? "",
-          args,
-          `${url}#${name}`,
-          join(process.env.SPACE_SCREENSHOTS, `${name}.png`),
-        );
+        await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
       }
   },
   180_000,

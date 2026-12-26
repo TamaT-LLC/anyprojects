@@ -1,5 +1,7 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  Unassign: "Unassign",
+  "Upload .vrm for {p0}": "Upload .vrm for {p0}",
   "Upload for {p0}": "Upload for {p0}",
   "Clear assignments for {p0}?": "Clear assignments for {p0}?",
   "Delete this file?": "Delete this file?",
@@ -2571,6 +2573,8 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  Unassign: "解除",
+  "Upload .vrm for {p0}": "{p0} 用の .vrm をアップロード",
   "Upload for {p0}": "アップロード先 {p0}",
   "Clear assignments for {p0}?": "{p0} の割り当てを解除して削除しますか？",
   "Delete this file?": "このファイルを削除しますか？",

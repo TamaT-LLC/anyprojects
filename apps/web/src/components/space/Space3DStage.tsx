@@ -384,7 +384,7 @@ export function Space3DStage(p: Space3DStageProps) {
         >
           <Select
             aria-label={tr("Go to room or agent")}
-            style={{ "max-width": "9rem" }}
+            style={{ width: "13rem", "max-width": "100%" }}
             value=""
             onChange={(e) => {
               const value = e.currentTarget.value;

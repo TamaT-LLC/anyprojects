@@ -44,8 +44,10 @@ const empty: SpaceAvatarState = { slots: {}, variants: {}, assets: [] };
 
 export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
   const tr = (key: Parameters<typeof spaceText>[1]) => spaceText(p.locale, key);
-  const format = (key: "Upload for {p0}" | "Clear assignments for {p0}?", value: string) =>
-    (p.locale === "ja" ? ja : en)[key].replace("{p0}", () => value);
+  const format = (
+    key: "Upload .vrm for {p0}" | "Upload for {p0}" | "Clear assignments for {p0}?",
+    value: string,
+  ) => (p.locale === "ja" ? ja : en)[key].replace("{p0}", () => value);
   const listId = createUniqueId();
   function usages(id: string) {
     return [
@@ -260,7 +262,12 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                             {tr("Reset")}
                           </Button>
                         </div>
-                        <Button size="sm" disabled={busy()} onClick={() => file.click()}>
+                        <Button
+                          size="sm"
+                          disabled={busy()}
+                          aria-label={format("Upload .vrm for {p0}", title)}
+                          onClick={() => file.click()}
+                        >
                           {tr("Upload .vrm…")}
                         </Button>
                         <input
@@ -319,7 +326,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                     tr("Use family slot"),
                   )}
                   <Button size="sm" disabled={busy()} onClick={() => assign({ modelId }, "")}>
-                    {tr("Remove")}
+                    {tr("Unassign")}
                   </Button>
                 </div>
               )}
