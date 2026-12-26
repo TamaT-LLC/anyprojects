@@ -1434,7 +1434,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           data-arena-adopt={workerId}
                           class="ap-choose"
                           disabled={locked(entry())}
-                          aria-label={tr("Choose {p0}", { p0: labelFor(entry()) })}
+                          aria-label={
+                            workspace()
+                              ? tr("Select this result")
+                              : tr("Choose {p0}", { p0: labelFor(entry()) })
+                          }
                           aria-haspopup="dialog"
                           onClick={() => {
                             setDecision({ threadId: workerId, revision: revision(entry()) });

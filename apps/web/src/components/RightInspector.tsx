@@ -446,6 +446,30 @@ export interface RightInspectorProps {
   readonly onResolveDecision?: ((input: ResolveDecisionFormInput) => void) | undefined;
 }
 
+export function reviewWorkspacePath({
+  reviewThread: thread,
+  localChatsPath,
+  localProjectsPath,
+}: Pick<RightInspectorProps, "reviewThread" | "localChatsPath" | "localProjectsPath">) {
+  if (!thread) return undefined;
+  const root = thread.role === "chat" ? localChatsPath : localProjectsPath;
+  if (!root) return undefined;
+  const sep = root.includes("\\") ? "\\" : "/";
+  if (thread.role === "chat") return [root, thread.id, "workspace"].join(sep);
+  if (thread.repoId) return undefined;
+  if (thread.role === "worker" && thread.origin === "arena" && thread.repoId === null) {
+    if (!root.endsWith(`${sep}projects`)) return undefined;
+    return [`${root.slice(0, -"projects".length)}workspaces`, thread.projectId, thread.id].join(
+      sep,
+    );
+  }
+  return [
+    root,
+    thread.projectId,
+    ...(thread.role === "worker" ? ["workers", thread.id] : ["workspace"]),
+  ].join(sep);
+}
+
 export function RightInspector(props: RightInspectorProps) {
   const pendingApprovals = () =>
     props.activity.permissions.length + props.activity.pendingPrivileged.length;
@@ -498,17 +522,6 @@ export function RightInspector(props: RightInspectorProps) {
     props.reviewThread?.finishSummary?.trim() ||
     props.reviewThread?.latestCheckpointSummary?.trim();
 
-  const chatWorkspacePath = (thread: Thread | undefined) =>
-    thread?.role === "chat" && props.localChatsPath
-      ? `${props.localChatsPath}/${thread.id}/workspace`
-      : undefined;
-  const reviewWorkspacePath = () => {
-    const thread = props.reviewThread;
-    if (thread?.role === "chat") return chatWorkspacePath(thread);
-    if (!thread || thread.repoId || !props.localProjectsPath) return undefined;
-    const suffix = thread.role === "worker" ? `workers/${thread.id}` : "workspace";
-    return `${props.localProjectsPath}/${thread.projectId}/${suffix}`;
-  };
   const serverSetupScript = () => props.activeProject?.worktreeSetupScript ?? "";
 
   const effectiveSetupScriptDraft = () => {
@@ -1055,7 +1068,7 @@ export function RightInspector(props: RightInspectorProps) {
                     <Show
                       when={reviewFolder()}
                       fallback={
-                        <Show when={reviewWorkspacePath()}>
+                        <Show when={reviewWorkspacePath(props)}>
                           {(path) => (
                             <div>
                               <p>{tr("Local folder · Created on first use")}</p>
