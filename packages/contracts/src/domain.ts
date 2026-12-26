@@ -441,6 +441,8 @@ export interface ProjectThreadSummary {
   readonly remindAt: number | null;
   readonly worktreeBranch?: string | null;
   readonly pendingPermissionCount: number;
+  readonly pendingInteractiveCount?: number;
+  readonly pendingInteractive?: readonly HtmlArtifactSummary[];
   readonly pendingElicitationCount?: number;
   readonly pendingPrivilegedCount?: number;
   readonly conflictCount: number;

@@ -540,3 +540,34 @@ it("renders only active progress and keeps completed edits accessible in NextAct
     await server.close();
   }
 });
+
+it("操作待ちの Worker は重複集計せず、別プロジェクトの画面は除く", () => {
+  const t = worker("t", "needs_input");
+  const summary = { ...t, conflictCount: 0, pendingPermissionCount: 0, pendingInteractiveCount: 2 };
+  expect(
+    projectActivity({
+      ...empty,
+      threads: [t],
+      threadSummaries: { t: summary, b: { ...summary, id: "b", projectId: "b" } },
+    }),
+  ).toMatchObject({ attention: 2, pendingInteractiveCount: 2, waiting: [] });
+});
+
+it("Global Home はプロジェクトを横断して表示中のスレッドのみ集計する", () => {
+  const t = {
+    ...worker("t", "idle"),
+    pendingInteractiveCount: 1,
+    pendingPermissionCount: 0,
+    conflictCount: 0,
+  };
+  const activity = projectActivity({
+    ...empty,
+    projectId: "@global",
+    threadSummaries: {
+      t,
+      b: { ...t, id: "b", projectId: "b", pendingInteractiveCount: 2 },
+      archived: { ...t, id: "archived", status: "archived" },
+    },
+  });
+  expect(activity.attention).toBe(3);
+});

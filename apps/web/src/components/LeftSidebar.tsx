@@ -350,7 +350,9 @@ export function groupProjectTreeThreads(params: {
       status: thread.status,
       readOnly: thread.readOnly === true,
       remindAt: thread.remindAt,
-      pendingPermissionCount: params.pendingPermissionCountByThread[thread.id] ?? 0,
+      pendingPermissionCount:
+        (params.pendingPermissionCountByThread[thread.id] ?? 0) +
+        (params.threadSummaries[thread.id]?.pendingInteractiveCount ?? 0),
       conflictCount,
       createdAt: thread.createdAt,
       thread,
@@ -368,7 +370,7 @@ export function groupProjectTreeThreads(params: {
       effectiveLoadedProjectId !== null &&
       effectiveLoadedProjectId !== "" &&
       summary.projectId === effectiveLoadedProjectId;
-    if (seenIds.has(summary.id) || isLoadedProject) {
+    if (seenIds.has(summary.id) || (isLoadedProject && !summary.pendingInteractiveCount)) {
       continue;
     }
     seenIds.add(summary.id);
@@ -386,7 +388,8 @@ export function groupProjectTreeThreads(params: {
       pendingPermissionCount:
         summary.pendingPermissionCount +
         (summary.pendingPrivilegedCount ?? 0) +
-        (summary.pendingElicitationCount ?? 0),
+        (summary.pendingElicitationCount ?? 0) +
+        (summary.pendingInteractiveCount ?? 0),
       conflictCount: summary.conflictCount,
       ...(summary.interruptedByRestart === true ? { interruptedByRestart: true } : {}),
       createdAt: summary.updatedAt,
@@ -975,13 +978,16 @@ export function LeftSidebar(props: LeftSidebarProps) {
     };
     const showStatus = () =>
       !coordinator() && (!chat() || (status() !== "idle" && status() !== "completed"));
+    const hasBlockingRequest = () =>
+      (item()?.pendingPermissionCount ?? 0) >
+      (props.threadSummaries[id]?.pendingInteractiveCount ?? 0);
     const canMove = () =>
       chat() &&
       props.isConnected &&
       props.canEdit &&
       !props.movingChat &&
       !chatMoveBlockedReason(status()) &&
-      !item()?.pendingPermissionCount;
+      !hasBlockingRequest();
     const source = (): MovableChat | undefined => {
       const t = item();
       if (t?.role !== "chat") return;
@@ -1094,10 +1100,17 @@ export function LeftSidebar(props: LeftSidebarProps) {
                   </Show>
                 </span>
               </Show>
-              <Show when={!coordinator() && item()?.pendingPermissionCount}>
+              <Show
+                when={
+                  (!coordinator() || props.threadSummaries[id]?.pendingInteractiveCount) &&
+                  item()?.pendingPermissionCount
+                }
+              >
                 {(n) => (
                   <span class="shrink-0 text-xs text-amber-300">
-                    {tr(n() === 1 ? "{count} approval" : "{count} approvals", { count: n() })}
+                    {props.threadSummaries[id]?.pendingInteractiveCount
+                      ? tr("{p0} pending", { p0: n() })
+                      : tr(n() === 1 ? "{count} approval" : "{count} approvals", { count: n() })}
                   </span>
                 )}
               </Show>
@@ -1160,8 +1173,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                     props.threadSummaries[id]?.library?.version ??
                     0,
                 },
-                blocked: () =>
-                  !!chatMoveBlockedReason(status()) || !!item()?.pendingPermissionCount,
+                blocked: () => !!chatMoveBlockedReason(status()) || hasBlockingRequest(),
               });
             }}
           >
@@ -1341,6 +1353,9 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 const isActive = () => isActiveProject(projectId);
                 const expanded = () => isProjectExpanded(projectId);
                 const projectItems = () => treeByProject()[projectId] ?? [];
+                const hasSurfaces = createMemo(() =>
+                  projectItems().some((t) => props.threadSummaries[t.id]?.pendingInteractiveCount),
+                );
                 const stats = createMemo(
                   () => computeProjectAggregateStatus(projectItems()),
                   undefined,
@@ -1785,13 +1800,21 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         >
                           <button
                             type="button"
-                            title={tr("{p0} awaiting permission — click to review", {
-                              p0: stats().pendingPermissionCount,
-                            })}
-                            aria-label={tr("Review {p0} pending permissions in {p1}", {
-                              p0: stats().pendingPermissionCount,
-                              p1: project()?.name ?? projectId,
-                            })}
+                            title={
+                              hasSurfaces()
+                                ? tr("{p0} pending", { p0: stats().pendingPermissionCount })
+                                : tr("{p0} awaiting permission — click to review", {
+                                    p0: stats().pendingPermissionCount,
+                                  })
+                            }
+                            aria-label={
+                              hasSurfaces()
+                                ? `${project()?.name ?? projectId} · ${tr("{p0} pending", { p0: stats().pendingPermissionCount })}`
+                                : tr("Review {p0} pending permissions in {p1}", {
+                                    p0: stats().pendingPermissionCount,
+                                    p1: project()?.name ?? projectId,
+                                  })
+                            }
                             onClick={(ev) => {
                               ev.stopPropagation();
                               const awaitingItem = projectItems().find(

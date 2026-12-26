@@ -494,6 +494,7 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
     null,
   );
   const [projectCreateError, setProjectCreateError] = createSignal<string>();
+  const [surfaceTarget, setSurfaceTarget] = createSignal<{ threadId: string; id: string }>();
   const [focusThreadId, setFocusThreadId] = createSignal<string>();
   const [hasPendingAttachments, setHasPendingAttachments] = createSignal(false);
 
@@ -2609,6 +2610,8 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
                       lastError={store.state.lastError}
                       isConnected={isWorkspaceCurrent()}
                       mobileSyncNotice={mobileSyncNotice()}
+                      surfaceTarget={surfaceTarget()}
+                      onSurfaceLocated={() => setSurfaceTarget(undefined)}
                       focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
                       onComposerFocused={() => setFocusThreadId(undefined)}
                       hasProjectGoal={!!projectContext().docs.goal?.sections.length}
@@ -2774,6 +2777,13 @@ function Workspace(props: { readonly runtime: HostRuntime; readonly pool?: HostS
               </Show>
             </main>
             <RightInspector
+              onLocateSurface={(threadId, id) => {
+                const projectId = store.state.threadSummaries[threadId]?.projectId;
+                if (projectId && projectId !== store.state.projectId)
+                  handleSelectProjectThread(projectId, threadId);
+                else handleSelectThread(threadId);
+                setSurfaceTarget({ threadId, id });
+              }}
               desktopUpdate={desktopUpdate()}
               reviewGuides={wsClient.reviewGuides}
               requestVerification={wsClient.requestVerification}

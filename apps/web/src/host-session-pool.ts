@@ -94,12 +94,15 @@ function monitorHost(runtime: HostRuntime, id: string, bridge: DesktopHostsBridg
           )
             return { ...t };
           const items = pending(t.id);
+          const pendingElicitationCount = items.question.length;
+          for (const surface of t.pendingInteractive ?? [])
+            items.question.push({ id: surface.id, untrusted: surface.untrusted });
           return {
             ...t,
             pending: items,
             pendingPermissionCount: items.approval.length - (privilegedCounts.get(t.id) ?? 0),
             pendingPrivilegedCount: privilegedCounts.get(t.id) ?? 0,
-            pendingElicitationCount: items.question.length,
+            pendingElicitationCount,
           };
         });
     });

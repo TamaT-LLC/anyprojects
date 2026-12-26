@@ -19,13 +19,14 @@ function fixture() {
  <button onclick="anyprojects.draft({name:field.value,amount:NaN});anyprojects.requestSubmit()">不正な数値</button>
  <button onclick="for(let i=61;i<=120;i++)anyprojects.draft({name:field.value,amount:i})">数量を更新</button>
  <script>addEventListener("anyprojects:state",e=>field.value=e.detail.values.name??"")</script>`;
-  const projectId = "@chats",
+  const recipes = location.hash === "#recipes";
+  const projectId = recipes ? "operations" : "@chats",
     threadId = "example";
   const thread = {
     id: threadId,
     projectId,
     title: "候補を選ぶ",
-    role: "chat",
+    role: recipes ? "coordinator" : "chat",
     origin: "primary",
     status: "idle",
     preferredEngine: "codex",
@@ -62,7 +63,18 @@ function fixture() {
   };
   const state = {
     projectId,
-    projects: {},
+    projects: recipes
+      ? {
+          operations: {
+            id: projectId,
+            name: "Operations",
+            defaultCoordinatorEngine: "codex",
+            defaultWorkerEngine: "codex",
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        }
+      : {},
     threads: { [threadId]: thread },
     threadSummaries: { [threadId]: thread },
     turns: {},
@@ -95,6 +107,28 @@ function fixture() {
           this.onmessage?.({ data: JSON.stringify({ requestId: f.requestId, ...m }) }),
         );
       if (f.t === "subscribe") {
+        if (recipes && f.projectId !== projectId) {
+          reply({
+            t: "snapshot",
+            epoch: "test",
+            seq,
+            state: {
+              ...state,
+              projectId: "@chats",
+              threads: {},
+              items: {},
+              timeline: {},
+              threadSummaries: {
+                [threadId]: {
+                  ...thread,
+                  pendingInteractiveCount: 1,
+                  pendingInteractive: [artifact],
+                },
+              },
+            },
+          });
+          return;
+        }
         reply({ t: "snapshot", epoch: "test", seq, state });
         window.setTrust = (trustLevel) => {
           const id = `turn-${++seq}`;
@@ -227,6 +261,16 @@ try {
     if (!(await evaluate("!!document.querySelector('[data-open-surface]')")))
       await click("button[data-thread-id=example]");
     await wait("!!document.querySelector('[data-open-surface]')");
+    if (!(await evaluate("!!document.querySelector('[data-locate-surface=demo]')")))
+      await click("[data-open-inbox]");
+    await wait("!!document.querySelector('[data-locate-surface=demo]')");
+    assert.equal(
+      await evaluate("document.querySelectorAll('[data-interactive-inbox] iframe').length"),
+      0,
+    );
+    await screenshot("inbox");
+    await click("[data-locate-surface=demo]");
+    await wait("document.activeElement?.dataset.htmlArtifactId==='demo'");
     await click("[data-open-surface]");
     await wait("!!document.querySelector('.ap-surface-pane pre')");
     assert.equal(await evaluate("document.querySelectorAll('.ap-surface-pane iframe').length"), 0);
@@ -359,6 +403,25 @@ try {
   await click("[data-discard-surface-draft]");
   assert.equal(await evaluate("!!document.querySelector('[data-discard-surface-draft]')"), false);
   assert.equal(await evaluate("commands.length"), 1);
+  await call("Page.navigate", { url: `${harness.origin}/?mode=recipes#recipes` });
+  await wait("!!document.querySelector('[data-project-node=operations] button[title=Operations]')");
+  await click("[data-project-node=operations] button[title=Operations]");
+  await wait("!!document.querySelector('.ap-subscriptions button')");
+  await click(".ap-subscriptions button");
+  await wait("document.querySelectorAll('[data-cron-recipe]').length===4");
+  for (const [index, schedule, tool] of [
+    [2, "0 9 * * 1-5", "list_workers"],
+    [3, "0 10 * * 1", "propose_routing_update"],
+  ]) {
+    await evaluate(`document.querySelectorAll('[data-cron-recipe]')[${index}].click()`);
+    await wait(`document.querySelector('#ap-right form textarea')?.value.includes('${tool}')`);
+    assert.equal(
+      await evaluate("document.querySelector('[data-cron-valid]').previousElementSibling.value"),
+      schedule,
+    );
+    assert.equal(await evaluate("commands.length"), 0);
+    await screenshot(`recipe-${index}`);
+  }
   console.log(
     "Chrome でソース限定、クリック起動、入力、同一 iframe と contentWindow、不正入力の阻止と再起動、閉じる直前の入力の復元、信頼回復後の明示起動、親確認、明示送信 1 回、背景化・再読み込み時の停止、停止直前の最終値、新版からの競合破棄を確認",
   );

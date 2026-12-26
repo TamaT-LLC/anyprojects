@@ -814,8 +814,35 @@ describe("Phase 3 Elicitation Form Model, Store, Activity & SolidJS Dock UI", ()
     const chatThread = makeThread("chat-1", { projectId: CHAT_SCOPE, role: "chat" });
     const selectedThreads: string[] = [];
     const onResolveDecision = vi.fn();
+    const locate = vi.fn();
     const inbox = harness.mountInboxPanel({
+      onLocateSurface: locate,
       activity: projectActivity({
+        threadSummaries: {
+          "chat-1": {
+            ...chatThread,
+            conflictCount: 0,
+            pendingPermissionCount: 0,
+            pendingInteractiveCount: 1,
+            pendingInteractive: [
+              {
+                kind: "interactive",
+                id: "card",
+                surfaceId: "plan",
+                revision: 2,
+                threadId: "chat-1",
+                projectId: CHAT_SCOPE,
+                turnId: "turn",
+                ordinal: 2,
+                title: "候補の確認",
+                byteLength: 1,
+                sha256: "a".repeat(64),
+                untrusted: true,
+                createdAt: 2,
+              },
+            ],
+          },
+        },
         projectId: CHAT_SCOPE,
         threads: [chatThread],
         tasks: [],
@@ -855,6 +882,9 @@ describe("Phase 3 Elicitation Form Model, Store, Activity & SolidJS Dock UI", ()
       onCancelReminder: () => undefined,
     });
 
+    const locateBtn = findOne(inbox.root, (n) => hasProp(n, "data-locate-surface", "card"));
+    (locateBtn.props["onClick"] as () => void)();
+    expect(locate).toHaveBeenCalledWith("chat-1", "card");
     const jumpBtn = findOne(inbox.root, (n) => hasProp(n, "data-elicitation-jump", "el-multi"));
     (jumpBtn.props["onClick"] as () => void)();
     expect(selectedThreads).toEqual(["chat-1"]);

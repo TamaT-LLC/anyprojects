@@ -358,6 +358,7 @@ export interface RightInspectorProps {
   readonly manualWorkerCount?: number | undefined;
   readonly hasUnsavedContextDraft?: boolean | undefined;
   readonly hasUnsavedPrDraft?: boolean | undefined;
+  readonly onLocateSurface?: ((threadId: string, id: string) => void) | undefined;
   readonly onSelectThread: (threadId: string) => void;
   readonly onOpenCoordinatorForTask?: (() => void) | undefined;
   readonly onResolvePermission: (permissionId: string, decision: PermissionDecision) => void;
@@ -1187,6 +1188,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "inspector"}>
               <LazyPanelBoundary label={tr("Loading inbox…")}>
                 <InspectorInboxPanel
+                  onLocateSurface={props.onLocateSurface}
                   activity={props.activity}
                   selectedThread={selectedThread()}
                   threads={props.threads}

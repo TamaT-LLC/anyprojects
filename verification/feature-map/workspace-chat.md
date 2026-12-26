@@ -32,6 +32,8 @@ For projects that are not loaded, notifications for `untrusted` approval request
 
 ## Interactive surfaces
 
+Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of each surface per thread. Open in conversation focuses the original card. Submission clears the entry until a newer revision arrives. Archived and trashed threads are excluded. `[data-interactive-inbox] [data-locate-surface]` → `[data-html-artifact-id]`.
+
 1. Select `[data-open-surface]` on a `[data-interactive]` card. In `source-only` mode verify that `[data-surface-pane]` shows source with submission disabled.
 2. On supported Desktop, use `[data-surface-start]` and edit a value. Resize across 1059 px and check that the iframe and its contentWindow survive. Switch hosts and check the unsaved warning and stopped frame.
 3. Open `[data-surface-review]` and verify every label and value. Only `[data-surface-submit]` sends. Verify that busy, old, untrusted and supervisor views cannot submit. Reopening a submitted revision requires explicit resubmission.
