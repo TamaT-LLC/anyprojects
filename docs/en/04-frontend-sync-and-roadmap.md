@@ -185,3 +185,9 @@ Verify keeps all four tabs accessible, even with zero results. From the reposito
 ## Drafts with attachments
 
 Allocate a new chat thread ID before upload and reuse it for StartChat. Clear pending attachments on target changes. Release preview URLs on removal, send, and unmount. Prefer text when clipboard contains both text and images. Report failed transfers and remove them from the queue so remaining files can send. Load sent images near the viewport. Render sent attachments from MessageItem attachments outside the body delta stream.
+
+## Lean UI foundation
+
+Web colors, radii, and typography live in `apps/web/src/tokens.css` and are shared by Button, Card, Dialog, Field, Badge, Notice, and CodeWell in `components/ui/`. Cards with both privileged actions and untrusted input use a solid amber frame and a dashed inner rail, with provenance outside the body. Green is reserved for successful verification and healthy connections.
+
+`pnpm verify` checks colors, arbitrary utility values, width conditions, and new CSS files. Files absent from `tools/ui-style-baseline.json` have a zero allowance. After reducing existing violations, run `node tools/check-ui-style.mjs --write-baseline` to lower the caps.

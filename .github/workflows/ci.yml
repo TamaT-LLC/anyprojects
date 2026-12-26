@@ -42,6 +42,10 @@ jobs:
         shell: bash
         run: pnpm lint:oxlint
 
+      - name: Verify UI style
+        shell: bash
+        run: pnpm verify:ui-style
+
       - name: Run TypeScript typecheck
         shell: bash
         run: pnpm typecheck
