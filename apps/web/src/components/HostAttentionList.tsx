@@ -2,6 +2,7 @@ import { For, Show } from "solid-js";
 import type { AttentionKind } from "../host-attention.js";
 import type { HostSessionPool } from "../host-session-pool.js";
 import { t as tr } from "../i18n/index.js";
+import { Badge } from "./ui/index.js";
 
 const titles = {
   approval: "Approvals",
@@ -17,9 +18,9 @@ export function HostAttentionList(props: { pool: HostSessionPool }) {
     <section
       aria-label={tr("Other hosts")}
       data-host-attention-list=""
-      class="mb-3 space-y-1 border-b border-white/10 pb-3"
+      class="mb-3 space-y-1 border-b border-(--border-subtle) pb-3"
     >
-      <h3 class="px-2 pb-1 text-[11px] font-semibold text-zinc-400">{tr("Other hosts")}</h3>
+      <h3 class="px-2 pb-1 text-xs font-semibold text-(--fg-muted)">{tr("Other hosts")}</h3>
       <For each={props.pool.otherHosts().map((row) => row.id)}>
         {(id) => {
           const row = () => props.pool.otherHosts().find((host) => host.id === id);
@@ -36,7 +37,7 @@ export function HostAttentionList(props: { pool: HostSessionPool }) {
               type="button"
               data-host-id={id}
               title={`${row()?.name ?? id} · ${detail()}`}
-              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-white/5 focus-visible:outline-sky-400"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-(--bg-raised) focus-visible:outline-(--accent-fg)"
               onClick={() => {
                 const thread = item()?.thread;
                 props.pool.navigate({
@@ -47,15 +48,24 @@ export function HostAttentionList(props: { pool: HostSessionPool }) {
               }}
             >
               <span class="min-w-0 flex-1">
-                <span class="block truncate font-medium text-zinc-200">{row()?.name ?? id}</span>
-                <span
-                  class={`block truncate text-[11px] ${row()?.issue || item()?.kind === "failed" ? "text-rose-300" : item() ? "text-amber-200" : "text-zinc-400"}`}
-                >
-                  {detail()}
+                <span class="block truncate font-medium text-(--fg-default)">
+                  {row()?.name ?? id}
                 </span>
+                <Badge
+                  tone={
+                    row()?.issue || item()?.kind === "failed"
+                      ? "danger"
+                      : item()
+                        ? "accent"
+                        : "neutral"
+                  }
+                  class="max-w-full"
+                >
+                  <span class="truncate">{detail()}</span>
+                </Badge>
               </span>
               <Show when={item()}>
-                <span aria-hidden="true" class="text-zinc-500">
+                <span aria-hidden="true" class="text-(--fg-muted)">
                   ›
                 </span>
               </Show>

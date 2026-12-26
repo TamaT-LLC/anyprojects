@@ -2,6 +2,7 @@ import { DEVICE_TOKEN_SCHEME } from "@anyprojects/contracts";
 import { createMemo, createSignal, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { isPlausiblePairingToken, type RemoteAuthState } from "../remote-auth.js";
+import { Button, Input } from "./ui/index.js";
 
 export interface RemotePairingGateProps {
   readonly authState: Exclude<RemoteAuthState, "ok">;
@@ -47,26 +48,26 @@ export function RemotePairingGate(props: RemotePairingGateProps) {
   };
 
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/85 p-4 backdrop-blur-sm">
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-(--bg-well)/85 p-4 backdrop-blur-sm">
       <div
         role="dialog"
         aria-modal="true"
         aria-label={tr("Remote Pairing Required")}
         data-remote-auth-state={props.authState}
-        class="w-full max-w-md space-y-3 rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl"
+        class="w-full max-w-md space-y-3 rounded-2xl border border-(--border-strong) bg-(--bg-canvas) p-5 shadow-2xl"
       >
         <div class="space-y-1">
-          <h2 class="text-[15px] font-semibold text-zinc-50">
+          <h2 class="text-base font-semibold text-(--fg-default)">
             {props.authState === "remoteRevoked"
               ? tr("Device Access Revoked")
               : tr("Remote Pairing Required")}
           </h2>
-          <p class="text-[12px] leading-relaxed text-zinc-400">
+          <p class="text-xs leading-relaxed text-(--fg-muted)">
             {describeRemoteAuthState(props.authState, props.hadToken)}
           </p>
         </div>
         <form onSubmit={handleSubmit} class="space-y-2">
-          <input
+          <Input
             type="password"
             autocomplete="off"
             spellcheck={false}
@@ -74,29 +75,37 @@ export function RemotePairingGate(props: RemotePairingGateProps) {
             placeholder={`${DEVICE_TOKEN_SCHEME}…`}
             value={token()}
             onInput={(ev) => setToken(ev.currentTarget.value)}
-            class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-[12.5px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
+            class="w-full font-mono"
           />
           <Show when={token().trim().length > 0 && !tokenLooksValid()}>
-            <p class="text-[11px] text-amber-300">
+            <p class="text-xs text-(--privileged-fg)">
               {tr("Pairing tokens start with")} {DEVICE_TOKEN_SCHEME} {tr("and contain no spaces.")}
             </p>
           </Show>
-          <button
+          <Button
+            size="sm"
             type="submit"
             disabled={!tokenLooksValid()}
-            class="w-full rounded-lg bg-sky-600 px-3 py-2 text-[12.5px] font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+            variant="primary"
+            class="w-full h-auto min-h-8 py-1 whitespace-normal"
           >
             {tr("Connect with Pairing Token")}
-          </button>
+          </Button>
         </form>
         <Show when={props.onManageHosts}>
           {(manage) => (
-            <button type="button" class="text-sm text-sky-300 underline" onClick={() => manage()()}>
+            <Button
+              size="sm"
+              type="button"
+              variant="ghost"
+              class="shrink-0"
+              onClick={() => manage()()}
+            >
               {tr("Manage hosts")}
-            </button>
+            </Button>
           )}
         </Show>
-        <p class="text-[10.5px] text-zinc-500">
+        <p class="text-xs text-(--fg-muted)">
           {tr(
             "The token is kept in memory for this tab only and is never saved to browser storage.",
           )}
