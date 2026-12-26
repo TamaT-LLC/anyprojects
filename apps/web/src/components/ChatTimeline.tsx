@@ -508,7 +508,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly isConnected: boolean;
   readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
   readonly surfaceTarget?: { threadId: string; id: string } | undefined;
-  readonly onSurfaceLocated?: () => void;
+  readonly onSurfaceLocationEnd?: () => void;
   readonly focusComposer: boolean;
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;
@@ -1901,8 +1901,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const target = props.surfaceTarget;
     if (!target || target.threadId !== props.thread?.id || props.historyLoading) return;
     if (!visibleIds().includes(target.id)) {
-      if (props.hasMoreHistory && !props.loadingOlderHistory && !props.olderHistoryError)
-        props.onLoadOlderHistory?.();
+      if (props.loadingOlderHistory) return;
+      if (!props.hasMoreHistory || props.olderHistoryError || !props.onLoadOlderHistory?.())
+        props.onSurfaceLocationEnd?.();
       return;
     }
     stickToBottom = false;
@@ -1915,8 +1916,8 @@ export function ChatTimeline(props: ChatTimelineProps) {
       if (card) {
         card.focus({ preventScroll: true });
         card.scrollIntoView({ block: "center" });
-        props.onSurfaceLocated?.();
       }
+      props.onSurfaceLocationEnd?.();
     });
   });
   const toggleProgress = (details: HTMLDetailsElement) => {

@@ -95,6 +95,65 @@ function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"):
 }
 
 describe("Workspace SolidJS Store Sync Invariants", () => {
+  it("一覧未取得の操作待ち件数を連続するタイトル変更で失わない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const thread = makeThread();
+    const summary = {
+      ...thread,
+      conflictCount: 0,
+      pendingPermissionCount: 0,
+      pendingInteractiveCount: 2,
+    };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 1,
+      state: makeSnapshot({ threadSummaries: { [thread.id]: summary } }),
+    });
+    for (const seq of [2, 3, 4]) {
+      store.onDelta({
+        t: "delta",
+        seq,
+        prevSeq: seq - 1,
+        ops: [{ op: "thread.upserted", thread: { ...thread, title: String(seq) } }],
+      });
+      expect(store.state.threadSummaries[thread.id]?.pendingInteractiveCount).toBe(2);
+      expect(store.state.threadSummaries[thread.id]?.pendingInteractive).toBeUndefined();
+    }
+  });
+  it("操作画面への移動は対象の選択確定まで待ち、別の移動やキャンセル後に再開しない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const thread = makeThread();
+    const snapshot = (seq: number) =>
+      store.onSnapshot({ t: "snapshot", epoch: "e", seq, state: makeSnapshot() });
+    store.selectSurface(thread.projectId, thread.id, "old");
+    expect(store.surfaceTarget()).toBeUndefined();
+    store.clearSurfaceTarget();
+    snapshot(1);
+    expect(store.surfaceTarget()).toBeUndefined();
+    for (const leave of [
+      () => store.selectThread("other"),
+      () => store.selectArena("compare"),
+      () => store.selectProject("other"),
+    ]) {
+      store.selectSurface(thread.projectId, thread.id, "old");
+      expect(store.surfaceTarget()?.id).toBe("old");
+      leave();
+      store.selectProjectThread(thread.projectId, thread.id);
+      expect(store.surfaceTarget()).toBeUndefined();
+    }
+    store.newChat("@global");
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 2,
+      state: makeSnapshot({ projectId: "@global", threads: {} }),
+    });
+    store.selectSurface(thread.projectId, thread.id, "next");
+    expect(store.surfaceTarget()).toBeUndefined();
+    snapshot(3);
+    expect(store.surfaceTarget()?.id).toBe("next");
+  });
   it("操作画面は最新版だけを集計し、送信・再提示・アーカイブ・ゴミ箱を反映する", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const thread = makeThread();
