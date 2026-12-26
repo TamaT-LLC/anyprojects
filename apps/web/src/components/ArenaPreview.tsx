@@ -7,6 +7,7 @@ import { Icon } from "./Icon.js";
 import { ArenaPreviewFrame } from "./IsolatedHtmlFrame.js";
 import type { createPreviewBridge } from "./isolated-html.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
+import { Button } from "./ui/index.js";
 
 export { createPreviewBridge } from "./isolated-html.js";
 
@@ -109,10 +110,10 @@ export function ArenaPreview(props: {
                   )}
                 </p>
                 <Show when={props.canPrepare}>
-                  <button type="button" class="ap-compare-button" onClick={props.onPrepare}>
+                  <Button type="button" variant="secondary" onClick={props.onPrepare}>
                     <Icon name={MessageSquarePlus} size={14} />
                     {tr("Draft a preview request")}
-                  </button>
+                  </Button>
                 </Show>
               </Show>
             </Show>
@@ -144,7 +145,10 @@ export function ArenaPreview(props: {
           when={editing()}
           fallback={
             <div class="ap-preview-caption">
-              <span classList={{ "ap-caution": old() }} title={props.attached ?? source()?.entry}>
+              <span
+                style={{ color: old() ? "var(--privileged-fg)" : undefined }}
+                title={props.attached ?? source()?.entry}
+              >
                 {props.attached
                   ? tr("Attached · {p0}", { p0: props.attached })
                   : source()

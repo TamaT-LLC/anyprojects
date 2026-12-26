@@ -25,7 +25,7 @@ export function ConfirmationDialog(props: {
       closeOnBackdrop={false}
       onClose={props.onClose}
       title={<span class="block pr-10 wrap-anywhere">{props.title}</span>}
-      class="ap-confirm-dialog ap-scroll space-y-4 wrap-anywhere"
+      class="ap-scroll space-y-4 wrap-anywhere"
     >
       <Button
         type="button"

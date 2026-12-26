@@ -94,6 +94,19 @@
     font-weight: var(--weight-semibold);
     margin-bottom: 16px;
   }
+  .ap-ui-dialog > p {
+    margin-block: 8px 16px;
+    line-height: 1.55;
+  }
+  .ap-ui-dialog > footer,
+  .ap-ui-dialog > :is(form, section, div) > footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 20px;
+  }
   .ap-ui-label {
     display: grid;
     gap: 6px;

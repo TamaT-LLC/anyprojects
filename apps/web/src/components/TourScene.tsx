@@ -11,6 +11,7 @@ import {
 } from "lucide";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
+import { Button } from "./ui/index.js";
 import "../tour.css";
 import { Icon } from "./Icon.js";
 
@@ -256,30 +257,30 @@ export function TourScene(props: {
       </div>
       <Show when={last() && props.onStart}>
         {(start) => (
-          <button type="button" class="ap-choose w-full" onClick={start()}>
+          <Button type="button" variant="primary" class="w-full" onClick={start()}>
             {tr("Create a new project")}
-          </button>
+          </Button>
         )}
       </Show>
       <footer>
         <button type="button" class="ap-link mr-auto" onClick={props.onGuide}>
           {tr("Guides")}
         </button>
-        <button
+        <Button
           type="button"
-          class="ap-compare-button"
+          variant="secondary"
           disabled={!index()}
           onClick={() => move(index() - 1)}
         >
           {tr("Back")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          class={last() && props.onStart ? "ap-compare-button" : "ap-choose"}
+          variant={last() && props.onStart ? "secondary" : "primary"}
           onClick={() => (last() ? props.onClose() : move(index() + 1))}
         >
           {last() ? tr("Done") : tr("Next")}
-        </button>
+        </Button>
       </footer>
     </div>
   );

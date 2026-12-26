@@ -53,6 +53,7 @@ export function MoveChatDialog(props: {
         </p>
         <div class="ap-destinations ap-scroll">
           <Button
+            class="justify-start text-left"
             type="button"
             aria-pressed={selected() === null}
             onClick={() => setSelected(null)}
@@ -66,6 +67,7 @@ export function MoveChatDialog(props: {
           <For each={targets()}>
             {(p) => (
               <Button
+                class="justify-start text-left"
                 type="button"
                 aria-pressed={selected() === p.id}
                 title={p.name}
@@ -81,6 +83,7 @@ export function MoveChatDialog(props: {
           </For>
           <Show when={!standalone}>
             <Button
+              class="justify-start text-left"
               type="button"
               aria-pressed={selected() === CHAT_SCOPE}
               onClick={() => setSelected(CHAT_SCOPE)}

@@ -13,6 +13,7 @@ import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { Icon } from "./Icon.js";
 import { TourScene } from "./TourScene.js";
+import { Button } from "./ui/index.js";
 
 const project = {
   icon: FolderGit2,
@@ -459,21 +460,21 @@ export function Tour(props: { onClose: () => void; onCreate: (() => void) | unde
             <button type="button" class="ap-link mr-auto" onClick={() => navigate(undefined)}>
               {tr("Choose a goal")}
             </button>
-            <button
+            <Button
               type="button"
-              class="ap-compare-button"
+              variant="secondary"
               disabled={index() === 0}
               onClick={() => navigate(guide(), index() - 1)}
             >
               {tr("Back")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              class="ap-choose"
+              variant="primary"
               onClick={() => (last() ? props.onClose() : navigate(guide(), index() + 1))}
             >
               {last() ? tr("Done") : tr("Next")}
-            </button>
+            </Button>
           </footer>
         </Show>
       </Show>

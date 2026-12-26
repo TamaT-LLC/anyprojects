@@ -379,7 +379,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
         aria-labelledby={titleId}
         data-desktop-hosts-dialog="true"
       >
-        <div class="space-y-4">
+        <section class="space-y-4">
           <header class="flex items-start justify-between gap-4">
             <div class="min-w-0">
               <h2
@@ -936,7 +936,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
               </form>
             </section>
           </div>
-        </div>
+        </section>
       </Dialog>
     </Show>
   );

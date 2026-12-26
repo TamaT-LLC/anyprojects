@@ -1564,7 +1564,9 @@ it("無効な数値や未知の項目で古い値の確認を阻止し、次の�
       expect(getText(view.root)).toContain("invalid input");
       expect(review.props.disabled).toBe(true);
       send("requestSubmit");
-      (review.props.onClick as () => void)();
+      const click = new Event("click", { cancelable: true });
+      (review.props.onClick as (event: Event) => void)(click);
+      expect(click.defaultPrevented).toBe(true);
       expect(getText(view.root)).toContain("invalid input");
       expect(ws.sent.some((f) => f.t === "command")).toBe(false);
       send("draft", { amount: 20 });

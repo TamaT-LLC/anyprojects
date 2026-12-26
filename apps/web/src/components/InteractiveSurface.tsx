@@ -10,6 +10,7 @@ import { t as tr } from "../i18n/index.js";
 import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
 import { currentHtmlRenderMode } from "./isolated-html.js";
 import { SurfaceSubmitDialog } from "./SurfaceSubmitDialog.js";
+import { Button } from "./ui/index.js";
 
 type SyncAction = "review" | "stop" | "close";
 
@@ -70,13 +71,13 @@ export function InteractiveSurface(props: SurfaceProps) {
     >
       <header>
         <strong>{props.artifact.title}</strong>
-        <button
-          class="ap-compare-button"
+        <Button
+          variant="secondary"
           type="button"
           onClick={() => (closeRunningFrame ?? props.close)()}
         >
           {tr("Close")}
-        </button>
+        </Button>
       </header>
       <For each={pending()}>
         {(draft) => (
@@ -84,9 +85,9 @@ export function InteractiveSurface(props: SurfaceProps) {
             <span role="status">
               {tr("Revision {p0} has unsaved changes.", { p0: String(draft.baseRevision) })}
             </span>
-            <button
+            <Button
               type="button"
-              class="ap-compare-button"
+              variant="secondary"
               data-discard-surface-draft={draft.baseRevision}
               onClick={() => {
                 draft.discard();
@@ -96,7 +97,7 @@ export function InteractiveSurface(props: SurfaceProps) {
               {draft.baseRevision === revision
                 ? tr("Discard my changes and close")
                 : tr("Discard changes")}
-            </button>
+            </Button>
           </div>
         )}
       </For>
@@ -311,18 +312,18 @@ function SurfaceBody(
                         <strong>{tr("Submitted")}</strong>
                       </Show>
                       <Show when={mode() === "click"}>
-                        <button
+                        <Button
                           type="button"
-                          class="ap-compare-button"
+                          variant="secondary"
                           data-surface-start
                           disabled={!!syncing()}
                           onClick={() => (running() ? sync("stop") : start())}
                         >
                           {running() ? tr("Stop surface") : tr("Run surface")}
-                        </button>
+                        </Button>
                       </Show>
-                      <button
-                        class="ap-choose"
+                      <Button
+                        variant="primary"
                         type="button"
                         data-surface-review
                         disabled={!running() || !!syncing() || !!reason(sent())}
@@ -331,7 +332,7 @@ function SurfaceBody(
                         }}
                       >
                         {sent() ? tr("Resubmit") : tr("Review submission")}
-                      </button>
+                      </Button>
                       <Show when={draft?.dirty()}>
                         <span>{tr("Unsaved changes")}</span>
                       </Show>
@@ -351,13 +352,9 @@ function SurfaceBody(
                       </p>
                     </Show>
                     <Show when={draft?.failed()}>
-                      <button
-                        type="button"
-                        class="ap-compare-button"
-                        onClick={() => void draft?.flush()}
-                      >
+                      <Button type="button" variant="secondary" onClick={() => void draft?.flush()}>
                         {tr("Retry saving")}
-                      </button>
+                      </Button>
                     </Show>
                     <Show when={sendError()}>
                       <p role="alert">{tr("Submission failed. Your input is preserved.")}</p>

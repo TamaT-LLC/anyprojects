@@ -64,7 +64,8 @@ export function LibraryMenu(props: {
       sheetOnMobile
       onClose={props.onClose}
       ref={dialog}
-      class="ap-library-menu ap-scroll sm:inset-auto sm:m-0 sm:max-w-56 sm:p-2"
+      data-library-menu="true"
+      class="ap-scroll sm:inset-auto sm:m-0 sm:max-w-56 sm:p-2"
       aria-label={tr("Actions for {p0}", { p0: props.name })}
       onKeyDown={navigate}
     >

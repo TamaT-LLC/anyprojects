@@ -71,7 +71,10 @@ export function Dialog(props: DialogProps) {
       }}
       onClose={(event) => {
         if (disposed || event.target !== dialog) return;
-        if (p.open && !dialog.open) p.onClose();
+        if (p.open && !dialog.open) {
+          p.onClose();
+          if (!disposed && p.open && !dialog.open) dialog.showModal();
+        }
       }}
       on:pointerdown={(event) => {
         pressedBackdrop = isBackdrop(event);

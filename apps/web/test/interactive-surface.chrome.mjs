@@ -417,7 +417,7 @@ try {
     ),
     [false, false, false],
   );
-  await evaluate("document.querySelector('dialog.ap-library-menu').requestClose()");
+  await evaluate("document.querySelector('dialog[data-library-menu]').requestClose()");
   await wait("!document.querySelector('[role=menu] .ap-library-delete')");
   await wait("!!document.querySelector('.ap-subscriptions button')");
   await click(".ap-subscriptions button");

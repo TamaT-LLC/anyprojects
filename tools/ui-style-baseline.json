@@ -17,7 +17,7 @@
   "counts": {
     "App.tsx": 8,
     "arena.css": 35,
-    "components/ArenaSplitView.tsx": 73,
+    "components/ArenaSplitView.tsx": 72,
     "components/Attachments.tsx": 3,
     "components/ChatTimeline.tsx": 253,
     "components/DiffViewer.tsx": 185,
@@ -54,6 +54,6 @@
     "motion.css": 6,
     "qr-svg.ts": 2,
     "styles.css": 179,
-    "tour.css": 29
+    "tour.css": 28
   }
 }

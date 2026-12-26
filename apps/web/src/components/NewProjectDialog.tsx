@@ -365,7 +365,12 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                       }
                     }}
                   />
-                  <Button type="button" size="sm" onClick={() => void browse(path())}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    class="shrink-0"
+                    onClick={() => void browse(path())}
+                  >
                     {tr("Open")}
                   </Button>
                 </div>
@@ -393,7 +398,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                           {(parent) => (
                             <Button
                               type="button"
-                              class="block w-full p-1.5 text-left"
+                              class="w-full p-1.5 justify-start text-left"
                               onClick={() => void browse(parent())}
                             >
                               {tr("↑ Parent folder")}
@@ -404,7 +409,7 @@ export function NewProjectDialog(props: NewProjectDialogProps) {
                           {(folder) => (
                             <Button
                               type="button"
-                              class="flex w-full items-center gap-2 p-1.5 text-left"
+                              class="flex w-full items-center gap-2 p-1.5 justify-start text-left"
                               onClick={() => void browse(folder.path)}
                             >
                               <Icon name={FolderOpen} size={15} />
