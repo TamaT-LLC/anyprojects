@@ -10,6 +10,7 @@ import { SpaceAvatarSettingsDialog } from "./SpaceAvatarSettingsDialog.js";
 export function SpaceStage(props: {
   space: SpaceController;
   summaries: Record<string, ProjectThreadSummary>;
+  drawerOpen?: () => boolean;
   onOpenDrawer: () => void;
 }) {
   const { space } = props;
@@ -65,7 +66,20 @@ export function SpaceStage(props: {
       document.removeEventListener("visibilitychange", visibilityChanged);
     });
   });
+  createEffect(() => {
+    if (space.effectiveRenderer() !== "2d") return;
+    const target = space.jump();
+    if (typeof document === "undefined" || !target || !stage) return;
+    const el = Array.from(stage.querySelectorAll<HTMLElement>("[data-space-thread-id]")).find(
+      (e) => e.dataset.spaceThreadId === target.threadId,
+    );
+    el?.scrollIntoView({ block: "center" });
+    el?.focus({ preventScroll: true });
+  });
   const shared: Space2DFloorProps = {
+    get readyArenas() {
+      return space.readyArenas();
+    },
     get floor() {
       return space.floor();
     },
@@ -90,7 +104,10 @@ export function SpaceStage(props: {
     get nowMs() {
       return performance.now();
     },
-    onSelectRoom: (id) => space.select(id, null),
+    onSelectRoom: (id) => {
+      space.select(id, null);
+      props.onOpenDrawer();
+    },
     onSelectAgent: (id, tid) => {
       space.select(id, tid);
       props.onOpenDrawer();
@@ -117,6 +134,9 @@ export function SpaceStage(props: {
       <Show when={space.effectiveRenderer() === "3d"} fallback={<Space2DFloor {...shared} />}>
         <Space3DStage
           {...shared}
+          jumpTarget={space.jump}
+          drawerOpen={() => !!props.drawerOpen?.()}
+          onAttention={(step) => space.nextAttention(step)}
           hostId={space.currentHostId() ?? ""}
           avatarTarget={space.avatarTarget()}
           avatarState={space.avatarState()}

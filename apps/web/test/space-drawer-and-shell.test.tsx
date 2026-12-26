@@ -455,6 +455,89 @@ it("Focus in Space、Host 別の Live / Eco、フロアの決裁禁止と全画�
   expect(space.open()).toBe(false);
 });
 
+it("要対応の移動は購読を変えず、部屋の一覧から明示的に選ぶ", () => {
+  const { space, agent, by, subscriptions } = setup();
+  space.enter();
+  agent("a");
+  const gen = space.latestReqGen(),
+    count = subscriptions.length;
+  click(by("data-space-next-attention"));
+  expect(space.latestReqGen()).toBe(gen);
+  expect(subscriptions).toHaveLength(count);
+  space.select("A", null);
+  expect(by("data-space-room-roster")).toBeDefined();
+  click(by("data-space-roster-thread", "a"));
+  expect(space.selectedThreadId()).toBe("a");
+});
+it("送信済み操作画面の後で失敗した場合は直近のエラーを表示する", () => {
+  const { space, agent, send, by, subscriptions } = setup();
+  space.enter();
+  agent("b");
+  const frame = snapshot("B", subscriptions.at(-1)?.requestId);
+  const surface = {
+    id: "old",
+    kind: "interactive",
+    threadId: "b",
+    projectId: "B",
+    surfaceId: "form",
+    revision: 2,
+    submittedRevision: 2,
+    title: "Old form",
+  };
+  send({
+    ...frame,
+    state: {
+      ...frame.state,
+      permissions: {},
+      threads: { b: { ...frame.state.threads.b, status: "failed" } },
+      threadSummaries: {
+        ...frame.state.threadSummaries,
+        b: {
+          ...frame.state.threadSummaries.b,
+          status: "failed",
+          pendingInteractiveCount: 0,
+          pendingPermissionCount: 0,
+        },
+      },
+      timeline: { b: ["old"] },
+      items: { old: surface },
+      turns: {
+        latest: {
+          id: "latest",
+          threadId: "b",
+          status: "failed",
+          startedAt: 10,
+          errorDetail: "Build failed",
+        },
+      },
+    },
+  });
+  const notice = getText(by("data-space-stop-reason"));
+  expect(notice).toContain("Build failed");
+  expect(notice).not.toMatch(/Old form|interactive surface/);
+});
+it.each(["failed", "interactive"])("停止理由を同期後に表示する %s", (kind) => {
+  const { space, agent, send, by, subscriptions } = setup();
+  space.enter();
+  agent("b");
+  const frame = snapshot("B", subscriptions.at(-1)?.requestId);
+  if (!frame.state.threads.b || !frame.state.threadSummaries.b)
+    throw new Error("テスト対象がありません");
+  frame.state.permissions = {};
+  Object.assign(frame.state.threadSummaries.b, {
+    pendingPermissionCount: 0,
+    status: kind === "failed" ? "failed" : "running",
+    pendingInteractiveCount: kind === "interactive" ? 1 : 0,
+  });
+  Object.assign(frame.state.threads.b, {
+    status: kind === "failed" ? "failed" : "running",
+    finishNextSteps: "Retry build",
+  });
+  send(frame);
+  expect(getText(by("data-space-stop-reason"))).toContain(
+    kind === "failed" ? "Retry build" : "interactive surface",
+  );
+});
 it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期した A₃ の本文だけを更新する", () => {
   const { space, agent, by, send, approve, resolve, subscriptions, decisions, root } = setup();
   space.enter();
@@ -464,6 +547,13 @@ it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期�
   agent("b");
   const bReq = subscriptions.at(-1)?.requestId;
   expect(bReq).toBeTruthy();
+  expect(getText(by("data-space-thread-drawer"))).toContain("test-model");
+  expect(
+    collectNodes(
+      root,
+      (n) => !!n.props["data-item-gen"] || !!n.props["data-space-open-full-thread"],
+    ),
+  ).toHaveLength(0);
   expect(by("data-space-drawer-syncing")).toBeDefined();
   expect(decisions(root)).toHaveLength(0);
   send(snapshot("B", bReq));

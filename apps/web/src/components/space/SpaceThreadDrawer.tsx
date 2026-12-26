@@ -1,34 +1,56 @@
-import type { PermissionDecision, TimelineItem } from "@anyprojects/contracts";
-import { createMemo, For, onCleanup, Show } from "solid-js";
+import {
+  type PermissionDecision,
+  pendingInteractiveSurfaces,
+  type TimelineItem,
+} from "@anyprojects/contracts";
+import { createEffect, createMemo, For, on, onCleanup, Show } from "solid-js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
-import { THREAD_LABEL } from "../../project-activity.js";
 import type { SpaceController } from "../../space/controller.js";
 import { isPrivilegedTerminal, type WorkspaceStore } from "../../store.js";
+import { groupCompletedSteps } from "../../timeline-groups.js";
 import type { WorkspaceWsClient } from "../../ws-client.js";
 import {
   ElicitationPromptDock,
   type ResolveElicitationDockInput,
 } from "../ElicitationPromptDock.js";
 import { EngineBadge, ToolCallStatusBadge } from "../EngineBadge.js";
+import { Icon } from "../Icon.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { PermissionCard } from "../PermissionCard.js";
 import { PrivilegedCommandCard } from "../PrivilegedCommandCard.js";
-import { Badge, Button, Card, CodeWell } from "../ui/index.js";
-import { formatSpaceRoleLabel } from "./space-meta.js";
+import { Badge, Button, Card, CodeWell, Notice } from "../ui/index.js";
+import {
+  deriveSpaceAgentState,
+  formatSpaceRoleLabel,
+  formatSpaceStateLabel,
+  roomSeats,
+  spaceIcon,
+} from "./space-meta.js";
 
 function PreviewItem(props: { item: TimelineItem }) {
   const item = props.item;
+  if (item.kind === "message" && item.role === "thought")
+    return (
+      <details data-space-message={item.id}>
+        <summary>{tr("Thought")}</summary>
+        <p class="whitespace-pre-wrap wrap-anywhere">{item.text}</p>
+      </details>
+    );
   if (item.kind === "message")
     return (
-      <Card padding="sm" data-space-message={item.id}>
-        <strong>
-          {item.role === "user"
-            ? tr("You")
-            : item.role === "thought"
-              ? tr("Thought")
-              : tr("Assistant")}
-        </strong>
-        <p class="mt-1 whitespace-pre-wrap wrap-anywhere">{item.text}</p>
+      <Card padding="sm" class="min-w-0" data-space-message={item.id}>
+        <strong>{item.role === "user" ? tr("You") : tr("Assistant")}</strong>
+        <Show
+          when={item.role === "assistant"}
+          fallback={<p class="mt-1 whitespace-pre-wrap wrap-anywhere">{item.text}</p>}
+        >
+          <MarkdownRenderer
+            text={item.text}
+            streaming={item.status === "streaming"}
+            turnId={item.turnId}
+          />
+        </Show>
       </Card>
     );
   if (item.kind === "toolCall")
@@ -53,6 +75,7 @@ export function SpaceThreadDrawer(props: {
   privileged: WorkspaceWsClient["privileged"];
   drafts: ElicitationDraftManager;
   submitting: boolean;
+  onOpenDiff: (tid: string) => void;
   onOpenFull: () => void;
   onResolvePermission: (id: string, decision: PermissionDecision) => void;
   onGrantFolder: (id: string, repoId: string, stillCurrent: () => boolean) => void;
@@ -62,6 +85,60 @@ export function SpaceThreadDrawer(props: {
 }) {
   const { space, store } = props;
   const { state } = store;
+  const summary = (id: string) => state.threadSummaries[id];
+  const status = (id: string) => {
+    const t = summary(id);
+    return t ? deriveSpaceAgentState(t, state.spaceFolderLocksByRepoId, 0) : undefined;
+  };
+  const heading = (id: string) => (
+    <Show when={summary(id)}>
+      {(t) => (
+        <div class="flex min-w-0 flex-wrap items-center gap-1 wrap-anywhere">
+          <strong>{t().title}</strong>
+          <Show when={status(id)}>
+            {(s) => (
+              <Badge tone={s().tone}>
+                <Show keyed when={spaceIcon(s())}>
+                  {(icon) => <Icon name={icon} size={14} />}
+                </Show>
+                {formatSpaceStateLabel(s().state, locale())}
+              </Badge>
+            )}
+          </Show>
+          <Badge>
+            {formatSpaceRoleLabel(t().reviewOfThreadId ? "review" : t().role, locale())}
+          </Badge>
+          <EngineBadge engine={t().preferredEngine} compact />
+          {t().executionModel}
+        </div>
+      )}
+    </Show>
+  );
+  const roster = createMemo(() => {
+    const room = space.floor().rooms.find((r) => r.projectId === space.targetProjectId());
+    const rank = (id: string) =>
+      ["needs_human", "error", "running", "waiting_lock", "queued", "completed", "idle"].indexOf(
+        status(id)?.state ?? "idle",
+      );
+    return room
+      ? roomSeats(room)
+          .map((a) => a.threadId)
+          .filter((id) => summary(id))
+          .sort((a, b) => rank(a) - rank(b))
+      : [];
+  });
+  createEffect(
+    on(space.selectedThreadId, () => {
+      if (typeof document !== "undefined") {
+        const panel = document.getElementById?.("ap-right");
+        if (panel) {
+          panel.scrollTop = 0;
+          const content = panel.querySelector(".ap-scroll");
+          if (content) content.scrollTop = 0;
+        }
+      }
+    }),
+  );
   const synced = createMemo(() => {
     const item = space.stamp();
     return item && space.canAct(item) ? item : undefined;
@@ -76,17 +153,55 @@ export function SpaceThreadDrawer(props: {
       data-request-generation={space.latestReqGen()}
       data-active-generation={space.activeSubGen()}
     >
+      <Show when={space.queue().length}>
+        <Button
+          class="mb-2"
+          size="sm"
+          data-space-drawer-next-attention="true"
+          disabled={space.syncing() || (!!space.selectedThreadId() && !synced())}
+          onClick={() => space.nextAttention(1, true)}
+        >
+          {tr("Open next attention")}
+        </Button>
+      </Show>
       <Show
         when={space.selectedThreadId()}
-        fallback={<p>{tr("Select an agent in Space to view its thread.")}</p>}
+        fallback={
+          <div class="grid gap-2" data-space-room-roster="true">
+            <h2>{tr("Room roster")}</h2>
+            <For
+              each={roster()}
+              fallback={<p>{tr("Select an agent in Space to view its thread.")}</p>}
+            >
+              {(id) => (
+                <Button
+                  class="justify-start"
+                  style={{ height: "auto", "white-space": "normal" }}
+                  data-space-roster-thread={id}
+                  onClick={() => {
+                    const t = summary(id);
+                    if (t) space.select(t.projectId, id);
+                  }}
+                >
+                  {heading(id)}
+                </Button>
+              )}
+            </For>
+          </div>
+        }
       >
         <Show
           keyed
           when={synced()}
           fallback={
-            <p role="status" data-space-drawer-syncing="true">
-              {tr("Syncing…")}
-            </p>
+            <>
+              <Show keyed when={space.selectedThreadId()}>
+                {heading}
+              </Show>
+              <p role="status" data-space-drawer-syncing="true">
+                {tr("Syncing…")}
+              </p>
+            </>
           }
         >
           {(item) => {
@@ -97,6 +212,53 @@ export function SpaceThreadDrawer(props: {
             });
             const current = () => mounted && space.canAct(item);
             const thread = () => state.threads[tid];
+            const entries = createMemo(() =>
+              (state.timeline[tid] ?? []).flatMap((id) => {
+                const entry = state.items[id];
+                return entry?.threadId === tid ? [entry] : [];
+              }),
+            );
+            const groups = createMemo(() =>
+              groupCompletedSteps(state.timeline[tid] ?? [], state.items),
+            );
+            const visible = createMemo(() =>
+              groups()
+                .visible.filter((id) => {
+                  const item = state.items[id];
+                  return (
+                    item?.threadId === tid && (item.kind === "message" || item.kind === "toolCall")
+                  );
+                })
+                .slice(-12),
+            );
+            const surface = createMemo(() => {
+              const pending = new Set(pendingInteractiveSurfaces(entries()));
+              return entries().findLast((e) => e.kind === "interactive" && pending.has(e));
+            });
+            const reason = () => {
+              const s = status(tid)?.state;
+              const interactive = surface();
+              if ((summary(tid)?.pendingInteractiveCount ?? 0) > 0)
+                return (
+                  tr("An interactive surface needs input.") +
+                  " " +
+                  ((interactive?.kind === "interactive" ? interactive.title : undefined) ??
+                    pendingInteractiveSurfaces(summary(tid)?.pendingInteractive ?? []).at(-1)
+                      ?.title ??
+                    "")
+                );
+              if (s === "waiting_lock")
+                return tr("Waiting for another writer to release this folder.");
+              if (s === "error" || (thread()?.status === "needs_input" && !questions().length))
+                return (
+                  state.turns[state.latestTurnIdByThread[tid] ?? ""]?.errorDetail ||
+                  thread()?.finishNextSteps ||
+                  thread()?.finishSummary ||
+                  thread()?.latestCheckpointSummary ||
+                  formatSpaceStateLabel(s === "error" ? "error" : "needs_human", locale())
+                );
+              return null;
+            };
             const privileged: WorkspaceWsClient["privileged"] = {
               ...props.privileged,
               canSend: () => current() && props.privileged.canSend(),
@@ -124,24 +286,38 @@ export function SpaceThreadDrawer(props: {
                 data-item-gen={item.itemGen}
               >
                 <header class="grid min-w-0 gap-2">
-                  <h2 class="font-semibold">{thread()?.title}</h2>
-                  <Show when={thread()}>
-                    {(t) => (
-                      <div class="flex flex-wrap items-center gap-2">
-                        <Badge>{formatSpaceRoleLabel(t().role, locale())}</Badge>
-                        <EngineBadge engine={t().preferredEngine} compact />
-                        <Badge tone="accent">{THREAD_LABEL[t().status]}</Badge>
-                      </div>
-                    )}
+                  <Show when={summary(tid)} fallback={<h2>{thread()?.title}</h2>}>
+                    {heading(tid)}
                   </Show>
-                  <Button
-                    data-space-open-full-thread="true"
-                    onClick={() => {
-                      if (current()) props.onOpenFull();
-                    }}
-                  >
-                    {tr("Open full thread")}
-                  </Button>
+                  <small class="wrap-anywhere">
+                    {state.repositories[
+                      thread()?.repoId ?? state.worktrees[tid]?.repoId ?? ""
+                    ]?.rootPath
+                      .split(/[\\/]/)
+                      .filter(Boolean)
+                      .at(-1)}{" "}
+                    {state.worktrees[tid]?.branchName ?? summary(tid)?.worktreeBranch}{" "}
+                    {state.arenas[thread()?.arenaGroupId ?? ""]?.title}
+                  </small>
+                  <Show when={state.worktrees[tid] || thread()?.repoId}>
+                    <Button
+                      size="sm"
+                      data-space-open-changes="true"
+                      onClick={() => current() && props.onOpenDiff(tid)}
+                    >
+                      {tr("View changes")}
+                    </Button>
+                  </Show>
+                  <Show when={!reason()}>
+                    <Button
+                      data-space-open-full-thread="true"
+                      onClick={() => {
+                        if (current()) props.onOpenFull();
+                      }}
+                    >
+                      {tr("Open full thread")}
+                    </Button>
+                  </Show>
                 </header>
                 <For
                   each={Object.values(state.permissions).filter(
@@ -220,11 +396,43 @@ export function SpaceThreadDrawer(props: {
                     }}
                   />
                 </Show>
+                <Show when={reason()}>
+                  {(text) => (
+                    <Notice
+                      data-space-stop-reason="true"
+                      class="wrap-anywhere"
+                      tone={status(tid)?.state === "error" ? "danger" : "privileged"}
+                    >
+                      {text()}{" "}
+                      <Button
+                        data-space-open-full-thread="true"
+                        size="sm"
+                        onClick={() => current() && props.onOpenFull()}
+                      >
+                        {tr("Open full thread")}
+                      </Button>
+                    </Notice>
+                  )}
+                </Show>
                 <div class="grid min-w-0 gap-2" data-space-timeline={tid}>
-                  <For each={state.timeline[tid]?.slice(-12)}>
+                  <For each={visible()}>
                     {(id) => (
-                      <Show keyed when={state.items[id]}>
-                        {(entry) => entry.threadId === tid && <PreviewItem item={entry} />}
+                      <Show
+                        when={groups().groups.get(id)}
+                        fallback={
+                          <Show when={state.items[id]}>
+                            {(entry) => <PreviewItem item={entry()} />}
+                          </Show>
+                        }
+                      >
+                        {(group) => (
+                          <details>
+                            <summary>
+                              {tr("{p0} completed tool calls", { p0: group().length })}
+                            </summary>
+                            <For each={group()}>{(entry) => <PreviewItem item={entry} />}</For>
+                          </details>
+                        )}
                       </Show>
                     )}
                   </For>

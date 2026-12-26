@@ -104,7 +104,7 @@ it("要対応、異常、待機、実行、完了の順に判定する", () => {
   expect(deriveSpaceAgentState(worker("w"), {}, 10).motion).toBe("typing");
   const done = worker("w", { status: "completed" });
   expect(deriveSpaceAgentState(done, {}, 9, { w: 10 }).state).toBe("celebrating");
-  expect(deriveSpaceAgentState(done, {}, 10, { w: 10 }).state).toBe("idle");
+  expect(deriveSpaceAgentState(done, {}, 10, { w: 10 }).state).toBe("completed");
 });
 it("複数の部屋、レビュー、ロック待機、Compare を日英で表示する", async () => {
   const server = await createServer({
@@ -121,8 +121,8 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
       worker("extra", { pendingPermissionCount: 1 }),
       worker("code"),
       worker("review", { reviewOfThreadId: "code", modelFamily: "anthropic" }),
-      worker("writer", { repoId: "folder" }),
-      worker("queue", { repoId: "folder" }),
+      worker("writer", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
+      worker("queue", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
       worker("one", { projectId: "q" }),
       worker("two", { projectId: "q" }),
     ];
@@ -132,13 +132,18 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
         { id: "q", name: "Beta" },
       ],
       threadSummaries,
-      repositorySummaries: [{ id: "folder", kind: "folder", projectId: "p" }],
+      repositorySummaries: [{ id: "01MA6QQV0Q25HCZN2QV1E2YTGM", kind: "folder", projectId: "p" }],
       arenaSummaries: [
-        { id: "arena", projectId: "q", status: "running", candidateThreadIds: ["one", "two"] },
+        {
+          id: "01MASP5YYTRNSZMR59W43NSTHE",
+          projectId: "q",
+          status: "ready",
+          candidateThreadIds: ["one", "two"],
+        },
       ],
       focusedProjectId: "p",
       selectedThreadId: "code",
-      folderLocksByRepoId: locks,
+      folderLocksByRepoId: { "01MA6QQV0Q25HCZN2QV1E2YTGM": locks.folder },
       previousSlots: {
         rooms: { p: 0, q: 3 },
         desks: { p: { "thread:extra": 2, "thread:code": 0 } },
@@ -148,6 +153,7 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
       const html = renderToString(() =>
         Space2DFloor({
           floor: { ...floor, rooms: [...floor.rooms].reverse() },
+          readyArenas: new Set(["01MASP5YYTRNSZMR59W43NSTHE"]),
           locale,
           summariesById: Object.fromEntries(threadSummaries.map((t) => [t.id, t])),
           focusedProjectId: "p",
@@ -167,6 +173,8 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
         locale === "ja" ? "ロック中" : "LOCKED (1 writer)",
       ])
         expect(html).toContain(token);
+      expect(html.replace(/<[^>]+>/g, "")).not.toMatch(/[0-9A-Z]{26}/);
+      expect(html).toContain(locale === "ja" ? "採用待ち" : "Ready");
       const empty = renderToString(() =>
         Space2DFloor({
           locale,

@@ -227,7 +227,18 @@ export function WorkspaceHeader(props: {
         )}
       </Show>
       <Show when={inSpace()}>
-        <div class="min-w-0 flex-1">
+        <Button
+          data-exit-space="true"
+          size="sm"
+          variant="ghost"
+          aria-label={tr("Back")}
+          title={tr("Back")}
+          onClick={props.onExitSpace}
+        >
+          <Icon name={ArrowLeft} size={16} />
+          {tr("Back")}
+        </Button>
+        <div class="flex min-w-0 flex-wrap items-center gap-1" style={{ "margin-right": "auto" }}>
           <h1 class="text-sm font-semibold">{tr("Space")}</h1>
           <Show when={props.focusedProjectName}>
             {(name) => (
@@ -237,8 +248,16 @@ export function WorkspaceHeader(props: {
             )}
           </Show>
         </div>
+        <Button
+          size="sm"
+          data-space-next-attention="true"
+          disabled={!props.space.queue().length}
+          onClick={() => props.space.nextAttention()}
+        >
+          {tr("Attention")} {props.space.queue().length}
+        </Button>
         <Show when={!props.space.isMobileCompanion}>
-          <fieldset class="flex items-center gap-1" aria-label={tr("Floor view")}>
+          <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Floor view")}>
             <For each={["3d", "2d"] as const}>
               {(mode) => (
                 <Button
@@ -262,7 +281,7 @@ export function WorkspaceHeader(props: {
             {tr("Avatars")}
           </Button>
         </Show>
-        <fieldset class="flex items-center gap-1" aria-label={tr("Motion")}>
+        <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Motion")}>
           <For each={["live", "eco"] as const}>
             {(mode) => (
               <Button
@@ -277,17 +296,6 @@ export function WorkspaceHeader(props: {
             )}
           </For>
         </fieldset>
-        <Button
-          data-exit-space="true"
-          size="sm"
-          variant="ghost"
-          aria-label={tr("Back to chat")}
-          title={tr("Back to chat")}
-          onClick={props.onExitSpace}
-        >
-          <Icon name={ArrowLeft} size={16} />
-          {tr("Back to chat")}
-        </Button>
       </Show>
       <Show when={!inSpace()}>
         <Show when={(worker() || chat()) && props.coordinator}>
@@ -428,20 +436,41 @@ export function WorkspaceHeader(props: {
             </Show>
           </button>
         </Show>
-        <button
-          type="button"
-          class="ap-icon"
-          aria-controls="ap-right"
-          aria-expanded={props.panels.right()}
-          aria-label={tr("Toggle project details")}
-          title={tr("Toggle project details")}
-          data-open-details="true"
-          onClick={() =>
-            props.panels.right() ? props.panels.close() : props.onOpenPanel(props.tab)
+        <Show
+          when={inSpace()}
+          fallback={
+            <button
+              type="button"
+              class="ap-icon"
+              aria-controls="ap-right"
+              aria-expanded={props.panels.right()}
+              aria-label={tr("Toggle project details")}
+              title={tr("Toggle project details")}
+              data-open-details="true"
+              onClick={() =>
+                props.panels.right() ? props.panels.close() : props.onOpenPanel(props.tab)
+              }
+            >
+              <Icon name={PanelRight} size={17} />
+            </button>
           }
         >
-          <Icon name={PanelRight} size={17} />
-        </button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-controls="ap-right"
+            aria-expanded={props.panels.right()}
+            aria-label={tr("Toggle project details")}
+            title={tr("Toggle project details")}
+            data-open-details="true"
+            onClick={() =>
+              props.panels.right() ? props.panels.close() : props.onOpenPanel("thread")
+            }
+          >
+            <Icon name={PanelRight} size={17} />
+            {tr("Details")}
+          </Button>
+        </Show>
       </nav>
     </header>
   );

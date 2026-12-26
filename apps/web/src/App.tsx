@@ -2573,6 +2573,7 @@ function Workspace(props: {
 
             <main
               class="ap-main"
+              data-space-request-generation={space.open() ? space.latestReqGen() : undefined}
               data-space-view={space.open() ? "true" : undefined}
               data-space-host={space.open() ? props.runtime.hostId() : undefined}
               data-space-target={space.open() ? space.targetProjectId() : undefined}
@@ -2651,6 +2652,7 @@ function Workspace(props: {
                   <SpaceStage
                     space={space}
                     summaries={store.state.threadSummaries}
+                    drawerOpen={() => panels.right() && rightTab() === "thread"}
                     onOpenDrawer={() => openPanel("thread")}
                   />
                 </Match>
@@ -2896,6 +2898,7 @@ function Workspace(props: {
                   onGrantFolder={grantFolder}
                   onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
                   onResolveElicitation={handleResolveElicitation}
+                  onOpenDiff={openThreadDiff}
                   onOpenFull={exitSpace}
                 />
               )}

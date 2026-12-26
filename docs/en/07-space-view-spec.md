@@ -61,3 +61,11 @@ Layer 1 uses depgraph for browser boundaries. Layer 2 checks finite subscription
 Wave 1 (PR-1) introduces this specification, pure contracts and formal verification. Wave 2 runs PR-2A (catalog and locks) and PR-2B (CAS and bundled assets) in parallel. Wave 3 connects 2D and the drawer in PR-3. Wave 4 validates 3D and power use.
 
 PR-3 includes bilingual UI and Feature Map, Live / Eco controls and Bombadil checks `spaceShellAndDrawerIntegrity` and `exercisesSpaceView`. PR-4 dynamically imports Three.js and @pixiv/three-vrm with 0 KB initial bundle growth. Verify Electron file:// and Mobile builds and deliver shared loading, LOD, five slots and variant settings.
+
+## YOU and the Context Dock
+
+Walk with the arrow keys. With the canvas focused, press N for the next agent or Shift+N for the previous one. The Attention button also cycles through privileged commands, approvals, questions or interactive surfaces, then errors. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
+
+Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
+
+Proximity starts at 2.6 × scale and ends beyond 3.0 × scale. A challenger must be at least 0.35 units closer. Label priority is selected, nearby, needs input, error, room, running, other, then YOU. Queued and completed agents are stationary except for a 1.5 second celebration on completion.

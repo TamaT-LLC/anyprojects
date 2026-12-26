@@ -61,3 +61,11 @@ Layer 1 は depgraph でブラウザ境界を守る。Layer 2 は space-subscrip
 第1波（PR-1）は本仕様、純粋契約、形式検証を導入する。第2波は PR-2A（横断配信とロック）と PR-2B（CAS と同梱資産）を並行実装する。第3波の PR-3 で2Dとドロワーを接続し、第4波で3Dと省電力を検証する。
 
 PR-3 は日英 UI と Feature Map、Live / Eco 切替、Bombadil の `spaceShellAndDrawerIntegrity` と `exercisesSpaceView` を含む。PR-4 は Three.js と @pixiv/three-vrm を動的 import() し、初期バンドル増分を0 KBに保つ。Electron の file:// と Mobile ビルドを確認し、共有ローダ、LOD、5枠とモデル別の設定を導入する。
+
+## YOU と Context Dock
+
+矢印キーで歩くか、フロアにフォーカスして N（次）または Shift+N（前）を押す。ヘッダの「要対応」でも特権、承認、質問・操作画面、エラーの順に移動できる。2D では対象の名札にフォーカスする。移動だけでは購読も `data-space-request-generation` も変わらない。
+
+Context Dock の `[data-space-dock-open]` または Enter で、現在の位置と倍率を保って担当者か部屋を開く。部屋では `[data-space-roster-thread]` から担当者を選ぶ。同じ対象で再度 Enter を押すとドロワー本体にフォーカスする。「次の要対応を開く」は購読も切り替える。決裁後に自動で次へ進まない。同期後に停止理由、Markdown 本文、折りたたんだ思考と連続する完了ツールを表示する。変更は `[data-space-open-changes]` から確認する。
+
+近接の開始距離は 2.6 × scale、解除距離は 3.0 × scale とし、別の担当者が 0.35 以上近づいたときに切り替える。名札は選択、近接、要対応、エラー、部屋、実行中、その他、YOU の順で重なりを解消する。順番待ちと完了は静止し、完了直後の 1.5 秒だけ祝福する。

@@ -16,11 +16,21 @@ import type {
   SpaceAvatarTarget,
   StageInput,
 } from "../../space/vrm-stage-runtime.js";
+import { Icon } from "../Icon.js";
 import { Badge, Button, Card, Notice, Select } from "../ui/index.js";
-import { formatSpaceSlotLabel, formatSpaceStateLabel } from "./space-meta.js";
+import {
+  formatSpaceRoleLabel,
+  formatSpaceSlotLabel,
+  formatSpaceStateLabel,
+  type SpaceTarget,
+  spaceIcon,
+  spaceText,
+} from "./space-meta.js";
 
 export interface Space3DStageProps extends StageInput {
   hostId?: string;
+  jumpTarget?: () => SpaceTarget | undefined;
+  drawerOpen?: () => boolean;
   avatarTarget?: SpaceAvatarTarget | null;
   onWebGlFallback?: (reason: string) => void;
 }
@@ -40,7 +50,7 @@ function ById<T extends { id: string }>(props: {
 }
 
 export function Space3DStage(p: Space3DStageProps) {
-  const tr = (en: string, ja: string) => (p.locale === "ja" ? ja : en);
+  const tr = (key: Parameters<typeof spaceText>[1]) => spaceText(p.locale, key);
   const labels = new Map<string, HTMLElement>();
   const label = (key: string) => (el: HTMLElement) => {
     labels.set(key, el);
@@ -95,13 +105,49 @@ export function Space3DStage(p: Space3DStageProps) {
     }
   });
   const [selectionToken, bumpSelection] = createSignal(0);
+  const [proximateTarget, setTarget] = createSignal<SpaceTarget | null>(null);
+  let origin: NonNullable<StageInput["selectionOrigin"]> = "pointer";
+  const inspect = () => {
+    const target = proximateTarget();
+    if (!target) return;
+    if (
+      p.drawerOpen?.() &&
+      target.threadId === p.selectedThreadId &&
+      target.projectId === p.focusedProjectId
+    ) {
+      const panel = document.getElementById("ap-right");
+      if (panel) {
+        panel.focus({ preventScroll: true });
+      }
+      return;
+    }
+    batch(() => {
+      origin = "proximity";
+      if (target.threadId) p.onSelectAgent(target.projectId, target.threadId);
+      else p.onSelectRoom(target.projectId);
+      bumpSelection((n) => n + 1);
+    });
+  };
+  const [readyStage, setReadyStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
+  const jumpRequest = createMemo(() => p.jumpTarget?.());
+  createEffect(() => {
+    const target = jumpRequest();
+    const current = readyStage();
+    if (target && current) {
+      origin = "jump";
+      untrack(() => current.jump(target));
+      canvas.focus({ preventScroll: true });
+    }
+  });
   const onSelectRoom = (id: string) =>
     batch(() => {
+      origin = "pointer";
       p.onSelectRoom(id);
       bumpSelection((n) => n + 1);
     });
   const onSelectAgent = (project: string, id: string) =>
     batch(() => {
+      origin = "pointer";
       p.onSelectAgent(project, id);
       bumpSelection((n) => n + 1);
     });
@@ -121,6 +167,9 @@ export function Space3DStage(p: Space3DStageProps) {
         ...p,
         onSelectRoom,
         onSelectAgent,
+        selectionOrigin: previous?.input.selectionToken === selectionToken() ? "pointer" : origin,
+        onProximity: setTarget,
+        onInspect: inspect,
         selectionToken: selectionToken(),
         avatarState: p.avatarTarget ? (p.avatarState ?? null) : null,
       };
@@ -140,7 +189,31 @@ export function Space3DStage(p: Space3DStageProps) {
     const next = snapshot(),
       current = stage();
     if (next && current) untrack(() => current.update(next.input, next.layout));
+    // 初回配置前の要求を保持し、同じランタイムの再投影では再実行しない。
+    setReadyStage(next ? current : undefined);
   });
+  const near = () =>
+    layout()?.people.find((a) => a.threadId && a.threadId === proximateTarget()?.threadId);
+  const counts = createMemo(
+    () =>
+      new Map(
+        layout()?.rooms.map((r) => {
+          const states =
+            layout()
+              ?.people.filter((a) => a.projectId === r.id && a.threadId)
+              .map((a) => a.state.state) ?? [];
+          return [
+            r.id,
+            {
+              running: states.filter((s) => s === "running").length,
+              needs: states.filter((s) => s === "needs_human").length,
+              attention: states.filter((s) => s === "needs_human" || s === "error").length,
+              completed: states.filter((s) => s === "completed" || s === "celebrating").length,
+            },
+          ];
+        }),
+      ),
+  );
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
     if (a?.threadId) onSelectAgent(a.projectId, a.threadId);
@@ -157,8 +230,7 @@ export function Space3DStage(p: Space3DStageProps) {
         tabIndex={0}
         class="absolute inset-0 h-full w-full"
         aria-label={tr(
-          "Space office. Arrow keys to move YOU, Shift and arrow keys to pan, + and − to zoom, Home to recenter.",
-          "Space オフィス。矢印キーで YOU を移動、Shift＋矢印キーで視点移動、＋と－で拡大縮小、Home で中央に戻ります。",
+          "Space office. Arrow keys to move YOU, Shift and arrow keys to pan, + and − to zoom, Home to recenter. N or Shift+N to jump, Enter to inspect.",
         )}
         style={{ "touch-action": "none", cursor: "grab" }}
       />
@@ -176,22 +248,21 @@ export function Space3DStage(p: Space3DStageProps) {
               "border-radius": "var(--radius-md)",
             }}
           >
-            <Show when={d().kind !== "studio"}>
-              <Badge class="truncate" style={{ "max-width": "9rem" }}>
-                {d().label}
-              </Badge>
+            <Badge class="truncate" style={{ "max-width": "9rem" }}>
+              {d().label}
+            </Badge>
+            <Show when={d().ready}>
+              <Badge tone="privileged">{tr("Ready for selection")}</Badge>
             </Show>
             <Show when={d().kind === "studio"}>
               <Badge
                 tone={d().locked ? "privileged" : "success"}
                 data-space-folder-locked={String(d().locked)}
               >
-                {d().locked
-                  ? tr("LOCKED (1 writer)", "ロック中（書き込み1人）")
-                  : tr("Available", "利用可能")}
+                {d().locked ? tr("LOCKED (1 writer)") : tr("Available")}
               </Badge>
               <span class="sr-only">
-                {d().label} · {tr("Waiting Sofa", "待機ソファ")}
+                {d().label} · {tr("Waiting Sofa")}
               </span>
             </Show>
           </div>
@@ -238,24 +309,16 @@ export function Space3DStage(p: Space3DStageProps) {
               title={`${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
               aria-label={`${formatSpaceSlotLabel(a().slot, p.locale)} · ${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
             >
-              {formatSpaceSlotLabel(a().slot, p.locale)}
-              <Show when={a().state.state !== "idle"}>
-                <Badge
-                  tone={a().state.tone}
-                  style={{
-                    padding: "0",
-                    border: "0",
-                    background: "transparent",
-                    "font-size": "var(--text-xs)",
-                  }}
-                >
-                  {a().state.state === "needs_human"
-                    ? "!"
-                    : a().state.state === "waiting_lock"
-                      ? "Ⅱ"
-                      : "●"}
-                </Badge>
-              </Show>
+              <Badge tone={a().state.tone} style={{ padding: "0", border: "0" }}>
+                <Show keyed when={spaceIcon(a().state)}>
+                  {(icon) => <Icon name={icon} size={14} />}
+                </Show>
+              </Badge>
+              <span class="truncate" data-plate-detail style={{ "max-width": "9.5rem" }}>
+                {p.summariesById[id]?.title || formatSpaceSlotLabel(a().slot, p.locale)}
+              </span>
+              <small data-plate-detail>{formatSpaceSlotLabel(a().slot, p.locale)}</small>
+              <span class="sr-only">{formatSpaceStateLabel(a().state.state, p.locale)}</span>
             </Button>
           </Show>
         )}
@@ -265,7 +328,7 @@ export function Space3DStage(p: Space3DStageProps) {
           <Button
             ref={label(`room:${id}`)}
             class="absolute gap-2"
-            style={{ left: "0", top: "0" }}
+            style={{ left: "0", top: "0", "max-width": "95%" }}
             data-space-project-id={id}
             data-space-beacon={String(r().beacon)}
             aria-pressed={p.focusedProjectId === id}
@@ -274,8 +337,16 @@ export function Space3DStage(p: Space3DStageProps) {
             <strong class="truncate" style={{ "max-width": "12rem" }}>
               {r().name}
             </strong>
-            <Show when={r().beacon}>
-              <Badge tone="privileged">● {tr("Attention", "要対応")}</Badge>
+            <span class="sr-only">{tr("Space")}</span>
+            <Show when={counts().get(id)?.running}>
+              <Badge tone="accent">
+                {tr("Running")} {counts().get(id)?.running}
+              </Badge>
+            </Show>
+            <Show when={counts().get(id)?.attention}>
+              <Badge tone="privileged">
+                {tr("Attention")} {counts().get(id)?.attention}
+              </Badge>
             </Show>
           </Button>
         )}
@@ -292,15 +363,10 @@ export function Space3DStage(p: Space3DStageProps) {
             background: "var(--bg-panel)",
           }}
         >
-          {tr("Using bundled avatars.", "同梱アバターで代替しています。")}{" "}
-          <Show when={fallbacks().has("load")}>
-            {tr("A custom VRM could not be loaded.", "一部のカスタム VRM を読み込めませんでした。")}
-          </Show>{" "}
+          {tr("Using bundled avatars.")}{" "}
+          <Show when={fallbacks().has("load")}>{tr("A custom VRM could not be loaded.")}</Show>{" "}
           <Show when={fallbacks().has("budget")}>
-            {tr(
-              "A custom VRM exceeded the GPU memory budget.",
-              "一部のカスタム VRM が GPU メモリの上限を超えました。",
-            )}
+            {tr("A custom VRM exceeded the GPU memory budget.")}
           </Show>
         </Notice>
       </Show>
@@ -308,17 +374,17 @@ export function Space3DStage(p: Space3DStageProps) {
         when={p.floor.rooms.length}
         fallback={
           <div class="absolute inset-0 grid place-items-center">
-            <Card>{tr("No active projects.", "アクティブなプロジェクトはありません。")}</Card>
+            <Card>{tr("No active projects.")}</Card>
           </div>
         }
       >
         <div
-          class="absolute flex flex-wrap items-center justify-center gap-2 p-2"
+          class="absolute flex flex-wrap items-center justify-between gap-2 p-2"
           style={{ inset: "auto 0 0" }}
         >
           <Select
-            aria-label={tr("Go to room or agent", "部屋・担当者を選択")}
-            style={{ "max-width": "16rem" }}
+            aria-label={tr("Go to room or agent")}
+            style={{ "max-width": "9rem" }}
             value=""
             onChange={(e) => {
               const value = e.currentTarget.value;
@@ -327,7 +393,7 @@ export function Space3DStage(p: Space3DStageProps) {
               else if (value) select(value.slice(2));
             }}
           >
-            <option value="">{tr("Room or agent…", "部屋・担当者を選択…")}</option>
+            <option value="">{tr("Room or agent…")}</option>
             <ById each={layout()?.rooms}>
               {(roomId, r) => (
                 <optgroup label={r().name}>
@@ -344,20 +410,96 @@ export function Space3DStage(p: Space3DStageProps) {
               )}
             </ById>
           </Select>
-          <Button aria-label={tr("Zoom out", "縮小")} onClick={() => stage()?.zoom(0.8)}>
-            −
-          </Button>
-          <Button onClick={() => stage()?.focus()}>{tr("Recenter", "中央に戻す")}</Button>
-          <Button aria-label={tr("Zoom in", "拡大")} onClick={() => stage()?.zoom(1.25)}>
-            ＋
-          </Button>
-          <Show when={!!p.focusedProjectId && p.onRequestNewWorker}>
-            {(add) => (
-              <Button onClick={() => p.focusedProjectId && add()(p.focusedProjectId)}>
-                + Worker
-              </Button>
+          <Show when={proximateTarget()}>
+            {(target) => (
+              <Card
+                padding="sm"
+                data-space-context-dock="true"
+                class="min-w-0 flex-1"
+                style={{ "max-width": "34rem", "flex-basis": "18rem" }}
+              >
+                <div class="flex min-w-0 items-center justify-between gap-2">
+                  <div class="min-w-0 text-xs">
+                    <Show
+                      when={near()}
+                      fallback={
+                        <>
+                          <strong>
+                            {layout()?.rooms.find((r) => r.id === target().projectId)?.name}
+                          </strong>
+                          <div class="truncate">
+                            {tr("Running")} {counts().get(target().projectId)?.running} ·{" "}
+                            {tr("Needs input")} {counts().get(target().projectId)?.needs} ·{" "}
+                            {tr("Completed")} {counts().get(target().projectId)?.completed}
+                          </div>
+                        </>
+                      }
+                    >
+                      {(agent) => (
+                        <Show when={p.summariesById[agent().id]}>
+                          {(summary) => (
+                            <>
+                              <div class="flex items-center gap-1">
+                                <strong class="truncate">{summary().title}</strong>
+                                <Badge tone={agent().state.tone}>
+                                  <Show keyed when={spaceIcon(agent().state)}>
+                                    {(icon) => <Icon name={icon} size={13} />}
+                                  </Show>
+                                  {formatSpaceStateLabel(agent().state.state, p.locale)}
+                                </Badge>
+                              </div>
+                              <div class="truncate">
+                                {formatSpaceRoleLabel(
+                                  agent().review ? "review" : summary().role,
+                                  p.locale,
+                                )}{" "}
+                                · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
+                                {summary().worktreeBranch}
+                                <Show when={summary().conflictCount > 0}>
+                                  {" "}
+                                  · {tr("Conflicts")} {summary().conflictCount}
+                                </Show>
+                                <For
+                                  each={[
+                                    [tr("Privileged command"), summary().pendingPrivilegedCount],
+                                    [tr("Approval"), summary().pendingPermissionCount],
+                                    [tr("Question"), summary().pendingElicitationCount],
+                                    [tr("Interactive surface"), summary().pendingInteractiveCount],
+                                  ]}
+                                >
+                                  {(pair) => (
+                                    <Show when={pair[1]}>
+                                      {" "}
+                                      · {pair[0]} {pair[1]}
+                                    </Show>
+                                  )}
+                                </For>
+                              </div>
+                            </>
+                          )}
+                        </Show>
+                      )}
+                    </Show>
+                  </div>
+                  <Button size="sm" data-space-dock-open="true" onClick={inspect}>
+                    {target().threadId ? tr("Inspect · Enter") : tr("Open room · Enter")}
+                  </Button>
+                </div>
+              </Card>
             )}
           </Show>
+          <div class="flex gap-1">
+            {" "}
+            <Button size="sm" aria-label={tr("Zoom out")} onClick={() => stage()?.zoom(0.8)}>
+              −
+            </Button>
+            <Button size="sm" onClick={() => stage()?.focus()}>
+              {tr("Recenter")}
+            </Button>
+            <Button size="sm" aria-label={tr("Zoom in")} onClick={() => stage()?.zoom(1.25)}>
+              ＋
+            </Button>
+          </div>
         </div>
       </Show>
     </div>

@@ -22,6 +22,7 @@ export function inspectSpace(doc: Document) {
     item.dataset.itemThread === main.dataset.spaceSelection &&
     item.dataset.itemThread === drawer.dataset.loadedThread &&
     item.dataset.itemThread === drawer.dataset.selectedThread &&
+    item.dataset.itemGen === main.dataset.spaceRequestGeneration &&
     item.dataset.itemGen === drawer.dataset.activeGeneration &&
     item.dataset.itemGen === drawer.dataset.requestGeneration;
   const decision = (button: Element) =>
@@ -81,7 +82,10 @@ export function inspectSpace(doc: Document) {
         : !live
           ? '[data-space-motion-mode="live"]'
           : drawer
-            ? "[data-space-open-full-thread]"
+            ? !drawer.querySelector("[data-space-drawer-syncing],[data-item-gen]") &&
+              drawer.querySelector("[data-space-roster-thread]")
+              ? "[data-space-roster-thread]"
+              : "[data-space-open-full-thread]"
             : "[data-space-zone=command-desk] [data-space-thread-id]";
   return { valid, returned: visit.returned, next };
 }
