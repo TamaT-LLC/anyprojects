@@ -138,6 +138,7 @@ it("Dialog の開閉、Escape と背景クリック", () => {
         },
         close: () => {
           el.open = false;
+          (node.props.onClose as () => void)();
         },
         getBoundingClientRect: () => ({ left: 10, right: 20, top: 10, bottom: 20 }),
       }),
@@ -165,8 +166,20 @@ it("Dialog の開閉、Escape と背景クリック", () => {
   expect(node).toHaveProperty("open", false);
   setOpen(true);
   expect(node).toHaveProperty("open", true);
+  onClose.mockClear();
+  (node as TestNode & { close: () => void }).close();
+  expect(onClose).toHaveBeenCalledOnce();
+  setOpen(false);
+  setOpen(true);
+  expect(node).toHaveProperty("open", true);
+  onClose.mockClear();
   dispose();
   expect(node).toHaveProperty("open", false);
+  (node.props.onClose as () => void)();
+  (node.props.onCancel as (e: unknown) => void)({ preventDefault: cancel });
+  down(outside);
+  click(outside);
+  expect(onClose).not.toHaveBeenCalled();
 });
 
 it("入力、状態、通知とログの構造", () => {

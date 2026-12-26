@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const raw = /(?<![\w])#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b|\b(?:rgba?|hsla?|oklch)\s*\(/gi;
-const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|(?:^|[\s"'`])!?-?(?:[\w-]+:)*!?-?[a-z][\w-]*-\[[^\]]+\]/g;
+const utility = /-(?:zinc|slate|gray|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-|(?:^|[\s"'`])!?-?(?:[\w-]+:)*!?-?[a-z][\w-]*-(?:[\w-]+\/)?\[[^\]]+\]/g;
 const reason = /(?:\/\/|\/\*)\s*ap-ui-ignore:\s*([^*]*)(?:\*\/|$)/;
 
 export function violations(file, source) {

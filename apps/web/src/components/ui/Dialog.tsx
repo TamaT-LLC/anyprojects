@@ -29,6 +29,7 @@ export function Dialog(props: DialogProps) {
   ]);
   const titleId = createUniqueId();
   let dialog!: HTMLDialogElement;
+  let disposed = false;
   let pressedBackdrop = false;
   function isBackdrop(event: MouseEvent) {
     if (event.target !== dialog) return false;
@@ -41,6 +42,7 @@ export function Dialog(props: DialogProps) {
     );
   }
   onCleanup(() => {
+    disposed = true;
     if (dialog?.open) dialog.close();
   });
   createEffect(() => {
@@ -63,16 +65,19 @@ export function Dialog(props: DialogProps) {
         p["aria-labelledby"] ?? (p.title && !p.ariaLabel && !p["aria-label"] ? titleId : undefined)
       }
       onCancel={(event) => {
+        if (disposed) return;
         event.preventDefault();
         p.onClose();
       }}
       onClose={() => {
+        if (disposed) return;
         if (p.open && !dialog.open) p.onClose();
       }}
       on:pointerdown={(event) => {
         pressedBackdrop = isBackdrop(event);
       }}
       on:click={(event) => {
+        if (disposed) return;
         const startedOutside = pressedBackdrop;
         pressedBackdrop = false;
         if (startedOutside && p.closeOnBackdrop !== false && isBackdrop(event)) p.onClose();

@@ -24,7 +24,7 @@
     "components/ArenaSplitView.tsx": 73,
     "components/Attachments.tsx": 3,
     "components/ChatTimeline.tsx": 252,
-    "components/DesktopHostsDialog.tsx": 181,
+    "components/DesktopHostsDialog.tsx": 205,
     "components/DiffViewer.tsx": 181,
     "components/ElicitationPromptDock.tsx": 194,
     "components/EngineBadge.tsx": 69,

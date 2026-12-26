@@ -40,7 +40,7 @@ test("既存上限の削減、新規ファイルと未登録 CSS の拒否", t=>
 });
 
 test("任意値のバリアント・重要指定・負号を検出し、添字と属性を除外する", () => {
-  for (const token of ["hover:bg-[var(--x)]", "sm:w-[1rem]", "!text-[13px]", "-mt-[2px]",
+  for (const token of ["bg-white/[0.04]", "hover:border-black/[12%]", "hover:bg-[var(--x)]", "sm:w-[1rem]", "!text-[13px]", "-mt-[2px]",
     "grid-cols-[1fr_2fr]", "top-[0]", "md:hover:!-translate-x-[8px]"]) {
     assert.equal(violations("view.tsx", 'class="' + token + '"').length, 1, token);
   }
