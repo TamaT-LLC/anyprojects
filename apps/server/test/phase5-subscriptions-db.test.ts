@@ -2015,6 +2015,25 @@ it("隔離実行は8件ずつ処理し、利用不可の通知を復元後も購
       recommendedOptionId: null,
     });
     expect(cards[0]?.evidence?.summary).toContain("BODY");
+    const card = cards[0];
+    if (!card) throw new Error("Missing fallback decision");
+    const expected = Array.from({ length: 9 }, (_, i) => `org/app#${i + 1}`);
+    expect(card.evidence?.sources?.map((s) => s.refId)).toEqual(expected);
+    expect(card.evidence?.summary).toContain("9 references");
+    const shown = card.evidence?.summary?.match(/BODY/g)?.length ?? 0;
+    expect(shown).toBeLessThan(expected.length);
+    expect(card.evidence?.summary).toContain(`Excerpts omitted: ${expected.length - shown}`);
+    expect(card.evidence?.summary?.length).toBeLessThanOrEqual(4096);
+    await q.enqueue({
+      source: "external",
+      command: { type: "ResolveDecision", projectId, decisionId: card.id, optionId: "act" },
+    });
+    const [handoff] = q.getPendingInboxItemsForThread(threadId);
+    expect(handoff?.trustLevel).toBe("trusted");
+    expect(handoff?.summary).not.toContain("BODY");
+    expect(JSON.parse(handoff?.summary ?? "{}").refs).toEqual(
+      expected.map((refId) => ({ subscriptionId, sourceKind: "github_pr", refId })),
+    );
   } finally {
     scheduler.close();
     db.close();

@@ -7274,6 +7274,26 @@ function finishTriage(
                 d.reason === "untrusted_briefing",
             )
           : undefined;
+        const combined = [...(prior?.evidence?.sources ?? []), ...group];
+        const seen = new Set<string>();
+        const retained = unavailable
+          ? combined.filter(({ sourceKind, refId }) => {
+              const key = JSON.stringify([sourceKind, refId]);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            })
+          : group;
+        let summary = unavailable ? `${headline} (${retained.length} references)` : headline;
+        for (const [index, source] of retained.entries()) {
+          const line = `\n${source.sourceKind} ${source.refId} ${source.excerpt}`;
+          // Reserve room for the omission count. Handoff always uses the full source list.
+          if (unavailable && summary.length + line.length > 4096 - 64) {
+            summary += `\nExcerpts omitted: ${retained.length - index}`;
+            break;
+          }
+          summary += line;
+        }
         const d = buildEscalateQuestionDecision({
           state,
           ctx,
@@ -7297,11 +7317,8 @@ function finishTriage(
             ...d,
             riskLevel: unavailable ? "medium" : advisory ? "low" : "high",
             evidence: {
-              sources: group,
-              summary: [
-                headline,
-                ...group.map((s) => `${s.sourceKind} ${s.refId} ${s.excerpt}`),
-              ].join("\n"),
+              sources: retained,
+              summary,
             },
           },
           events,
