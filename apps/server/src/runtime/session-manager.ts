@@ -122,6 +122,7 @@ import {
   canDispatchEngine,
   countRunningWorkers,
   folderWriterBusy,
+  hasActiveBackgroundChild,
   hasThreadStartedExecution,
   isTurnActive,
   OrchestratorError,
@@ -377,6 +378,7 @@ interface ToolCallDisplay {
 
 interface ActiveTurnContext {
   abortReadiness?: (reason: "user_cancel" | "session_switched" | "process_exited") => void;
+  reportedTokens?: number;
   usageModel?: string | null;
   readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
@@ -5888,6 +5890,7 @@ export class SessionManager {
     userMessageId: string,
   ): Promise<void> {
     const { projectId, threadId, turnId, outboxId } = turnCtx;
+    let initialSnapshot: string | undefined;
     let dispatchedEngine: EngineId | null = null;
     let coordinatorWorktreePath: string | null = null;
 
@@ -6139,6 +6142,7 @@ export class SessionManager {
 
       // Pre-turn invisible Git checkpoint (non-fatal if directory is not a git repo)
       let startCheckpointRef: string | null = null;
+
       if (repo && existsSync(cwd)) {
         try {
           const cp = await this.gitCheckpoint.createCheckpoint({
@@ -6149,6 +6153,7 @@ export class SessionManager {
             message: `anyprojects turn start thread=${threadId} turn=${turnId}`,
           });
           startCheckpointRef = cp.refName;
+          initialSnapshot = JSON.stringify([cp.treeSha, cp.parentSha]);
         } catch {
           startCheckpointRef = null;
         }
@@ -6552,6 +6557,7 @@ export class SessionManager {
 
       // Post-turn invisible Git checkpoint -> refs/anyprojects/checkpoints/<threadId>/<turnId>
       let endCheckpointRef: string | null = null;
+      let checkpointChanged = false;
       let unresolvedMergeConflicts: readonly string[] | undefined;
       if (repo && existsSync(cwd)) {
         try {
@@ -6564,6 +6570,9 @@ export class SessionManager {
           });
           if (cpRes.ok) {
             endCheckpointRef = cpRes.refName;
+            checkpointChanged =
+              initialSnapshot !== undefined &&
+              initialSnapshot !== JSON.stringify([cpRes.treeSha, cpRes.parentSha]);
             if (cpRes.secondParentSha && worktree) {
               await this.commandQueue
                 .enqueue({
@@ -6594,6 +6603,10 @@ export class SessionManager {
         source: "runtime",
         command: {
           type: "CompleteTurn",
+          checkpointChanged,
+          ...(turnCtx.reportedTokens !== undefined
+            ? { reportedTokens: turnCtx.reportedTokens }
+            : {}),
           projectId,
           threadId,
           turnId,
@@ -6726,6 +6739,7 @@ export class SessionManager {
       const errorKind = err instanceof AcpEngineError ? err.kind : "UnknownEngineError";
       const errorDetail = err instanceof Error ? err.message : String(err);
 
+      let quotaChanged = false;
       // On QuotaExceededError, capture a best-effort checkpoint so Handoff preserves filesystem state
       let endCheckpointRef: string | null = null;
       const latestState = this.commandQueue.getState();
@@ -6749,6 +6763,9 @@ export class SessionManager {
               message: `anyprojects quota failover checkpoint thread=${threadId} turn=${turnId}`,
             });
             endCheckpointRef = cp.refName;
+            quotaChanged =
+              initialSnapshot !== undefined &&
+              initialSnapshot !== JSON.stringify([cp.treeSha, cp.parentSha]);
           } catch {
             endCheckpointRef = null;
           }
@@ -6783,6 +6800,7 @@ export class SessionManager {
               turnId,
               errorKind,
               errorDetail,
+              checkpointChanged: quotaChanged,
               ...(wtForRepo?.repoId ? { repoId: wtForRepo.repoId } : {}),
               ...(endCheckpointRef !== null ? { endCheckpointRef } : {}),
               ...(inflightOnFail.length > 0 ? { inflightMessages: inflightOnFail } : {}),
@@ -6912,7 +6930,10 @@ export class SessionManager {
     if (triggerKind !== "finish_nudge") {
       const nudge = { projectId, threadId, turnId, triggerKind, trustLevel };
       const blocked = () =>
-        latestThread && folderWriterBusy(this.commandQueue.getState(), latestThread);
+        latestThread &&
+        (folderWriterBusy(this.commandQueue.getState(), latestThread) ||
+          (this.commandQueue.getState().turns[turnId]?.backgroundParentId &&
+            hasActiveBackgroundChild(this.commandQueue.getState(), projectId)));
       if (!this.isDaemonAcceptingNewTurns() || blocked()) {
         this.deferredWorkerNudges.set(threadId, nudge);
         return;
@@ -8478,8 +8499,7 @@ export class SessionManager {
       const turnCtx = this.activeTurns.get(threadId);
       if (
         !turnCtx ||
-        turnCtx.cancelled ||
-        turnCtx.finished ||
+        (event.type !== "TurnEnded" && (turnCtx.cancelled || turnCtx.finished)) ||
         turnCtx.sessionHandle !== handle ||
         this.shuttingDown
       ) {
@@ -8553,8 +8573,7 @@ export class SessionManager {
     event: AcpSessionEvent,
   ): Promise<void> {
     if (
-      turnCtx.cancelled ||
-      turnCtx.finished ||
+      (event.type !== "TurnEnded" && (turnCtx.cancelled || turnCtx.finished)) ||
       turnCtx.sessionHandle !== session ||
       this.shuttingDown
     ) {
@@ -9406,6 +9425,19 @@ export class SessionManager {
           const models = new Set(
             event.turnUsage.map((row) => resolvedModel(row.model)).filter(Boolean),
           );
+          turnCtx.reportedTokens = uncachedTurnTokens(event.turnUsage);
+          const turn = this.commandQueue.getState().turns[turnId];
+          if (turn && (turn.triggerKind === "subscription" || turn.backgroundParentId))
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "RecordTurnUsage",
+                projectId,
+                threadId,
+                turnId,
+                reportedTokens: turnCtx.reportedTokens,
+              },
+            });
           turnCtx.usageModel = models.size === 1 ? ([...models][0] ?? null) : null;
           const session = this.sessions.get(threadId);
           const engine =
@@ -11544,4 +11576,21 @@ export function buildContextHygieneHint(
     )
     ? `[Context Hygiene Hint] Shared Context has ${hygiene.count} active decisions (${hygiene.chars} chars; architecture sections: ${sharedContext.architectureSections}). When convenient after answering the user, consider calling read_shared_context and curate_shared_context to distill durable invariants into architecture and retire shipped task specs.`
     : null;
+}
+
+export function uncachedTurnTokens(
+  rows: readonly {
+    uncachedInputTokens?: number;
+    inputTokens: number;
+    cachedTokens: number;
+    outputTokens: number;
+  }[],
+) {
+  return rows.reduce(
+    (sum, row) =>
+      sum +
+      (row.uncachedInputTokens ?? Math.max(0, (row.inputTokens ?? 0) - (row.cachedTokens ?? 0))) +
+      (row.outputTokens ?? 0),
+    0,
+  );
 }

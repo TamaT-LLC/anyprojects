@@ -149,11 +149,13 @@ function createGh(): { fixtures: GhFixtures; calls: string[][]; runner: CommandR
       const branch = argFlag(args, "--branch");
       const limitRaw = argFlag(args, "--limit");
       const limit = limitRaw ? Number(limitRaw) : fixtures.runList.length;
+      const status = argFlag(args, "--status");
       const filtered = fixtures.runList.filter((row) => {
         if (typeof row !== "object" || row === null) {
           return false;
         }
         const rec = row as Record<string, unknown>;
+        if (status && "conclusion" in rec && rec.conclusion !== status) return false;
         if (workflow !== null && rec.workflowName !== workflow) {
           return false;
         }
@@ -205,6 +207,8 @@ class FakeSlack implements SlackConnector {
 }
 
 interface HarnessOptions {
+  readonly digest?: () => string;
+  readonly viewerLogin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly failRecordTrigger?: boolean | ((subscriptionId: string, dedupeKey: string) => boolean);
 }
@@ -224,6 +228,8 @@ function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOpti
     }
   };
   const runner = new SubscriptionRunner({
+    ...(options.digest ? { getProjectStateDigest: options.digest } : {}),
+    ...(options.viewerLogin ? { viewerLogin: options.viewerLogin } : {}),
     listSubscriptions: () => [...store.values()],
     getSubscription: (id) => store.get(id) ?? null,
     recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
@@ -1563,3 +1569,90 @@ describe("SubscriptionRunner gating", () => {
     expect(h.gh.calls.length).toBe(callsAtStop);
   });
 });
+
+it("変更なしの24時間は毎時スロットだけを更新する", async () => {
+  let digest = "A";
+  const h = createHarness(
+    [
+      record("idle", {
+        source: "cron",
+        schedule: "5 * * * *",
+        timezone: "UTC",
+        prompt: "check",
+        onlyWhenChanged: true,
+      }),
+    ],
+    { digest: () => digest },
+  );
+  await h.runner.tick(NOW);
+  expect(h.triggers).toHaveLength(1);
+  const initial = h.store.get("idle")?.cursorStateJson;
+  for (let i = 1; i <= 24; i++) await h.runner.tick(NOW + i * 3600000);
+  expect(h.triggers).toHaveLength(1);
+  expect(h.store.get("idle")?.cursorStateJson).not.toBe(initial);
+  digest = "B";
+  await h.runner.tick(NOW + 25 * 3600000);
+  expect(h.triggers).toHaveLength(2);
+});
+it("自分のコメントだけを除外し別コミットへのレビューも配信する", async () => {
+  const h = createHarness(
+    [record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] })],
+    { viewerLogin: "me" },
+  );
+  h.gh.fixtures.reviewComments = [
+    { ...reviewComment(1, 2, NEW), commit_id: "old" },
+    { ...reviewComment(2, 2, NEWER), commit_id: "new" },
+    { ...reviewComment(3, 2, NEWER), user: { login: "ME" } },
+  ];
+  await h.runner.tick(NOW);
+  expect(h.triggers.map((t) => t.trigger.headOid)).toEqual([undefined, undefined]);
+  h.gh.fixtures.reviewComments.push({
+    ...reviewComment(4, 2, "2026-12-04T00:00:00Z"),
+    commit_id: "old",
+  });
+  await h.runner.tick(NOW + 120000);
+  expect(h.triggers).toHaveLength(3);
+});
+it("本人のPR作成とCI失敗を残し同一ブランチの古い失敗だけを捨てる", async () => {
+  const h = createHarness(
+    [
+      record("pr", { source: "github_pr", repo: REPO, events: ["opened"] }),
+      record("ci", { source: "github_ci", repo: REPO, branch: "main" }),
+    ],
+    { viewerLogin: "octocat" },
+  );
+  h.gh.fixtures.prList = [pr(7, NEW)];
+  const run = (databaseId: number, headSha: string, createdAt: string) => ({
+    databaseId,
+    headSha,
+    createdAt,
+    updatedAt: createdAt,
+    headBranch: "main",
+    conclusion: "failure",
+    actor: { login: "octocat" },
+  });
+  h.gh.fixtures.runList = [run(1, "old", NEW), run(2, "new", NEWER)];
+  await h.runner.tick(NOW);
+  expect(h.triggers.map((t) => t.trigger.dedupeKey).sort()).toEqual([
+    `github_ci:${REPO}:run:2`,
+    `github_pr:${REPO}#7:opened`,
+  ]);
+  expect(h.gh.calls.some((c) => c[0] === "api")).toBe(false);
+});
+
+it.each(["success", null])(
+  "新 head の CI が %s の場合も旧 head の遅い失敗を除外する",
+  async (conclusion) => {
+    const h = createHarness([record("ci", { source: "github_ci", repo: REPO, branch: "main" })]);
+    const run = { name: "CI", workflowName: "CI", headBranch: "main", updatedAt: NEWER };
+    h.gh.fixtures.runList = [
+      { ...run, databaseId: 2, headSha: "new", createdAt: NEWER, conclusion },
+    ];
+    await h.runner.tick(NOW);
+    h.gh.fixtures.runList = [
+      { ...run, databaseId: 1, headSha: "old", createdAt: NEW, conclusion: "failure" },
+    ];
+    await h.runner.tick(NOW + 120000);
+    expect(h.triggers).toEqual([]);
+  },
+);

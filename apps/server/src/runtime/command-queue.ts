@@ -353,6 +353,8 @@ export function normalizeClientCommand(
       };
     }
 
+    case "RecordBackgroundTurnFeedback":
+      return payload;
     case "CancelTurn": {
       let turnId = payload.turnId;
       if (!turnId) {
@@ -1412,6 +1414,9 @@ export class CommandQueue {
           break;
         }
         case "TurnDispatched":
+        case "TurnUsageRecorded":
+        case "TurnDispositionDeclared":
+        case "BackgroundTurnFeedbackRecorded":
         case "TurnStreaming": {
           const turn = nextState.turns[event.payload.turnId];
           if (turn) {

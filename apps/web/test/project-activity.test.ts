@@ -526,7 +526,9 @@ it("renders only active progress and keeps completed edits accessible in NextAct
       );
       expect(header).toContain(`data-tone="${blockingAttention ? "privileged" : "accent"}"`);
     }
-    const { BackgroundTrigger } = await server.ssrLoadModule("/src/components/ChatTimeline.tsx");
+    const { SilentTurnGroup, BackgroundTrigger } = await server.ssrLoadModule(
+      "/src/components/ChatTimeline.tsx",
+    );
     const trace = renderToString(() =>
       BackgroundTrigger({
         trigger: "inbox",
@@ -535,6 +537,28 @@ it("renders only active progress and keeps completed edits accessible in NextAct
     );
     expect(trace).toContain('data-background-trigger="inbox"');
     expect(trace).toContain("[Inbox Batch");
+    const silent = renderToString(() =>
+      SilentTurnGroup({
+        group: new Map([
+          ["a", ["input", "tool"]],
+          ["b", ["output"]],
+        ]),
+        renderItem: (id: string) => id,
+      }),
+    );
+    expect(silent.match(/data-silent-turn-group="true"/g)).toHaveLength(1);
+    expect(silent).toContain("Checked 2 background event(s) · all clear");
+    expect(silent).toContain('data-flag-silent-turn="b"');
+    expect(silent).toContain("Should have notified me");
+    expect(silent).not.toMatch(/<details[^>]* open/);
+    expect(
+      renderToString(() =>
+        SilentTurnGroup({
+          group: new Map([["a", []]]),
+          turns: { a: { dispositionHeadline: "Checked once" } },
+        }),
+      ),
+    ).toContain("Checked once");
     expect(trace).not.toMatch(/ap-bubble|<details[^>]* open/);
     const { WorkSummary, NextAction } = await server.ssrLoadModule(
       "/src/components/ProjectActivity.tsx",

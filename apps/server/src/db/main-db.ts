@@ -591,6 +591,7 @@ interface RawThreadSummaryRow extends LibraryRow {
 }
 
 interface RawTurnRow {
+  attention_json: string | null;
   id: string;
   thread_id: string;
   engine_session_id: string | null;
@@ -744,6 +745,7 @@ interface RawSharedContextEntryRow {
 }
 
 interface RawInboxRow {
+  trigger_json: string | null;
   id: string;
   thread_id: string;
   kind: string;
@@ -1081,6 +1083,7 @@ function mapTurn(row: RawTurnRow): Turn {
     preambleBlobSha256: row.preamble_blob_sha256,
     startCheckpointRef: row.start_checkpoint_ref,
     endCheckpointRef: row.end_checkpoint_ref,
+    ...(row.attention_json ? JSON.parse(row.attention_json) : {}),
     errorKind: row.error_kind,
     errorDetail: row.error_detail,
     startedAt: row.started_at,
@@ -1278,6 +1281,7 @@ function mapInboxRow(row: RawInboxRow, projectId?: string, summary?: string): Co
     status: row.status as InboxItemStatus,
     deliveredTurnId: row.delivered_turn_id,
     createdSeq: row.created_seq,
+    ...(row.trigger_json ? JSON.parse(row.trigger_json) : {}),
     ...(effectiveSummary !== undefined ? { summary: effectiveSummary } : {}),
   };
 }
@@ -1567,7 +1571,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 93 &&
+      ) === 95 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1664,7 +1668,10 @@ export class MainDb {
         ensureColumns(this.writer, "failover_suggestions", [
           ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
         ]);
-        ensureColumns(this.writer, "turns", [["ordinal", "INTEGER"]]);
+        ensureColumns(this.writer, "turns", [
+          ["attention_json", "TEXT"],
+          ["ordinal", "INTEGER"],
+        ]);
         ensureColumns(this.writer, "engine_sessions", [["model", "TEXT"]]);
         ensureColumns(this.writer, "engine_circuits", [
           [
@@ -1681,7 +1688,10 @@ export class MainDb {
           ["subscription_id", "TEXT"],
           ["escalation_reason_json", "TEXT"],
         ]);
-        ensureColumns(this.writer, "coordinator_inbox", [["summary", "TEXT"]]);
+        ensureColumns(this.writer, "coordinator_inbox", [
+          ["trigger_json", "TEXT"],
+          ["summary", "TEXT"],
+        ]);
         ensureColumns(this.writer, "subscriptions", [
           ["name", "TEXT NOT NULL DEFAULT ''"],
           [

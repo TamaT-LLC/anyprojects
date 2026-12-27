@@ -476,6 +476,18 @@ export function isSupersededNotification(
   batch: readonly DomainEvent[],
   state: OrchestratorState,
 ): boolean {
+  if (
+    batch.some(
+      (e) =>
+        (e.eventType === "TurnCompleted" ||
+          e.eventType === "TurnFailed" ||
+          e.eventType === "TurnInterrupted") &&
+        e.payload.disposition === "silent" &&
+        "turnId" in event.payload &&
+        event.payload.turnId === e.payload.turnId,
+    )
+  )
+    return true;
   if (event.eventType === "VerificationRecorded") {
     const { run } = event.payload;
     return batch.some((other) => {

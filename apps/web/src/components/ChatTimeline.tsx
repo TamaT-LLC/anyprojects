@@ -541,6 +541,12 @@ export interface ChatTimelineProps extends ProjectActions {
     attempt: number,
     action: "retry" | "continue",
   ) => void;
+  readonly canFlagSilentTurn?: boolean;
+  readonly onFlagSilentTurn?: (target: {
+    projectId: string;
+    threadId: string;
+    turnId: string;
+  }) => void;
   readonly onCancelTurn: (turnId: string) => void;
   readonly modelHistory: ModelHistory;
   readonly commandCatalog?: CommandCatalogSource | undefined;
@@ -572,6 +578,49 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onResolveElicitation?: ((input: ResolveElicitationDockInput) => void) | undefined;
 }
 
+export function SilentTurnGroup(props: {
+  canFlag?: boolean | undefined;
+  group: Map<string, string[]>;
+  thread: ChatTimelineProps["thread"];
+  turns: ChatTimelineProps["turns"];
+  onFlagSilentTurn: ChatTimelineProps["onFlagSilentTurn"];
+  renderItem: (id: string) => JSX.Element;
+}) {
+  return (
+    <details data-silent-turn-group="true">
+      <summary class="truncate text-xs ap-ink-muted">
+        {(props.group.size === 1 &&
+          props.turns?.[props.group.keys().next().value ?? ""]?.dispositionHeadline) ||
+          tr("Checked {p0} background event(s) · all clear", {
+            p0: props.group.size,
+          })}
+      </summary>
+      <For each={[...props.group.keys()]}>
+        {(id) => (
+          <section class="space-y-2 py-2">
+            <For each={props.group.get(id)}>{props.renderItem}</For>
+            <Button
+              size="sm"
+              data-flag-silent-turn={id}
+              disabled={props.canFlag === false || props.turns?.[id]?.feedbackRecorded}
+              onClick={() => {
+                const thread = props.thread;
+                if (thread)
+                  props.onFlagSilentTurn?.({
+                    projectId: thread.projectId,
+                    threadId: thread.id,
+                    turnId: id,
+                  });
+              }}
+            >
+              {tr("Should have notified me")}
+            </Button>
+          </section>
+        )}
+      </For>
+    </details>
+  );
+}
 export function BackgroundTrigger(props: { trigger: string; item: MessageItem }) {
   return (
     <details
@@ -1190,6 +1239,197 @@ export function ChatTimeline(props: ChatTimelineProps) {
     undefined,
     { equals: areStringListsEqual },
   );
+  const timelineGroups = createMemo(() => {
+    const keys: string[] = [];
+    const groups = new Map<string, Map<string, string[]>>();
+    let group: Map<string, string[]> | undefined;
+    for (const id of windowedIds()) {
+      const item = props.items[id];
+      const tid = item && "turnId" in item ? item.turnId : null;
+      if (!tid || props.turns?.[tid]?.disposition !== "silent") {
+        group = undefined;
+        keys.push(id);
+        continue;
+      }
+      if (!group) {
+        group = new Map();
+        const key = `silent:${id}`;
+        groups.set(key, group);
+        keys.push(key);
+      }
+      const ids = group.get(tid);
+      if (ids) ids.push(id);
+      else group.set(tid, [id]);
+    }
+    return { keys, groups };
+  });
+  const renderTimelineItem = (itemId: string) => {
+    const item = () => props.items[itemId];
+    const initialKind = untrack(() => props.items[itemId]?.kind);
+    const renderResolved = (resolved: () => TimelineItem) => {
+      const kind = initialKind ?? resolved().kind;
+      if (kind === "message") {
+        const message = () => resolved() as MessageItem;
+        const background = () => {
+          const item = message();
+          if (item.role !== "user") return;
+          const turn =
+            props.turns?.[item.turnId] ??
+            (props.activeTurn?.id === item.turnId ? props.activeTurn : undefined);
+          return turn?.triggerKind === "user" ? undefined : turn?.triggerKind;
+        };
+        return (
+          <Show
+            when={background()}
+            fallback={
+              <MessageCard
+                transfer={props.transfer}
+                target={attachmentTarget()}
+                item={resolved() as MessageItem}
+                isPendingAck={isPendingMessage(itemId)}
+                resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                onPreviewFile={props.onPreviewFile}
+                resolveMediaArtifact={(src) =>
+                  resolveTurnMediaArtifact(
+                    turnMediaByTurnId().get((resolved() as MessageItem).turnId),
+                    (resolved() as MessageItem).turnId,
+                    src,
+                  )
+                }
+                mediaSession={effectiveMediaSession()}
+                mediaDeliveryMode={effectiveDeliveryMode()}
+                canPromoteRule={props.canPromoteRule}
+                onPromoteRule={props.onPromoteRule}
+              />
+            }
+          >
+            {(trigger) => <BackgroundTrigger trigger={trigger()} item={message()} />}
+          </Show>
+        );
+      }
+      if (kind === "interactive") {
+        const item = () => resolved() as HtmlArtifactSummary;
+        return (
+          <div class="ap-html-slot" data-timeline-item-id={itemId}>
+            <div
+              class="ap-html-card"
+              data-interactive={itemId}
+              data-html-artifact-id={itemId}
+              tabIndex={-1}
+            >
+              <header>
+                <strong>{item().title}</strong>
+                <span>{tr("Revision {p0}", { p0: String(item().revision) })}</span>
+                <Show when={item().submittedRevision === item().revision}>
+                  <span>{tr("Submitted")}</span>
+                </Show>
+                <Show when={item().untrusted}>
+                  <span>{tr("Read only")}</span>
+                </Show>
+                <button
+                  type="button"
+                  data-open-surface
+                  disabled={!props.openSurface}
+                  onClick={() => props.openSurface?.(itemId)}
+                >
+                  {tr("Open surface")}
+                </button>
+              </header>
+            </div>
+          </div>
+        );
+      }
+      if (kind === "htmlArtifact" || kind === "html") {
+        return (
+          <HtmlArtifactCard
+            artifact={resolved() as HtmlArtifactSummary}
+            request={props.requestHtmlArtifact}
+            ready={props.isConnected}
+          />
+        );
+      }
+      if (kind === "toolCall") {
+        const toolGroup = createMemo(() => timeline().groups.get(itemId), undefined, {
+          equals: areToolCallGroupsEqual,
+        });
+        return (
+          <ToolCallCard
+            item={resolved() as ToolCallItem}
+            group={toolGroup()}
+            items={props.items}
+            defaultOpen={
+              (resolved() as ToolCallItem).status === "failed" &&
+              (resolved() as ToolCallItem).turnId === latestTurnId()
+            }
+            settledByToolCallId={partitionedSettledElicitations().byToolCallId}
+          />
+        );
+      }
+      const btwItem = () => resolved() as BtwChipItem;
+      return (
+        <BtwChipCard
+          chip={btwItem()}
+          workerThread={props.threads[btwItem().workerThreadId]}
+          onSelectThread={props.onSelectThread}
+        />
+      );
+    };
+    return (
+      <>
+        <Show when={item()}>{(resolved) => renderResolved(resolved)}</Show>
+        <Show when={turnFooterByItemId().get(itemId)}>
+          {(footer) => (
+            <>
+              <Show when={footer().media}>
+                {(mediaList) => (
+                  <section
+                    aria-label={tr("Turn Media Strip")}
+                    data-turn-media-strip={footer().turnId}
+                    class="mt-1"
+                  >
+                    <MediaGallery
+                      artifacts={mediaList()}
+                      mediaSession={effectiveMediaSession()}
+                      mediaDeliveryMode={effectiveDeliveryMode()}
+                      label={tr("Turn media attachments")}
+                    />
+                  </section>
+                )}
+              </Show>
+              <Show when={footer().elicitations}>
+                {(settledList) => (
+                  <For each={settledList()}>
+                    {(elicit) => <SettledElicitationCard elicitation={elicit} />}
+                  </For>
+                )}
+              </Show>
+              <Show when={footer().violations}>
+                {(violations) => (
+                  <For each={violations()}>
+                    {(violation) => (
+                      <CoordinatorViolationCard
+                        violation={violation}
+                        threadRole={props.thread?.role}
+                        onDismiss={props.onDismissCoordinatorViolation}
+                      />
+                    )}
+                  </For>
+                )}
+              </Show>
+            </>
+          )}
+        </Show>
+        <Show when={isContextBoundary(itemId)}>
+          <p
+            role="note"
+            class="my-5 border-t ap-line-strong pt-3 text-center text-xs leading-relaxed ap-ink-muted"
+          >
+            {tr("Messages above are saved in your history. The assistant starts fresh here.")}
+          </p>
+        </Show>
+      </>
+    );
+  };
   const hiddenOlderCount = () => Math.max(0, visibleIds().length - windowedIds().length);
   const latestTurnId = createMemo(() => {
     if (props.activeTurn?.id) {
@@ -2904,178 +3144,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     </Button>
                   </div>
                 </Show>
-                <For each={windowedIds()}>
-                  {(itemId) => {
-                    const item = () => props.items[itemId];
-                    const initialKind = untrack(() => props.items[itemId]?.kind);
-                    const renderResolved = (resolved: () => TimelineItem) => {
-                      const kind = initialKind ?? resolved().kind;
-                      if (kind === "message") {
-                        const message = () => resolved() as MessageItem;
-                        const background = () => {
-                          const item = message();
-                          if (item.role !== "user") return;
-                          const turn =
-                            props.turns?.[item.turnId] ??
-                            (props.activeTurn?.id === item.turnId ? props.activeTurn : undefined);
-                          return turn?.triggerKind === "user" ? undefined : turn?.triggerKind;
-                        };
-                        return (
-                          <Show
-                            when={background()}
-                            fallback={
-                              <MessageCard
-                                transfer={props.transfer}
-                                target={attachmentTarget()}
-                                item={resolved() as MessageItem}
-                                isPendingAck={isPendingMessage(itemId)}
-                                resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-                                onPreviewFile={props.onPreviewFile}
-                                resolveMediaArtifact={(src) =>
-                                  resolveTurnMediaArtifact(
-                                    turnMediaByTurnId().get((resolved() as MessageItem).turnId),
-                                    (resolved() as MessageItem).turnId,
-                                    src,
-                                  )
-                                }
-                                mediaSession={effectiveMediaSession()}
-                                mediaDeliveryMode={effectiveDeliveryMode()}
-                                canPromoteRule={props.canPromoteRule}
-                                onPromoteRule={props.onPromoteRule}
-                              />
-                            }
-                          >
-                            {(trigger) => (
-                              <BackgroundTrigger trigger={trigger()} item={message()} />
-                            )}
-                          </Show>
-                        );
-                      }
-                      if (kind === "interactive") {
-                        const item = () => resolved() as HtmlArtifactSummary;
-                        return (
-                          <div class="ap-html-slot" data-timeline-item-id={itemId}>
-                            <div
-                              class="ap-html-card"
-                              data-interactive={itemId}
-                              data-html-artifact-id={itemId}
-                              tabIndex={-1}
-                            >
-                              <header>
-                                <strong>{item().title}</strong>
-                                <span>{tr("Revision {p0}", { p0: String(item().revision) })}</span>
-                                <Show when={item().submittedRevision === item().revision}>
-                                  <span>{tr("Submitted")}</span>
-                                </Show>
-                                <Show when={item().untrusted}>
-                                  <span>{tr("Read only")}</span>
-                                </Show>
-                                <button
-                                  type="button"
-                                  data-open-surface
-                                  disabled={!props.openSurface}
-                                  onClick={() => props.openSurface?.(itemId)}
-                                >
-                                  {tr("Open surface")}
-                                </button>
-                              </header>
-                            </div>
-                          </div>
-                        );
-                      }
-                      if (kind === "htmlArtifact" || kind === "html") {
-                        return (
-                          <HtmlArtifactCard
-                            artifact={resolved() as HtmlArtifactSummary}
-                            request={props.requestHtmlArtifact}
-                            ready={props.isConnected}
-                          />
-                        );
-                      }
-                      if (kind === "toolCall") {
-                        const toolGroup = createMemo(
-                          () => timeline().groups.get(itemId),
-                          undefined,
-                          { equals: areToolCallGroupsEqual },
-                        );
-                        return (
-                          <ToolCallCard
-                            item={resolved() as ToolCallItem}
-                            group={toolGroup()}
-                            items={props.items}
-                            defaultOpen={
-                              (resolved() as ToolCallItem).status === "failed" &&
-                              (resolved() as ToolCallItem).turnId === latestTurnId()
-                            }
-                            settledByToolCallId={partitionedSettledElicitations().byToolCallId}
-                          />
-                        );
-                      }
-                      const btwItem = () => resolved() as BtwChipItem;
-                      return (
-                        <BtwChipCard
-                          chip={btwItem()}
-                          workerThread={props.threads[btwItem().workerThreadId]}
-                          onSelectThread={props.onSelectThread}
-                        />
-                      );
-                    };
+                <For each={timelineGroups().keys}>
+                  {(key) => {
+                    const group = () => timelineGroups().groups.get(key);
                     return (
-                      <>
-                        <Show when={item()}>{(resolved) => renderResolved(resolved)}</Show>
-                        <Show when={turnFooterByItemId().get(itemId)}>
-                          {(footer) => (
-                            <>
-                              <Show when={footer().media}>
-                                {(mediaList) => (
-                                  <section
-                                    aria-label={tr("Turn Media Strip")}
-                                    data-turn-media-strip={footer().turnId}
-                                    class="mt-1"
-                                  >
-                                    <MediaGallery
-                                      artifacts={mediaList()}
-                                      mediaSession={effectiveMediaSession()}
-                                      mediaDeliveryMode={effectiveDeliveryMode()}
-                                      label={tr("Turn media attachments")}
-                                    />
-                                  </section>
-                                )}
-                              </Show>
-                              <Show when={footer().elicitations}>
-                                {(settledList) => (
-                                  <For each={settledList()}>
-                                    {(elicit) => <SettledElicitationCard elicitation={elicit} />}
-                                  </For>
-                                )}
-                              </Show>
-                              <Show when={footer().violations}>
-                                {(violations) => (
-                                  <For each={violations()}>
-                                    {(violation) => (
-                                      <CoordinatorViolationCard
-                                        violation={violation}
-                                        threadRole={props.thread?.role}
-                                        onDismiss={props.onDismissCoordinatorViolation}
-                                      />
-                                    )}
-                                  </For>
-                                )}
-                              </Show>
-                            </>
-                          )}
-                        </Show>
-                        <Show when={isContextBoundary(itemId)}>
-                          <p
-                            role="note"
-                            class="my-5 border-t ap-line-strong pt-3 text-center text-xs leading-relaxed ap-ink-muted"
-                          >
-                            {tr(
-                              "Messages above are saved in your history. The assistant starts fresh here.",
-                            )}
-                          </p>
-                        </Show>
-                      </>
+                      <Show when={group()} fallback={group() ? null : renderTimelineItem(key)}>
+                        {(g) => (
+                          <SilentTurnGroup
+                            group={g()}
+                            canFlag={props.canFlagSilentTurn}
+                            turns={props.turns}
+                            thread={props.thread}
+                            onFlagSilentTurn={props.onFlagSilentTurn}
+                            renderItem={renderTimelineItem}
+                          />
+                        )}
+                      </Show>
                     );
                   }}
                 </For>

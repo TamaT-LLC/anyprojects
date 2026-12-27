@@ -514,7 +514,44 @@ export interface TurnExecutionRoute {
   readonly executionEffort?: string | null;
 }
 
-export interface Turn extends TurnExecutionRoute {
+export type DeclaredTurnDisposition = "silent" | "briefing";
+export type TurnDisposition = DeclaredTurnDisposition | "interrupt";
+export interface TurnAttention {
+  readonly backgroundParentId?: string;
+  readonly declaredDisposition?: DeclaredTurnDisposition;
+  readonly disposition?: TurnDisposition | null;
+  readonly dispositionReason?: string | null;
+  readonly dispositionHeadline?: string | null;
+  readonly feedbackRecorded?: boolean;
+  readonly feedbackAfterDecisionId?: string | null;
+  readonly backgroundSources?: readonly { subscriptionId: string; causeKey: string }[];
+  readonly progressBaseline?: string;
+  readonly madeProgress?: boolean;
+  readonly reportedTokens?: number;
+}
+export function computeFinalTurnDisposition(
+  declared: DeclaredTurnDisposition | null,
+  facts: {
+    readonly triggerKind: TurnTriggerKind;
+    readonly trustLevel: TrustLevel;
+    readonly terminalStatus: "completed" | "failed" | "interrupted";
+    readonly interruptedByUserMessage?: boolean;
+    readonly hasPendingInterrupt: boolean;
+    readonly hasAdvisoryProposal: boolean;
+  },
+): TurnDisposition | null {
+  if (facts.triggerKind === "user") return null;
+  if (facts.hasPendingInterrupt) return "interrupt";
+  if (
+    facts.trustLevel === "untrusted" ||
+    (facts.terminalStatus !== "completed" && !facts.interruptedByUserMessage) ||
+    facts.hasAdvisoryProposal ||
+    declared !== "silent"
+  )
+    return "briefing";
+  return "silent";
+}
+export interface Turn extends TurnExecutionRoute, TurnAttention {
   readonly id: string;
   readonly threadId: string;
   readonly engineSessionId: string | null;
@@ -799,6 +836,11 @@ export type InboxItemKind =
 export type InboxItemStatus = "pending" | "delivered" | "superseded";
 
 export interface CoordinatorInboxItem {
+  readonly subscriptionId?: string;
+  readonly causeKey?: string;
+  readonly receivedAt?: number;
+  readonly coalescedFromIds?: readonly string[];
+  readonly failure?: boolean;
   readonly id: string;
   readonly projectId?: string;
   readonly threadId: string;

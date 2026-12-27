@@ -27,6 +27,7 @@ import type {
   ThreadWorktreeInfo,
   ToolCallItem,
   Turn,
+  TurnAttention,
   TurnExecutionRoute,
   WorkerFinishStatus,
 } from "./domain.js";
@@ -195,7 +196,7 @@ export type TurnStreamingEvent = DomainEventBase<
 
 export type TurnCompletedEvent = DomainEventBase<
   "TurnCompleted",
-  {
+  TurnAttention & {
     readonly turnId: string;
     readonly threadId: string;
     readonly endCheckpointRef: string | null;
@@ -205,7 +206,7 @@ export type TurnCompletedEvent = DomainEventBase<
 
 export type TurnFailedEvent = DomainEventBase<
   "TurnFailed",
-  {
+  TurnAttention & {
     readonly turnId: string;
     readonly threadId: string;
     readonly errorKind: EngineErrorKind | string;
@@ -217,7 +218,7 @@ export type TurnFailedEvent = DomainEventBase<
 
 export type TurnInterruptedEvent = DomainEventBase<
   "TurnInterrupted",
-  {
+  TurnAttention & {
     readonly turnId: string;
     readonly threadId: string;
     readonly reason: string;
@@ -978,6 +979,10 @@ export type PrivilegedCommandEvent =
   | PrivilegedEvent<"PrivilegedCommandInterrupted">;
 
 export type DomainEvent =
+  | DomainEventBase<
+      "TurnUsageRecorded" | "TurnDispositionDeclared" | "BackgroundTurnFeedbackRecorded",
+      { turnId: string; threadId: string; attention: TurnAttention }
+    >
   | PrivilegedCommandEvent
   | ProjectCreatedEvent
   | RepositoryChangedEvent

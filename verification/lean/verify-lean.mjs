@@ -111,6 +111,11 @@ const AUXILIARY_AUDIT_TARGETS = [
     theorem: "SpaceSafety.render_loop_zero_fps_when_hidden_or_idle",
   },
   {
+    id: "aux-disposition-safety",
+    file: "TurnContractAndSafety.lean",
+    theorem: "TurnContract.disposition_safety",
+  },
+  {
     id: "aux-privileged-never-auto-allows",
     file: "TurnContractAndSafety.lean",
     theorem: "TurnContract.privileged_never_auto_allows",

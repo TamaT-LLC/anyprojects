@@ -522,6 +522,14 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
     );
   }
   switch (payload.type) {
+    case "RecordBackgroundTurnFeedback":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.threadId) ||
+        !isNonEmptyString(payload.turnId)
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid feedback target");
+      break;
     case "SendPrompt":
       if (payload.surfaceSubmission === undefined) break;
       if (

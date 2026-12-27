@@ -405,6 +405,40 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
+  it.each(["silent", "briefing"] as const)(
+    "resolve_turn は %s を宣言しても実行を継続する",
+    async (outcome) => {
+      const { server, coordBridge } = await setupProject();
+      const target = { projectId: "proj-mcp", threadId: "th-coord", turnId: "coord-turn-1" };
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          ...target,
+          triggerKind: "inbox",
+          userMessageId: "msg",
+          text: "STAY_RUNNING",
+        },
+      });
+      await vi.waitFor(
+        () =>
+          expect(server.commandQueue.getState().turns[target.turnId]?.status).toMatch(
+            /streaming|dispatched/,
+          ),
+        { timeout: 10000 },
+      );
+      const result = await coordBridge.callTool("resolve_turn", { outcome, headline: "Checked" });
+      expect(result.isError).toBe(false);
+      expect(server.commandQueue.getActiveTurnForThread(target.threadId)?.declaredDisposition).toBe(
+        outcome,
+      );
+      await server.commandQueue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", ...target },
+      });
+      expect(server.commandQueue.getState().turns[target.turnId]?.disposition).toBe(outcome);
+    },
+  );
   it("未所属 Chat に注入したブリッジでは present_html と present_interactive のみ列挙・実行できる", async () => {
     const { server, sockPath, udsMcpServer } = await setupProject();
     const grants = vi.spyOn(udsMcpServer, "issueCapabilityToken");

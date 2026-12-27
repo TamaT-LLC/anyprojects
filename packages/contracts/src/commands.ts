@@ -189,6 +189,7 @@ export interface CreateThreadCommand {
 }
 
 export interface SendPromptCommand {
+  readonly backgroundSources?: import("./domain.js").TurnAttention["backgroundSources"];
   readonly type: "SendPrompt";
   readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
   readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
@@ -391,6 +392,12 @@ export interface ResolveElicitationClientCommand {
   readonly content?: ElicitationResponseContent;
 }
 
+export interface BackgroundFeedback {
+  readonly type: "RecordBackgroundTurnFeedback";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+}
 export interface CancelTurnCommand {
   readonly type: "CancelTurn";
   readonly projectId: string;
@@ -404,6 +411,8 @@ export interface CancelTurnCommand {
 }
 
 export interface CompleteTurnCommand {
+  readonly checkpointChanged?: boolean;
+  readonly reportedTokens?: number;
   readonly type: "CompleteTurn";
   readonly projectId: string;
   readonly threadId: string;
@@ -414,6 +423,7 @@ export interface CompleteTurnCommand {
 }
 
 export interface FailTurnCommand {
+  readonly checkpointChanged?: boolean;
   readonly type: "FailTurn";
   readonly projectId: string;
   readonly threadId: string;
@@ -1330,6 +1340,23 @@ export type Command =
   | RecordElicitationDeliveredCommand
   | RecordElicitationDeliveryFailedCommand
   | CancelElicitationCommand
+  | {
+      readonly type: "RecordTurnUsage";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly reportedTokens: number;
+    }
+  | BackgroundFeedback
+  | {
+      readonly type: "DeclareTurnDisposition";
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly turnId: string;
+      readonly outcome: "silent" | "briefing";
+      readonly headline?: string;
+      readonly reasonCode?: string;
+    }
   | CancelTurnCommand
   | CompleteTurnCommand
   | FailTurnCommand
@@ -1407,6 +1434,7 @@ export type Command =
   | EvictMediaArtifactsCommand;
 
 export type ClientCommandPayload =
+  | BackgroundFeedback
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
       readonly projectId?: string | null;
       readonly turnId?: string;

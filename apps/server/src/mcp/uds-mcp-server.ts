@@ -1328,6 +1328,37 @@ export class UdsMcpServer {
         return this.handleGetRoutingConfig(grant);
       case "propose_routing_update":
         return this.handleProposeRoutingUpdate(grant, args);
+      case "resolve_turn": {
+        this.requireCoordinatorCaller(grant, "resolve_turn");
+        const turn = this.commandQueue.getActiveTurnForThread(grant.threadId);
+        if (!turn || turn.triggerKind === "user" || (grant.turnId && turn.id !== grant.turnId))
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "resolve_turn requires an active non-user Coordinator turn",
+          );
+        const { outcome } = args;
+        const headline = optionalString(args, "headline"),
+          reasonCode = optionalString(args, "reasonCode");
+        if (
+          (outcome !== "silent" && outcome !== "briefing") ||
+          (headline?.length ?? 0) > 200 ||
+          (reasonCode?.length ?? 0) > 80
+        )
+          throw new OrchestratorError("INVALID_STATE", "Invalid resolve_turn arguments");
+        await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "DeclareTurnDisposition",
+            projectId: grant.projectId,
+            threadId: grant.threadId,
+            turnId: turn.id,
+            outcome,
+            ...(headline ? { headline } : {}),
+            ...(reasonCode ? { reasonCode } : {}),
+          },
+        });
+        return { outcome, turnId: turn.id };
+      }
       case "watch_github_pr":
         return this.handleWatchGithubPr(grant, args);
       case "finish":
@@ -1805,6 +1836,14 @@ export class UdsMcpServer {
   ): Promise<Record<string, unknown>> {
     const requestTrustLevel = grant.trustLevel;
     const requestTurnId = grant.turnId;
+    if (
+      this.resolveEffectiveTrustLevel(grant) === "trusted" &&
+      this.commandQueue.getActiveTurnForThread(grant.threadId)?.triggerKind === "subscription"
+    )
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Background turns may start only one Worker at a time",
+      );
     const taskTitle = requireNonEmptyString(args, "taskTitle");
     const prompt = requireNonEmptyString(args, "prompt");
     const rawBaseBranch = optionalString(args, "baseBranch") ?? null;

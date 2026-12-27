@@ -4508,6 +4508,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     sendPrompt,
     resolvePermission,
     resolveElicitation,
+    recordBackgroundTurnFeedback: (projectId: string, threadId: string, turnId: string) =>
+      sendCommand({ type: "RecordBackgroundTurnFeedback", projectId, threadId, turnId }),
     cancelTurn,
     switchEngine,
     createPullRequest,

@@ -200,6 +200,7 @@ describe("ACP quota & usage parsing", () => {
         model: "claude-opus-5[1m]",
         inputTokens: 1200,
         outputTokens: 350,
+        uncachedInputTokens: 1200,
         cachedTokens: 4500,
         totalTokens: 6050,
       },

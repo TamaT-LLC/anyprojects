@@ -11,6 +11,8 @@ import {
   type CoordinatorViolation,
   canBatchApprovePermission,
   chatTitle,
+  classifyAttentionTier,
+  computeFinalTurnDisposition,
   computeVerificationSpecHash,
   DEFAULT_MAX_AUTONOMOUS_TURNS,
   DEFAULT_TEST_FILE_GLOBS,
@@ -1398,7 +1400,7 @@ function isAutonomousTrigger(triggerKind: Turn["triggerKind"]): boolean {
 const SUBSCRIPTION_NAME_MAX_CHARS = 200;
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-/** Inbox `refId` for a subscription trigger: unique per external event (never coalesced). */
+/** Inbox `refId` for a subscription trigger: grouped by cause when available. */
 export function buildSubscriptionInboxRefId(subscriptionId: string, dedupeKey: string): string {
   return `${subscriptionId}:${dedupeKey}`;
 }
@@ -1466,6 +1468,8 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
       return;
     }
     case "cron": {
+      if (config.onlyWhenChanged !== undefined && typeof config.onlyWhenChanged !== "boolean")
+        fail("onlyWhenChanged must be a boolean");
       if (!isValidCronExpression(config.schedule)) {
         fail(`invalid 5-field cron schedule "${config.schedule}"`);
       }
@@ -3221,6 +3225,13 @@ function applyEventsToState(
         break;
       }
 
+      case "TurnUsageRecorded":
+      case "TurnDispositionDeclared":
+      case "BackgroundTurnFeedbackRecorded": {
+        const turn = turns[event.payload.turnId];
+        if (turn) mutTurns()[turn.id] = { ...turn, ...event.payload.attention };
+        break;
+      }
       case "TurnCompleted": {
         const existing = turns[event.payload.turnId];
         if (!existing) {
@@ -3245,6 +3256,19 @@ function applyEventsToState(
         }
         mutTurns()[existing.id] = {
           ...existing,
+          ...(event.payload.disposition !== undefined
+            ? {
+                disposition: event.payload.disposition,
+                dispositionReason: event.payload.dispositionReason ?? null,
+                dispositionHeadline: event.payload.dispositionHeadline ?? null,
+              }
+            : {}),
+          ...(event.payload.madeProgress !== undefined
+            ? { madeProgress: event.payload.madeProgress }
+            : {}),
+          ...(event.payload.reportedTokens !== undefined
+            ? { reportedTokens: event.payload.reportedTokens }
+            : {}),
           status: "completed",
           endCheckpointRef: event.payload.endCheckpointRef,
           endedAt: event.payload.endedAt,
@@ -3287,6 +3311,19 @@ function applyEventsToState(
         }
         mutTurns()[existing.id] = {
           ...existing,
+          ...(event.payload.disposition !== undefined
+            ? {
+                disposition: event.payload.disposition,
+                dispositionReason: event.payload.dispositionReason ?? null,
+                dispositionHeadline: event.payload.dispositionHeadline ?? null,
+              }
+            : {}),
+          ...(event.payload.madeProgress !== undefined
+            ? { madeProgress: event.payload.madeProgress }
+            : {}),
+          ...(event.payload.reportedTokens !== undefined
+            ? { reportedTokens: event.payload.reportedTokens }
+            : {}),
           status: "failed",
           errorKind: event.payload.errorKind,
           errorDetail: event.payload.errorDetail,
@@ -3329,6 +3366,19 @@ function applyEventsToState(
         }
         mutTurns()[existing.id] = {
           ...existing,
+          ...(event.payload.disposition !== undefined
+            ? {
+                disposition: event.payload.disposition,
+                dispositionReason: event.payload.dispositionReason ?? null,
+                dispositionHeadline: event.payload.dispositionHeadline ?? null,
+              }
+            : {}),
+          ...(event.payload.madeProgress !== undefined
+            ? { madeProgress: event.payload.madeProgress }
+            : {}),
+          ...(event.payload.reportedTokens !== undefined
+            ? { reportedTokens: event.payload.reportedTokens }
+            : {}),
           status: "interrupted",
           errorDetail: event.payload.reason,
           endedAt: event.payload.endedAt,
@@ -6892,12 +6942,276 @@ function maybeCompletePlanAndEmitCrossRepoAdopt(
   return workingState;
 }
 
+function progressSnapshot(state: OrchestratorState, projectId: string) {
+  return JSON.stringify([
+    Object.values(state.tasks)
+      .filter((t) => t.projectId === projectId)
+      .map((t) => [t.id, t.status])
+      .sort(),
+    Object.values(state.threads)
+      .filter((t) => t.projectId === projectId && t.latestCheckpointRef)
+      .map((t) => [t.id, t.latestCheckpointRef])
+      .sort(),
+    Object.values(state.verificationRuns)
+      .filter((t) => t.projectId === projectId)
+      .map((t) => t.id)
+      .sort(),
+    Object.values(state.decisions)
+      .filter((t) => t.projectId === projectId)
+      .map((t) => t.id)
+      .sort(),
+  ]);
+}
+export function hasActiveBackgroundChild(state: OrchestratorState, projectId: string) {
+  return Object.values(state.turns).some(
+    (t) =>
+      t.backgroundParentId &&
+      state.threads[t.threadId]?.projectId === projectId &&
+      isTurnActive(t.status),
+  );
+}
+export function backgroundDelay(
+  state: OrchestratorState,
+  projectId: string,
+  causeKey: string,
+  now: number,
+) {
+  const day = 86400000;
+  const recent = Object.values(state.turns)
+    .filter(
+      (t) =>
+        (t.triggerKind === "subscription" || t.backgroundParentId !== undefined) &&
+        state.threads[t.threadId]?.projectId === projectId,
+    )
+    .sort((a, b) => b.startedAt - a.startedAt);
+  let delay = hasActiveBackgroundChild(state, projectId) ? 30000 : 0;
+  let tokens = 0,
+    wakes = 0;
+  for (const t of recent) {
+    if (isTurnActive(t.status)) delay = Math.max(delay, 30000);
+    if (now - t.startedAt >= day) continue;
+    tokens += t.reportedTokens ?? 0;
+    const remaining = (duration: number) => t.startedAt + duration - now;
+    if (tokens >= 50000) delay = Math.max(delay, remaining(day));
+    if (t.backgroundParentId) continue;
+    wakes++;
+    if (wakes === 3) delay = Math.max(delay, remaining(3600000));
+    if (wakes === 10) delay = Math.max(delay, remaining(day));
+    if (t.backgroundSources?.some((s) => s.causeKey === causeKey))
+      delay = Math.max(delay, remaining(600000));
+  }
+  return delay;
+}
+function lastFeedbackChoice(state: OrchestratorState, projectId: string) {
+  return Object.values(state.decisions)
+    .filter(
+      (d) =>
+        d.projectId === projectId &&
+        d.kind === "question" &&
+        d.sourceRefId === "background-feedback" &&
+        d.status === "resolved",
+    )
+    .sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0) || b.id.localeCompare(a.id))[0];
+}
+function recordBackgroundProgress(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+  turn: Turn,
+  projectId: string,
+  status: "completed" | "failed" | "interrupted",
+  checkpointChanged = false,
+) {
+  if (!turn.backgroundSources?.length) return false;
+  const observed =
+    status === "completed" &&
+    turn.declaredDisposition != null &&
+    !Object.values(state.turns).some(
+      (t) =>
+        t.backgroundParentId === turn.id &&
+        (t.status === "failed" || state.threads[t.threadId]?.status === "blocked"),
+    );
+  const madeProgress =
+    observed ||
+    checkpointChanged ||
+    events.some(
+      (e) => e.eventType === "DecisionUpserted" && !state.decisions[e.payload.decision.id],
+    ) ||
+    turn.progressBaseline !== progressSnapshot(state, projectId);
+  if (!madeProgress)
+    for (const id of new Set(turn.backgroundSources?.map((s) => s.subscriptionId))) {
+      const subscription = state.subscriptions[id];
+      if (!subscription?.enabled || subscription.projectId !== projectId) continue;
+      const previous = Object.values(state.turns)
+        .filter(
+          (t) =>
+            t.madeProgress !== undefined &&
+            state.threads[t.threadId]?.projectId === projectId &&
+            t.backgroundSources?.some((s) => s.subscriptionId === id),
+        )
+        .sort((a, b) => b.startedAt - a.startedAt)[0];
+      if (previous?.madeProgress !== false) continue;
+      const lastError = "2回連続で進捗がなかったため停止しました";
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: id,
+        eventType: "SubscriptionUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          subscription: { ...subscription, enabled: false, lastError, updatedAt: ctx.now },
+        },
+      });
+      backgroundQuestion(
+        state,
+        ctx,
+        events,
+        projectId,
+        `background-pause:${id}`,
+        `${subscription.name} — ${lastError}`,
+      );
+    }
+  return madeProgress;
+}
+function backgroundQuestion(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+  projectId: string,
+  sourceRefId: string,
+  question: string,
+) {
+  if (
+    Object.values(state.decisions).some(
+      (d) => d.projectId === projectId && d.sourceRefId === sourceRefId && d.status === "pending",
+    )
+  )
+    return;
+  emitUpsertDecisionEvent(
+    ctx,
+    buildEscalateQuestionDecision({
+      state,
+      ctx,
+      projectId,
+      decisionId: ctx.nextId(),
+      sourceRefId,
+      question,
+      reason: question,
+      trustLevel: "trusted",
+      options:
+        sourceRefId === "background-feedback"
+          ? [
+              {
+                id: "prefer_briefing",
+                label: "Switch silent checks to briefing",
+                riskLevel: "low",
+              },
+              { id: "keep_silent", label: "Keep silent mode", riskLevel: "low", action: "dismiss" },
+            ]
+          : [{ id: "dismiss", label: "OK", riskLevel: "low", action: "dismiss" }],
+      recommendedOptionId: null,
+      blockedThreadIds: [],
+      blockedNodeIds: [],
+    }),
+    events,
+  );
+}
 function finalizeDecision(
   state: OrchestratorState,
   events: readonly DomainEvent[],
   outboxEffects: readonly OutboxEffect[],
 ): DecisionResult {
   return { events, outboxEffects, nextState: applyEventsToState(state, events) };
+}
+function finalizeTurnAttention(initial: OrchestratorState, result: DecisionResult): DecisionResult {
+  const { events, outboxEffects, nextState: state } = result;
+  if (
+    !events.some(
+      (e) =>
+        e.eventType === "TurnCompleted" ||
+        e.eventType === "TurnFailed" ||
+        e.eventType === "TurnInterrupted",
+    )
+  )
+    return result;
+  const finalized = events.map((event): DomainEvent => {
+    if (
+      event.eventType !== "TurnCompleted" &&
+      event.eventType !== "TurnFailed" &&
+      event.eventType !== "TurnInterrupted"
+    )
+      return event;
+    const turn = state.turns[event.payload.turnId];
+    if (!turn) return event;
+    const pid = event.projectId;
+    const pending = Object.values(state.decisions).filter(
+      (d) => d.projectId === pid && d.status === "pending",
+    );
+    const hasPendingInterrupt =
+      pending.some(
+        (d) =>
+          classifyAttentionTier({
+            kind: "decision_requested",
+            decisionKind: d.kind,
+            decisionReason: d.reason ?? "",
+          }) !== "briefing",
+      ) ||
+      Object.values(state.privilegedCommands).some(
+        (c) => c.projectId === pid && c.status === "awaiting_approval",
+      ) ||
+      [...Object.values(state.permissions), ...Object.values(state.elicitations)].some(
+        (p) => p.status === "pending" && state.threads[p.threadId]?.projectId === pid,
+      ) ||
+      Object.values(state.threads).some(
+        (t) => t.projectId === pid && t.role === "worker" && t.status === "blocked",
+      );
+    const hasAdvisoryProposal =
+      pending.length > 0 ||
+      !!state.sharedContextByProject[pid]?.proposals.some((p) => p.status === "pending");
+    const minimum = computeFinalTurnDisposition(turn.declaredDisposition ?? null, {
+      ...turn,
+      terminalStatus:
+        event.eventType === "TurnCompleted"
+          ? "completed"
+          : event.eventType === "TurnFailed"
+            ? "failed"
+            : "interrupted",
+      interruptedByUserMessage:
+        event.eventType === "TurnInterrupted" &&
+        event.payload.reason === "interrupted_by_user_message",
+      hasPendingInterrupt,
+      hasAdvisoryProposal,
+    });
+    const promoted =
+      minimum === "silent" && lastFeedbackChoice(state, pid)?.chosenOptionId === "prefer_briefing";
+    const attention = {
+      disposition: promoted ? "briefing" : minimum,
+      dispositionHeadline: turn.dispositionHeadline ?? null,
+      dispositionReason: promoted
+        ? "prefer_briefing"
+        : minimum === null
+          ? null
+          : hasPendingInterrupt
+            ? "pending_interrupt"
+            : hasAdvisoryProposal
+              ? "proposal"
+              : turn.trustLevel === "untrusted"
+                ? "untrusted"
+                : event.eventType !== "TurnCompleted"
+                  ? "incomplete"
+                  : (turn.dispositionReason ?? turn.declaredDisposition ?? "undeclared"),
+    };
+    return {
+      ...event,
+      eventVersion: 2,
+      payload: { ...event.payload, ...attention },
+    } as DomainEvent;
+  });
+  return { events: finalized, outboxEffects, nextState: applyEventsToState(initial, finalized) };
 }
 
 function emitWorkerQuestion(
@@ -7561,6 +7875,13 @@ export function decide(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
+  return finalizeTurnAttention(state, decideCommand(state, command, ctx));
+}
+function decideCommand(
+  state: OrchestratorState,
+  command: Command,
+  ctx: DecisionContext,
+): DecisionResult {
   const events: DomainEvent[] = [];
   const outboxEffects: OutboxEffect[] = [];
 
@@ -8220,6 +8541,19 @@ export function decide(
       }
 
       const triggerKind = command.triggerKind ?? "user";
+      const nudgeParent =
+        triggerKind === "finish_nudge"
+          ? findLatestTurnForThread(state, thread.id)?.backgroundParentId
+          : undefined;
+      if (nudgeParent && hasActiveBackgroundChild(state, command.projectId))
+        throw new OrchestratorError("THREAD_BUSY", "Another background Worker is active");
+      if (
+        triggerKind === "subscription" &&
+        (command.backgroundSources?.length ? command.backgroundSources : [{ causeKey: "" }]).some(
+          (source) => backgroundDelay(state, command.projectId, source.causeKey, ctx.now) > 0,
+        )
+      )
+        throw new OrchestratorError("INVALID_STATE", "Background wake budget exhausted");
       const project = state.projects[command.projectId];
       if (thread.role === "coordinator") {
         if (isAutonomousTrigger(triggerKind)) {
@@ -8259,6 +8593,13 @@ export function decide(
         threadId: command.threadId,
         engineSessionId: null,
         triggerKind,
+        ...(nudgeParent ? { backgroundParentId: nudgeParent } : {}),
+        ...(command.backgroundSources
+          ? {
+              backgroundSources: command.backgroundSources,
+              progressBaseline: progressSnapshot(state, command.projectId),
+            }
+          : {}),
         // 常設の Coordinator は起動元ごとに判定し、Worker の信頼履歴は維持する。
         trustLevel:
           thread.role === "coordinator"
@@ -9605,6 +9946,19 @@ export function decide(
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "idle";
+      const progress =
+        turn.backgroundSources && reason !== "interrupted_by_user_message"
+          ? {
+              madeProgress: recordBackgroundProgress(
+                state,
+                ctx,
+                events,
+                turn,
+                command.projectId,
+                "interrupted",
+              ),
+            }
+          : {};
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -9616,6 +9970,7 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
+          ...progress,
           turnId: turn.id,
           threadId: turn.threadId,
           reason,
@@ -9732,6 +10087,100 @@ export function decide(
       return { events, outboxEffects, nextState: nextCancelState };
     }
 
+    case "RecordTurnUsage": {
+      const { turnId, threadId, projectId, reportedTokens } = command;
+      const turn = state.turns[turnId];
+      if (
+        !turn ||
+        turn.threadId !== threadId ||
+        state.threads[threadId]?.projectId !== projectId ||
+        !Number.isSafeInteger(reportedTokens) ||
+        reportedTokens < 0
+      )
+        throw new OrchestratorError("INVALID_STATE", "Invalid turn usage");
+      if (turn.reportedTokens === undefined)
+        events.push({
+          eventType: "TurnUsageRecorded",
+          eventId: ctx.nextId(),
+          eventVersion: 1,
+          aggregateKind: "turn",
+          aggregateId: turnId,
+          projectId,
+          repoId: null,
+          createdAt: ctx.now,
+          commandId: ctx.commandId,
+          payload: { turnId, threadId, attention: { reportedTokens } },
+        });
+      return finalizeDecision(state, events, outboxEffects);
+    }
+    case "DeclareTurnDisposition":
+    case "RecordBackgroundTurnFeedback": {
+      const { projectId, threadId, turnId } = command;
+      const thread = state.threads[threadId],
+        turn = state.turns[turnId];
+      if (
+        !thread ||
+        thread.projectId !== projectId ||
+        turn?.threadId !== threadId ||
+        thread.role !== "coordinator" ||
+        turn.triggerKind === "user"
+      )
+        throw new OrchestratorError("INVALID_STATE", "Requires a background Coordinator turn");
+      const declaring = command.type === "DeclareTurnDisposition";
+      if (declaring ? !isTurnActive(turn.status) : turn.disposition !== "silent")
+        throw new OrchestratorError("INVALID_STATE", "Invalid background turn status");
+      if (!declaring && turn.feedbackRecorded)
+        return finalizeDecision(state, events, outboxEffects);
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: turnId,
+        eventType: declaring ? "TurnDispositionDeclared" : "BackgroundTurnFeedbackRecorded",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId,
+          turnId,
+          attention: declaring
+            ? {
+                declaredDisposition: command.outcome,
+                dispositionHeadline: command.headline ?? null,
+                dispositionReason: command.reasonCode ?? null,
+              }
+            : {
+                feedbackRecorded: true,
+                feedbackAfterDecisionId: lastFeedbackChoice(state, projectId)?.id ?? null,
+              },
+        },
+      });
+      if (!declaring) {
+        const after = lastFeedbackChoice(state, projectId)?.id;
+        const recent = Object.values(state.turns)
+          .filter(
+            (t) => t.triggerKind !== "user" && state.threads[t.threadId]?.projectId === projectId,
+          )
+          .sort((a, b) => b.startedAt - a.startedAt)
+          .slice(0, 50);
+        if (
+          recent.some((t) => t.id === turnId) &&
+          recent.filter(
+            (t) => t.feedbackRecorded && (t.feedbackAfterDecisionId ?? undefined) === after,
+          ).length === 1
+        )
+          backgroundQuestion(
+            state,
+            ctx,
+            events,
+            projectId,
+            "background-feedback",
+            "最近の確認で通知の希望が2件ありました。このプロジェクトの静かな確認を briefing に切り替えますか？",
+          );
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "CompleteTurn": {
       const turn = state.turns[command.turnId];
       if (!turn || turn.threadId !== command.threadId) {
@@ -9753,6 +10202,16 @@ export function decide(
         (thread?.role === "worker" && thread.status === "blocked")
       )
         escalateDeliveredBlocks(state, ctx, events, thread, turn.id);
+      const madeProgress = recordBackgroundProgress(
+        state,
+        ctx,
+        events,
+        turn,
+        command.projectId,
+        "completed",
+        command.checkpointChanged ??
+          (!!command.endCheckpointRef && command.endCheckpointRef !== turn.startCheckpointRef),
+      );
       const resolvedRepoId = turnRepositoryId(state, command);
       events.push({
         eventId: ctx.nextId(),
@@ -9761,10 +10220,14 @@ export function decide(
         aggregateKind: "turn",
         aggregateId: turn.id,
         eventType: "TurnCompleted",
-        eventVersion: 1,
+        eventVersion: 2,
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
+          ...(turn.backgroundSources ? { madeProgress } : {}),
+          ...(command.reportedTokens !== undefined
+            ? { reportedTokens: command.reportedTokens }
+            : {}),
           turnId: turn.id,
           threadId: turn.threadId,
           endCheckpointRef: command.endCheckpointRef ?? null,
@@ -10078,6 +10541,19 @@ export function decide(
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "failed";
+      const progress = turn.backgroundSources
+        ? {
+            madeProgress: recordBackgroundProgress(
+              state,
+              ctx,
+              events,
+              turn,
+              command.projectId,
+              "failed",
+              command.checkpointChanged === true,
+            ),
+          }
+        : {};
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -10089,6 +10565,7 @@ export function decide(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
+          ...progress,
           turnId: turn.id,
           threadId: turn.threadId,
           errorKind: command.errorKind,
@@ -11215,6 +11692,13 @@ export function decide(
       }
 
       const coordTurn = state.turns[command.coordinatorTurnId];
+      const backgroundParentId =
+        coordTurn?.triggerKind === "subscription" ? coordTurn.id : undefined;
+      if (backgroundParentId && hasActiveBackgroundChild(state, command.projectId))
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Only one background Worker can run at a time",
+        );
       const effectiveTrustLevel =
         command.trustLevel === "untrusted" || coordTurn?.trustLevel === "untrusted"
           ? "untrusted"
@@ -11244,6 +11728,8 @@ export function decide(
       const additionalWriteRepoIds = [...new Set(ids)].filter((id) => id !== repo?.id).sort();
       const folderBusy = !readOnly && !!repo && hasActiveWriterOnFolder(state, repo.id);
       const isAtCapacity = runningCount >= project.maxConcurrentWorkers || folderBusy;
+      if (backgroundParentId && isAtCapacity)
+        throw new OrchestratorError("INVALID_STATE", "Background Worker capacity exhausted");
       // 承認待ち同士で相互に待ち続けないよう、信頼されていない重複要求には明示的に応答する。
       if (effectiveTrustLevel === "untrusted" && folderBusy)
         throw new OrchestratorError(
@@ -11409,6 +11895,7 @@ export function decide(
         if (!isAtCapacity) {
           const initialTurn: Turn = {
             id: command.initialTurnId,
+            ...(backgroundParentId ? { backgroundParentId } : {}),
             threadId: workerThread.id,
             engineSessionId: null,
             triggerKind: "user",
@@ -14100,13 +14587,28 @@ export function decide(
         },
       });
       if (!isDuplicate) {
-        const refId = buildSubscriptionInboxRefId(existing.id, trigger.dedupeKey);
+        const failure =
+          trigger.source === "github_ci" || trigger.causeKey?.startsWith("failure:") === true;
+        const windowMs = failure ? 120000 : 90000;
+        const refId = buildSubscriptionInboxRefId(
+          existing.id,
+          getGithubPrOneShotWatch(existing.config) || trigger.dedupeKey.endsWith(":opened")
+            ? trigger.dedupeKey
+            : (trigger.causeKey ?? trigger.dedupeKey),
+        );
         const supersededItemIds = findCoalescableInboxIds(
           state,
           coordinator.id,
           "subscription",
           refId,
-        );
+        ).filter((id) => {
+          const previous = state.inboxItems[id];
+          return (
+            previous?.receivedAt !== undefined &&
+            previous.failure === failure &&
+            ctx.now - previous.receivedAt < windowMs
+          );
+        });
         const pendingCount =
           countPendingInboxForThread(state, coordinator.id, new Set(supersededItemIds)) + 1;
         const item: CoordinatorInboxItem = {
@@ -14114,6 +14616,11 @@ export function decide(
           projectId: command.projectId,
           threadId: coordinator.id,
           kind: "subscription",
+          subscriptionId: existing.id,
+          causeKey: trigger.causeKey ?? `cron:${existing.id}`,
+          receivedAt: ctx.now,
+          failure,
+          ...(supersededItemIds.length ? { coalescedFromIds: supersededItemIds } : {}),
           refId,
           refRev: 0,
           wakes: true,
@@ -18658,6 +19165,13 @@ export function decide(
       const coordTurn = command.coordinatorThreadId
         ? findActiveTurnForThread(state, command.coordinatorThreadId)
         : undefined;
+      const backgroundParentId =
+        coordTurn?.triggerKind === "subscription" ? coordTurn.id : undefined;
+      if (backgroundParentId && hasActiveBackgroundChild(state, command.projectId))
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Only one background Worker can run at a time",
+        );
       const workerTrust = resolveThreadTrustLevel(state, worker.id);
       const coordTrust: TrustLevel = coordTurn?.trustLevel ?? "trusted";
       const trustLevel: TrustLevel =
@@ -18668,6 +19182,7 @@ export function decide(
         threadId: worker.id,
         engineSessionId: null,
         triggerKind: "coordinator_steer",
+        ...(backgroundParentId ? { backgroundParentId } : {}),
         trustLevel,
         status: "requested",
         ordinal: getNextTurnOrdinal(state, worker.id),

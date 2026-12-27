@@ -69,6 +69,7 @@ export const TURNS_COLUMNS_SQL = `
   ordinal INTEGER,
   preamble_blob_sha256 TEXT REFERENCES blobs(sha256),
   start_checkpoint_ref TEXT,
+  attention_json TEXT,
   end_checkpoint_ref TEXT,
   error_kind TEXT,
   error_detail TEXT,
@@ -616,6 +617,7 @@ CREATE TABLE IF NOT EXISTS permissions (
 
 -- 5. Coordinator Durable Inbox
 CREATE TABLE IF NOT EXISTS coordinator_inbox (
+ trigger_json TEXT,
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(id),
   kind TEXT NOT NULL CHECK (kind IN (
@@ -1001,7 +1003,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('routing_outcomes')
                   WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('turns')
+                 (SELECT COUNT(*) FROM pragma_table_info('coordinator_inbox') WHERE name='trigger_json') + (SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name='attention_json') + (SELECT COUNT(*) FROM pragma_table_info('turns')
                   WHERE name IN ('execution_engine', 'execution_model', 'execution_effort')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (

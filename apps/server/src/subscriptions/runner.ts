@@ -28,6 +28,7 @@ import {
   isEventNew,
   isRecord,
   parseStreamCursor,
+  runGhJson,
   type StreamCursor,
   type StreamFetchResult,
   selectNewEvents,
@@ -54,6 +55,8 @@ import {
 } from "./slack.js";
 
 export interface SubscriptionRunnerDeps {
+  readonly getProjectStateDigest?: (projectId: string) => string | Promise<string>;
+  readonly viewerLogin?: string;
   /** All subscriptions of all projects (including disabled ones); the runner filters `enabled`. */
   listSubscriptions(): readonly SubscriptionRecord[];
   getSubscription(subscriptionId: string): SubscriptionRecord | null;
@@ -160,11 +163,15 @@ function readCronLastSlot(subscription: SubscriptionRecord): string | null {
 
 function buildTrigger(
   subscription: SubscriptionRecord,
-  event: Pick<ExternalEvent, "dedupeKey" | "summary" | "body" | "url">,
+  event: Omit<ExternalEvent, "id" | "createdAtMs">,
 ): SubscriptionTriggerPayload {
   return {
     subscriptionId: subscription.id,
     source: subscription.config.source,
+    ...(event.authorLogin ? { authorLogin: event.authorLogin } : {}),
+    ...(event.headOid ? { headOid: event.headOid } : {}),
+    ...(event.prNumber ? { prNumber: event.prNumber } : {}),
+    ...(event.causeKey ? { causeKey: event.causeKey } : {}),
     dedupeKey: event.dedupeKey,
     summary: event.summary,
     body: event.body,
@@ -540,7 +547,7 @@ export class SubscriptionRunner {
       return [];
     }
     try {
-      return [{ stream: CI_STREAM, events: await fetchGithubCiFailures(this.ghContext(), config) }];
+      return [{ stream: CI_STREAM, ...(await fetchGithubCiFailures(this.ghContext(), config)) }];
     } catch (err) {
       return [{ stream: CI_STREAM, error: errorMessage(err) }];
     }
@@ -604,7 +611,12 @@ export class SubscriptionRunner {
     });
     return this.recordSingleTrigger(
       subscription,
-      buildTrigger(subscription, event),
+      buildTrigger(subscription, {
+        ...event,
+        prNumber: watch.prNumber,
+        ...(snapshot ? { headOid: snapshot.headOid } : {}),
+        causeKey: `${snapshot?.failedChecks ? "failure" : "pr"}:${config.repo}#${watch.prNumber}`,
+      }),
       cursorStateJson,
     );
   }
@@ -627,6 +639,54 @@ export class SubscriptionRunner {
       return EMPTY_OUTCOME;
     }
     const streams = readStreams(subscription);
+    const heads = new Map<string, { oid: string; time: number }>();
+    try {
+      const saved = JSON.parse(subscription.cursorStateJson ?? "{}")?.heads;
+      if (subscription.config.source === "github_ci" && isRecord(saved))
+        for (const [key, value] of Object.entries(saved))
+          if (isRecord(value) && typeof value.oid === "string" && typeof value.time === "number")
+            heads.set(key, { oid: value.oid, time: value.time });
+    } catch {
+      heads.clear();
+    }
+    const cursorJson = () =>
+      JSON.stringify({
+        streams: Object.fromEntries(streams),
+        ...(heads.size ? { heads: Object.fromEntries(heads) } : {}),
+      });
+    const beforeHeads = cursorJson();
+    for (const result of results) {
+      if ("latestHead" in result && result.latestHead) {
+        const { key, oid, time } = result.latestHead;
+        if (time > (heads.get(key)?.time ?? -1)) heads.set(key, { oid, time });
+      }
+    }
+    const candidates = results.flatMap((r) =>
+      "error" in r
+        ? []
+        : selectNewEvents(
+            streams.get(r.stream) ?? initialStreamCursor(subscription.createdAt),
+            r.events,
+          ),
+    );
+    let viewer = this.deps.viewerLogin;
+    if (
+      !viewer &&
+      subscription.config.source === "github_pr" &&
+      candidates.some((e) => e.authorLogin && /:((review|issue)_comment):/.test(e.dedupeKey))
+    ) {
+      const user = await runGhJson(this.ghContext(), ["api", "user"]).catch(() => null);
+      if (isRecord(user) && typeof user.login === "string") viewer = user.login;
+    }
+    if (subscription.config.source === "github_ci")
+      for (const event of candidates) {
+        const key = event.causeKey,
+          oid = event.headOid;
+        if (!key || !oid) continue;
+        const old = heads.get(key),
+          time = event.headTime ?? event.createdAtMs;
+        if (!old || time > old.time) heads.set(key, { oid, time });
+      }
     const errors: string[] = [];
     let triggered = 0;
     for (const result of results) {
@@ -645,11 +705,27 @@ export class SubscriptionRunner {
         }
         cursor = advanceStreamCursor(cursor, event);
         streams.set(result.stream, cursor);
+        const head = event.causeKey ? heads.get(event.causeKey) : undefined;
+        const comment =
+          subscription.config.source === "github_pr" &&
+          (result.stream === "review_comment" || result.stream === "issue_comment");
+        if (
+          (comment && viewer && event.authorLogin?.toLowerCase() === viewer.toLowerCase()) ||
+          (subscription.config.source === "github_ci" &&
+            event.causeKey &&
+            event.headOid &&
+            head &&
+            head.oid !== event.headOid &&
+            head.time > (event.headTime ?? event.createdAtMs))
+        ) {
+          await this.reportState(current, null, cursorJson());
+          continue;
+        }
         try {
           await this.deps.recordTrigger({
             subscription: current,
             trigger: buildTrigger(current, event),
-            cursorStateJson: serializeStreams(streams),
+            cursorStateJson: cursorJson(),
           });
           triggered += 1;
         } catch (err) {
@@ -668,7 +744,11 @@ export class SubscriptionRunner {
       return { triggered, error: null };
     }
     const error = errors.length > 0 ? errors.join("; ") : null;
-    await this.reportState(latest, error);
+    await this.reportState(
+      latest,
+      error,
+      heads.size && beforeHeads !== cursorJson() ? cursorJson() : undefined,
+    );
     return { triggered, error };
   }
 
@@ -759,6 +839,20 @@ export class SubscriptionRunner {
       }
       return EMPTY_OUTCOME;
     }
+    let lastDigest: string | undefined;
+    if (config.onlyWhenChanged && this.deps.getProjectStateDigest) {
+      lastDigest = await this.deps.getProjectStateDigest(subscription.projectId);
+      let previous: unknown;
+      try {
+        previous = JSON.parse(subscription.cursorStateJson ?? "{}")?.lastDigest;
+      } catch {
+        previous = null;
+      }
+      if (previous === lastDigest) {
+        await this.reportState(subscription, null, JSON.stringify({ lastSlot: slot, lastDigest }));
+        return EMPTY_OUTCOME;
+      }
+    }
     return this.recordSingleTrigger(
       subscription,
       buildTrigger(subscription, {
@@ -766,7 +860,7 @@ export class SubscriptionRunner {
         summary: `Scheduled run "${subscription.name}" (${config.schedule}) at ${slot}`,
         body: config.prompt,
       }),
-      JSON.stringify({ lastSlot: slot }),
+      JSON.stringify({ lastSlot: slot, lastDigest }),
     );
   }
 

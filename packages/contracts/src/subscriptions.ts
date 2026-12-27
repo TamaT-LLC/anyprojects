@@ -80,6 +80,7 @@ export interface SlackSubscriptionConfig {
 }
 
 export interface CronSubscriptionConfig {
+  readonly onlyWhenChanged?: boolean;
   readonly source: "cron";
   /** Standard 5-field cron expression (`minute hour day-of-month month day-of-week`). */
   readonly schedule: string;
@@ -115,6 +116,10 @@ export interface SubscriptionRecord {
 
 /** Normalized payload produced by a watcher when an external event fires. */
 export interface SubscriptionTriggerPayload {
+  readonly headOid?: string;
+  readonly authorLogin?: string;
+  readonly causeKey?: string;
+  readonly prNumber?: number;
   readonly subscriptionId: string;
   readonly source: SubscriptionSource;
   /** Stable key per external event (e.g. `github_pr:owner/name#12:comment:345`). */

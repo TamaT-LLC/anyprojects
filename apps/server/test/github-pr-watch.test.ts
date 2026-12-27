@@ -418,6 +418,9 @@ describe("One-shot PR watch end to end", () => {
 
     const [trigger] = h.triggers;
     expect(trigger).toEqual({
+      prNumber: 7,
+      causeKey: "pr:acme/app#7",
+      headOid: HEAD,
       subscriptionId: "watch",
       source: "github_pr",
       dedupeKey: `github_pr:acme/app#7:one_shot:${runId}`,
