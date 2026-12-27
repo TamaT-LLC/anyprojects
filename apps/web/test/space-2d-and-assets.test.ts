@@ -12,6 +12,7 @@ import {
   SPACE_AVATAR_SLOTS,
   validateVrmGlbBinary,
 } from "@anyprojects/contracts";
+import tailwindcss from "@tailwindcss/vite";
 import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solidPlugin from "vite-plugin-solid";
@@ -301,6 +302,7 @@ it("承認待ちの Worker と入力待ちの Chat は要確認にしない", ()
 const fixture = `
 import {render} from "solid-js/web"
 import {createSignal} from "solid-js"
+import "./styles.css"
 import {Space2DFloor} from "./components/space/Space2DFloor"
 const [props,setProps]=createSignal(${JSON.stringify(snapshot("review"))})
 let opened;const steps=[];
@@ -373,6 +375,16 @@ close()
 const fresh=mount({...memory,closedShelves2d:[]})
 if(!shelf().open)throw Error("new shelf did not open")
 fresh()
+host.style.cssText="height:240px;width:300px;overflow:auto"
+const rows=[0,1,2].map(index=>({...savedFloor.rooms[0],index,projectId:"room"+index}))
+render(()=><Space2DFloor {...props()} floor={{...savedFloor,rooms:rows}}/>,host)
+const room=host.querySelector('[data-space-project-id="room1"]'),bar=host.querySelector("[data-space-toolbar]")
+room.scrollIntoView({block:"start"})
+if(!host.scrollTop||getComputedStyle(bar).position!=="sticky"||room.getBoundingClientRect().top<bar.getBoundingClientRect().bottom)throw Error("sticky toolbar hides room")
+host.scrollTop=host.scrollHeight
+const pill=room.querySelector("[data-space-thread-id]")
+pill.focus()
+if(pill.getBoundingClientRect().top<bar.getBoundingClientRect().bottom)throw Error("sticky toolbar hides focused pill")
 document.body.textContent="focus preserved"
 })
 `;
@@ -387,6 +399,7 @@ async function runSpaceFixture() {
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
     plugins: [
       solidPlugin(),
+      tailwindcss(),
       {
         name: "space-fixture",
         resolveId(id) {

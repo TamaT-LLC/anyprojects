@@ -73,6 +73,8 @@ export function createSpaceController(
     isMobileCompanion || webGlFallbackReason() ? "2d" : renderer();
   function changeRenderer(mode: SpaceRendererMode) {
     if (isMobileCompanion) return;
+    // 子の破棄で棚の参照が消える前に、表示中の状態を読み取る。
+    if (mode === "3d" && readFloor) Object.assign(view, readFloor());
     setFallback(undefined);
     setRenderer(mode);
     const id = currentHostId();
@@ -243,11 +245,11 @@ export function createSpaceController(
     if (!item) return;
     batch(() => {
       if (readFloor) Object.assign(view, readFloor());
-      view.stageView = readStageView?.() ?? null;
+      const saved = { ...view, stageView: readStageView?.() ?? null };
       close();
       navigate();
       setLastView({
-        ...view,
+        ...saved,
         selectionVersion: store.getSelectionVersion(),
         hostId: item.hostId,
         projectId: item.projectId,
@@ -298,6 +300,8 @@ export function createSpaceController(
   const attention = createMemo(() => floor().rooms.filter((room) => room.beacon).length);
 
   function close() {
+    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
+    restoring = false;
     cursor = null;
     setOverviewGeneration(0);
     setJump(undefined);
@@ -509,6 +513,7 @@ export function createSpaceController(
       restoring = false;
       return view.stageView;
     },
+    floorView: () => view,
     restoredView: () => (restoring ? view : null),
     select,
     queue,

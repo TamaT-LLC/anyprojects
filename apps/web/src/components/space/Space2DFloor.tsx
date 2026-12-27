@@ -104,6 +104,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
   const [directory, setDirectory] = createSignal(false);
   const [located, setLocated] = createSignal<string>();
   let root!: HTMLFieldSetElement;
+  let toolbar!: HTMLDivElement;
   const shelves = new Map<string, HTMLDetailsElement>();
   const initial = p.initialFloor;
   let restoringShelves = !!p.initialFloor;
@@ -118,6 +119,19 @@ export function Space2DFloor(p: Space2DFloorProps) {
     });
     onCleanup(() => bind?.(undefined));
     if (typeof document === "undefined" || typeof window === "undefined") return;
+    const scroller = root.parentElement;
+    if (scroller) {
+      const measure = () => {
+        scroller.style.scrollPaddingTop = `${Math.ceil(toolbar.getBoundingClientRect().height) + 1}px`;
+      };
+      measure();
+      const observer = new ResizeObserver(measure);
+      observer.observe(toolbar);
+      onCleanup(() => {
+        observer.disconnect();
+        scroller.style.removeProperty("scroll-padding-top");
+      });
+    }
     focusInitialFloor(root);
     function keydown(e: KeyboardEvent) {
       if (
@@ -473,6 +487,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 >
                   <div class="grid min-w-0 gap-2">
                     <Button
+                      class="justify-start"
                       data-space-booth-id={b().id}
                       style={touch}
                       onClick={() => p.onSelectBooth?.(id, b().id)}
@@ -482,9 +497,9 @@ export function Space2DFloor(p: Space2DFloorProps) {
                         <Badge tone="privileged">{tr("Ready for selection")}</Badge>
                       </Show>
                     </Button>
-                    <div class={row}>
+                    <div class="grid min-w-0 gap-1.5">
                       <ById by={threadKey} each={b().candidates}>
-                        {(a) => <div class="min-w-0 flex-1">{pill(a)}</div>}
+                        {pill}
                       </ById>
                     </div>
                   </div>
@@ -549,6 +564,8 @@ export function Space2DFloor(p: Space2DFloorProps) {
       }}
     >
       <div
+        ref={toolbar}
+        data-space-toolbar="true"
         class={`${row} sticky top-0 z-10 py-1.5`}
         style={{
           "grid-column": "1 / -1",
