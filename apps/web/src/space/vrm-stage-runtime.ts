@@ -1449,6 +1449,10 @@ export function createSpaceStage(
     scaleGoal(factor);
     loop.refresh();
   }
+  function manualPan(dx: number, dy: number) {
+    keepSelectionVisible = false;
+    pan(dx, dy);
+  }
   function pan(dx: number, dy: number) {
     manualCamera = true;
     goal.x -= (dx + dy * Math.sqrt(3)) / (Math.SQRT2 * goal.z);
@@ -1612,7 +1616,7 @@ export function createSpaceStage(
           prev.clone().lerp(other, 0.5),
           point.clone().lerp(other, 0.5),
         );
-      else pan(point.x - prev.x, point.y - prev.y);
+      else manualPan(point.x - prev.x, point.y - prev.y);
       prev.copy(point);
     },
     { signal },
@@ -1720,16 +1724,16 @@ export function createSpaceStage(
       } else
         switch (e.key) {
           case "ArrowLeft":
-            pan(65, 0);
+            manualPan(65, 0);
             break;
           case "ArrowRight":
-            pan(-65, 0);
+            manualPan(-65, 0);
             break;
           case "ArrowUp":
-            pan(0, 65);
+            manualPan(0, 65);
             break;
           case "ArrowDown":
-            pan(0, -65);
+            manualPan(0, -65);
             break;
           case "+":
           case "=":

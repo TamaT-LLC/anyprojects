@@ -1032,6 +1032,30 @@ assert(Math.abs(mid.clientX-(left.clientX+out.clientX)/2)<2,"pinch midpoint");
 restore=start;
 setProjection(structuredClone(projection()));settle();
 assert(JSON.stringify(readView())===JSON.stringify(start),"restore view");
+// 選択直後は Drawer の幅に合わせ、手動パン後は視点を優先する。
+const drag=()=>{
+  const from={clientX:20,clientY:200},to={clientX:rect.width*.85,clientY:200};
+  pointer("down",from);pointer("move",to);pointer("up",to);settle();
+};
+for(const mode of ["drag","keyboard"]){
+  drag();
+  const away=readView();
+  get('[data-space-thread-id="lead"]').click();settle();
+  const revealed=readView();
+  assert(revealed.goalX>away.goalX,"selection did not reveal agent");
+  canvas.style.width="60%";resizeCanvas();settle();
+  const narrow=readView();
+  assert(narrow.goalX>revealed.goalX,"drawer did not reveal agent");
+  if(mode==="drag")drag();
+  else{
+    for(let i=0;i<12;i++)canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",shiftKey:true,bubbles:true}));
+    settle();
+  }
+  const manual=readView();
+  assert(manual.goalX<revealed.goalX,"manual pan "+mode);
+  canvas.style.removeProperty("width");resizeCanvas();settle();
+  assert(JSON.stringify(readView())===JSON.stringify(manual),"drawer reset "+mode);
+}
 }finally{window.requestAnimationFrame=frame}
 return;
 }
@@ -1352,5 +1376,5 @@ it.skipIf(!chrome)(
         await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
       }
   },
-  180_000,
+  240_000,
 );
