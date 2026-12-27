@@ -967,7 +967,17 @@ function checkProjection(){
   get("canvas").focus()
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
-  drawer.remove();setOpened(false);setProjection(original)
+  drawer.remove();setOpened(false)
+  for(const locale of ["ja","en"]){
+    setProjection(prev=>({...prev,locale}))
+    assert(find.textContent.includes(locale==="ja"?"検索":"Find"),"HUD locale "+locale)
+    for(const width of [580,616]){
+      hud.style.width=width+"px";resizeHud()
+      assert(dock.querySelector("strong")&&dock.offsetLeft>find.offsetLeft&&zoom.getBoundingClientRect().left>dock.getBoundingClientRect().left&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<14,"full HUD "+locale+" "+width+" "+[find.offsetWidth,dock.offsetWidth,zoom.parentElement.offsetWidth])
+    }
+  }
+  hud.style.removeProperty("width");resizeHud()
+  setProjection(original)
   const withFilters=structuredClone(projection());
   withFilters.readyArenas=new Set(["ab"]);
   withFilters.summariesById.code.conflictCount=1;
@@ -1313,11 +1323,15 @@ const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{..
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
 const [rosterSelection,selectRoster]=createSignal("chat")
-const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:()=>[{threadId:"chat"}],nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const [attention,setAttention]=createSignal([{threadId:"chat"}])
+const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:attention,nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
 get("[data-space-back-to-roster]").click()
 await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
 assert(shelf.open&&document.activeElement===chat,"roster return focus");
+setAttention([])
+assert(rosterSelection()===null&&panel.querySelector("[data-space-drawer-topbar]")===null&&panel.style.scrollPaddingTop==="","empty roster top bar")
+setAttention([{threadId:"chat"}])
 shelf.open=true;chat.focus();
 update("threadSummaries","lead","title","changed");bump(1);
 assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");

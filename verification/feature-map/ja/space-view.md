@@ -19,6 +19,7 @@
 
 `[data-space-thread-id]` を選ぶと `#ap-right #tab-thread` が開く。`[data-space-drawer-syncing]` の表示中は決裁できない。同期後は `[data-space-thread-drawer]` で直近のメッセージとツール呼び出し、権限の承認待ち、特権コマンドの個別確認、エージェントの質問を確認できる。自由入力や対話画面は **スレッドを全画面で開く**（`[data-space-open-full-thread]`）から使う。**戻る**（`[data-exit-space]`）やサイドバーの移動でも Space を終了する。
 
+スレッドをスクロールしても、ドロワーの上端にナビゲーションとスレッド名、下端に短文返信欄が残る。
 短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
 
 2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置または 3D の YOU 座標・カメラ中心・倍率を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
@@ -44,9 +45,13 @@ Context Dock の `[data-space-dock-open]` または Enter で、現在の位置�
 
 ### 部屋の検索と完了席
 
-フロアで `/` または「部屋・担当者を検索…」`[data-space-open-directory]` を使う。現在の Host の部屋、担当者、Compare を名前、ブランチ、役割、モデル、状態で検索できる。`[data-space-directory-filter]` で要対応、採用待ち、競合、ロック待ちに絞る。「位置を見る」`[data-space-directory-locate]` は購読世代を変えず、2D では対象にフォーカスし、3D では YOU と視点を移す。3D の Compare はブース脇に移動し、棚の担当者には位置操作を表示しない。検索欄ではタイトルの完全一致、前方一致、部分一致を順に優先し、上下キーで選んだ対象を更新後も ID で保持する。Enter または行 `[data-space-directory-open]` で開き、Shift+Enter で位置を見る。
+フロアで `/` を押すか、検索ボタン `[data-space-open-directory]` を選ぶ。
+3D では「検索 · /」（読み上げ名は「部屋・担当者を検索…」）、2D では「部屋・担当者を検索… · /」と表示する。
+現在の Host の部屋、担当者、Compare を名前、ブランチ、役割、モデル、状態で検索できる。`[data-space-directory-filter]` で要対応、採用待ち、競合、ロック待ちに絞る。「位置を見る」`[data-space-directory-locate]` は購読世代を変えず、2D では対象にフォーカスし、3D では YOU と視点を移す。3D の Compare はブース脇に移動し、棚の担当者には位置操作を表示しない。検索欄ではタイトルの完全一致、前方一致、部分一致を順に優先し、上下キーで選んだ対象を更新後も ID で保持する。Enter または行 `[data-space-directory-open]` で開き、Shift+Enter で位置を見る。
 
-複数の部屋があるときは「全部屋」`[data-space-all-rooms]` または Shift+Home で 3D のカメラだけを全室に合わせる。Home で選択中の部屋に戻る。部屋には実行中と要対応の件数を表示し、どちらもなければ待機中とする。担当者の中断、ブロック中、要確認、エラーを区別する。
+複数の部屋があるときは「全部屋」`[data-space-all-rooms]` または Shift+Home で 3D のカメラだけを全室に合わせる。
+YOU が画面の端を越えると、カメラは全室表示を解除して YOU を追う。
+Home で選択中の部屋に戻る。部屋には実行中と要対応の件数を表示し、どちらもなければ待機中とする。担当者の中断、ブロック中、要確認、エラーを区別する。
 
 ドロワーの `[data-space-back-to-roster]` で部屋の一覧の元の担当者へ戻る。初回同期時は会話の下の判断待ち領域 `[data-space-decision-zone]` の先頭、判断待ちがなければ会話末尾を表示する。再同期で位置をリセットしない。次の要対応を開いてもフォーカスはドロワーに残る。詳細からの復帰時はドロワーの開閉と 2D の絞り込み、棚の開閉をスクロール位置より先に復元する。
 

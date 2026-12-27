@@ -187,11 +187,16 @@ export function SpaceThreadDrawer(props: {
       : [];
   });
   let drawerRoot!: HTMLElement;
-  let topBar!: HTMLDivElement;
+  const hasNextAttention = createMemo(() =>
+    space.queue().some((q) => q.threadId !== space.selectedThreadId()),
+  );
+  const showTopBar = createMemo(() => Boolean(space.selectedThreadId()) || hasNextAttention());
+  const [topBar, setTopBar] = createSignal<HTMLDivElement>();
   const [replyBar, setReplyBar] = createSignal<HTMLDivElement>();
   const [padTop, setPadTop] = createSignal("0.875rem");
   const [padBottom, setPadBottom] = createSignal("0.875rem");
   createEffect(() => {
+    const top = topBar();
     const reply = replyBar();
     const scroll = drawerRoot.closest?.<HTMLElement>("#ap-panel-content, .ap-scroll");
     if (!scroll) return;
@@ -199,12 +204,13 @@ export function SpaceThreadDrawer(props: {
       const style = getComputedStyle(scroll);
       setPadTop(style.paddingTop);
       setPadBottom(style.paddingBottom);
-      scroll.style.scrollPaddingTop = `${topBar.offsetHeight + 8}px`;
+      if (top) scroll.style.scrollPaddingTop = `${top.offsetHeight + 8}px`;
+      else scroll.style.removeProperty("scroll-padding-top");
       scroll.style.scrollPaddingBottom = `${(reply?.offsetHeight ?? 0) + 8}px`;
     };
     const observer = new ResizeObserver(measure);
     observer.observe(scroll);
-    observer.observe(topBar);
+    if (top) observer.observe(top);
     if (reply) observer.observe(reply);
     measure();
     onCleanup(() => {
@@ -252,59 +258,66 @@ export function SpaceThreadDrawer(props: {
       data-request-generation={space.latestReqGen()}
       data-active-generation={space.activeSubGen()}
     >
-      <div
-        ref={topBar}
-        data-space-drawer-topbar="true"
-        class="sticky z-10 flex flex-wrap items-center justify-between gap-2 mb-2"
-        style={{
-          top: `-${padTop()}`,
-          "margin-top": `-${padTop()}`,
-          "padding-top": padTop(),
-          "padding-bottom": "0.5rem",
-          background: "var(--bg-panel)",
-          "border-bottom": space.selectedThreadId() ? "1px solid var(--border-subtle)" : undefined,
-        }}
-      >
-        <Show when={space.selectedThreadId()}>
-          {(id) => (
-            <>
-              <Button
-                size="sm"
-                variant="ghost"
-                class="shrink-0"
-                data-space-back-to-roster="true"
-                onClick={backToRoster}
-              >
-                ← {state.projects[space.targetProjectId() ?? ""]?.name ?? tr("Room roster")}
-              </Button>
-              <strong class="min-w-0 flex-1 truncate text-xs" style={{ "flex-basis": "5rem" }}>
-                {summary(id())?.title ?? state.threads[id()]?.title}
-              </strong>
-            </>
-          )}
-        </Show>
-        <Show when={space.queue().some((q) => q.threadId !== space.selectedThreadId())}>
-          <Button
-            size="sm"
-            class="shrink-0"
-            data-space-drawer-next-attention="true"
-            aria-disabled={disabled()}
-            onClick={() => {
-              if (disabled()) return;
-              space.nextAttention(1, true);
-              queueMicrotask(() => {
-                if (!drawerRoot.isConnected) return;
-                const panel = drawerRoot.closest<HTMLElement>("#ap-right");
-                if ((panel ?? drawerRoot).contains(document.activeElement)) return;
-                const back = drawerRoot.querySelector<HTMLElement>("[data-space-back-to-roster]");
-                (back ?? panel ?? drawerRoot).focus({ preventScroll: true });
-              });
-            }}
-          >
-            {tr("Open next attention")}
-          </Button>
-        </Show>
-      </div>
+      <Show when={showTopBar()}>
+        <div
+          ref={(el) => {
+            setTopBar(el);
+            onCleanup(() => setTopBar(undefined));
+          }}
+          data-space-drawer-topbar="true"
+          class="sticky z-10 flex flex-wrap items-center justify-between gap-2 mb-2"
+          style={{
+            top: `-${padTop()}`,
+            "margin-top": `-${padTop()}`,
+            "padding-top": padTop(),
+            "padding-bottom": "0.5rem",
+            background: "var(--bg-panel)",
+            "border-bottom": space.selectedThreadId()
+              ? "1px solid var(--border-subtle)"
+              : undefined,
+          }}
+        >
+          <Show when={space.selectedThreadId()}>
+            {(id) => (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="shrink-0"
+                  data-space-back-to-roster="true"
+                  onClick={backToRoster}
+                >
+                  ← {state.projects[space.targetProjectId() ?? ""]?.name ?? tr("Room roster")}
+                </Button>
+                <strong class="min-w-0 flex-1 truncate text-xs" style={{ "flex-basis": "5rem" }}>
+                  {summary(id())?.title ?? state.threads[id()]?.title}
+                </strong>
+              </>
+            )}
+          </Show>
+          <Show when={hasNextAttention()}>
+            <Button
+              size="sm"
+              class="shrink-0"
+              data-space-drawer-next-attention="true"
+              aria-disabled={disabled()}
+              onClick={() => {
+                if (disabled()) return;
+                space.nextAttention(1, true);
+                queueMicrotask(() => {
+                  if (!drawerRoot.isConnected) return;
+                  const panel = drawerRoot.closest<HTMLElement>("#ap-right");
+                  if ((panel ?? drawerRoot).contains(document.activeElement)) return;
+                  const back = drawerRoot.querySelector<HTMLElement>("[data-space-back-to-roster]");
+                  (back ?? panel ?? drawerRoot).focus({ preventScroll: true });
+                });
+              }}
+            >
+              {tr("Open next attention")}
+            </Button>
+          </Show>
+        </div>
+      </Show>
       <Show
         when={space.selectedThreadId()}
         fallback={
@@ -569,7 +582,10 @@ export function SpaceThreadDrawer(props: {
                 if (initialKey !== key) {
                   initialKey = key;
                   scroll.scrollTop = zone.childElementCount
-                    ? Math.max(0, zone.offsetTop - scroll.offsetTop - topBar.offsetHeight - 8)
+                    ? Math.max(
+                        0,
+                        zone.offsetTop - scroll.offsetTop - (topBar()?.offsetHeight ?? 0) - 8,
+                      )
                     : ids.length
                       ? scroll.scrollHeight
                       : 0;
