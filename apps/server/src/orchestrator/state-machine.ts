@@ -6965,10 +6965,13 @@ function escalateDeliveredBlocks(
   ctx: DecisionContext,
   events: DomainEvent[],
   coordinator: Thread,
+  completedTurnId: string,
 ) {
   const covered = new Set<string>();
   for (const decision of Object.values(state.decisions)) {
     if (decision.status !== "pending" || decision.projectId !== coordinator.projectId) continue;
+    if (decision.kind === "context_proposal" || decision.reason === "routing_recommendation")
+      continue;
     if (decision.threadId) covered.add(decision.threadId);
     for (const id of decision.blockingScope.blockedThreadIds) covered.add(id);
   }
@@ -6984,7 +6987,7 @@ function escalateDeliveredBlocks(
     if ((latest.get(item.refId)?.refRev ?? -1) < item.refRev) latest.set(item.refId, item);
   }
   for (const item of latest.values()) {
-    if (item.status !== "delivered") continue;
+    if (item.status !== "delivered" || item.deliveredTurnId !== completedTurnId) continue;
     const worker = state.threads[item.refId];
     if (
       worker?.role !== "worker" ||
@@ -9713,7 +9716,8 @@ export function decide(
         events,
       );
       const thread = state.threads[turn.threadId];
-      if (thread?.role === "coordinator") escalateDeliveredBlocks(state, ctx, events, thread);
+      if (thread?.role === "coordinator")
+        escalateDeliveredBlocks(state, ctx, events, thread, turn.id);
       const resolvedRepoId = turnRepositoryId(state, command);
       events.push({
         eventId: ctx.nextId(),

@@ -2,7 +2,6 @@ import type {
   ClientCommandPayload,
   CoordinatorInboxItem,
   InboxNotificationPointer,
-  TrustLevel,
 } from "@anyprojects/contracts";
 import {
   DEFAULT_MAX_AUTONOMOUS_TURNS,
@@ -17,7 +16,7 @@ import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 export function selectAutonomousBatch(items: readonly CoordinatorInboxItem[]) {
   const trustedPending = items.filter((item) => item.trustLevel !== "untrusted");
   if (trustedPending.some((item) => item.wakes)) return trustedPending;
-  return items.filter((item) => item.trustLevel === "untrusted");
+  return [];
 }
 
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
@@ -74,8 +73,8 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
 /**
  * Coordinator Durable Inbox Scheduler implementing docs/02-backend-and-data-spec.md §5:
  * - Idle + wakes=0 -> stays pending, no turn.
- * - Idle + wakes=1 -> configurable debounce (default 500ms) -> batch pending items of one trust level into one inbox turn.
- * - Idle + user message -> immediate merge with all pending items (no debounce).
+ * - Idle + wakes=1 -> configurable debounce (default 500ms) -> batch trusted pending items into one inbox turn.
+ * - Idle + user message -> immediate merge with trusted pending items (no debounce).
  * - Running (triggerKind !== "user") + user message -> CancelTurn + RequeueInboxBatch + immediate merged
  *   user turn with "Respond to the user first" directive.
  * - Running (triggerKind === "user") + user message -> queued and launched immediately on turn completion.
@@ -569,10 +568,10 @@ export class InboxScheduler {
       return;
     }
 
-    if (!this.commandQueue.hasWakingPendingInboxForThread(threadId)) {
-      return;
-    }
-
+    const pendingWaking = selectAutonomousBatch(this.getPendingInboxItems(threadId)).filter(
+      (item) => item.wakes,
+    );
+    if (!pendingWaking.length) return;
     // Autonomous guard: do not auto-wake when consecutive non-user turns >= max_autonomous_turns
     const project = state.projects[projectId];
     const maxTurns = project?.maxAutonomousTurns ?? DEFAULT_MAX_AUTONOMOUS_TURNS;
@@ -598,18 +597,10 @@ export class InboxScheduler {
       return;
     }
 
-    const pendingWaking = selectAutonomousBatch(this.getPendingInboxItems(threadId)).filter(
-      (item) => item.wakes,
-    );
     const hasUrgentNonQuestion = pendingWaking.some((item) => item.kind !== "worker_question");
     const runningWorkers = this.countRunningWorkersInProject(state, projectId);
 
-    if (
-      this.questionBatchWindowMs > 0 &&
-      !hasUrgentNonQuestion &&
-      pendingWaking.length > 0 &&
-      runningWorkers > 0
-    ) {
+    if (this.questionBatchWindowMs > 0 && !hasUrgentNonQuestion && runningWorkers > 0) {
       if (this.questionBatchTimers.has(threadId)) {
         return;
       }
@@ -673,7 +664,7 @@ export class InboxScheduler {
       }
 
       const pending = selectAutonomousBatch(this.getPendingInboxItems(threadId));
-      if (!pending.some((item) => item.wakes)) {
+      if (!pending.length) {
         return null;
       }
 
@@ -702,9 +693,6 @@ export class InboxScheduler {
       const turnId = this.nextId();
       const userMessageId = this.nextId();
       const itemIds = pending.map((item) => item.id);
-      const trustLevel: TrustLevel = pending.some((item) => item.trustLevel === "untrusted")
-        ? "untrusted"
-        : "trusted";
       this.schedulerManagedTurns.add(turnId);
 
       const summaryPrompt = [
@@ -730,7 +718,7 @@ export class InboxScheduler {
             userMessageId,
             text: summaryPrompt,
             triggerKind: "inbox",
-            trustLevel,
+            trustLevel: "trusted",
           },
         });
 

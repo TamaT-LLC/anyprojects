@@ -372,7 +372,7 @@ afterEach(async () => {
 });
 
 describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
-  it("信頼済み通知を先に配送し、未解決の blocked を Coordinator 完了時に一度だけ昇格する", async () => {
+  it("未信頼通知は保留し、Context 提案のある blocked を一度だけ昇格して Dismiss 後は再生成しない", async () => {
     const nextId = makeSeqIds("split");
     const { db, sink, now } = seedProject(nextId);
     const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
@@ -426,16 +426,39 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       Object.values(queue.getState().decisions).filter(
         (d) => d.threadId === "w-1" && d.kind === "question",
       );
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "ProposeContextUpdate",
+        projectId,
+        proposalId: "proposal",
+        workerThreadId: "w-1",
+        targetDoc: "decisions",
+        title: "Sample",
+        body: "Context",
+      },
+    });
+    expect(queue.getState().decisions["decision:ctx:proposal"]?.status).toBe("pending");
     expect(questions()).toHaveLength(0);
     await completeQueuedTurn(queue, threadId, trusted.id);
     expect(questions()).toMatchObject([
       { reason: "needs_input", status: "pending", question: "Choose a branch" },
     ]);
+    const question = questions()[0];
+    if (!question) throw new Error("missing question");
+    await queue.enqueue({
+      source: "external",
+      command: { type: "ResolveDecision", projectId, decisionId: question.id, optionId: "dismiss" },
+    });
+    expect(questions()[0]?.status).toBe("resolved");
+    expect(queue.getState().threads["w-1"]?.status).toBe("blocked");
     await scheduler.flushInboxNow(projectId, threadId);
-    const external = queue.getActiveTurnForThread(threadId);
-    if (!external) throw new Error("missing untrusted turn");
-    expect(external.trustLevel).toBe("untrusted");
-    await completeQueuedTurn(queue, threadId, external.id);
+    const proposalTurn = queue.getActiveTurnForThread(threadId);
+    if (!proposalTurn) throw new Error("missing proposal turn");
+    expect(proposalTurn.trustLevel).toBe("trusted");
+    await completeQueuedTurn(queue, threadId, proposalTurn.id);
+    expect(await scheduler.flushInboxNow(projectId, threadId)).toBeNull();
+    expect(queue.getState().inboxItems.external?.status).toBe("pending");
     expect(questions()).toHaveLength(1);
   });
   it("Safe Mode では自律起動を止めても待機中のユーザー入力は配送する", async () => {
