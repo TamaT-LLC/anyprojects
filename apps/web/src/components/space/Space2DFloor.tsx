@@ -11,6 +11,7 @@ import {
   createSignal,
   For,
   type JSX,
+  on,
   onCleanup,
   onMount,
   Show,
@@ -99,7 +100,9 @@ export function Space2DFloor(p: Space2DFloorProps) {
   const [located, setLocated] = createSignal<string>();
   let root!: HTMLFieldSetElement;
   const shelves = new Set(p.initialFloor?.openShelves2d);
+  let restoringShelves = !!p.initialFloor;
   onMount(() => {
+    restoringShelves = false;
     if (typeof document === "undefined" || typeof window === "undefined") return;
     focusInitialFloor(root);
     function keydown(e: KeyboardEvent) {
@@ -440,9 +443,16 @@ export function Space2DFloor(p: Space2DFloorProps) {
                         (id) => id && shelf().some((a) => a.threadId === id),
                       ) ?? active(),
                   );
-                  createEffect(() => {
-                    if (target()) el.open = true;
-                  });
+                  // 詳細から復帰した初回だけは、手動で閉じた棚もそのままにする。
+                  createEffect(
+                    on(
+                      target,
+                      (value) => {
+                        if (value) el.open = true;
+                      },
+                      { defer: restoringShelves },
+                    ),
+                  );
                 }}
               >
                 <summary>{t("Completed & Chats ({p0})", { p0: shelf().length })}</summary>

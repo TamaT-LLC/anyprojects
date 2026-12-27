@@ -902,6 +902,20 @@ lead.click();settle();get("canvas").focus();tap("n");
 assert(dock().includes(id),"jump drift "+id+" "+dock());
 }
 lead.click();settle();setJump(undefined);pairTarget=null;
+const prior=projection()
+get("[data-space-open-directory]").click()
+const search=get("[data-space-directory-search]")
+search.value="Compare";search.dispatchEvent(new Event("input",{bubbles:true}))
+search.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))
+assert(selected==="ab","direct booth open")
+setProjection({...prior,selectedThreadId:null,selectedArenaId:"ab",floor:{...prior.floor,you:{...prior.floor.you,threadId:null}}})
+setOpened(true);settle()
+const generation=latestReqGen
+panel.replaceChildren();document.body.append(panel)
+assert(dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth arrival "+dock())
+get("canvas").focus();tap("Enter")
+assert(latestReqGen===generation&&document.activeElement===panel,"direct booth subscription")
+panel.remove();setOpened(false);setProjection(prior);settle()
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){

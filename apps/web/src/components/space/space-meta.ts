@@ -16,7 +16,7 @@ export function deriveSpaceAgentState(
   until: Readonly<Record<string, number>> = {},
 ) {
   const tier = classifySpaceAttention(t);
-  if (tier === "needs_human" || t.status === "needs_input")
+  if (tier === "needs_human")
     return {
       state: "needs_human",
       motion: "hand_raise",

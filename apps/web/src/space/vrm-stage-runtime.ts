@@ -1414,6 +1414,14 @@ export function createSpaceStage(
         destination = visitor
           ? {
               projectId: visitor.projectId,
+              arenaId:
+                !next.selectedThreadId &&
+                next.selectedArenaId &&
+                layout.desks.some(
+                  (d) => d.projectId === visitor.projectId && d.arenaId === next.selectedArenaId,
+                )
+                  ? next.selectedArenaId
+                  : null,
               threadId: layout.people.some(
                 (a) => a.threadId === next.selectedThreadId && a.projectId === visitor.projectId,
               )
