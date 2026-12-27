@@ -249,7 +249,12 @@ export function SpaceDirectoryDialog(
                                 aria-selected={chosen() === key}
                                 data-space-directory-open={r().id}
                                 class="min-w-0 flex-1 justify-start"
-                                style={{ height: "auto" }}
+                                style={{
+                                  height: "auto",
+                                  "border-color": chosen() === key ? "var(--accent-fg)" : undefined,
+                                  background:
+                                    chosen() === key ? "var(--accent-surface)" : undefined,
+                                }}
                                 onClick={() => open(r())}
                               >
                                 <span class="grid min-w-0 text-left">

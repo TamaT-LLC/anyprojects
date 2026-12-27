@@ -674,12 +674,13 @@ const wait=async (ok,reason)=>{
 };
 const changes=[], calls=[];
 let selected="",fallback="",renders=0,deletes=0;
-let resizeCanvas;
+let resizeCanvas,resizeHud;
 const NativeObserver=window.ResizeObserver;
 window.ResizeObserver=class extends NativeObserver {
   constructor(callback){super(callback);this.notify=callback}
   observe(el,options){
     if(el.matches("[data-space-floor] canvas"))resizeCanvas=this.notify;
+    if(el.matches("[data-space-hud]"))resizeHud=this.notify;
     super.observe(el,options);
   }
 };
@@ -749,6 +750,19 @@ function checkCamera(canvas){
       settle();
       assert(same(home,position()),"resize after Home must fit the room");
     }
+    get("[data-space-all-rooms]").click();settle()
+    const center=readView()
+    canvas.focus()
+    canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}))
+    for(let i=0;i<160&&next&&readView().goalX===center.goalX;i++){
+      const fn=next;next=undefined;fn(now+=100)
+    }
+    canvas.dispatchEvent(new KeyboardEvent("keyup",{key:"ArrowRight",bubbles:true}))
+    settle()
+    const edge=readView()
+    assert(edge.goalX>center.goalX,"edge pan "+JSON.stringify(edge))
+    setProjection(structuredClone(projection()));settle()
+    assert(readView().goalX===edge.goalX&&readView().goalY===edge.goalY,"edge camera reset")
   } finally {
     window.requestAnimationFrame=frame;
   }
@@ -912,7 +926,7 @@ setProjection({...prior,selectedThreadId:null,selectedArenaId:"ab",floor:{...pri
 setOpened(true);settle()
 const generation=latestReqGen
 panel.replaceChildren();document.body.append(panel)
-assert(dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth arrival "+dock())
+assert(!dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth arrival "+dock())
 get("canvas").focus();tap("Enter")
 assert(latestReqGen===generation&&document.activeElement===panel,"direct booth subscription")
 panel.remove();setOpened(false);setProjection(prior);settle()
@@ -930,6 +944,8 @@ function checkProjection(){
   const oldGen=latestReqGen
   field.value=get('[data-space-directory-open="ab"] .font-medium').textContent
   field.dispatchEvent(new Event("input",{bubbles:true}))
+  const active=get('[data-space-directory-open][aria-selected="true"]')
+  assert(active.style.borderColor==="var(--accent-fg)"&&active.style.background==="var(--accent-surface)","directory highlight")
   field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,bubbles:true,cancelable:true}))
   assert(latestReqGen===oldGen&&get("[data-space-context-dock]").textContent.includes("Compare"),"booth locate")
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
@@ -941,7 +957,13 @@ function checkProjection(){
   setProjection({...original,selectedThreadId:null,selectedArenaId:"ab"})
   setOpened(true)
   const dock=get("[data-space-context-dock]")
-  assert(dock.innerText.includes("Focus drawer")&&dock.querySelectorAll("strong").length===1&&dock.querySelector("strong").textContent.includes("Compare"),"compact booth")
+  assert(dock.innerText.includes("Focus drawer")&&!dock.querySelector("strong"),"compact booth")
+  const hud=get("[data-space-hud]"),find=get("[data-space-open-directory]"),zoom=get("[data-space-all-rooms]")
+  hud.style.width="420px";resizeHud()
+  assert(hud.offsetHeight<=100&&dock.offsetTop<find.offsetTop&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<2,"stacked HUD")
+  hud.style.width="620px";resizeHud()
+  assert(hud.offsetHeight<=52&&dock.offsetLeft>find.offsetLeft&&Math.abs(dock.getBoundingClientRect().top-find.getBoundingClientRect().top)<14,"wide HUD")
+  hud.style.removeProperty("width");resizeHud()
   get("canvas").focus()
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
@@ -1242,7 +1264,7 @@ return;
       document.body.append(panel);
       const [ready,setReady]=createSignal(true),[draft,setDraft]=createSignal("");
 if(!visual){
- panel.id="ap-panel-content";panel.style.height="170px";panel.style.overflow="auto"
+ panel.id="ap-panel-content";panel.style.padding="14px";panel.style.height="420px";panel.style.overflow="auto"
  update("threadSummaries","lead","pendingInteractiveCount",0)
  update("permissions","req",{id:"req",threadId:"lead",turnId:"turn",status:"pending",toolKind:"execute",toolName:"shell",inputSummary:"echo command ".repeat(300),createdAt:Date.now()})
  update("items","msg","text",msg.text+" content".repeat(300))
@@ -1252,7 +1274,15 @@ if(!visual){
  await Promise.resolve()
  const zone=get("[data-space-decision-zone]")
  assert(zone.childElementCount&&!get("[data-space-stop-reason]")&&panel.querySelectorAll("[data-space-open-full-thread]").length===1,"permission duplicate")
- assert(panel.scrollTop>0&&Math.abs(panel.scrollTop-(zone.offsetTop-panel.offsetTop-8))<=1,"decision alignment "+[panel.scrollTop,zone.offsetTop,panel.offsetTop])
+ const top=get("[data-space-drawer-topbar]"),replyBar=get("[data-space-reply-bar]")
+ const rect=el=>el.getBoundingClientRect()
+ assert(panel.scrollTop>0&&Math.abs(rect(zone).top-rect(top).bottom-8)<=1,"decision alignment "+[rect(zone).top,rect(top).bottom])
+ for(const pad of [14,10]){
+ panel.style.padding=pad+"px"
+ await wait(()=>replyBar.style.paddingBottom===pad+"px","padding sync")
+ assert(rect(top).top===rect(panel).top&&rect(replyBar).bottom===rect(panel).bottom,"sticky gap "+[rect(top).top-rect(panel).top,rect(panel).bottom-rect(replyBar).bottom])
+ assert(panel.style.scrollPaddingTop===top.offsetHeight+8+"px"&&panel.style.scrollPaddingBottom===replyBar.offsetHeight+8+"px","scroll padding")
+ }
  panel.scrollTop=54;panel.dispatchEvent(new Event("scroll"))
  setReady(false);setReady(true);await Promise.resolve()
  assert(panel.scrollTop===54,"reconnect scroll "+panel.scrollTop)
@@ -1272,6 +1302,7 @@ assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-r
 setReady(true);
 assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
 closeDrawer();
+assert(!panel.style.scrollPaddingTop&&!panel.style.scrollPaddingBottom,"scroll padding cleanup")
 update("threadSummaries","lead","pendingInteractiveCount",0)
 const closeLatest=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:2}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>2,activeSubGen:()=>2}} store={{state}}/>,panel)
 await Promise.resolve()
@@ -1325,6 +1356,8 @@ if(visual.includes("-")){
     const button=narrow.querySelector("["+selector+"]");
     assert(button.offsetWidth>0&&button.getBoundingClientRect().right<=narrow.getBoundingClientRect().right+1,"narrow "+selector);
   }
+  const nav=narrow.querySelector("nav"),header=nav.closest("header")
+  assert(Math.abs(nav.getBoundingClientRect().right-header.getBoundingClientRect().right+parseFloat(getComputedStyle(header).paddingRight))<=1,"details alignment")
   closeHeader();narrow.remove();
   checkYouWalk();
   if(location.hash==="#walk")return;

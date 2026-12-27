@@ -306,6 +306,7 @@ export function Space3DStage(p: Space3DStageProps) {
         ),
       ),
   );
+  const [stackedHud, setStackedHud] = createSignal(false);
   const [directory, setDirectory] = createSignal(false);
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
@@ -494,6 +495,7 @@ export function Space3DStage(p: Space3DStageProps) {
               const current = stage();
               if (!current) return;
               const measure = () => {
+                setStackedHud(hud.clientWidth > 0 && hud.clientWidth < 580);
                 const height = hud.offsetHeight;
                 current.setBottomInset(height ? Math.max(56, height + 8) : 76);
               };
@@ -510,9 +512,10 @@ export function Space3DStage(p: Space3DStageProps) {
             size="sm"
             aria-keyshortcuts="/"
             data-space-open-directory="true"
+            aria-label={tr("Find room or agent…")}
             onClick={() => setDirectory(true)}
           >
-            {tr("Find room or agent…")} · /
+            {tr("Find")} · /
           </Button>
           <Show when={directory()}>
             <SpaceDirectoryDialog
@@ -541,95 +544,104 @@ export function Space3DStage(p: Space3DStageProps) {
                 padding="sm"
                 data-space-context-dock="true"
                 class={sameDrawer() ? "min-w-0 flex-initial" : "min-w-0 flex-1"}
-                style={{ "max-width": "34rem", "flex-basis": sameDrawer() ? "auto" : "18rem" }}
+                style={
+                  stackedHud()
+                    ? {
+                        order: -1,
+                        "flex-basis": "100%",
+                        "max-width": "100%",
+                        "--card-padding": sameDrawer() ? "0.3125rem" : undefined,
+                      }
+                    : {
+                        "max-width": "34rem",
+                        "flex-basis": sameDrawer() ? "auto" : "15rem",
+                        "--card-padding": sameDrawer() ? "0" : undefined,
+                      }
+                }
               >
                 <div class="flex min-w-0 items-center justify-between gap-2">
-                  <div class="min-w-0 text-xs">
-                    <Show when={sameDrawer()}>
-                      <strong class="block truncate">
-                        {target().arenaId
-                          ? nearBooth()?.label
-                          : target().threadId
-                            ? p.summariesById[target().threadId ?? ""]?.title
-                            : layout()?.rooms.find((r) => r.id === target().projectId)?.name}
-                      </strong>
-                    </Show>
-                    <Show when={!sameDrawer() && nearBooth()}>
-                      {(b) => (
-                        <strong>
-                          {b().label} · {b().ready ? tr("Ready for selection") : tr("Running")}
-                        </strong>
-                      )}
-                    </Show>
-                    <Show when={!sameDrawer() && !nearBooth()}>
-                      <Show
-                        when={near()}
-                        fallback={
-                          <>
-                            <strong>
-                              {layout()?.rooms.find((r) => r.id === target().projectId)?.name}
-                            </strong>
-                            <div class="truncate">{roomStatus(target().projectId)}</div>
-                          </>
-                        }
-                      >
-                        {(agent) => (
-                          <Show when={p.summariesById[agent().id]}>
-                            {(summary) => (
-                              <>
-                                <div class="flex items-center gap-1">
-                                  <strong class="truncate">{summary().title}</strong>
-                                  <Badge
-                                    class="shrink-0 whitespace-nowrap"
-                                    tone={agent().state.tone}
-                                  >
-                                    <Show keyed when={spaceIcon(agent().state)}>
-                                      {(icon) => <Icon name={icon} size={13} />}
-                                    </Show>
-                                    {formatSpaceSummaryStateLabel(
-                                      summary(),
-                                      agent().state.state,
-                                      p.locale,
-                                    )}
-                                  </Badge>
-                                </div>
-                                <div class="truncate">
-                                  {formatSpaceRoleLabel(
-                                    agent().review ? "review" : summary().role,
-                                    p.locale,
-                                  )}{" "}
-                                  · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
-                                  {summary().worktreeBranch}
-                                  <Show when={summary().conflictCount > 0}>
-                                    {" "}
-                                    · {tr("Conflicts")} {summary().conflictCount}
-                                  </Show>
-                                  <For
-                                    each={[
-                                      [tr("Privileged command"), summary().pendingPrivilegedCount],
-                                      [tr("Approval"), summary().pendingPermissionCount],
-                                      [tr("Question"), summary().pendingElicitationCount],
-                                      [
-                                        tr("Interactive surface"),
-                                        summary().pendingInteractiveCount,
-                                      ],
-                                    ]}
-                                  >
-                                    {(pair) => (
-                                      <Show when={pair[1]}>
-                                        {" "}
-                                        · {pair[0]} {pair[1]}
-                                      </Show>
-                                    )}
-                                  </For>
-                                </div>
-                              </>
-                            )}
-                          </Show>
+                  <Show when={!sameDrawer()}>
+                    <div class="min-w-0 text-xs">
+                      <Show when={nearBooth()}>
+                        {(b) => (
+                          <strong>
+                            {b().label} · {b().ready ? tr("Ready for selection") : tr("Running")}
+                          </strong>
                         )}
                       </Show>
-                    </Show>
-                  </div>
+                      <Show when={!nearBooth()}>
+                        <Show
+                          when={near()}
+                          fallback={
+                            <>
+                              <strong>
+                                {layout()?.rooms.find((r) => r.id === target().projectId)?.name}
+                              </strong>
+                              <div class="truncate">{roomStatus(target().projectId)}</div>
+                            </>
+                          }
+                        >
+                          {(agent) => (
+                            <Show when={p.summariesById[agent().id]}>
+                              {(summary) => (
+                                <>
+                                  <div class="flex items-center gap-1">
+                                    <strong class="truncate">{summary().title}</strong>
+                                    <Badge
+                                      class="shrink-0 whitespace-nowrap"
+                                      tone={agent().state.tone}
+                                    >
+                                      <Show keyed when={spaceIcon(agent().state)}>
+                                        {(icon) => <Icon name={icon} size={13} />}
+                                      </Show>
+                                      {formatSpaceSummaryStateLabel(
+                                        summary(),
+                                        agent().state.state,
+                                        p.locale,
+                                      )}
+                                    </Badge>
+                                  </div>
+                                  <div class="truncate">
+                                    {formatSpaceRoleLabel(
+                                      agent().review ? "review" : summary().role,
+                                      p.locale,
+                                    )}{" "}
+                                    · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
+                                    {summary().worktreeBranch}
+                                    <Show when={summary().conflictCount > 0}>
+                                      {" "}
+                                      · {tr("Conflicts")} {summary().conflictCount}
+                                    </Show>
+                                    <For
+                                      each={[
+                                        [
+                                          tr("Privileged command"),
+                                          summary().pendingPrivilegedCount,
+                                        ],
+                                        [tr("Approval"), summary().pendingPermissionCount],
+                                        [tr("Question"), summary().pendingElicitationCount],
+                                        [
+                                          tr("Interactive surface"),
+                                          summary().pendingInteractiveCount,
+                                        ],
+                                      ]}
+                                    >
+                                      {(pair) => (
+                                        <Show when={pair[1]}>
+                                          {" "}
+                                          · {pair[0]} {pair[1]}
+                                        </Show>
+                                      )}
+                                    </For>
+                                  </div>
+                                </>
+                              )}
+                            </Show>
+                          )}
+                        </Show>
+                      </Show>
+                    </div>
+                  </Show>
                   <Button
                     class="shrink-0 whitespace-nowrap"
                     size="sm"

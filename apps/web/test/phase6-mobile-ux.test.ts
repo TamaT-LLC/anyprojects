@@ -586,6 +586,14 @@ describe("Phase 6 Mobile Companion Web UX", () => {
     ).toBe("chat");
 
     expect(
+      resolveMobileNavTab({
+        hostsOpen: false,
+        leftOpen: false,
+        rightOpen: true,
+        rightTab: "thread",
+      }),
+    ).toBe("work");
+    expect(
       resolveMobileNavTab({ hostsOpen: false, leftOpen: false, rightOpen: true, rightTab: "diff" }),
     ).toBe("work");
     expect(

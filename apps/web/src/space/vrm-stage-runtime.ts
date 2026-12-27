@@ -1023,6 +1023,7 @@ export function createSpaceStage(
         const { x: px1, y: py1 } = pixel.set(you.x, 1, you.y).project(camera);
         if (Math.abs(px0) > 1.05 || Math.abs(py0) > 1.05) {
           manualCamera = true;
+          overviewAll = false;
           goal.x = you.x;
           goal.y = you.y;
         } else {
@@ -1030,12 +1031,14 @@ export function createSpaceStage(
           if ((px1 > 0.68 && px1 > px0) || (px1 < -0.68 && px1 < px0)) {
             const h = (dx - dz) / 2;
             manualCamera = true;
+            overviewAll = false;
             goal.x += h;
             goal.y -= h;
           }
           if ((py1 > 0.68 && py1 > py0) || (py1 < -0.68 && py1 < py0)) {
             const v = (dx + dz) / 2;
             manualCamera = true;
+            overviewAll = false;
             goal.x += v;
             goal.y += v;
           }

@@ -352,7 +352,10 @@ export function WorkspaceHeader(props: {
           {tr("Offline")}
         </span>
       </Show>
-      <nav aria-label={tr("Project tools")}>
+      <nav
+        aria-label={tr("Project tools")}
+        style={inSpace() ? { "margin-left": "auto" } : undefined}
+      >
         <Show when={!inSpace()}>
           <Show when={props.projectName !== undefined}>
             <Button
