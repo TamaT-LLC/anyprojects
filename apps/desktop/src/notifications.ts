@@ -4,6 +4,7 @@ import type {
   DesktopNotificationKind,
   UiLocale,
 } from "@anyprojects/contracts";
+import { classifyAttentionTier } from "@anyprojects/contracts";
 
 /**
  * Routes daemon `DesktopNotificationEvent`s to OS-native notifications. Events can arrive twice
@@ -55,10 +56,10 @@ const KIND_PRESENTATION: Readonly<Record<DisplayKind, KindPresentation>> = {
   },
   question: { heading: "Answer Required", urgency: "normal", silent: false },
   permission_requested: { heading: "Permission Requested", urgency: "normal", silent: false },
-  worker_failed: { heading: "Worker Failed", urgency: "normal", silent: false },
+  worker_failed: { heading: "Worker Failed", urgency: "low", silent: true },
   quota_failover: { heading: "Quota Failover Suggested", urgency: "normal", silent: false },
   reminder_triggered: { heading: "Reminder Due", urgency: "normal", silent: false },
-  conflict_detected: { heading: "Conflict Detected", urgency: "normal", silent: false },
+  conflict_detected: { heading: "Conflict Detected", urgency: "low", silent: true },
   worker_finished: { heading: null, urgency: "low", silent: true },
   drain_ready: { heading: "Ready to Install Update", urgency: "normal", silent: false },
   decision_requested: { heading: "Decision Required", urgency: "normal", silent: false },
@@ -83,10 +84,17 @@ export function buildNativeNotificationSpec(
   event: DesktopNotificationEvent,
   locale: UiLocale = "en",
 ): NativeNotificationSpec {
-  const presentation = KIND_PRESENTATION[event.kind];
+  const tier = classifyAttentionTier(event);
+  const presentation =
+    tier === "briefing"
+      ? { ...KIND_PRESENTATION[event.kind], urgency: "low" as const, silent: true }
+      : tier === "deliverable"
+        ? { ...KIND_PRESENTATION[event.kind], urgency: "normal" as const, silent: false }
+        : KIND_PRESENTATION[event.kind];
   const heading = locale === "ja" ? japaneseHeadings[event.kind] : presentation.heading;
   const useHeading = heading !== null && heading !== event.title;
   const urgency: NotificationUrgency =
+    tier !== "briefing" &&
     event.kind === "decision_requested" &&
     (event.riskLevel === "critical" || event.trustLevel === "untrusted")
       ? "critical"

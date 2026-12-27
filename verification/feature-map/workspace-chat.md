@@ -95,3 +95,5 @@ Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of 
 2. Drop files onto desktop history and paste an image into the composer. Plain text goes into the body. SVG files have no image preview.
 3. Remove one file with `button[aria-label^="Remove "]` and send the rest with an empty body after upload using Enter or Send. Reload and check image and file chips in `[data-message-role="user"]`.
 4. Selecting 11 files or over 50 MiB in total shows a composer error. Supervisor mode blocks attachments.
+
+- Background inputs appear in collapsed `details[data-background-trigger]`. Expand to inspect the original text.

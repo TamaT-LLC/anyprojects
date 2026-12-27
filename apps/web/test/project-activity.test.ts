@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import type {
   ArenaGroup,
+  Decision,
   FailoverSuggestion,
   Permission,
   PrivilegedCommandSummary,
@@ -124,6 +125,50 @@ const empty = {
 };
 
 describe("Project progress and inbox", () => {
+  it.each(["blocked", "needs_input"] as const)(
+    "停止通知単位で質問と待機行を重複計上しない %s",
+    (status) => {
+      const question: Decision = {
+        id: "q",
+        projectId: "a",
+        threadId: "w",
+        kind: "question",
+        reason: "needs_input",
+        status: "pending",
+        trustLevel: "trusted",
+        sourceRefId: "w",
+        question: "Choose",
+        options: [],
+        recommendedOptionId: null,
+        evidence: null,
+        blockingScope: {
+          blockedThreadIds: ["w"],
+          blockedNodeIds: [],
+          continuingCount: 0,
+          impactSummary: "",
+        },
+        defaultOnIdle: "hold_blocked_continue_others",
+        chosenOptionId: null,
+        responseNote: null,
+        createdAt: 1,
+        resolvedAt: null,
+      };
+      const activity = (decisions: Decision[]) =>
+        projectActivity({ ...empty, threads: [worker("w", status)], decisions });
+      for (const work of [
+        activity([]),
+        activity([{ ...question, status: "resolved", chosenOptionId: "dismiss" }]),
+      ]) {
+        expect(work.waiting).toHaveLength(1);
+        expect(work.attention).toBe(1);
+      }
+      expect(activity([question])).toMatchObject({
+        waiting: [],
+        attention: 1,
+        blockingAttention: 1,
+      });
+    },
+  );
   it("特権要求を最優先で示し通常の一括操作リストから除外する", () => {
     const request: PrivilegedCommandSummary = {
       threadId: "blocked",
@@ -148,7 +193,7 @@ describe("Project progress and inbox", () => {
       permissions: [permission],
       privilegedCommands: [request],
     });
-    expect(activity.attention).toBe(2);
+    expect(activity).toMatchObject({ attention: 2, blockingAttention: 2, advisoryAttention: 0 });
     expect(activity.permissions.map((p) => p.id)).toEqual(["gate"]);
     expect(nextProjectAction(activity, "blocked")).toMatchObject({
       kind: "privileged",
@@ -391,7 +436,13 @@ describe("One next action per project", () => {
       const running = projectActivity({ ...input, arenas: [{ ...group, status: "running" }] });
       expect(running).toMatchObject({ attention: 0, inProgress: 1, tasks: [], independent: [] });
       const ready = projectActivity({ ...input, arenas: [group] });
-      expect(ready).toMatchObject({ attention: 1, inProgress: 0, review: [] });
+      expect(ready).toMatchObject({
+        attention: 1,
+        blockingAttention: 0,
+        advisoryAttention: 1,
+        inProgress: 0,
+        review: [],
+      });
       expect(nextProjectAction(ready)?.action).toBe(`Compare ${size} versions`);
       const adopted = projectActivity({
         ...input,
@@ -462,6 +513,29 @@ it("renders only active progress and keeps completed edits accessible in NextAct
     ],
   });
   try {
+    const { WorkspaceHeader } = await server.ssrLoadModule("/src/components/WorkspaceHeader.tsx");
+    for (const blockingAttention of [0, 1]) {
+      const header = renderToString(() =>
+        WorkspaceHeader({
+          panels: { left: () => true, right: () => false },
+          projectName: "Project",
+          attention: 1,
+          blockingAttention,
+          space: { open: () => false, canReturn: () => false },
+        }),
+      );
+      expect(header).toContain(`data-tone="${blockingAttention ? "privileged" : "accent"}"`);
+    }
+    const { BackgroundTrigger } = await server.ssrLoadModule("/src/components/ChatTimeline.tsx");
+    const trace = renderToString(() =>
+      BackgroundTrigger({
+        trigger: "inbox",
+        item: { id: "m", text: "[Inbox Batch: 1 notification(s)]" },
+      }),
+    );
+    expect(trace).toContain('data-background-trigger="inbox"');
+    expect(trace).toContain("[Inbox Batch");
+    expect(trace).not.toMatch(/ap-bubble|<details[^>]* open/);
     const { WorkSummary, NextAction } = await server.ssrLoadModule(
       "/src/components/ProjectActivity.tsx",
     );

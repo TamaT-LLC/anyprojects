@@ -2357,6 +2357,7 @@ export const en = {
   "Worktree conflicts detected": "Worktree conflicts detected",
   "Worktree conflicts ·": "Worktree conflicts ·",
   "Write a draft": "Write a draft",
+  "Background event": "Background event",
   You: "You",
   "You can add this chat to a project anytime.": "You can add this chat to a project anytime.",
   "You can restore": "You can restore",
@@ -4977,6 +4978,7 @@ export const ja = {
   "Worktree conflicts detected": "Worktree の競合を検出",
   "Worktree conflicts ·": "Worktree の競合 ·",
   "Write a draft": "下書きを作る",
+  "Background event": "バックグラウンド通知",
   You: "あなた",
   "You can add this chat to a project anytime.":
     "このチャットはいつでもプロジェクトに追加できます。",

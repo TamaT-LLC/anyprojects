@@ -7,6 +7,7 @@ import type {
   PushPrivacyMode,
   PushSubscriptionFilter,
 } from "@anyprojects/contracts";
+import { classifyAttentionTier } from "@anyprojects/contracts";
 import type { ActivePushSubscriptionRecord } from "../db/phase5-rows.js";
 import type { DesktopNotificationHub } from "../runtime/control-socket.js";
 import { sealRouteHint } from "./e2ee-crypto.js";
@@ -422,6 +423,13 @@ export class PushNotificationDispatcher {
   }
 
   enqueueForEvent(event: DesktopNotificationEvent): void {
+    if (
+      classifyAttentionTier(event) === "briefing" &&
+      (event.kind === "worker_failed" ||
+        event.kind === "conflict_detected" ||
+        event.kind === "decision_requested")
+    )
+      return;
     if (this.closed) {
       return;
     }

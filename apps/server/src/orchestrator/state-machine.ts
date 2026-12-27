@@ -6900,6 +6900,147 @@ function finalizeDecision(
   return { events, outboxEffects, nextState: applyEventsToState(state, events) };
 }
 
+function emitWorkerQuestion(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+  worker: Thread,
+  trustLevel: TrustLevel,
+  summary: string,
+  questionText: string,
+) {
+  emitUpsertDecisionEvent(
+    ctx,
+    {
+      id: ctx.nextId(),
+      projectId: worker.projectId,
+      threadId: worker.id,
+      kind: "question",
+      status: "pending",
+      trustLevel,
+      sourceRefId: worker.id,
+      riskLevel: "low",
+      reason: "needs_input",
+      question: questionText,
+      options: [
+        {
+          id: "reply",
+          label: "Respond to worker",
+          riskLevel: "low",
+          action: "reply",
+        },
+        {
+          id: "mark_done",
+          label: "Mark as completed",
+          riskLevel: "low",
+          action: "mark_done",
+        },
+        {
+          id: "dismiss",
+          label: "Dismiss",
+          riskLevel: "low",
+          action: "dismiss",
+        },
+      ],
+      recommendedOptionId: "reply",
+      evidence: { summary },
+      blockingScope: buildBlockingScope(
+        state,
+        worker.projectId,
+        [worker.id],
+        worker.planNodeId ? [worker.planNodeId] : [],
+      ),
+      defaultOnIdle: "hold_blocked_continue_others",
+      chosenOptionId: null,
+      responseNote: null,
+      createdAt: ctx.now,
+      resolvedAt: null,
+    },
+    events,
+  );
+}
+
+function latestWorkerNotifications(state: OrchestratorState, projectId: string) {
+  // 権限設定などでも Thread の revision は変わるため、完了通知同士で新旧を判定する。
+  const latest = new Map<string, CoordinatorInboxItem>();
+  for (const item of Object.values(state.inboxItems)) {
+    if (
+      state.threads[item.threadId]?.projectId !== projectId ||
+      (item.kind !== "worker_question" && item.kind !== "worker_finished")
+    )
+      continue;
+    if ((latest.get(item.refId)?.refRev ?? -1) < item.refRev) latest.set(item.refId, item);
+  }
+  return latest;
+}
+
+function escalateDeliveredBlocks(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+  thread: Thread,
+  completedTurnId: string,
+) {
+  const dismissed = new Set<string>();
+  const covered = new Set<string>();
+  for (const decision of Object.values(state.decisions)) {
+    if (decision.projectId !== thread.projectId) continue;
+    if (decision.kind === "context_proposal" || decision.reason === "routing_recommendation")
+      continue;
+    if (
+      decision.status === "resolved" &&
+      decision.kind === "question" &&
+      (decision.chosenOptionId === "dismiss" ||
+        decision.options.some((o) => o.id === decision.chosenOptionId && o.action === "dismiss"))
+    ) {
+      for (const id of decision.evidence?.blockedInboxItemIds ?? []) dismissed.add(id);
+    }
+    if (decision.status !== "pending") continue;
+    if (decision.threadId) covered.add(decision.threadId);
+    for (const id of decision.blockingScope.blockedThreadIds) covered.add(id);
+  }
+  const latest = latestWorkerNotifications(state, thread.projectId);
+  for (const item of latest.values()) {
+    if (
+      item.status !== "delivered" ||
+      !item.deliveredTurnId ||
+      covered.has(item.refId) ||
+      dismissed.has(item.id)
+    )
+      continue;
+    if (thread.role === "coordinator") {
+      if (item.threadId !== thread.id || item.deliveredTurnId !== completedTurnId) continue;
+    } else {
+      // Coordinator が先に終了した場合は、停止した Worker 自身の完了時だけ再評価する。
+      const delivery = state.turns[item.deliveredTurnId];
+      if (
+        item.refId !== thread.id ||
+        delivery?.threadId !== item.threadId ||
+        delivery.status !== "completed"
+      )
+        continue;
+    }
+    const worker = state.threads[item.refId];
+    if (
+      worker?.role !== "worker" ||
+      worker.projectId !== thread.projectId ||
+      worker.status !== "blocked" ||
+      (thread.role === "coordinator" && findActiveTurnForThread(state, worker.id))
+    )
+      continue;
+    const summary = worker.finishSummary ?? worker.title;
+    emitWorkerQuestion(
+      state,
+      ctx,
+      events,
+      worker,
+      resolveThreadTrustLevel(state, worker.id, null),
+      summary,
+      (worker.finishNextSteps?.trim() || summary).slice(0, 240),
+    );
+  }
+}
+
 function makeThreadStatusEvent(
   ctx: DecisionContext,
   projectId: string,
@@ -9607,6 +9748,11 @@ export function decide(
         events,
       );
       const thread = state.threads[turn.threadId];
+      if (
+        thread?.role === "coordinator" ||
+        (thread?.role === "worker" && thread.status === "blocked")
+      )
+        escalateDeliveredBlocks(state, ctx, events, thread, turn.id);
       const resolvedRepoId = turnRepositoryId(state, command);
       events.push({
         eventId: ctx.nextId(),
@@ -11430,54 +11576,14 @@ export function decide(
 
       if (command.status === "needs_input") {
         const questionText = (command.nextSteps?.trim() || command.summary).slice(0, 240);
-        emitUpsertDecisionEvent(
+        emitWorkerQuestion(
+          state,
           ctx,
-          {
-            id: ctx.nextId(),
-            projectId: command.projectId,
-            threadId: worker.id,
-            kind: "question",
-            status: "pending",
-            trustLevel: resolveThreadTrustLevel(state, worker.id, effectiveTurnId),
-            sourceRefId: worker.id,
-            riskLevel: "low",
-            reason: "needs_input",
-            question: questionText,
-            options: [
-              {
-                id: "reply",
-                label: "Respond to worker",
-                riskLevel: "low",
-                action: "reply",
-              },
-              {
-                id: "mark_done",
-                label: "Mark as completed",
-                riskLevel: "low",
-                action: "mark_done",
-              },
-              {
-                id: "dismiss",
-                label: "Dismiss",
-                riskLevel: "low",
-                action: "dismiss",
-              },
-            ],
-            recommendedOptionId: "reply",
-            evidence: { summary: command.summary },
-            blockingScope: buildBlockingScope(
-              state,
-              command.projectId,
-              [worker.id],
-              worker.planNodeId ? [worker.planNodeId] : [],
-            ),
-            defaultOnIdle: "hold_blocked_continue_others",
-            chosenOptionId: null,
-            responseNote: null,
-            createdAt: ctx.now,
-            resolvedAt: null,
-          },
           events,
+          worker,
+          resolveThreadTrustLevel(state, worker.id, effectiveTurnId),
+          command.summary,
+          questionText,
         );
       }
 
@@ -19558,7 +19664,21 @@ export function decide(
         reason: command.reason ?? "escalated_question",
         trustLevel: effectiveTrust,
       });
-      emitUpsertDecisionEvent(ctx, compressedDecision, events);
+      const latest = latestWorkerNotifications(state, command.projectId);
+      const blockedInboxItemIds = blockedThreadIds.flatMap((id) => {
+        const item = latest.get(id);
+        return item && state.threads[id]?.status === "blocked" ? [item.id] : [];
+      });
+      emitUpsertDecisionEvent(
+        ctx,
+        blockedInboxItemIds.length
+          ? {
+              ...compressedDecision,
+              evidence: { ...compressedDecision.evidence, blockedInboxItemIds },
+            }
+          : compressedDecision,
+        events,
+      );
       return finalizeDecision(state, events, outboxEffects);
     }
 

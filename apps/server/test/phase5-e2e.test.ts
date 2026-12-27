@@ -38,6 +38,7 @@ import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { createIsolatedGitEnv } from "../src/git/index.js";
+import { resolveThreadTrustLevel } from "../src/orchestrator/evidence.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { DAEMON_DRAINING_ERROR_CODE } from "../src/runtime/daemon-lifecycle.js";
 import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
@@ -592,7 +593,7 @@ describe("Phase 5 server end-to-end integration", () => {
     });
     await ws.waitForFrame((f) => f.t === "command.ack" && f.commandId === "cmd-attach");
 
-    // 2. Fire subscription trigger -> creates untrusted inbox item -> wakes Coordinator in untrusted turn
+    // 2. Fire subscription trigger -> creates untrusted inbox item without waking Coordinator
     await server.commandQueue.enqueue({
       source: "runtime",
       command: {
@@ -614,19 +615,9 @@ describe("Phase 5 server end-to-end integration", () => {
       },
     });
 
-    const untrustedTurn = await waitFor(
-      () =>
-        Object.values(server.commandQueue.getState().turns).find(
-          (t) => t.threadId === "coord-1" && t.trustLevel === "untrusted",
-        ),
-      8_000,
-      "untrusted coordinator turn",
-    );
-    await waitFor(
-      () => server.commandQueue.getState().turns[untrustedTurn.id]?.status === "completed",
-      8_000,
-      "initial untrusted turn completed",
-    );
+    expect(await server.inboxScheduler.flushInboxNow("proj-1", "coord-1")).toBeNull();
+    expect(server.commandQueue.getState().inboxItems["inbox-sub-1"]?.status).toBe("pending");
+    expect(resolveThreadTrustLevel(server.commandQueue.getState(), "coord-1")).toBe("trusted");
 
     // Open a held untrusted Coordinator turn for MCP tool calls
     await server.commandQueue.enqueue({
@@ -1305,7 +1296,7 @@ describe("Phase 5 server end-to-end integration", () => {
       "approved untrusted worker resumed after drain.cancel",
     );
 
-    // 5. Untrusted inbox item + user prompt: user turn stays trusted and untrusted item runs in its own untrusted turn!
+    // 5. Untrusted inbox item + user prompt: user turn stays trusted and untrusted item stays pending.
     await server.commandQueue.enqueue({
       source: "runtime",
       command: {
@@ -1353,26 +1344,9 @@ describe("Phase 5 server end-to-end integration", () => {
     expect(userPromptLog?.prompt).not.toContain("UNTRUSTED_INBOX_PAYLOAD_SECRET");
     expect(userPromptLog?.prompt).not.toContain("Untrusted PR #99");
 
-    // Untrusted item runs afterward in its own untrusted turn with full body preserved
-    await server.inboxScheduler.flushInboxNow("p-q", "c-q");
-    const untrustedFollowUp = await waitFor(
-      () =>
-        Object.values(server.commandQueue.getState().turns).find(
-          (t) =>
-            t.threadId === "c-q" &&
-            t.id !== "turn-user-trusted" &&
-            t.trustLevel === "untrusted" &&
-            t.status === "completed",
-        ),
-      8_000,
-      "untrusted inbox follow-up turn",
-    );
-    expect(untrustedFollowUp.trustLevel).toBe("untrusted");
-    expect(
-      readLog(logPath).some(
-        (e) => e.event === "session/prompt" && e.prompt?.includes("UNTRUSTED_INBOX_PAYLOAD_SECRET"),
-      ),
-    ).toBe(true);
+    expect(await server.inboxScheduler.flushInboxNow("p-q", "c-q")).toBeNull();
+    expect(server.commandQueue.getState().inboxItems["inb-untrusted-iso"]?.status).toBe("pending");
+    expect(resolveThreadTrustLevel(server.commandQueue.getState(), "c-q")).toBe("trusted");
 
     udsClient.close();
     await ws.close();

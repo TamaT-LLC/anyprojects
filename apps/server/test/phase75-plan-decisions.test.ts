@@ -28,6 +28,7 @@ import {
   composeDecisionAnswerPrompt,
 } from "../src/prompt/composer.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { isSupersededNotification } from "../src/runtime/daemon-lifecycle.js";
 import {
   DEFAULT_QUESTION_BATCH_WINDOW_MS,
   InboxScheduler,
@@ -371,6 +372,199 @@ afterEach(async () => {
 });
 
 describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
+  it.each(["Coordinator先行", "完了前Dismiss"])(
+    "停止通知単位で一度だけ昇格する %s",
+    async (scenario) => {
+      const nextId = makeSeqIds("race");
+      const { db, sink, now } = seedProject(nextId);
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        nextId,
+        debounceMs: 60000,
+      });
+      cleanups.push(() => scheduler.close());
+      const projectId = "proj-1",
+        threadId = "coord-1";
+      await createAndStartWorker(queue, "w-1", "tw", nextId);
+      const block = async (turnId: string) => {
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "RecordWorkerFinished",
+            projectId,
+            workerThreadId: "w-1",
+            turnId,
+            status: "blocked",
+            summary: "blocked",
+            nextSteps: null,
+          },
+        });
+        await scheduler.flushInboxNow(projectId, threadId);
+        const turn = queue.getActiveTurnForThread(threadId);
+        if (!turn) throw Error("missing coordinator turn");
+        return turn.id;
+      };
+      const finish = (turnId: string) =>
+        queue.enqueue({
+          source: "runtime",
+          command: { type: "CompleteTurn", projectId, threadId: "w-1", turnId },
+        });
+      const questions = () =>
+        Object.values(queue.getState().decisions).filter(
+          (d) => d.kind === "question" && d.status === "pending",
+        );
+      const coord = await block("tw");
+      if (scenario === "Coordinator先行") {
+        await completeQueuedTurn(queue, threadId, coord);
+        expect(questions()).toHaveLength(0);
+        await finish("tw");
+        expect(questions()).toHaveLength(1);
+        return;
+      }
+      await finish("tw");
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "EscalateDecision",
+          projectId,
+          coordinatorThreadId: threadId,
+          decisionId: "manual",
+          blockedThreadIds: ["w-1"],
+          question: "Choose",
+          options: [
+            { id: "reply", label: "Reply", riskLevel: "low" },
+            { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
+          ],
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: { type: "ResolveDecision", projectId, decisionId: "manual", optionId: "dismiss" },
+      });
+      await completeQueuedTurn(queue, threadId, coord);
+      expect(questions()).toHaveLength(0);
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          projectId,
+          threadId: "w-1",
+          turnId: "again",
+          userMessageId: nextId(),
+          text: "retry",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId,
+          threadId: "w-1",
+          turnId: "again",
+          engineSessionId: null,
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "StartTurnStreaming", projectId, threadId: "w-1", turnId: "again" },
+      });
+      const second = await block("again");
+      await finish("again");
+      await completeQueuedTurn(queue, threadId, second);
+      expect(questions()).toHaveLength(1);
+    },
+  );
+  it("未信頼通知は保留し、Context 提案のある blocked を一度だけ昇格して Dismiss 後は再生成しない", async () => {
+    const nextId = makeSeqIds("split");
+    const { db, sink, now } = seedProject(nextId);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      nextId,
+      debounceMs: 60000,
+    });
+    cleanups.push(() => scheduler.close());
+    const projectId = "proj-1",
+      threadId = "coord-1";
+    await createAndStartWorker(queue, "w-1", "tw", nextId);
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        projectId,
+        threadId,
+        itemId: "external",
+        kind: "subscription",
+        refId: "ext",
+        refRev: 1,
+        wakes: true,
+        trustLevel: "untrusted",
+      },
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "RecordWorkerFinished",
+        projectId,
+        workerThreadId: "w-1",
+        turnId: "tw",
+        status: "blocked",
+        summary: "blocked",
+        nextSteps: "Choose a branch",
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: { type: "CompleteTurn", projectId, threadId: "w-1", turnId: "tw" },
+    });
+    expect(scheduler.getPendingNotificationPointers(threadId).map((p) => p.refId)).toEqual(["w-1"]);
+    await scheduler.flushInboxNow(projectId, threadId);
+    const trusted = queue.getActiveTurnForThread(threadId);
+    if (!trusted) throw new Error("missing trusted turn");
+    expect(trusted.trustLevel).toBe("trusted");
+    expect(queue.getState().inboxItems.external?.status).toBe("pending");
+    const questions = () =>
+      Object.values(queue.getState().decisions).filter(
+        (d) => d.threadId === "w-1" && d.kind === "question",
+      );
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "ProposeContextUpdate",
+        projectId,
+        proposalId: "proposal",
+        workerThreadId: "w-1",
+        targetDoc: "decisions",
+        title: "Sample",
+        body: "Context",
+      },
+    });
+    expect(queue.getState().decisions["decision:ctx:proposal"]?.status).toBe("pending");
+    expect(questions()).toHaveLength(0);
+    await completeQueuedTurn(queue, threadId, trusted.id);
+    expect(questions()).toMatchObject([
+      { reason: "needs_input", status: "pending", question: "Choose a branch" },
+    ]);
+    const question = questions()[0];
+    if (!question) throw new Error("missing question");
+    await queue.enqueue({
+      source: "external",
+      command: { type: "ResolveDecision", projectId, decisionId: question.id, optionId: "dismiss" },
+    });
+    expect(questions()[0]?.status).toBe("resolved");
+    expect(queue.getState().threads["w-1"]?.status).toBe("blocked");
+    await scheduler.flushInboxNow(projectId, threadId);
+    const proposalTurn = queue.getActiveTurnForThread(threadId);
+    if (!proposalTurn) throw new Error("missing proposal turn");
+    expect(proposalTurn.trustLevel).toBe("trusted");
+    await completeQueuedTurn(queue, threadId, proposalTurn.id);
+    expect(await scheduler.flushInboxNow(projectId, threadId)).toBeNull();
+    expect(queue.getState().inboxItems.external?.status).toBe("pending");
+    expect(questions()).toHaveLength(1);
+  });
   it("Safe Mode では自律起動を止めても待機中のユーザー入力は配送する", async () => {
     const nextId = makeSeqIds("safe");
     const { db, sink, now } = seedProject(nextId);
@@ -453,8 +647,22 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
       await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
 
-      // w-1 asks a question while w-2 is still running
+      // 先着の外部通知で開いた debounce 窓は trusted の質問待ちに引き継がない。
       await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-1",
+          threadId: "coord-1",
+          itemId: "external",
+          kind: "subscription",
+          refId: "ext",
+          refRev: 1,
+          wakes: true,
+          trustLevel: "untrusted",
+        },
+      });
+      const result = await queue.enqueue({
         source: "external",
         command: {
           type: "RecordWorkerFinished",
@@ -467,6 +675,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         },
       });
 
+      const finished = result.events.find((event) => event.eventType === "WorkerFinished");
+      if (!finished) throw new Error("missing finish");
+      expect(isSupersededNotification(finished, result.events, result.state)).toBe(true);
+      expect(isSupersededNotification(finished, [finished], result.state)).toBe(false);
       // Past debounceMs (20ms) but inside questionBatchWindowMs (500ms) -> still held!
       await vi.advanceTimersByTimeAsync(100);
       expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();

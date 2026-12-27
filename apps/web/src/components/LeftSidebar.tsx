@@ -503,6 +503,7 @@ export function buildWorkerThreadInput(
 export interface LeftSidebarProps {
   readonly spaceActive: boolean;
   readonly spaceAttention: number;
+  readonly spaceBlocking?: boolean;
   readonly onSpace: () => void;
   readonly pool?: HostSessionPool | undefined;
   readonly workerDrafts?: ReturnType<typeof createSignal<Record<string, NewThreadDraft>>>;
@@ -1317,7 +1318,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <Show when={props.spaceAttention > 0}>
               <Badge
                 class="ml-auto"
-                tone="privileged"
+                tone={props.spaceBlocking ? "privileged" : "accent"}
                 aria-live="polite"
                 aria-label={tr(
                   props.spaceAttention === 1
@@ -1867,7 +1868,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
                             }}
                             class="ap-permission-button group grid shrink-0 place-items-center"
                           >
-                            <Badge tone="accent" class="ap-project-count">
+                            <Badge tone="privileged" class="ap-project-count">
                               {stats().pendingPermissionCount}
                             </Badge>
                           </button>

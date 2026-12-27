@@ -487,6 +487,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly thread: Thread | undefined;
   readonly threads: Readonly<Record<string, Thread>>;
   readonly activeTurn: Turn | undefined;
+  readonly turns?: Readonly<Record<string, Turn>>;
   readonly itemIds: readonly string[];
   readonly items: Readonly<Record<string, TimelineItem>>;
   readonly timelineVersion?: number | undefined;
@@ -569,6 +570,22 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly authContext?: RemoteAuthContext | undefined;
   readonly isSubmittingElicitation?: boolean | undefined;
   readonly onResolveElicitation?: ((input: ResolveElicitationDockInput) => void) | undefined;
+}
+
+export function BackgroundTrigger(props: { trigger: string; item: MessageItem }) {
+  return (
+    <details
+      data-background-trigger={props.trigger}
+      data-timeline-item-id={props.item.id}
+      data-message-id={props.item.id}
+      class="text-xs ap-ink-muted"
+    >
+      <summary class="cursor-pointer">
+        {tr("Background event")} · {props.trigger}
+      </summary>
+      <div class="whitespace-pre-wrap break-words">{props.item.text}</div>
+    </details>
+  );
 }
 
 function MessageCard(props: {
@@ -2894,26 +2911,44 @@ export function ChatTimeline(props: ChatTimelineProps) {
                     const renderResolved = (resolved: () => TimelineItem) => {
                       const kind = initialKind ?? resolved().kind;
                       if (kind === "message") {
+                        const message = () => resolved() as MessageItem;
+                        const background = () => {
+                          const item = message();
+                          if (item.role !== "user") return;
+                          const turn =
+                            props.turns?.[item.turnId] ??
+                            (props.activeTurn?.id === item.turnId ? props.activeTurn : undefined);
+                          return turn?.triggerKind === "user" ? undefined : turn?.triggerKind;
+                        };
                         return (
-                          <MessageCard
-                            transfer={props.transfer}
-                            target={attachmentTarget()}
-                            item={resolved() as MessageItem}
-                            isPendingAck={isPendingMessage(itemId)}
-                            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-                            onPreviewFile={props.onPreviewFile}
-                            resolveMediaArtifact={(src) =>
-                              resolveTurnMediaArtifact(
-                                turnMediaByTurnId().get((resolved() as MessageItem).turnId),
-                                (resolved() as MessageItem).turnId,
-                                src,
-                              )
+                          <Show
+                            when={background()}
+                            fallback={
+                              <MessageCard
+                                transfer={props.transfer}
+                                target={attachmentTarget()}
+                                item={resolved() as MessageItem}
+                                isPendingAck={isPendingMessage(itemId)}
+                                resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                                onPreviewFile={props.onPreviewFile}
+                                resolveMediaArtifact={(src) =>
+                                  resolveTurnMediaArtifact(
+                                    turnMediaByTurnId().get((resolved() as MessageItem).turnId),
+                                    (resolved() as MessageItem).turnId,
+                                    src,
+                                  )
+                                }
+                                mediaSession={effectiveMediaSession()}
+                                mediaDeliveryMode={effectiveDeliveryMode()}
+                                canPromoteRule={props.canPromoteRule}
+                                onPromoteRule={props.onPromoteRule}
+                              />
                             }
-                            mediaSession={effectiveMediaSession()}
-                            mediaDeliveryMode={effectiveDeliveryMode()}
-                            canPromoteRule={props.canPromoteRule}
-                            onPromoteRule={props.onPromoteRule}
-                          />
+                          >
+                            {(trigger) => (
+                              <BackgroundTrigger trigger={trigger()} item={message()} />
+                            )}
+                          </Show>
                         );
                       }
                       if (kind === "interactive") {

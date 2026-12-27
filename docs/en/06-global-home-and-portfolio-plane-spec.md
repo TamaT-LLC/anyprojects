@@ -469,3 +469,5 @@ On `{ t: "subscribe", projectId: "@global", epoch?, lastSeq?, liveThreads: [] }`
 1. **Default to `isolated` and fail closed.** Hide every project from the router LLM by default. Only projects explicitly exposed by a human through a static `RoutingProfile` (aliases, domain tags and a one-line scope) qualify. Never provide dynamic `SharedContext` or text derived from `untrusted` sources.
 2. **Extract source spans only.** Return only character ranges as `{ projectId, spans: { start, end }[] }[]`. Forbid generated `brief` text. Highlight the original spans in color for one-tap human confirmation.
 3. **Reuse Phase 10A delivery.** After confirmation, route every dispatch through §3.3’s unchanged `EnqueueProjectIntake`.
+
+The inbox total includes blocking P2 actions and P1 proposals or reviews. Amber indicates at least one P2 action.

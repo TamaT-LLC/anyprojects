@@ -158,6 +158,7 @@ export function WorkspaceHeader(props: {
   arenaTitle: string | undefined;
   tab: RightPaneTab;
   attention: number;
+  blockingAttention?: number;
   connected: boolean;
   unsavedContext: boolean;
   unsavedPr: boolean;
@@ -263,7 +264,9 @@ export function WorkspaceHeader(props: {
           onClick={() => props.space.nextAttention()}
         >
           {tr("Attention")}{" "}
-          <Badge tone={props.space.queue().length ? "privileged" : "neutral"}>
+          <Badge
+            tone={props.space.queue().some((item) => item.priority < 3) ? "privileged" : "neutral"}
+          >
             {props.space.queue().length}
           </Badge>
         </Button>
@@ -453,7 +456,11 @@ export function WorkspaceHeader(props: {
             <Icon name={Inbox} size={17} />
             <span>{tr("Inbox")}</span>
             <Show when={props.attention}>
-              <strong aria-live="polite">{props.attention}</strong>
+              <b>
+                <Badge tone={props.blockingAttention ? "privileged" : "accent"} aria-live="polite">
+                  {props.attention}
+                </Badge>
+              </b>
             </Show>
           </button>
         </Show>
