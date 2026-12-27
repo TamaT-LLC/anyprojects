@@ -2950,8 +2950,16 @@ function Workspace(props: {
                         reason: "Cancelled by user",
                       });
                   }}
-                  onOpenCompare={(id) => space.leaveForDetail(() => handleSelectArena(id), id)}
-                  onOpenFull={() => space.leaveForDetail(exitSpace)}
+                  onOpenCompare={(id) =>
+                    space.leaveForDetail(
+                      () => handleSelectArena(id),
+                      id,
+                      panels.right() && rightTab() === "thread",
+                    )
+                  }
+                  onOpenFull={() =>
+                    space.leaveForDetail(exitSpace, null, panels.right() && rightTab() === "thread")
+                  }
                 />
               )}
               onLocateSurface={(threadId, id) => {

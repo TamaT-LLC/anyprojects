@@ -1,3 +1,4 @@
+import { classifySpaceAttention } from "@anyprojects/contracts";
 import {
   type Accessor,
   batch,
@@ -19,13 +20,15 @@ import type {
 } from "../../space/vrm-stage-runtime.js";
 import { Icon } from "../Icon.js";
 import { Badge, Button, Card, Notice } from "../ui/index.js";
-import { directoryShortcut, SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
+import { SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
 import {
   deriveSpaceAgentState,
+  focusInitialFloor,
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
-  formatSpaceStateLabel,
+  formatSpaceSummaryStateLabel,
   roomSeats,
+  type SpaceJump,
   type SpaceTarget,
   spaceIcon,
   spaceText,
@@ -34,7 +37,7 @@ export interface Space3DStageProps extends StageInput {
   bindStageView?: (read: (() => StageView) | undefined) => void;
   takeStageView?: () => StageView | null | undefined;
   hostId?: string;
-  jumpTarget?: () => SpaceTarget | undefined;
+  jumpTarget?: () => SpaceJump | undefined;
   drawerOpen?: () => boolean;
   avatarTarget?: SpaceAvatarTarget | null;
   onWebGlFallback?: (reason: string) => void;
@@ -115,30 +118,43 @@ export function Space3DStage(p: Space3DStageProps) {
   const [selectionToken, bumpSelection] = createSignal(0);
   const [proximateTarget, setTarget] = createSignal<SpaceTarget | null>(null);
   let origin: NonNullable<StageInput["selectionOrigin"]> = "pointer";
+  const sameDrawer = () => {
+    const target = proximateTarget();
+    return !!(
+      target &&
+      p.drawerOpen?.() &&
+      target.projectId === p.focusedProjectId &&
+      (target.arenaId
+        ? !p.selectedThreadId && target.arenaId === p.selectedArenaId
+        : target.threadId === p.selectedThreadId && (!!target.threadId || !p.selectedArenaId))
+    );
+  };
   const inspect = () => {
     const target = proximateTarget();
     if (!target) return;
-    if (
-      p.drawerOpen?.() &&
-      target.threadId === p.selectedThreadId &&
-      target.projectId === p.focusedProjectId
-    ) {
+    if (sameDrawer()) {
       const panel = document.getElementById("ap-right");
       if (panel) {
-        panel.focus({ preventScroll: true });
+        (
+          panel.querySelector<HTMLElement>("[data-space-reply-input]:not(:disabled)") ?? panel
+        ).focus({ preventScroll: true });
       }
       return;
     }
     batch(() => {
       origin = "proximity";
       if (target.threadId) p.onSelectAgent(target.projectId, target.threadId);
+      else if (target.arenaId) p.onSelectBooth?.(target.projectId, target.arenaId);
       else p.onSelectRoom(target.projectId);
       bumpSelection((n) => n + 1);
     });
   };
   const [readyStage, setReadyStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
-  const [jumpRequest, requestJump] = createSignal<SpaceTarget>();
+  const [jumpRequest, requestJump] = createSignal<SpaceJump>();
   // 再投影で同じ巡回先が再通知されても Directory の移動を上書きしない。
+  createEffect(() => {
+    if (readyStage()) focusInitialFloor(canvas);
+  });
   const attentionTarget = createMemo(() => p.jumpTarget?.());
   createEffect(() => {
     requestJump(attentionTarget());
@@ -150,7 +166,7 @@ export function Space3DStage(p: Space3DStageProps) {
       requestJump(undefined);
       origin = "jump";
       untrack(() => current.jump(target));
-      canvas.focus({ preventScroll: true });
+      if (target.focusFloor !== false) canvas.focus({ preventScroll: true });
     }
   });
   const onSelectBooth = (pid: string, aid: string) =>
@@ -191,6 +207,7 @@ export function Space3DStage(p: Space3DStageProps) {
         selectionOrigin: previous?.input.selectionToken === selectionToken() ? "pointer" : origin,
         onProximity: setTarget,
         onInspect: inspect,
+        onOpenDirectory: () => setDirectory(true),
         selectionToken: selectionToken(),
         avatarState: p.avatarTarget ? (p.avatarState ?? null) : null,
       };
@@ -246,14 +263,34 @@ export function Space3DStage(p: Space3DStageProps) {
             r.projectId,
             {
               running: states.filter((s) => s === "running").length,
-              needs: states.filter((s) => s === "needs_human").length,
-              attention: states.filter((s) => s === "needs_human" || s === "error").length,
-              completed: states.filter((s) => s === "completed" || s === "celebrating").length,
+              attention: roomSeats(r).filter(({ threadId }) => {
+                const t = p.summariesById[threadId];
+                return t && classifySpaceAttention(t) !== null;
+              }).length,
             },
           ];
         }),
       ),
   );
+  const roomStatus = (id: string) => {
+    const count = counts().get(id);
+    return (
+      [
+        count?.running && `${tr("Running")} ${count.running}`,
+        count?.attention && `${tr("Attention")} ${count.attention}`,
+      ]
+        .filter(Boolean)
+        .join(" · ") || tr("Idle")
+    );
+  };
+  const nearBooth = () =>
+    proximateTarget()?.arenaId
+      ? layout()?.desks.find(
+          (d) =>
+            d.arenaId === proximateTarget()?.arenaId &&
+            d.projectId === proximateTarget()?.projectId,
+        )
+      : undefined;
   // 描画側の desk ID は中央の Coordinator 席を飛ばす。
   const booths = createMemo(
     () =>
@@ -283,12 +320,6 @@ export function Space3DStage(p: Space3DStageProps) {
     >
       <canvas
         ref={canvas}
-        onKeyDown={(e) => {
-          if (directoryShortcut(e)) {
-            e.preventDefault();
-            setDirectory(true);
-          }
-        }}
         tabIndex={0}
         class="absolute inset-0 h-full w-full"
         aria-label={tr(
@@ -382,8 +413,8 @@ export function Space3DStage(p: Space3DStageProps) {
               data-space-lod={a().full ? "full" : "orb"}
               aria-pressed={p.selectedThreadId === id}
               onClick={() => select(id)}
-              title={`${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
-              aria-label={`${formatSpaceSlotLabel(a().slot, p.locale)} · ${p.summariesById[id]?.title ?? ""} · ${formatSpaceStateLabel(a().state.state, p.locale)}`}
+              title={`${p.summariesById[id]?.title ?? ""} · ${formatSpaceSummaryStateLabel(p.summariesById[id], a().state.state, p.locale)}`}
+              aria-label={`${formatSpaceSlotLabel(a().slot, p.locale)} · ${p.summariesById[id]?.title ?? ""} · ${formatSpaceSummaryStateLabel(p.summariesById[id], a().state.state, p.locale)}`}
             >
               <Badge tone={a().state.tone} style={{ padding: "0", border: "0" }}>
                 <Show keyed when={spaceIcon(a().state)}>
@@ -394,7 +425,9 @@ export function Space3DStage(p: Space3DStageProps) {
                 {p.summariesById[id]?.title || formatSpaceSlotLabel(a().slot, p.locale)}
               </span>
               <small data-plate-detail>{formatSpaceSlotLabel(a().slot, p.locale)}</small>
-              <span class="sr-only">{formatSpaceStateLabel(a().state.state, p.locale)}</span>
+              <span class="sr-only">
+                {formatSpaceSummaryStateLabel(p.summariesById[id], a().state.state, p.locale)}
+              </span>
             </Button>
           </Show>
         )}
@@ -458,11 +491,17 @@ export function Space3DStage(p: Space3DStageProps) {
           class="absolute flex flex-wrap items-center justify-between gap-2 p-2"
           style={{ inset: "auto 0 0" }}
         >
-          <Button size="sm" data-space-open-directory="true" onClick={() => setDirectory(true)}>
-            {tr("Find room or agent…")}
+          <Button
+            size="sm"
+            aria-keyshortcuts="/"
+            data-space-open-directory="true"
+            onClick={() => setDirectory(true)}
+          >
+            {tr("Find room or agent…")} · /
           </Button>
           <Show when={directory()}>
             <SpaceDirectoryDialog
+              is3d
               {...p}
               onSelectRoom={onSelectRoom}
               onSelectAgent={onSelectAgent}
@@ -470,6 +509,8 @@ export function Space3DStage(p: Space3DStageProps) {
               close={() => setDirectory(false)}
               locate={(target) => {
                 requestJump({
+                  arenaId: target.arenaId ?? null,
+                  focusFloor: true,
                   projectId: target.projectId,
                   threadId:
                     target.threadId && !p.floor.shelvedIds.has(target.threadId)
@@ -484,70 +525,94 @@ export function Space3DStage(p: Space3DStageProps) {
               <Card
                 padding="sm"
                 data-space-context-dock="true"
-                class="min-w-0 flex-1"
-                style={{ "max-width": "34rem", "flex-basis": "18rem" }}
+                class={sameDrawer() ? "min-w-0 flex-initial" : "min-w-0 flex-1"}
+                style={{ "max-width": "34rem", "flex-basis": sameDrawer() ? "auto" : "18rem" }}
               >
                 <div class="flex min-w-0 items-center justify-between gap-2">
                   <div class="min-w-0 text-xs">
-                    <Show
-                      when={near()}
-                      fallback={
-                        <>
-                          <strong>
-                            {layout()?.rooms.find((r) => r.id === target().projectId)?.name}
-                          </strong>
-                          <div class="truncate">
-                            {tr("Running")} {counts().get(target().projectId)?.running} ·{" "}
-                            {tr("Needs input")} {counts().get(target().projectId)?.needs} ·{" "}
-                            {tr("Completed")} {counts().get(target().projectId)?.completed}
-                          </div>
-                        </>
-                      }
-                    >
-                      {(agent) => (
-                        <Show when={p.summariesById[agent().id]}>
-                          {(summary) => (
-                            <>
-                              <div class="flex items-center gap-1">
-                                <strong class="truncate">{summary().title}</strong>
-                                <Badge class="shrink-0 whitespace-nowrap" tone={agent().state.tone}>
-                                  <Show keyed when={spaceIcon(agent().state)}>
-                                    {(icon) => <Icon name={icon} size={13} />}
-                                  </Show>
-                                  {formatSpaceStateLabel(agent().state.state, p.locale)}
-                                </Badge>
-                              </div>
-                              <div class="truncate">
-                                {formatSpaceRoleLabel(
-                                  agent().review ? "review" : summary().role,
-                                  p.locale,
-                                )}{" "}
-                                · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
-                                {summary().worktreeBranch}
-                                <Show when={summary().conflictCount > 0}>
-                                  {" "}
-                                  · {tr("Conflicts")} {summary().conflictCount}
-                                </Show>
-                                <For
-                                  each={[
-                                    [tr("Privileged command"), summary().pendingPrivilegedCount],
-                                    [tr("Approval"), summary().pendingPermissionCount],
-                                    [tr("Question"), summary().pendingElicitationCount],
-                                    [tr("Interactive surface"), summary().pendingInteractiveCount],
-                                  ]}
-                                >
-                                  {(pair) => (
-                                    <Show when={pair[1]}>
-                                      {" "}
-                                      · {pair[0]} {pair[1]}
-                                    </Show>
-                                  )}
-                                </For>
-                              </div>
-                            </>
-                          )}
-                        </Show>
+                    <Show when={sameDrawer()}>
+                      <strong class="block truncate">
+                        {target().arenaId
+                          ? nearBooth()?.label
+                          : target().threadId
+                            ? p.summariesById[target().threadId ?? ""]?.title
+                            : layout()?.rooms.find((r) => r.id === target().projectId)?.name}
+                      </strong>
+                    </Show>
+                    <Show when={!sameDrawer() && nearBooth()}>
+                      {(b) => (
+                        <strong>
+                          {b().label} · {b().ready ? tr("Ready for selection") : tr("Running")}
+                        </strong>
                       )}
+                    </Show>
+                    <Show when={!sameDrawer() && !nearBooth()}>
+                      <Show
+                        when={near()}
+                        fallback={
+                          <>
+                            <strong>
+                              {layout()?.rooms.find((r) => r.id === target().projectId)?.name}
+                            </strong>
+                            <div class="truncate">{roomStatus(target().projectId)}</div>
+                          </>
+                        }
+                      >
+                        {(agent) => (
+                          <Show when={p.summariesById[agent().id]}>
+                            {(summary) => (
+                              <>
+                                <div class="flex items-center gap-1">
+                                  <strong class="truncate">{summary().title}</strong>
+                                  <Badge
+                                    class="shrink-0 whitespace-nowrap"
+                                    tone={agent().state.tone}
+                                  >
+                                    <Show keyed when={spaceIcon(agent().state)}>
+                                      {(icon) => <Icon name={icon} size={13} />}
+                                    </Show>
+                                    {formatSpaceSummaryStateLabel(
+                                      summary(),
+                                      agent().state.state,
+                                      p.locale,
+                                    )}
+                                  </Badge>
+                                </div>
+                                <div class="truncate">
+                                  {formatSpaceRoleLabel(
+                                    agent().review ? "review" : summary().role,
+                                    p.locale,
+                                  )}{" "}
+                                  · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
+                                  {summary().worktreeBranch}
+                                  <Show when={summary().conflictCount > 0}>
+                                    {" "}
+                                    · {tr("Conflicts")} {summary().conflictCount}
+                                  </Show>
+                                  <For
+                                    each={[
+                                      [tr("Privileged command"), summary().pendingPrivilegedCount],
+                                      [tr("Approval"), summary().pendingPermissionCount],
+                                      [tr("Question"), summary().pendingElicitationCount],
+                                      [
+                                        tr("Interactive surface"),
+                                        summary().pendingInteractiveCount,
+                                      ],
+                                    ]}
+                                  >
+                                    {(pair) => (
+                                      <Show when={pair[1]}>
+                                        {" "}
+                                        · {pair[0]} {pair[1]}
+                                      </Show>
+                                    )}
+                                  </For>
+                                </div>
+                              </>
+                            )}
+                          </Show>
+                        )}
+                      </Show>
                     </Show>
                   </div>
                   <Button
@@ -556,7 +621,11 @@ export function Space3DStage(p: Space3DStageProps) {
                     data-space-dock-open="true"
                     onClick={inspect}
                   >
-                    {target().threadId ? tr("Inspect · Enter") : tr("Open room · Enter")}
+                    {sameDrawer()
+                      ? tr("Focus drawer · Enter")
+                      : target().threadId || target().arenaId
+                        ? tr("Inspect · Enter")
+                        : tr("Open room · Enter")}
                   </Button>
                 </div>
               </Card>
@@ -567,6 +636,16 @@ export function Space3DStage(p: Space3DStageProps) {
             <Button size="sm" aria-label={tr("Zoom out")} onClick={() => stage()?.zoom(0.8)}>
               −
             </Button>
+            <Show when={p.floor.rooms.length > 1}>
+              <Button
+                size="sm"
+                data-space-all-rooms="true"
+                aria-keyshortcuts="Shift+Home"
+                onClick={() => stage()?.focusAll()}
+              >
+                {tr("All rooms")}
+              </Button>
+            </Show>
             <Button size="sm" onClick={() => stage()?.focus()}>
               {tr("Recenter")}
             </Button>

@@ -11,21 +11,22 @@ import {
   createSignal,
   For,
   type JSX,
+  on,
+  onCleanup,
+  onMount,
   Show,
 } from "solid-js";
 import { t } from "../../i18n/index.js";
 import { Icon } from "../Icon.js";
 import { Badge, Button, Card } from "../ui/index.js";
-import {
-  type DirectoryTarget,
-  directoryShortcut,
-  SpaceDirectoryDialog,
-} from "./SpaceDirectoryDialog.js";
+import { type DirectoryTarget, SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
 import {
   deriveSpaceAgentState,
+  excludedForShortcuts,
+  focusInitialFloor,
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
-  formatSpaceStateLabel,
+  formatSpaceSummaryStateLabel,
   resolveSpaceBaseAvatarSlot,
   roomSeats,
   spaceIcon,
@@ -55,6 +56,9 @@ function ById<T extends object>(props: {
 const threadKey = (a: Agent) => a.threadId;
 export interface Space2DFloorProps {
   floor: Floor;
+  initialFloor?: { activeFilter: boolean; openShelves2d: string[] } | null;
+  saveFloor?: (active: boolean, shelves: string[]) => void;
+  onAttention?: (step: 1 | -1) => void;
   summariesById: Readonly<Record<string, ProjectThreadSummary>>;
   readyArenas?: ReadonlySet<string>;
   recentCompletedUntilByThreadId?: Readonly<Record<string, number>>;
@@ -91,10 +95,36 @@ export function Space2DFloor(p: Space2DFloorProps) {
     ),
   );
   const rooms = createMemo(() => [...p.floor.rooms].sort((a, b) => a.index - b.index));
-  const [active, setActive] = createSignal(false);
+  const [active, setActive] = createSignal(p.initialFloor?.activeFilter ?? false);
   const [directory, setDirectory] = createSignal(false);
   const [located, setLocated] = createSignal<string>();
   let root!: HTMLFieldSetElement;
+  const shelves = new Set(p.initialFloor?.openShelves2d);
+  let restoringShelves = !!p.initialFloor;
+  onMount(() => {
+    restoringShelves = false;
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    focusInitialFloor(root);
+    function keydown(e: KeyboardEvent) {
+      if (
+        e.defaultPrevented ||
+        e.repeat ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        excludedForShortcuts(root, e.target)
+      )
+        return;
+      if (e.key !== "/" && e.key.toLowerCase() !== "n") return;
+      e.preventDefault();
+      if (e.key === "/") setDirectory(true);
+      else p.onAttention?.(e.shiftKey ? -1 : 1);
+    }
+    window.addEventListener("keydown", keydown);
+    onCleanup(() => window.removeEventListener("keydown", keydown));
+  });
   const owners = createMemo(
     () => new Set(Object.values(locks()).map((lock) => lock.ownerThreadId)),
   );
@@ -219,7 +249,9 @@ export function Space2DFloor(p: Space2DFloorProps) {
                   {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)} ·{" "}
                   {summary().title}
                 </span>
-                <Badge tone={state().tone}>{formatSpaceStateLabel(state().state, p.locale)}</Badge>
+                <Badge tone={state().tone}>
+                  {formatSpaceSummaryStateLabel(summary(), state().state, p.locale)}
+                </Badge>
                 <Show when={summary().conflictCount > 0}>
                   <Badge tone="danger">
                     {tr("Conflicts")} {summary().conflictCount}
@@ -398,16 +430,29 @@ export function Space2DFloor(p: Space2DFloorProps) {
             <Show when={shelf().length}>
               <details
                 data-space-shelved="true"
+                onToggle={(e) => {
+                  if (e.currentTarget.open) shelves.add(room().projectId);
+                  else shelves.delete(room().projectId);
+                  p.saveFloor?.(active(), [...shelves]);
+                }}
                 ref={(el) => {
+                  if (shelves.has(room().projectId)) el.open = true;
                   const target = createMemo(
                     () =>
                       [p.selectedThreadId, located(), p.floor.you?.threadId].find(
                         (id) => id && shelf().some((a) => a.threadId === id),
                       ) ?? active(),
                   );
-                  createEffect(() => {
-                    if (target()) el.open = true;
-                  });
+                  // 詳細から復帰した初回だけは、手動で閉じた棚もそのままにする。
+                  createEffect(
+                    on(
+                      target,
+                      (value) => {
+                        if (value) el.open = true;
+                      },
+                      { defer: restoringShelves },
+                    ),
+                  );
                 }}
               >
                 <summary>{t("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
@@ -456,12 +501,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
     <fieldset
       aria-label={tr("Space")}
       ref={root}
-      onKeyDown={(e) => {
-        if (directoryShortcut(e)) {
-          e.preventDefault();
-          setDirectory(true);
-        }
-      }}
+      tabIndex={-1}
       data-space-floor="true"
       data-space-renderer="2d"
       class="m-0 border-0 grid min-w-0 items-start gap-4 p-3"
@@ -474,8 +514,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
       }}
     >
       <div class={row} style={{ "grid-column": "1 / -1" }}>
-        <Button size="sm" data-space-open-directory="true" onClick={() => setDirectory(true)}>
-          {tr("Find room or agent…")}
+        <Button
+          size="sm"
+          aria-keyshortcuts="/"
+          data-space-open-directory="true"
+          onClick={() => setDirectory(true)}
+        >
+          {tr("Find room or agent…")} · /
         </Button>
         <For each={["all", "active"] as const}>
           {(mode) => (
@@ -487,6 +532,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
               onClick={() => {
                 setLocated(undefined);
                 setActive(mode === "active");
+                p.saveFloor?.(active(), [...shelves]);
               }}
             >
               {mode === "all" ? tr("All") : tr("Active & Attention")}

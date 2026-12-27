@@ -84,9 +84,12 @@ export function SpaceStage(props: {
       (e) => e.dataset.spaceThreadId === target.threadId,
     );
     el?.scrollIntoView({ block: "center" });
-    el?.focus({ preventScroll: true });
+    if (target.focusFloor !== false) el?.focus({ preventScroll: true });
   });
   const shared: Space2DFloorProps = {
+    onAttention: (step) => space.nextAttention(step),
+    initialFloor: space.restoredView(),
+    saveFloor: space.saveFloor,
     get readyArenas() {
       return space.readyArenas();
     },
@@ -134,21 +137,6 @@ export function SpaceStage(props: {
       onScroll={(e) => {
         if (space.effectiveRenderer() === "2d") space.saveScroll(e.currentTarget.scrollTop);
       }}
-      onKeyDown={(e) => {
-        if (
-          space.effectiveRenderer() !== "2d" ||
-          e.repeat ||
-          e.isComposing ||
-          e.metaKey ||
-          e.ctrlKey ||
-          e.altKey ||
-          e.key.toLowerCase() !== "n" ||
-          e.target.closest("input,textarea,select,[contenteditable],dialog[open],#ap-right")
-        )
-          return;
-        e.preventDefault();
-        space.nextAttention(e.shiftKey ? -1 : 1);
-      }}
       class="ap-scroll m-0 border-0 p-0 min-h-0 min-w-0 flex-1 overflow-auto"
       data-space-motion={space.motion()}
       data-space-renderer={space.effectiveRenderer()}
@@ -172,7 +160,6 @@ export function SpaceStage(props: {
           takeStageView={space.takeStageView}
           jumpTarget={space.jump}
           drawerOpen={() => !!props.drawerOpen?.()}
-          onAttention={(step) => space.nextAttention(step)}
           hostId={space.currentHostId() ?? ""}
           avatarTarget={space.avatarTarget()}
           avatarState={space.avatarState()}

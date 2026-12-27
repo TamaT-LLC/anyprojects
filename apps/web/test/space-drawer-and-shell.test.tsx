@@ -473,7 +473,7 @@ it("要対応の移動は購読を変えず、部屋の一覧から明示的に�
   click(by("data-space-next-attention"));
   expect(space.latestReqGen()).toBe(gen);
   expect(subscriptions).toHaveLength(count);
-  space.select("A", null);
+  click(by("data-space-back-to-roster"));
   expect(by("data-space-room-roster")).toBeDefined();
   click(by("data-space-roster-thread", "a"));
   expect(space.selectedThreadId()).toBe("a");
@@ -553,6 +553,14 @@ it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期�
   agent("a");
   const staleSend = by("data-space-reply-send");
   const a1 = approve();
+  expect(collectNodes(root, (n) => !!n.props["data-space-stop-reason"])).toHaveLength(0);
+  expect(collectNodes(root, (n) => !!n.props["data-space-open-full-thread"])).toHaveLength(1);
+  expect(
+    collectNodes(
+      root,
+      (n) => !!n.props["data-space-timeline"] || !!n.props["data-space-decision-zone"],
+    ),
+  ).toEqual([by("data-space-timeline", "a"), by("data-space-decision-zone")]);
   const first = space.stamp();
   agent("b");
   const bReq = subscriptions.at(-1)?.requestId;
@@ -952,7 +960,7 @@ it("最新ターンだけ停止し、再起動中断の Worker は Space 内で�
   expect(calls.at(-1)).toEqual(["resume", "a"]);
   expect(space.open()).toBe(true);
 });
-it("2D で要対応を前後に巡回し、入力中の N を無視する", () => {
+it("2D の巡回とドロワーからの移動でフォーカスの所有者を区別する", () => {
   const { space, by, send } = setup();
   const frame = snapshot("A");
   send({
@@ -961,19 +969,28 @@ it("2D で要対応を前後に巡回し、入力中の N を無視する", () =
   });
   space.enter();
   expect(getText(by("data-space-thread-id", "a"))).toContain("Conflicts 2");
-  const key = (shiftKey: boolean, inside = false) =>
-    (by("data-space-motion", "live").props.onKeyDown as (e: unknown) => void)({
-      key: "n",
-      shiftKey,
-      preventDefault: vi.fn(),
-      target: { closest: () => inside },
-    });
-  key(false);
+  space.nextAttention(1);
   expect(space.jump()?.threadId).toBe("a");
-  key(false, true);
-  expect(space.jump()?.threadId).toBe("a");
-  key(true);
+  space.nextAttention(-1);
   expect(space.jump()?.threadId).toBe("b");
+  expect(space.jump()?.focusFloor).toBe(true);
+  space.nextAttention(1, true);
+  expect(space.jump()?.focusFloor).toBe(false);
+});
+it("閉じたドロワーと2Dの絞り込み・棚・スクロールを復元する", () => {
+  const { space, store } = setup();
+  space.enter("A", "a");
+  space.saveFloor(true, ["A"]);
+  space.saveScroll(271);
+  space.leaveForDetail(() => store.selectArena(null), null, false);
+  const open = vi.fn();
+  space.returnToSpace(open);
+  expect(open).not.toHaveBeenCalled();
+  expect(space.restoredView()).toMatchObject({
+    activeFilter: true,
+    openShelves2d: ["A"],
+    scrollTop2d: 271,
+  });
 });
 it("同期済み候補から Compare を開き、3D の視点を一度だけ復元する", () => {
   const { space, send, by, agent, store } = setup();
