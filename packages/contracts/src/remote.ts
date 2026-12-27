@@ -213,6 +213,12 @@ export function authorizeDecisionResolution(
       "Supervisor scope cannot approve unsandboxed verification execution.",
     );
   }
+  if (
+    ["goal_proposal", "subscription_proposal", "untrusted_briefing", "untrusted_triage"].includes(
+      input.decisionReason ?? "",
+    )
+  )
+    return rejectDecisionResolution("Owner approval required.");
   if (input.decisionReason === "privileged_command") {
     return rejectDecisionResolution("Privileged commands require local or full access.");
   }

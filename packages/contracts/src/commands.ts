@@ -775,6 +775,7 @@ export interface DiscardArenaCommand {
 }
 
 export interface ScheduleReminderCommand {
+  readonly scheduledBy?: "user" | "coordinator";
   readonly type: "ScheduleReminder";
   readonly projectId: string;
   readonly threadId: string;
@@ -1290,7 +1291,35 @@ export type PrivilegedCommand = { readonly operationId: string; readonly project
     }
 );
 
+export type ProposedChange =
+  | CreateSubscriptionCommand
+  | UpdateSubscriptionCommand
+  | DeleteSubscriptionCommand
+  | UpdateGoalDocumentCommand;
 export type Command =
+  | {
+      readonly type: "StartTriage";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemIds: readonly string[];
+    }
+  | {
+      readonly type: "FinishTriage";
+      readonly unavailable?: boolean;
+      readonly projectId: string;
+      readonly turnId: string;
+      readonly output: string;
+      readonly reportedTokens?: number;
+    }
+  | {
+      readonly type: "CoordinatorRequest";
+      readonly tool: "propose_goal" | "propose_subscription" | "schedule_followup";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly args: Record<string, unknown>;
+      readonly decisionId: string;
+    }
   | PrivilegedCommand
   | StartChatCommand
   | MoveChatCommand

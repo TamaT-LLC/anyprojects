@@ -650,7 +650,7 @@ export class EventSink {
     );
     this.stmtUpdateThreadReminderScheduled = w.prepare(
       `UPDATE threads
-       SET status = 'reminded', remind_at = ?, remind_note = ?,
+       SET status = CASE WHEN role='coordinator' THEN status ELSE 'reminded' END, remind_at = ?, remind_note = ?,scheduled_by=?,
            revision = revision + 1, updated_at = ?
        WHERE id = ?
        RETURNING *`,
@@ -658,7 +658,7 @@ export class EventSink {
     this.stmtUpdateThreadReminderCancelled = w.prepare(
       `UPDATE threads
        SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
-           remind_at = NULL, remind_note = NULL,
+           remind_at = NULL, remind_note = NULL,scheduled_by='user',
            revision = revision + 1, updated_at = ?
        WHERE id = ?
        RETURNING *`,
@@ -666,7 +666,7 @@ export class EventSink {
     this.stmtUpdateThreadReminderTriggered = w.prepare(
       `UPDATE threads
        SET status = CASE WHEN status = 'reminded' THEN 'idle' ELSE status END,
-           remind_at = NULL, remind_note = NULL,
+           remind_at = NULL, remind_note = NULL,scheduled_by='user',
            revision = revision + 1, updated_at = ?
        WHERE id = ?
        RETURNING *`,
@@ -1217,6 +1217,11 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       ...(routing !== null ? { routing } : {}),
       ...(usedFamilies !== null ? { usedFamilies } : {}),
       remindAt: (row.remind_at as number | null) ?? null,
+      ...(row.scheduled_by === "coordinator"
+        ? { scheduledBy: "coordinator" as const }
+        : row.scheduled_by === "user"
+          ? { scheduledBy: "user" as const }
+          : {}),
       ...(row.remind_note !== undefined
         ? { remindNote: (row.remind_note as string | null) ?? null }
         : {}),
@@ -1589,6 +1594,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
       case "ThreadCreated": {
         this.insertThreadRow(event.payload.thread);
+        if (event.payload.thread.id === `triage:${event.projectId}`) {
+          this.db.writer
+            .prepare(
+              "UPDATE threads SET library_status='archived',library_changed_at=?,library_version=1 WHERE id=?",
+            )
+            .run(event.createdAt, event.payload.thread.id);
+          break;
+        }
         ops.push({ op: "thread.upserted", thread: event.payload.thread });
         break;
       }
@@ -1691,7 +1704,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             }),
             turn.id,
           );
-        ops.push({ op: "turn.upserted", turn });
+        if (turn.threadId !== `triage:${event.projectId}`) ops.push({ op: "turn.upserted", turn });
         if (turn.triggerKind === "user") {
           const resetRow = this.stmtResetThreadRepairAttempts.get(event.createdAt, turn.threadId) as
             | Record<string, unknown>
@@ -1720,7 +1733,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           event.payload.turnId,
         ) as Record<string, unknown> | undefined;
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1731,7 +1744,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           | Record<string, unknown>
           | undefined;
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1748,7 +1761,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           | Record<string, unknown>
           | undefined;
         const turn = this.mapTurnRow(row);
-        if (turn) ops.push({ op: "turn.upserted", turn });
+        if (turn && turn.threadId !== `triage:${event.projectId}`)
+          ops.push({ op: "turn.upserted", turn });
         break;
       }
       case "TurnCompleted": {
@@ -1775,7 +1789,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1807,7 +1821,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1830,7 +1844,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -2376,11 +2390,13 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           item.createdSeq > 0 ? item.createdSeq : eventSeq,
           item.summary ?? null,
         );
-        if (item.subscriptionId)
+        if (item.subscriptionId || item.scheduledBy)
           this.db.writer.prepare("UPDATE coordinator_inbox SET trigger_json=? WHERE id=?").run(
             JSON.stringify({
               subscriptionId: item.subscriptionId,
+              scheduledBy: item.scheduledBy,
               causeKey: item.causeKey,
+              receivedSource: item.receivedSource,
               receivedAt: item.receivedAt,
               coalescedFromIds: item.coalescedFromIds,
               failure: item.failure,
@@ -2493,6 +2509,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         const updatedRow = this.stmtUpdateThreadReminderScheduled.get(
           event.payload.remindAt,
           event.payload.note,
+          event.payload.scheduledBy ?? "user",
           event.createdAt,
           event.payload.threadId,
         ) as Record<string, unknown> | undefined;

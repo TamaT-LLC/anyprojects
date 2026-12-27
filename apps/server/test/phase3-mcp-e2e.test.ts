@@ -405,6 +405,161 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
+  it.each([false, true])(
+    "旧cronの改名は省略設定を保ち、競合を検知する (競合=%s)",
+    async (conflict) => {
+      const { server, coordBridge } = await setupProject();
+      const q = server.commandQueue,
+        projectId = "proj-mcp",
+        subscriptionId = "legacy";
+      const config = { source: "cron" as const, schedule: "0 1 * * *", prompt: "check" };
+      await q.enqueue({
+        source: "external",
+        command: {
+          type: "CreateSubscription",
+          projectId,
+          subscriptionId,
+          name: "old",
+          config,
+          enabled: true,
+        },
+      });
+      const proposal = await coordBridge.callTool("propose_subscription", {
+        action: "update",
+        subscriptionId,
+        name: "new",
+      });
+      if (conflict)
+        await q.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateSubscription",
+            projectId,
+            subscriptionId,
+            config: { ...config, schedule: "0 2 * * *" },
+          },
+        });
+      const approval = q.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId,
+          decisionId: String(proposal.payload["decisionId"]),
+          optionId: "approve",
+        },
+      });
+      if (conflict) await expect(approval).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+      else await approval;
+      expect(q.getState().subscriptions[subscriptionId]?.config).toEqual(
+        conflict ? { ...config, schedule: "0 2 * * *" } : config,
+      );
+      await coordBridge.close();
+    },
+  );
+  it("Coordinator の提案は承認まで未適用で、外部入力からの操作を拒否する", async () => {
+    const { server, coordBridge, udsMcpServer, sockPath } = await setupProject();
+    const projectId = "proj-mcp",
+      threadId = "th-coord",
+      q = server.commandQueue;
+    const token = udsMcpServer.issueCapabilityToken({
+      projectId,
+      threadId,
+      role: "coordinator",
+      trustLevel: "untrusted",
+    });
+    const blocked = McpStdioClient.spawn(sockPath, token.token);
+    for (const tool of ["propose_goal", "propose_subscription", "schedule_followup"])
+      expect((await blocked.callTool(tool)).raw.error?.code).toBe(-32004);
+    await blocked.close();
+    for (const args of [
+      { action: "delete" },
+      {
+        action: "create",
+        kind: "cron",
+        name: "test",
+        config: { schedule: "bad", prompt: "check" },
+      },
+      { action: "create", kind: "github_ci", name: "bad", config: { repo: "bad" } },
+    ])
+      expect((await coordBridge.callTool("propose_subscription", args)).raw.error?.code).toBe(
+        -32602,
+      );
+    const approve = async (id: unknown) =>
+      q.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          decisionId: String(id),
+          optionId: "approve",
+          projectId,
+        },
+      });
+    const sub = await coordBridge.callTool("propose_subscription", {
+      action: "create",
+      kind: "cron",
+      name: "watch",
+      config: { schedule: "0 1 * * *", prompt: "check" },
+    });
+    expect(sub.isError).toBe(false);
+    expect(Object.values(q.getState().subscriptions)).toHaveLength(0);
+    expect(
+      q.getState().decisions[String(sub.payload["decisionId"])]?.recommendedOptionId,
+    ).toBeNull();
+    await approve(sub.payload["decisionId"]);
+    expect(Object.values(q.getState().subscriptions)[0]?.config).toMatchObject({
+      onlyWhenChanged: true,
+    });
+    const goal = await coordBridge.callTool("propose_goal", {
+      expectedVersion: 1,
+      sections: [{ heading: "Goal", body: "Next" }],
+    });
+    expect(q.getState().sharedContextByProject[projectId]?.docs.goal?.version).toBe(1);
+    await approve(goal.payload["decisionId"]);
+    const shared = q.getState().sharedContextByProject[projectId];
+    expect(shared?.docs.goal?.version).toBe(2);
+    expect(shared?.lastRewriteVersion).toBe(shared?.overallVersion);
+    await q.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        threadId,
+        projectId,
+        turnId: "coord-turn-1",
+        userMessageId: "msg",
+        triggerKind: "user",
+        text: "STAY_RUNNING",
+      },
+    });
+    await vi.waitFor(
+      () => expect(q.getState().turns["coord-turn-1"]?.status).toMatch(/streaming|dispatched/),
+      { timeout: 10000 },
+    );
+    expect(
+      (
+        await coordBridge.callTool("schedule_followup", {
+          action: "schedule",
+          delayMinutes: 1,
+          note: "follow",
+        })
+      ).isError,
+    ).toBe(false);
+    const thread = q.getState().threads[threadId];
+    expect(thread?.status).toBe("running");
+    expect(thread?.remindNote).toBe("follow");
+    await q.enqueue({
+      source: "runtime",
+      command: { type: "CompleteTurn", projectId, threadId, turnId: "coord-turn-1" },
+    });
+    await q.enqueue({
+      source: "runtime",
+      command: { type: "TriggerDueReminder", projectId, threadId, triggeredAt: Date.now() + 70000 },
+    });
+    expect(q.getPendingInboxItemsForThread(threadId)[0]).toMatchObject({
+      kind: "reminder",
+      wakes: true,
+      trustLevel: "trusted",
+    });
+  });
   it.each(["silent", "briefing"] as const)(
     "resolve_turn は %s を宣言しても実行を継続する",
     async (outcome) => {

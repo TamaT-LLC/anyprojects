@@ -254,6 +254,14 @@ export interface DecisionOption {
 }
 
 export interface DecisionEvidenceRef {
+  readonly expectedSubscription?: string;
+  readonly proposedChange?: import("./commands.js").ProposedChange;
+  readonly sources?: readonly {
+    subscriptionId: string;
+    sourceKind: string;
+    refId: string;
+    excerpt: string;
+  }[];
   /** この質問が扱った Worker の停止通知。別の停止には回答を引き継がない。 */
   readonly blockedInboxItemIds?: readonly string[];
   readonly verificationRunId?: string | null;

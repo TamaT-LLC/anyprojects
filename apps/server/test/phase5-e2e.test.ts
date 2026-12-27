@@ -1446,7 +1446,7 @@ describe("Phase 5 server end-to-end integration", () => {
     expect(existsSync(join(dataDir, "clean-shutdown.flag"))).toBe(true);
   });
 
-  it("filters untrusted pending inbox lines from unmanaged trusted turns (e.g. failover) while preserving them for untrusted turns", async () => {
+  it("filters untrusted pending inbox lines from unmanaged trusted turns (e.g. failover) and never exposes external bodies to unmanaged untrusted turns", async () => {
     const dataDir = makeShortTempDir("ap5-unmanaged-iso-");
     const repoPath = createTempGitRepo(dataDir);
     const logPath = join(dataDir, "acp.log");
@@ -1576,7 +1576,7 @@ describe("Phase 5 server end-to-end integration", () => {
       "c-iso",
       "turn-unmanaged-untrusted",
     );
-    expect(untrustedLines.some((l) => l.includes("Untrusted External PR"))).toBe(true);
+    expect(untrustedLines.some((l) => l.includes("Untrusted External PR"))).toBe(false);
   });
 
   it("cleans up started runtime resources and releases server.lock if control.sock listen fails", async () => {

@@ -28,6 +28,7 @@ import {
   type RoutingSlot,
   resolveProjectRepairSettings,
   resolveThreadEvidenceFields,
+  type SharedContextState,
   type Thread,
   type TrustLevel,
   type Turn,
@@ -686,10 +687,35 @@ export function buildQueuedVerificationRun(input: {
   };
 }
 
+interface GoalState {
+  readonly executionPlans?: Readonly<Record<string, ExecutionPlan>>;
+  readonly sharedContextByProject?: Readonly<Record<string, SharedContextState>>;
+}
+export function hasActiveInFlightGoalOrPlan(
+  state: GoalState,
+  projectId: string,
+  thread: Thread,
+): boolean {
+  return (
+    (!!thread.planId && state.executionPlans?.[thread.planId]?.status === "running") ||
+    !!state.sharedContextByProject?.[projectId]?.docs.goal?.sections.some(
+      (s) => s.body.trim().length > 0,
+    )
+  );
+}
+export function effectiveMaxRepairAttempts(state: GoalState, project: Project, thread: Thread) {
+  const settings = resolveProjectRepairSettings(project);
+  return settings.autoRepairEnabled
+    ? settings.maxRepairAttempts
+    : hasActiveInFlightGoalOrPlan(state, project.id, thread)
+      ? 1
+      : 0;
+}
 export function evaluateRepairHaltReason(input: {
-  readonly state: Pick<EvidenceStateView, "projects" | "threads" | "turns" | "verificationRuns"> & {
-    readonly engineCircuits: Readonly<Record<string, { readonly state: string } | undefined>>;
-  };
+  readonly state: GoalState &
+    Pick<EvidenceStateView, "projects" | "threads" | "turns" | "verificationRuns"> & {
+      readonly engineCircuits: Readonly<Record<string, { readonly state: string } | undefined>>;
+    };
   readonly project: Project;
   readonly thread: Thread;
   readonly run: VerificationRun;
@@ -704,14 +730,14 @@ export function evaluateRepairHaltReason(input: {
     return input.run.failureKind ?? "verification_failed";
   }
 
-  const repairSettings = resolveProjectRepairSettings(input.project);
+  const limit = effectiveMaxRepairAttempts(input.state, input.project, input.thread);
   const threadEvidence = resolveThreadEvidenceFields(input.thread);
 
-  // Guard 1: opt-in enabled & attempts remaining
-  if (!repairSettings.autoRepairEnabled) {
+  // 明示設定または進行中の目標に応じた残り回数を確認する。
+  if (limit === 0) {
     return "auto_repair_disabled";
   }
-  if (threadEvidence.repairAttemptsSinceUser >= repairSettings.maxRepairAttempts) {
+  if (threadEvidence.repairAttemptsSinceUser >= limit) {
     return "max_repair_attempts_reached";
   }
 

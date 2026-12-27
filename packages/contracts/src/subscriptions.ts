@@ -92,11 +92,15 @@ export interface CronSubscriptionConfig {
   readonly trustLevel?: TrustLevel;
 }
 
-export type SubscriptionConfig =
+export type SubscriptionConfig = (
   | GithubPrSubscriptionConfig
   | GithubCiSubscriptionConfig
   | SlackSubscriptionConfig
-  | CronSubscriptionConfig;
+  | CronSubscriptionConfig
+) & {
+  readonly cooldownMs?: number;
+  readonly promptTemplate?: string;
+};
 
 export interface SubscriptionRecord {
   readonly id: string;

@@ -3,18 +3,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractTurnUsageMeta } from "@anyprojects/acp-adapters";
 import type { SubscriptionConfig } from "@anyprojects/contracts";
+import { authorizeDecisionResolution, classifyAttentionTier } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import { resolveThreadTrustLevel } from "../src/orchestrator/evidence.js";
 import {
   backgroundDelay,
   decide,
   getSubscriptionDedupeInboxItemId,
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
   OrchestratorError,
+  parseTriageVerdict,
   validateSubscriptionConfig,
 } from "../src/orchestrator/state-machine.js";
+import { GuideFailure } from "../src/review-guide/failure.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
 import { uncachedTurnTokens } from "../src/runtime/session-manager.js";
@@ -1662,3 +1666,441 @@ it.each(["github_pr", "github_ci"] as const)(
     ctx.db.close();
   },
 );
+
+it.each(["ignore", "briefing", "needs_decision", "malformed", "interrupt", "drain"])(
+  "隔離トリアージ %s の配送、永続化と引き継ぎ",
+  async (verdict) => {
+    const { queue, db, dbPath } = await createCtx();
+    const projectId = "p1",
+      threadId = "coord-p1",
+      subscriptionId = "watch";
+    const triage = vi.fn(async (job: import("../src/review-guide/runner.js").GuideJob) => {
+      expect(job.prompt).toContain("external-secret");
+      job.triage?.onUsage(50000);
+      if (verdict === "interrupt" || verdict === "drain")
+        await new Promise<void>((resolve) =>
+          job.signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      return verdict === "malformed"
+        ? "oops"
+        : JSON.stringify({ verdict, headline: "model-secret", reasonCode: "review" });
+    });
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      triage,
+      debounceMs: 60000,
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        subscriptionId,
+        projectId,
+        name: "test",
+        enabled: true,
+        config: { source: "github_pr", repo: "org/app", events: ["opened"] },
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId,
+        coordinatorThreadId: threadId,
+        inboxItemId: "item",
+        cursorStateJson: null,
+        trigger: {
+          source: "github_pr",
+          subscriptionId,
+          dedupeKey: "opened",
+          causeKey: "pr:org/app#12",
+          summary: "external-secret",
+          body: "external-secret",
+          trustLevel: "untrusted",
+        },
+      },
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "UpdateSubscription",
+        projectId,
+        subscriptionId,
+        config: { source: "github_pr", repo: "org/other", events: ["opened"] },
+      },
+    });
+    queue.reloadStateFromDb();
+    const result = await scheduler.flushInboxNow(projectId, threadId);
+    expect(result?.command.type).toBe("StartTriage");
+    if (verdict === "interrupt") scheduler.close();
+    if (verdict === "drain") scheduler.cancelTriage();
+    await scheduler.settleTriage();
+    scheduler.close();
+    expect(triage).toHaveBeenCalledOnce();
+    db.close();
+    const reopened = reopenQueue(dbPath);
+    try {
+      const state = reopened.queue.getState();
+      expect(state.threads["triage:p1"]).toMatchObject({
+        readOnly: true,
+        library: { status: "archived" },
+      });
+      expect(resolveThreadTrustLevel(state, threadId)).toBe("trusted");
+      expect(state.autonomousTurnsSinceUserByProject.p1).toBe(1);
+      expect(backgroundDelay(state, projectId, "other", 50000)).toBeGreaterThan(0);
+      expect(state.inboxItems.item?.status).toBe(
+        ["interrupt", "drain"].includes(verdict) ? "pending" : "delivered",
+      );
+      expect(Object.values(state.turns)[0]).toMatchObject({
+        trustLevel: "untrusted",
+        threadId: "triage:p1",
+        reportedTokens: 50000,
+        disposition:
+          verdict === "ignore"
+            ? "silent"
+            : verdict === "briefing" || ["interrupt", "drain"].includes(verdict)
+              ? "briefing"
+              : "interrupt",
+      });
+      const d = Object.values(state.decisions)[0];
+      if (verdict === "ignore" || ["interrupt", "drain"].includes(verdict)) {
+        expect(d).toBeUndefined();
+        return;
+      }
+      expect(d).toMatchObject({
+        trustLevel: "untrusted",
+        riskLevel: verdict === "briefing" ? "low" : "high",
+        recommendedOptionId: null,
+      });
+      if (!d) throw Error();
+      expect(
+        classifyAttentionTier({
+          kind: "decision_requested",
+          decisionKind: d.kind,
+          decisionReason: d.reason ?? "",
+        }),
+      ).toBe(verdict === "briefing" ? "briefing" : "interrupt");
+      expect(
+        authorizeDecisionResolution({
+          scope: "supervisor",
+          kind: d.kind,
+          decisionReason: d.reason ?? "",
+        }).allowed,
+      ).toBe(false);
+      await reopened.queue.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId,
+          decisionId: d.id,
+          optionId: "act",
+          responseNote: "human",
+        },
+      });
+      const pending = reopened.queue.getPendingInboxItemsForThread(threadId);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.summary).toContain("org/app#12");
+      expect(pending[0]?.summary).toContain("human");
+      expect(pending[0]?.summary).not.toContain("secret");
+      expect(resolveThreadTrustLevel(reopened.queue.getState(), threadId)).toBe("trusted");
+    } finally {
+      reopened.db.close();
+    }
+  },
+);
+
+it("Coordinator の再確認は予算が戻るまで配送しない", async () => {
+  const ctx = await createCtx();
+  const { queue, db } = ctx;
+  vi.useFakeTimers();
+  vi.setSystemTime(10000);
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue, debounceMs: 60000 });
+  try {
+    await backgroundTurn(ctx, "prior", "watch");
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordTurnUsage",
+        projectId: "p1",
+        threadId: "coord-p1",
+        turnId: "prior",
+        reportedTokens: 50000,
+      },
+    });
+    const target = { projectId: "p1", threadId: "coord-p1" };
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CoordinatorRequest",
+        tool: "schedule_followup",
+        ...target,
+        args: { action: "schedule", delayMinutes: 1 },
+        decisionId: "unused",
+      },
+    });
+    vi.setSystemTime(ctx.advanceClock(60001));
+    await queue.enqueue({ source: "runtime", command: { type: "TriggerDueReminder", ...target } });
+    expect(await scheduler.flushInboxNow("p1", "coord-p1")).toBeNull();
+    expect(queue.getPendingInboxItemsForThread("coord-p1")).toHaveLength(1);
+    vi.setSystemTime(ctx.advanceClock(86400000));
+    await scheduler.flushInboxNow("p1", "coord-p1");
+    expect(queue.getActiveTurnForThread("coord-p1")?.triggerKind).toBe("subscription");
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+    db.close();
+  }
+});
+
+it.each(["ignore", "briefing", "needs_decision"])("JSON とコードフェンス %s", (verdict) => {
+  const json = JSON.stringify({ verdict, headline: "test", reasonCode: "ok" });
+  for (const output of [json, `\`\`\`json\n${json}\n\`\`\``, `\`\`\`\n${json}\n\`\`\``])
+    expect(parseTriageVerdict(output).verdict).toBe(verdict);
+  expect(parseTriageVerdict(`extra ${json}`).verdict).toBe("needs_decision");
+});
+it("Worker 再確認の予約元は再読み込み後も予算を制御する", async () => {
+  const { queue: q, db, advanceClock } = await createCtx();
+  const projectId = "p1",
+    threadId = "worker";
+  await q.enqueue({
+    source: "runtime",
+    command: {
+      type: "CreateThread",
+      projectId,
+      threadId,
+      role: "worker",
+      origin: "spawned",
+      title: "Test",
+      preferredEngine: "claude",
+    },
+  });
+  await q.enqueue({
+    source: "external",
+    command: {
+      type: "CoordinatorRequest",
+      tool: "schedule_followup",
+      projectId,
+      threadId: "coord-p1",
+      args: { action: "schedule", targetThreadId: threadId, delayMinutes: 1 },
+      decisionId: "unused",
+    },
+  });
+  expect(q.reloadStateFromDb().threads.worker?.scheduledBy).toBe("coordinator");
+  vi.useFakeTimers();
+  vi.setSystemTime(advanceClock(60001));
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: q, debounceMs: 60000 });
+  try {
+    const fire = async () => {
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "TriggerDueReminder", projectId, threadId },
+      });
+      q.reloadStateFromDb();
+      await scheduler.flushInboxNow(projectId, "coord-p1");
+      return q.getActiveTurnForThread("coord-p1");
+    };
+    const turn = await fire();
+    expect(turn?.triggerKind).toBe("subscription");
+    if (!turn) throw Error();
+    await q.enqueue({
+      source: "runtime",
+      command: {
+        type: "CancelTurn",
+        projectId,
+        threadId: "coord-p1",
+        turnId: turn.id,
+        reason: "cancelled",
+      },
+    });
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "CoordinatorRequest",
+        tool: "schedule_followup",
+        projectId,
+        threadId: "coord-p1",
+        args: { action: "schedule", targetThreadId: threadId, delayMinutes: 1 },
+        decisionId: "unused",
+      },
+    });
+    vi.setSystemTime(advanceClock(60001));
+    expect(await fire()).toBeUndefined();
+    await q.enqueueClientCommand("manual", {
+      type: "ScheduleReminder",
+      threadId,
+      projectId,
+      remindAt: Date.now() + 1,
+    });
+    vi.setSystemTime(advanceClock(2));
+    expect((await fire())?.triggerKind).toBe("inbox");
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+    db.close();
+  }
+});
+it("隔離実行は8件ずつ処理し、利用不可の通知を復元後も購読単位でまとめる", async () => {
+  const { queue: q, db, advanceClock } = await createCtx();
+  const projectId = "p1",
+    threadId = "coord-p1",
+    subscriptionId = "watch";
+  const triage = vi.fn(async (job: import("../src/review-guide/runner.js").GuideJob) => {
+    throw new GuideFailure(job.repoPath ? "engine_error" : "engine_unavailable");
+  });
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: q, triage, debounceMs: 60000 });
+  try {
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: "watch",
+        enabled: true,
+        config: {
+          source: "github_pr",
+          repo: "org/app",
+          events: ["opened"],
+          promptTemplate: "a".repeat(4000),
+        },
+      },
+    });
+    for (let n = 1; n <= 9; n++)
+      await q.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId,
+          coordinatorThreadId: threadId,
+          inboxItemId: String(n),
+          cursorStateJson: null,
+          trigger: {
+            subscriptionId,
+            source: "github_pr",
+            dedupeKey: String(n),
+            causeKey: `pr:org/app#${n}`,
+            summary: "event",
+            body: `BODY${"x".repeat(5000)}`,
+            trustLevel: "untrusted",
+          },
+        },
+      });
+    const flush = async () => {
+      await scheduler.flushInboxNow(projectId, threadId);
+      await scheduler.settleTriage();
+    };
+    await flush();
+    expect(q.getPendingInboxItemsForThread(threadId)).toHaveLength(1);
+    expect(triage.mock.calls[0]?.[0].prompt.length).toBeLessThanOrEqual(16000);
+    expect(triage.mock.calls[0]?.[0].prompt).toContain("BODY");
+    const organize = async (
+      action: { kind: "trash"; chats: "keep" } | { kind: "restore" },
+      expectedVersion: number,
+    ) =>
+      q.enqueue({
+        source: "external",
+        command: {
+          type: "ManageLibraryItem",
+          projectId,
+          target: { kind: "project" },
+          action,
+          expectedVersion,
+        },
+      });
+    await organize({ kind: "trash", chats: "keep" }, 0);
+    expect(q.reloadStateFromDb().threads["triage:p1"]?.projectId).toBe(projectId);
+    expect(JSON.stringify(db.readSidebar(11000))).not.toContain("triage:p1");
+    await organize({ kind: "restore" }, 1);
+    expect(db.readWorkspaceSnapshot(projectId).state.threads["triage:p1"]).toBeUndefined();
+    advanceClock(600001);
+    await flush();
+    expect(triage).toHaveBeenCalledTimes(2);
+    const cards = Object.values(q.reloadStateFromDb().decisions);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      reason: "untrusted_briefing",
+      riskLevel: "medium",
+      trustLevel: "untrusted",
+      recommendedOptionId: null,
+    });
+    expect(cards[0]?.evidence?.summary).toContain("BODY");
+    const card = cards[0];
+    if (!card) throw new Error("Missing fallback decision");
+    const expected = Array.from({ length: 9 }, (_, i) => `org/app#${i + 1}`);
+    expect(card.evidence?.sources?.map((s) => s.refId)).toEqual(expected);
+    expect(card.evidence?.summary).toContain("9 references");
+    const shown = card.evidence?.summary?.match(/BODY/g)?.length ?? 0;
+    expect(shown).toBeLessThan(expected.length);
+    expect(card.evidence?.summary).toContain(`Excerpts omitted: ${expected.length - shown}`);
+    expect(card.evidence?.summary?.length).toBeLessThanOrEqual(4096);
+    await q.enqueue({
+      source: "external",
+      command: { type: "ResolveDecision", projectId, decisionId: card.id, optionId: "act" },
+    });
+    const [handoff] = q.getPendingInboxItemsForThread(threadId);
+    expect(handoff?.trustLevel).toBe("trusted");
+    expect(handoff?.summary).not.toContain("BODY");
+    expect(JSON.parse(handoff?.summary ?? "{}").refs).toEqual(
+      expected.map((refId) => ({ subscriptionId, sourceKind: "github_pr", refId })),
+    );
+  } finally {
+    scheduler.close();
+    db.close();
+  }
+});
+
+it("同じSlackチャンネルの異なる通知を両方保つ", async () => {
+  const { queue: q, db } = await createCtx();
+  const projectId = "p1",
+    threadId = "coord-p1",
+    subscriptionId = "watch";
+  const scheduler = new InboxScheduler({
+    mainDb: db,
+    commandQueue: q,
+    triage: async () => {
+      throw new GuideFailure("engine_unavailable");
+    },
+    debounceMs: 60000,
+  });
+  try {
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: "watch",
+        enabled: true,
+        config: { source: "slack", channelId: "C123", mentionOnly: true },
+      },
+    });
+    for (const body of ["chatter", "outage"])
+      await q.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId,
+          coordinatorThreadId: threadId,
+          inboxItemId: body,
+          cursorStateJson: null,
+          trigger: {
+            subscriptionId,
+            source: "slack",
+            dedupeKey: body,
+            summary: "event",
+            body,
+            trustLevel: "untrusted",
+          },
+        },
+      });
+    await scheduler.flushInboxNow(projectId, threadId);
+    await scheduler.settleTriage();
+    const evidence = Object.values(q.reloadStateFromDb().decisions)[0]?.evidence;
+    expect(evidence?.summary).toContain("chatter");
+    expect(evidence?.summary).toContain("outage");
+  } finally {
+    scheduler.close();
+    db.close();
+  }
+});

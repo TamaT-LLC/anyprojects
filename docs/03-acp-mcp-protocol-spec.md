@@ -78,7 +78,7 @@ Electron 配下の `mcp-bridge` は PATH 上の対応する `node`（JS は 22 �
 1. `session/new`（および `session/load` / `session/resume` 時にも毎回再指定）の `mcpServers` に `{ name: "anyprojects", command: "<path-to-mcp-bridge>", args: [], env: { ANYPROJECTS_CONTROL_SOCK: "<mcp.sock path>", ANYPROJECTS_CAP_TOKEN: "<random-256bit-token>" } }` を渡す。**`ANYPROJECTS_CONTROL_SOCK` には Desktop 制御用の `control.sock` ではなく、MCP 専用の `mcp.sock`（`0600`）を渡す**ことで、MCP トークンしか持たないエージェントプロセスからデーモン制御（`drain` / `shutdown`）を物理的に隔離する。
 2. `apps/server` はトークンから `(projectId, threadId, role, trustLevel)` を解決し、ロールに応じたツール一覧（`tools/list`）のみを公開・認可する。**ツール引数でエージェントが自己申告する `threadId` 等は認可に使わない。**
 3. エージェントが `"anyprojects"` MCP サーバーのツール呼び出しに対して ACP `session/request_permission` を送ってきた場合（`_meta` / `mcp__anyprojects__*` 等のツール名に加え、Antigravity 等の `call_mcp_tool` / `list_resources` / `read_resource` ラッパーの `rawInput.ServerName` を含む）、Adapter 層でサーバー名一致を確認して即座に auto-allow する。ただし、ターン自体が `trustLevel = "untrusted"`（GitHub PR/CI・Slack 等の外部 Subscription 起因）の場合、サーバー側で `spawn_worker` / `fork_arena` は即時実行せず `Permission`（`trustLevel: "untrusted"`, `origin: "mcp_spawn_worker" | "mcp_fork_arena"`）を発行して人間の明示的な承認待ちにする。
-4. エンジンごとの MCP タイムアウト差を踏まえ、`get_privileged_command_result` の明示待機（`waitMs <= 8000`）を唯一の例外として、内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。例外は、まとめて承認する変更を構造化配列で受け取る `curate_shared_context` と `propose_routing_update`。
+4. エンジンごとの MCP タイムアウト差を踏まえ、`get_privileged_command_result` の明示待機（`waitMs <= 8000`）を唯一の例外として、内蔵 MCP ツールは 2秒以内に応答を返す非ブロッキング設計とし、待機系ツール（`wait_for_worker` 等）は一切作らない。スキーマは全エンジン互換のためネストの浅いフラットな JSON Object（string / number / boolean / enum / string[]）に限定する。提案ツールでは構造化配列と購読設定オブジェクトを許可する。
 
 #### Chat のツールと所属変更
 
@@ -121,6 +121,9 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `curate_shared_context` | `{ summary, sectionUpserts?, entryRetirements? }` | 設計の節の追加・更新、有効な項目の退役、またはその両方を提案する。`untrusted` ターンでは実行できない。新しい案の検証が通ると旧保留案を却下する。人が採用する際に対象の節と項目の有効性を照合し、無関係な編集を残して一括反映する。直近の整理は競合を確認してワンクリックで取り消せる。 |
 | `get_routing_config` | `{}` | 現在のプリセット、固定スロット、全6スロットの解決結果、エンジンごとの導入状況と取得済みモデル一覧（`modelsFetched`、`routingAuthoritative` 付き）、スロット別に直近50件までの実績件数と合格率を返す。実績には、プロファイルと、実際に動いたエンジン、モデル、effort の組ごとの内訳（`generations`、新しい順に最大8件。省いた件数は `omittedGenerations`）が付き、`sampleSize`、`passRate`、`firstPassRate`、`cleanReviewRate`、`adoptRate`、`avgRepairs`、`avgReviewRejects` を比較できる。推薦に使う世代は `isCurrentGeneration` で示す。設定の変更もモデル一覧の取得も行わない |
 | `propose_routing_update` | `{ source: "user_request" \| "research", summary, updates: [{ slot, target }] }` | 1〜6スロットの変更を1枚の Decision（`reason: "routing_update_proposal"`）にまとめ、`{ decisionId, status: "pending", updatesCount, summary }` を返す。設定は承認まで変わらない。`target` を省略するか `null` にすると固定を外す |
+| `propose_subscription` | `{ action, subscriptionId?, kind?, name?, config?, promptTemplate?, cooldownMs?, summary? }` | 作成・変更・無効化・削除を提案する。cron の onlyWhenChanged は既定で有効。 |
+| `propose_goal` | `{ sections, expectedVersion?, summary? }` | 1〜12 節を提案し、承認時に目標の版を照合して全文を置き換える。 |
+| `schedule_followup` | `{ action, targetThreadId?, delayMinutes?, remindAt?, note? }` | 自身または待機可能な Worker の再確認を7日以内に1件予約、または取り消す。 |
 | `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
@@ -266,3 +269,5 @@ SessionManager が画像対応エンジンに image ブロックを渡す。一�
 検証済みの darwin、同梱 claude-agent-acp 0.119.0、同梱 Claude CLI 2.1.354 の組み合わせで、空の一時ディレクトリと許可リストの環境変数を用いて shim 経由で起動する。スレッドは作らず、MCP、ツール、設定読み込み、セッション永続化を無効にする。権限、elicitation、ツール呼び出しの到達時は即時に中止して結果を破棄する。生成を drain の稼働数に含め、強制中断または10分の期限でプロセスグループを停止する。再試行や別エンジンへの切り替えは行わない。
 
 題名・本文・差分を信頼しないデータとして区切り、入力は合計256 KiB、各ファイル32 KiB 以内とする。JSON の `purpose`、`steps[{title, reason, refs[{id, side?, line?, note}]}]`、`humanDecisions[]`、`testFocus[]` を検証する。送信済みのファイル ID とハンク ID からパスを解決し、旧行・新行を照合する。不確かな行はハンクまたはファイル参照に降格し、未知の ID は捨てる。参照済みと未参照を重複なく合計して全件に一致させる。失敗理由は `auth_required`、`engine_unavailable`、`engine_version_unverified`、`diff_unavailable`、`invalid_output`、`tool_attempted`、`timeout`、`engine_error` に限る。
+
+上記の目標・購読提案と再確認予約は trusted の Coordinator 専用。引数不正は `-32602`、権限不足は `-32004`。目標・購読提案は保留中の Decision を1枚作る。解決できるのは local または full の所有者に限り、承認と変更を同時に確定する。

@@ -139,6 +139,7 @@ import {
   buildRoutingOutcomeForRun,
   buildWorkspaceVerificationApprovalDecision,
   countReviewRejects,
+  effectiveMaxRepairAttempts,
   emitInvalidateDecision,
   emitResolveDecisionEvent,
   emitUpsertDecisionEvent,
@@ -1434,6 +1435,20 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
       fail("pollIntervalSeconds must be an integer between 10 and 86400");
     }
   };
+  if (
+    config.cooldownMs !== undefined &&
+    (!Number.isSafeInteger(config.cooldownMs) ||
+      config.cooldownMs < 0 ||
+      config.cooldownMs > 86400000)
+  )
+    fail("invalid cooldownMs");
+  if (
+    config.promptTemplate !== undefined &&
+    (typeof config.promptTemplate !== "string" ||
+      !config.promptTemplate.trim() ||
+      config.promptTemplate.length > 4000)
+  )
+    fail("invalid prompt template");
   switch (config.source) {
     case "github_pr": {
       if (!GITHUB_REPO_PATTERN.test(config.repo)) {
@@ -1553,6 +1568,31 @@ function normalizeSubscriptionName(name: string): string {
   return trimmed;
 }
 
+function subscriptionSnapshot({ name, config, enabled }: SubscriptionRecord) {
+  return JSON.stringify({ name, config, enabled });
+}
+
+function receivedSubscriptionSource(
+  config: SubscriptionConfig,
+  causeKey: string | undefined,
+  dedupeKey: string,
+) {
+  const sourceKind = config.source;
+  let refId = "";
+  if (config.source === "slack" && /^[A-Z][A-Z0-9]{1,63}$/.test(config.channelId))
+    refId = config.channelId;
+  if (
+    (config.source === "github_pr" || config.source === "github_ci") &&
+    GITHUB_REPO_PATTERN.test(config.repo)
+  ) {
+    const match =
+      /^(?:pr|failure):([^#]+)#([1-9][0-9]{0,9})$/.exec(causeKey ?? "") ??
+      /^github_pr:([^#]+)#([1-9][0-9]{0,9}):opened$/.exec(dedupeKey);
+    refId = match ? (match[1] === config.repo ? `${config.repo}#${match[2]}` : "") : config.repo;
+  }
+  return { sourceKind, refId };
+}
+
 function buildSubscriptionInboxSummary(
   subscription: SubscriptionRecord,
   summary: string,
@@ -1566,6 +1606,8 @@ function buildSubscriptionInboxSummary(
   const bodyText = collapse(body);
   const label = trustLevel === "untrusted" ? "UNTRUSTED external data" : "body";
   const bodyPart = bodyText.length > 0 ? ` [${label}: ${bodyText}]` : "";
+  if (trustLevel === "untrusted" && subscription.config.promptTemplate)
+    return `${head.slice(0, 150)}${bodyPart.slice(0, 1200)}${urlPart.slice(0, 120)} [${collapse(subscription.config.promptTemplate).slice(0, 260)}]`;
   return `${head}${urlPart}${bodyPart}`;
 }
 
@@ -3160,7 +3202,7 @@ function applyEventsToState(
       case "TurnRequested": {
         const { turn } = event.payload;
         const thread = threads[turn.threadId];
-        if (thread?.role === "coordinator") {
+        if (thread?.role === "coordinator" || turn.threadId === `triage:${event.projectId}`) {
           if (turn.triggerKind === "user") {
             mutAutonomousTurns()[event.projectId] = 0;
           } else if (isAutonomousTrigger(turn.triggerKind)) {
@@ -4140,12 +4182,14 @@ function applyEventsToState(
         }
         mutThreads()[existing.id] = {
           ...existing,
-          status: "reminded",
+          status: existing.role === "coordinator" ? existing.status : "reminded",
           remindAt: event.payload.remindAt,
+          scheduledBy: event.payload.scheduledBy ?? "user",
           remindNote: event.payload.note,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
         };
+        if (existing.role === "coordinator") break;
         syncBtwStatus(existing.id, "reminded");
         updateWorkerRunningIndex(existing, existing.status, "reminded");
         break;
@@ -4161,6 +4205,7 @@ function applyEventsToState(
           ...existing,
           status: nextStatus,
           remindAt: null,
+          scheduledBy: "user",
           remindNote: null,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
@@ -4180,6 +4225,7 @@ function applyEventsToState(
           ...existing,
           status: nextStatus,
           remindAt: null,
+          scheduledBy: "user",
           remindNote: null,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
@@ -6997,8 +7043,11 @@ export function backgroundDelay(
     wakes++;
     if (wakes === 3) delay = Math.max(delay, remaining(3600000));
     if (wakes === 10) delay = Math.max(delay, remaining(day));
-    if (t.backgroundSources?.some((s) => s.causeKey === causeKey))
-      delay = Math.max(delay, remaining(600000));
+    for (const source of t.backgroundSources ?? [])
+      if (source.causeKey === causeKey) {
+        const cooldown = state.subscriptions[source.subscriptionId]?.config.cooldownMs ?? 0;
+        delay = Math.max(delay, remaining(Math.max(600000, cooldown)));
+      }
   }
   return delay;
 }
@@ -7120,6 +7169,199 @@ function backgroundQuestion(
     events,
   );
 }
+export function parseTriageVerdict(output: string) {
+  if (output.length <= 1024)
+    try {
+      const trimmed = output.trim();
+      const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n\s*```$/i.exec(trimmed);
+      const v: unknown = JSON.parse(fenced?.[1] ?? trimmed);
+      if (
+        v &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        Object.keys(v).length === 3 &&
+        "verdict" in v &&
+        "headline" in v &&
+        "reasonCode" in v &&
+        (v.verdict === "ignore" || v.verdict === "briefing" || v.verdict === "needs_decision") &&
+        typeof v.headline === "string" &&
+        v.headline.trim() &&
+        v.headline.length <= 160 &&
+        !/[<>\p{Cc}\p{Cf}]/u.test(v.headline) &&
+        typeof v.reasonCode === "string" &&
+        /^[a-zA-Z0-9_-]{1,48}$/.test(v.reasonCode)
+      )
+        return { verdict: v.verdict, headline: v.headline.trim(), reasonCode: v.reasonCode };
+    } catch {
+      // 構文エラーは外部本文を出力せず、人間の確認に回す。
+    }
+  return {
+    verdict: "needs_decision",
+    headline: "External notification requires review",
+    reasonCode: "invalid_output",
+  };
+}
+function finishTriage(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  turnId: string,
+  output: string,
+  interrupted: boolean,
+  tokens?: number,
+  unavailable = false,
+) {
+  const threadId = `triage:${projectId}`,
+    turn = state.turns[turnId];
+  if (!turn || turn.threadId !== threadId || !isTurnActive(turn.status))
+    throw new OrchestratorError("INVALID_STATE", "Triage not active");
+  const events: DomainEvent[] = [];
+  if (tokens !== undefined)
+    events.push(
+      ...decideCommand(
+        state,
+        { type: "RecordTurnUsage", projectId, threadId, turnId, reportedTokens: tokens },
+        ctx,
+      ).events,
+    );
+  const base = {
+    projectId,
+    repoId: null,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    aggregateKind: "turn" as const,
+    aggregateId: turnId,
+  };
+  const items = Object.values(state.inboxItems).filter((i) => i.deliveredTurnId === turnId);
+  if (interrupted) {
+    events.push({
+      ...base,
+      eventId: ctx.nextId(),
+      eventType: "TurnInterrupted",
+      eventVersion: 2,
+      payload: {
+        threadId,
+        turnId,
+        endedAt: ctx.now,
+        reason: "triage_interrupted",
+        disposition: "briefing",
+      },
+    });
+    const coord = items[0]?.threadId;
+    if (coord)
+      events.push(
+        ...decideCommand(
+          state,
+          { type: "RequeueInboxBatch", projectId, threadId: coord, deliveredTurnId: turnId },
+          ctx,
+        ).events,
+      );
+  } else {
+    const { verdict, headline } = unavailable
+      ? { verdict: "briefing", headline: "External notification · triage unavailable" }
+      : parseTriageVerdict(output);
+    const advisory = verdict === "briefing";
+    if (verdict !== "ignore") {
+      const sources = items.map((item) => {
+        const subscriptionId = item.subscriptionId ?? "";
+        const { sourceKind, refId } = item.receivedSource ?? { sourceKind: "unknown", refId: "" };
+        return {
+          subscriptionId,
+          sourceKind,
+          refId,
+          excerpt: (item.summary ?? "").slice(0, 480).replace(/[\p{Cc}\p{Cf}]/gu, " "),
+        };
+      });
+      const groups = unavailable
+        ? Array.from(new Set(sources.map((s) => s.subscriptionId)), (id) =>
+            sources.filter((s) => s.subscriptionId === id),
+          )
+        : [sources];
+      for (const group of groups) {
+        const sourceRefId = unavailable ? `triage-unavailable:${group[0]?.subscriptionId}` : turnId;
+        const prior = unavailable
+          ? Object.values(state.decisions).find(
+              (d) =>
+                d.projectId === projectId &&
+                d.status === "pending" &&
+                d.sourceRefId === sourceRefId &&
+                d.reason === "untrusted_briefing",
+            )
+          : undefined;
+        // Inbox delivery consumes each event once. Different events can share a channel or PR.
+        const retained = prior ? [...(prior.evidence?.sources ?? []), ...group] : group;
+        let summary = unavailable ? `${headline} (${retained.length} references)` : headline;
+        for (const [index, source] of retained.entries()) {
+          const line = `\n${source.sourceKind} ${source.refId} ${source.excerpt}`;
+          // Reserve room for the omission count. Handoff always uses the full source list.
+          if (unavailable && summary.length + line.length > 4096 - 64) {
+            summary += `\nExcerpts omitted: ${retained.length - index}`;
+            break;
+          }
+          summary += line;
+        }
+        const d = buildEscalateQuestionDecision({
+          state,
+          ctx,
+          projectId,
+          decisionId: prior?.id ?? ctx.nextId(),
+          sourceRefId,
+          question: "Review external notifications",
+          reason: advisory ? "untrusted_briefing" : "untrusted_triage",
+          trustLevel: "untrusted",
+          options: [
+            { id: "act", label: "Hand off to Coordinator", riskLevel: "high" },
+            { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
+          ],
+          recommendedOptionId: null,
+          blockedThreadIds: [],
+          blockedNodeIds: [],
+        });
+        emitUpsertDecisionEvent(
+          ctx,
+          {
+            ...d,
+            riskLevel: unavailable ? "medium" : advisory ? "low" : "high",
+            evidence: {
+              sources: retained,
+              summary,
+            },
+          },
+          events,
+        );
+      }
+    }
+    events.push(
+      {
+        ...base,
+        eventId: ctx.nextId(),
+        eventVersion: 1,
+        eventType: "TurnDispositionDeclared",
+        payload: {
+          threadId,
+          turnId,
+          attention: { declaredDisposition: verdict === "ignore" ? "silent" : "briefing" },
+        },
+      },
+      {
+        ...base,
+        eventId: ctx.nextId(),
+        eventVersion: 2,
+        eventType: "TurnCompleted",
+        payload: {
+          threadId,
+          turnId,
+          endCheckpointRef: null,
+          endedAt: ctx.now,
+          madeProgress: true,
+          disposition: verdict === "ignore" ? "silent" : advisory ? "briefing" : "interrupt",
+          dispositionReason: `triage_${verdict}`,
+        },
+      },
+    );
+  }
+  return finalizeDecision(state, events, []);
+}
 function finalizeDecision(
   state: OrchestratorState,
   events: readonly DomainEvent[],
@@ -7146,7 +7388,7 @@ function finalizeTurnAttention(initial: OrchestratorState, result: DecisionResul
     )
       return event;
     const turn = state.turns[event.payload.turnId];
-    if (!turn) return event;
+    if (!turn || turn.threadId === `triage:${event.projectId}`) return event;
     const pid = event.projectId;
     const pending = Object.values(state.decisions).filter(
       (d) => d.projectId === pid && d.status === "pending",
@@ -7627,6 +7869,7 @@ function decideLibraryChange(
             if (
               thread &&
               thread.role === "chat" &&
+              !thread.id.startsWith("triage:") &&
               !(thread.library && isTrashExpired(thread.library, ctx.now))
             ) {
               chatsToKeep.push(thread);
@@ -7885,7 +8128,18 @@ function decideCommand(
   const events: DomainEvent[] = [];
   const outboxEffects: OutboxEffect[] = [];
 
-  if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
+  if (
+    command.type === "ManageLibraryItem" &&
+    "threadId" in command.target &&
+    command.target.threadId.startsWith("triage:")
+  )
+    throw new OrchestratorError("FORBIDDEN", "Internal thread");
+  if (
+    (command.type === "InterruptTurn" || command.type === "CancelTurn") &&
+    command.threadId === `triage:${command.projectId}`
+  ) {
+    return finishTriage(state, ctx, command.projectId, command.turnId, "", true);
+  } else if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
   if (command.type === "TrashArchivedWorkers" || command.type === "TrashPastArenas") {
     const project =
       typeof command.projectId === "string" && Object.hasOwn(state.projects, command.projectId)
@@ -7899,7 +8153,12 @@ function decideCommand(
     ("arenaGroupId" in command &&
       command.arenaGroupId &&
       isHidden(state.arenas[command.arenaGroupId])) ||
-    ("threadId" in command && command.threadId && isHidden(state.threads[command.threadId])) ||
+    ("threadId" in command &&
+      command.threadId &&
+      isHidden(state.threads[command.threadId]) &&
+      !(
+        command.type === "RecordTurnUsage" && command.threadId === `triage:${command.projectId}`
+      )) ||
     ("sourceThreadId" in command &&
       command.sourceThreadId &&
       isHidden(state.threads[command.sourceThreadId]))
@@ -12202,6 +12461,127 @@ function decideCommand(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "StartTriage": {
+      const { projectId, turnId, threadId, itemIds } = command;
+      const project = state.projects[projectId],
+        coord = state.threads[threadId];
+      const id = `triage:${projectId}`;
+      if (
+        !project ||
+        coord?.role !== "coordinator" ||
+        coord.projectId !== projectId ||
+        !itemIds.length ||
+        itemIds.length > 8 ||
+        new Set(itemIds).size !== itemIds.length ||
+        (state.threads[id] !== undefined &&
+          (state.threads[id]?.projectId !== projectId ||
+            state.threads[id]?.role !== "chat" ||
+            !state.threads[id]?.readOnly ||
+            !isHidden(state.threads[id]))) ||
+        state.turns[turnId] ||
+        findActiveTurnForThread(state, threadId) ||
+        (isAutonomousTurnLimitEnabled(project.maxAutonomousTurns) &&
+          (state.autonomousPausedByProject[projectId] ||
+            (state.autonomousTurnsSinceUserByProject[projectId] ?? 0) >=
+              project.maxAutonomousTurns))
+      )
+        throw new OrchestratorError("INVALID_STATE", "Triage unavailable");
+      const backgroundSources = itemIds.map((key) => {
+        const item = state.inboxItems[key],
+          subscriptionId = item?.subscriptionId;
+        const sub = subscriptionId ? state.subscriptions[subscriptionId] : undefined;
+        if (
+          !item ||
+          !sub?.enabled ||
+          sub.projectId !== projectId ||
+          item.threadId !== threadId ||
+          item.status !== "pending" ||
+          item.trustLevel !== "untrusted" ||
+          item.kind !== "subscription" ||
+          backgroundDelay(state, projectId, item.causeKey ?? item.refId, ctx.now) > 0
+        )
+          throw new OrchestratorError("INVALID_STATE", "Ineligible triage source");
+        return { subscriptionId: sub.id, causeKey: item.causeKey ?? item.refId };
+      });
+      const base = {
+        projectId,
+        repoId: null,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        eventVersion: 1,
+      };
+      if (!state.threads[id]) {
+        const thread: Thread = {
+          ...newConversation(
+            { id, role: "chat", preferredEngine: "claude", projectId, title: "Triage" },
+            ctx.now,
+          ),
+          readOnly: true,
+          origin: "spawned",
+          status: "archived",
+          library: { status: "archived", changedAt: ctx.now, version: 1 },
+        };
+        events.push({
+          ...base,
+          eventId: ctx.nextId(),
+          aggregateKind: "thread",
+          aggregateId: id,
+          eventType: "ThreadCreated",
+          payload: { thread },
+        });
+      }
+      const turn: Turn = {
+        id: turnId,
+        threadId: id,
+        trustLevel: "untrusted",
+        triggerKind: "subscription",
+        status: "requested",
+        backgroundSources,
+        engineSessionId: null,
+        preambleBlobSha256: null,
+        startCheckpointRef: null,
+        endCheckpointRef: null,
+        errorKind: null,
+        errorDetail: null,
+        startedAt: ctx.now,
+        endedAt: null,
+      };
+      const meta = { ...base, aggregateKind: "turn" as const, aggregateId: turnId };
+      events.push(
+        { ...meta, eventId: ctx.nextId(), eventType: "TurnRequested", payload: { turn } },
+        {
+          ...meta,
+          eventId: ctx.nextId(),
+          eventType: "TurnDispatched",
+          payload: {
+            turnId,
+            threadId: id,
+            engineSessionId: null,
+            startCheckpointRef: null,
+            preambleBlobSha256: null,
+          },
+        },
+      );
+      events.push(
+        ...decideCommand(
+          state,
+          { type: "DeliverInboxBatch", projectId, threadId, itemIds, turnId },
+          ctx,
+        ).events,
+      );
+      return finalizeDecision(state, events, []);
+    }
+    case "FinishTriage":
+      return finishTriage(
+        state,
+        ctx,
+        command.projectId,
+        command.turnId,
+        command.output,
+        false,
+        command.reportedTokens,
+        command.unavailable,
+      );
     case "DeliverInboxBatch": {
       const thread = state.threads[command.threadId];
       if (!thread || thread.projectId !== command.projectId) {
@@ -13391,15 +13771,14 @@ function decideCommand(
           `Thread ${command.threadId} not found in project ${command.projectId}`,
         );
       }
-      if (thread.role !== "worker") {
-        throw new OrchestratorError("FORBIDDEN", "Only workers support reminders");
-      }
+      if (thread.role === "chat" || isHidden(thread) || thread.status === "archived")
+        throw new OrchestratorError("FORBIDDEN", "Invalid reminder target");
       if (
-        thread.status === "running" ||
-        thread.status === "awaiting_permission" ||
-        thread.status === "queued" ||
-        thread.status === "archived" ||
-        findActiveTurnForThread(state, thread.id) !== undefined
+        thread.role === "worker" &&
+        (thread.status === "running" ||
+          thread.status === "awaiting_permission" ||
+          thread.status === "queued" ||
+          findActiveTurnForThread(state, thread.id) !== undefined)
       ) {
         throw new OrchestratorError(
           "INVALID_STATE",
@@ -13425,6 +13804,7 @@ function decideCommand(
         payload: {
           threadId: thread.id,
           remindAt: command.remindAt,
+          scheduledBy: command.scheduledBy ?? "user",
           note: command.note ?? null,
         },
       });
@@ -13518,6 +13898,7 @@ function decideCommand(
           threadId: thread.id,
           triggeredAt,
           note: thread.remindNote ?? null,
+          scheduledBy: thread.scheduledBy ?? "user",
         },
       });
       if (thread.status === "reminded") {
@@ -13535,6 +13916,7 @@ function decideCommand(
           projectId: command.projectId,
           threadId: coord.id,
           kind: "reminder",
+          scheduledBy: thread.scheduledBy ?? "user",
           refId: thread.id,
           refRev: thread.revision + 1,
           wakes: true,
@@ -14617,7 +14999,12 @@ function decideCommand(
           threadId: coordinator.id,
           kind: "subscription",
           subscriptionId: existing.id,
-          causeKey: trigger.causeKey ?? `cron:${existing.id}`,
+          receivedSource: receivedSubscriptionSource(
+            existing.config,
+            trigger.causeKey,
+            trigger.dedupeKey,
+          ),
+          causeKey: trigger.causeKey ?? `${existing.source}:${existing.id}`,
           receivedAt: ctx.now,
           failure,
           ...(supersededItemIds.length ? { coalescedFromIds: supersededItemIds } : {}),
@@ -16017,6 +16404,87 @@ function decideCommand(
         }
 
         case "question": {
+          if (decision.reason === "untrusted_briefing" || decision.reason === "untrusted_triage") {
+            if (command.optionId === "act") {
+              const coord = findPrimaryCoordinatorThread(state, command.projectId);
+              if (!coord) throw new OrchestratorError("NOT_FOUND", "Coordinator missing");
+              const refs = decision.evidence?.sources?.map(
+                ({ subscriptionId, sourceKind, refId }) => ({
+                  subscriptionId: isChatId(subscriptionId) ? subscriptionId : null,
+                  sourceKind,
+                  refId,
+                }),
+              );
+              const item: CoordinatorInboxItem = {
+                id: ctx.nextId(),
+                projectId: command.projectId,
+                threadId: coord.id,
+                kind: "user_message",
+                refId: decision.id,
+                refRev: 1,
+                wakes: true,
+                trustLevel: "trusted",
+                status: "pending",
+                deliveredTurnId: null,
+                createdSeq: 0,
+                summary: JSON.stringify({
+                  decisionId: decision.id,
+                  refs,
+                  responseNote: command.responseNote,
+                }),
+              };
+              events.push({
+                eventId: ctx.nextId(),
+                aggregateKind: "thread",
+                aggregateId: coord.id,
+                eventType: "InboxItemEnqueued",
+                eventVersion: 1,
+                commandId: ctx.commandId,
+                projectId: command.projectId,
+                repoId: null,
+                createdAt: ctx.now,
+                payload: {
+                  item,
+                  supersededItemIds: [],
+                  pendingCount: countPendingInboxForThread(state, coord.id) + 1,
+                },
+              });
+            }
+            break;
+          }
+          if (decision.reason === "goal_proposal" || decision.reason === "subscription_proposal") {
+            if (command.optionId === "approve") {
+              const change = decision.evidence?.proposedChange;
+              if (
+                !change ||
+                change.projectId !== command.projectId ||
+                !(
+                  [
+                    "CreateSubscription",
+                    "UpdateSubscription",
+                    "DeleteSubscription",
+                    "UpdateGoalDocument",
+                  ] as string[]
+                ).includes(change.type)
+              )
+                throw new OrchestratorError("INVALID_STATE", "Invalid proposal");
+              if (change.type === "UpdateSubscription" || change.type === "DeleteSubscription") {
+                const current = state.subscriptions[change.subscriptionId];
+                if (
+                  !current ||
+                  subscriptionSnapshot(current) !== decision.evidence?.expectedSubscription
+                )
+                  throw new OrchestratorError(
+                    "VERSION_CONFLICT",
+                    "Subscription changed. Request a new proposal.",
+                  );
+              }
+              const approved = decideCommand(state, change, ctx);
+              events.push(...approved.events);
+              outboxEffects.push(...approved.outboxEffects);
+            }
+            break;
+          }
           if (command.recordToDecisionsDoc === true && decision.projectId !== null) {
             const shared = getSharedContext(state, decision.projectId);
             const overallVersion = shared.overallVersion + 1;
@@ -18233,13 +18701,13 @@ function decideCommand(
         });
 
         if (haltReason === null) {
-          const repairSettings = resolveProjectRepairSettings(project);
+          const limit = effectiveMaxRepairAttempts(state, project, thread);
           const attempt = threadEvidence.repairAttemptsSinceUser + 1;
           const repairTurnId = ctx.nextId();
           const repairMsgId = ctx.nextId();
           const ordinal = getNextOrdinal(state, thread.id);
           const repairPrompt =
-            `[Verification Repair Attempt ${attempt}/${repairSettings.maxRepairAttempts}] ` +
+            `[Verification Repair Attempt ${attempt}/${limit}] ` +
             `Verification run ${recordedRun.id} failed ` +
             `(command=${recordedRun.failedCommandId ?? "unknown"}, exitCode=${recordedRun.exitCode ?? "unknown"}). ` +
             `Fix the failing verification check and call finish({ status: "done", summary }) when ready.`;
@@ -18289,7 +18757,7 @@ function decideCommand(
                 turnId: repairTurnId,
                 verificationRunId: recordedRun.id,
                 attempt,
-                maxAttempts: repairSettings.maxRepairAttempts,
+                maxAttempts: limit,
                 logDigest: recordedRun.logDigest,
               },
             },
@@ -20600,6 +21068,251 @@ function decideCommand(
       return finalizeDecision(state, events, outboxEffects);
     }
 
+    case "CoordinatorRequest": {
+      const { projectId, threadId, tool, args: a, decisionId } = command;
+      const caller = state.threads[threadId];
+      if (
+        caller?.role !== "coordinator" ||
+        caller.projectId !== projectId ||
+        findActiveTurnForThread(state, threadId)?.trustLevel === "untrusted"
+      )
+        throw new OrchestratorError("FORBIDDEN", "Trusted Coordinator required");
+      function check(ok: unknown): asserts ok {
+        if (!ok) throw new OrchestratorError("INVALID_STATE", `Invalid ${tool} arguments`);
+      }
+      function field(value: unknown, max: number) {
+        check(typeof value === "string" && value.trim() && value.length <= max);
+        return value.trim();
+      }
+      if (tool === "schedule_followup") {
+        const target =
+          a["targetThreadId"] === undefined ? threadId : field(a["targetThreadId"], 128);
+        const targetThread = state.threads[target];
+        check(
+          targetThread?.projectId === projectId &&
+            (target === threadId ||
+              (targetThread.role === "worker" &&
+                (a["action"] === "cancel" ||
+                  ["idle", "reminded", "completed", "blocked", "needs_input"].includes(
+                    targetThread.status,
+                  )))),
+        );
+        if (a["action"] === "cancel")
+          return decideCommand(state, { type: "CancelReminder", projectId, threadId: target }, ctx);
+        const delay = a["delayMinutes"];
+        check(
+          a["action"] === "schedule" && (delay === undefined) !== (a["remindAt"] === undefined),
+        );
+        check(
+          delay === undefined ||
+            (typeof delay === "number" && Number.isInteger(delay) && delay >= 1 && delay <= 10080),
+        );
+        const remindAt = delay === undefined ? a["remindAt"] : ctx.now + delay * 60000;
+        check(
+          typeof remindAt === "number" &&
+            Number.isSafeInteger(remindAt) &&
+            remindAt > ctx.now &&
+            remindAt <= ctx.now + 604800000,
+        );
+        return decideCommand(
+          state,
+          {
+            type: "ScheduleReminder",
+            scheduledBy: "coordinator",
+            projectId,
+            threadId: target,
+            remindAt,
+            ...(a["note"] !== undefined ? { note: field(a["note"], 240) } : {}),
+          },
+          ctx,
+        );
+      }
+      let expectedSubscription: string | undefined;
+      let change: import("@anyprojects/contracts").ProposedChange;
+      let recommendedOptionId: string | null = null;
+      let preview: string;
+      if (tool === "propose_goal") {
+        const sections = a["sections"],
+          version = a["expectedVersion"];
+        check(Array.isArray(sections) && sections.length > 0 && sections.length <= 12);
+        check(
+          version === undefined ||
+            (typeof version === "number" && Number.isSafeInteger(version) && version >= 0),
+        );
+        const parsed = sections.map((s: unknown) => {
+          check(s && typeof s === "object" && "heading" in s && "body" in s);
+          return {
+            sectionId: "sectionId" in s ? field(s.sectionId, 128) : ctx.nextId(),
+            heading: field(s.heading, 160),
+            body: field(s.body, 4000),
+          };
+        });
+        check(new Set(parsed.map((s) => s.sectionId)).size === parsed.length);
+        change = {
+          type: "UpdateGoalDocument",
+          projectId,
+          sections: parsed,
+          expectedVersion: version ?? getSharedContext(state, projectId).docs.goal?.version ?? 0,
+        };
+        preview = parsed.map((s) => `${s.heading}\n${s.body}`).join("\n\n");
+      } else {
+        const action = a["action"];
+        check(
+          action === "create" || action === "update" || action === "disable" || action === "delete",
+        );
+        const subscriptionId = action === "create" ? ctx.nextId() : field(a["subscriptionId"], 128);
+        const old = state.subscriptions[subscriptionId];
+        if (old) expectedSubscription = subscriptionSnapshot(old);
+        check(action === "create" || old?.projectId === projectId);
+        const raw = a["config"];
+        check(
+          raw === undefined || (raw !== null && typeof raw === "object" && !Array.isArray(raw)),
+        );
+        const source = a["kind"] ?? (raw && "source" in raw ? raw.source : old?.source);
+        check(
+          source === "cron" ||
+            source === "github_pr" ||
+            source === "github_ci" ||
+            source === "slack",
+        );
+        check(!old || source === old.source);
+        if (raw !== undefined) {
+          const keys = {
+            cron: ["schedule", "timezone", "trustLevel", "onlyWhenChanged", "prompt"],
+            github_pr: ["repo", "events", "baseBranch", "pollIntervalSeconds"],
+            github_ci: ["repo", "branch", "prNumber", "workflowNames", "pollIntervalSeconds"],
+            slack: ["channelId", "keywords", "mentionOnly"],
+          };
+          check(
+            Object.keys(raw).every((k) => k === "source" || keys[source].includes(k)) &&
+              (!("source" in raw) || raw.source === source),
+          );
+        }
+        if (action === "disable" || action === "delete")
+          check(
+            raw === undefined &&
+              a["name"] === undefined &&
+              a["promptTemplate"] === undefined &&
+              a["cooldownMs"] === undefined,
+          );
+        if (action === "update")
+          check(
+            raw !== undefined ||
+              a["name"] !== undefined ||
+              a["promptTemplate"] !== undefined ||
+              a["cooldownMs"] !== undefined,
+          );
+        const cooldown = a["cooldownMs"];
+        check(
+          cooldown === undefined ||
+            (typeof cooldown === "number" &&
+              Number.isSafeInteger(cooldown) &&
+              cooldown >= 0 &&
+              cooldown <= 86400000),
+        );
+        const config = {
+          ...old?.config,
+          ...raw,
+          source,
+          ...(cooldown === undefined ? {} : { cooldownMs: cooldown }),
+          ...(a["promptTemplate"] === undefined
+            ? {}
+            : {
+                [source === "cron" ? "prompt" : "promptTemplate"]: field(a["promptTemplate"], 4000),
+              }),
+        } as SubscriptionConfig;
+        if (config.source === "cron") {
+          check(
+            typeof config.schedule === "string" &&
+              (config.trustLevel === undefined ||
+                config.trustLevel === "trusted" ||
+                config.trustLevel === "untrusted"),
+          );
+          if (action === "create" && config.onlyWhenChanged === undefined)
+            Object.assign(config, { onlyWhenChanged: true });
+        }
+        if (config.source === "cron")
+          check(config.timezone == null || typeof config.timezone === "string");
+        if (config.source === "github_pr")
+          check(
+            Array.isArray(config.events) &&
+              config.events.every((e) =>
+                ["opened", "review_comment", "issue_comment"].includes(e),
+              ) &&
+              (config.baseBranch == null || typeof config.baseBranch === "string"),
+          );
+        if (config.source === "github_ci")
+          check(
+            (config.branch == null || typeof config.branch === "string") &&
+              (config.prNumber == null ||
+                (Number.isSafeInteger(config.prNumber) && config.prNumber > 0)) &&
+              (config.workflowNames === undefined ||
+                (Array.isArray(config.workflowNames) &&
+                  config.workflowNames.every((n) => typeof n === "string"))),
+          );
+        if (config.source === "slack")
+          check(
+            typeof config.mentionOnly === "boolean" &&
+              (config.keywords === undefined ||
+                (Array.isArray(config.keywords) &&
+                  config.keywords.every((k) => typeof k === "string"))),
+          );
+        if (config.source === "github_ci" || config.source === "github_pr")
+          check(typeof config.repo === "string");
+        if (action === "delete") change = { type: "DeleteSubscription", projectId, subscriptionId };
+        else if (action === "disable")
+          change = { type: "UpdateSubscription", projectId, subscriptionId, enabled: false };
+        else {
+          const name = field(a["name"] ?? old?.name, SUBSCRIPTION_NAME_MAX_CHARS);
+          change =
+            action === "create"
+              ? {
+                  type: "CreateSubscription",
+                  projectId,
+                  subscriptionId,
+                  name,
+                  config,
+                  enabled: true,
+                }
+              : { type: "UpdateSubscription", projectId, subscriptionId, name, config };
+        }
+        if (action === "disable" || action === "delete") recommendedOptionId = "approve";
+        preview = JSON.stringify({ action, subscription: old?.name, ...change });
+      }
+      decideCommand(state, change, ctx);
+      const summary = a["summary"] === undefined ? "" : `${field(a["summary"], 240)}\n`;
+      const decision = buildEscalateQuestionDecision({
+        state,
+        ctx,
+        projectId,
+        decisionId,
+        sourceRefId: decisionId,
+        question:
+          tool === "propose_goal" ? "Replace the project goal?" : "Apply this subscription change?",
+        reason: tool === "propose_goal" ? "goal_proposal" : "subscription_proposal",
+        trustLevel: "trusted",
+        options: [
+          { id: "approve", label: "Approve", riskLevel: "low" },
+          { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
+        ],
+        recommendedOptionId,
+        blockedThreadIds: [],
+        blockedNodeIds: [],
+      });
+      emitUpsertDecisionEvent(
+        ctx,
+        {
+          ...decision,
+          evidence: {
+            summary: summary + preview,
+            proposedChange: change,
+            ...(expectedSubscription ? { expectedSubscription } : {}),
+          },
+        },
+        events,
+      );
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "ProposeRoutingUpdateFromMcp": {
       const project = state.projects[command.projectId];
       if (!project) {

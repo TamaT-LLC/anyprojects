@@ -24,6 +24,13 @@ describe("buildNativeNotificationSpec", () => {
   it("競合・失敗・提案は静かに表示し、採用と質問は音で知らせる", () => {
     for (const event of [
       makeEvent({ id: "test", kind: "worker_failed" }),
+      makeEvent({
+        id: "triage",
+        kind: "decision_requested",
+        decisionKind: "question",
+        decisionReason: "untrusted_briefing",
+        trustLevel: "untrusted",
+      }),
       makeEvent({ id: "test", kind: "conflict_detected" }),
       makeEvent({ id: "test", kind: "decision_requested", decisionKind: "context_proposal" }),
       makeEvent({

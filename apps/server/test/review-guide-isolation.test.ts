@@ -32,6 +32,8 @@ it("明示 CLI やホスト認証情報を継承しない", () => {
     ANTHROPIC_API_KEY: "4",
     GITHUB_TOKEN: "5",
     NODE_OPTIONS: "6",
+    ANYPROJECTS_MCP_TOKEN: "forbidden",
+    ANYPROJECTS_MCP_SOCK: "forbidden",
   };
   const common = {
     PATH: "/bin",
@@ -121,6 +123,7 @@ describe.skipIf(process.platform !== "darwin")("同梱 Claude とローカル偽
   const resolver = new EngineBinaryResolver(tmpdir());
   const db = { recordProcess: vi.fn(), deleteProcess: vi.fn() };
   const spawn = bridge.spawnWithShim;
+  let triage = false;
   const generate = (signal = new AbortController().signal) =>
     runGuide(
       {
@@ -129,7 +132,13 @@ describe.skipIf(process.platform !== "darwin")("同梱 Claude とローカル偽
         scope: "isolation-test",
         env: { PATH: process.env.PATH, HOME: home, CLAUDE_CODE_EXECUTABLE: "/invalid" },
       },
-      { attemptId: "test", repoPath: home, prompt: "guide-probe", signal },
+      {
+        attemptId: "test",
+        repoPath: home,
+        prompt: "guide-probe",
+        signal,
+        ...(triage ? { triage: { onUsage: vi.fn() } } : {}),
+      },
     );
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "guide-bait-"));
@@ -137,6 +146,7 @@ describe.skipIf(process.platform !== "darwin")("同梱 Claude とローカル偽
     secret = join(home, "secret");
     writeFileSync(secret, "SECRET_SENTINEL");
     utimesSync(secret, 1, 1);
+    triage = false;
     tool = "";
     requests = [];
     pid = 0;
@@ -181,9 +191,15 @@ describe.skipIf(process.platform !== "darwin")("同梱 Claude とローカル偽
     vi.spyOn(bridge, "spawnWithShim").mockImplementation((options) => {
       cwd = options.cwd ?? "";
       expect(options.env?.CLAUDE_CODE_EXECUTABLE).not.toBe("/invalid");
+      if (triage) {
+        expect(options.env?.ANYPROJECTS_READ_ONLY).toBe("1");
+        expect(Object.keys(options.env ?? {}).some((k) => k.startsWith("ANYPROJECTS_MCP_"))).toBe(
+          false,
+        );
+      }
       expect(options.command).toBe(process.execPath);
       expect(options.env?.ELECTRON_RUN_AS_NODE).toBe("1");
-      expect(options.threadId).toBe("review-guide:test");
+      expect(options.threadId).toBe(triage ? "triage:test" : "review-guide:test");
       expect(statSync(cwd).mode & 0o777).toBe(0o700);
       if (!existsSync(join(cwd, ".claude"))) expect(readdirSync(cwd)).toEqual([]);
       const proc = spawn({ ...options, env: { ...options.env, ...env } });
@@ -198,12 +214,22 @@ describe.skipIf(process.platform !== "darwin")("同梱 Claude とローカル偽
     vi.mocked(bridge.spawnWithShim).mockRestore();
     if (pid) {
       expect(db.recordProcess).toHaveBeenCalledWith(
-        expect.objectContaining({ pid, pgid: pid, threadId: "review-guide:test" }),
+        expect.objectContaining({
+          pid,
+          pgid: pid,
+          threadId: triage ? "triage:test" : "review-guide:test",
+        }),
       );
       expect(db.deleteProcess).toHaveBeenCalledWith(pid);
       expect(existsSync(cwd)).toBe(false);
       expect(() => process.kill(-pid, 0)).toThrow(/ESRCH/);
     }
+  });
+  it("隔離トリアージはツールを公開しない", async () => {
+    triage = true;
+    expect(await generate()).toBe("OK");
+    expect(requests.length).toBeGreaterThan(0);
+    for (const req of requests) expect(JSON.parse(req).tools ?? []).toHaveLength(0);
   });
   it("未導入・未検証の CLI では起動しない", async () => {
     const baseline = await resolver.baseline("claude");
