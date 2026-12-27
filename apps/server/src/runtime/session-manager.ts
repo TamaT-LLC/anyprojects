@@ -169,6 +169,7 @@ import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
+import { resolveReviewTarget } from "./review-target.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -4377,6 +4378,10 @@ export class SessionManager {
       readonly outcome: "ready" | "aborted" | "failed";
     }> => {
       try {
+        const reviewId = worker.routing?.slot === "review" ? worker.routing.reviewOfThreadId : null;
+        const pin = reviewId
+          ? await resolveReviewTarget(this.commandQueue, this.gitWorktree, repo, reviewId)
+          : null;
         const baseBranch = request.baseBranch ?? repo.defaultBaseBranch;
         const created = worker.requiresDetachedWorktree
           ? await this.gitWorktree.createDetachedReadOnlyWorktree({
@@ -4386,7 +4391,11 @@ export class SessionManager {
               projectId: request.projectId,
               threadId: request.workerThreadId,
               baseBranch,
-              ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+              ...(pin
+                ? { fromCommit: pin.reviewTargetSha, refresh: true }
+                : request.fromCommit
+                  ? { fromCommit: request.fromCommit }
+                  : {}),
             })
           : await this.gitWorktree.createWorktree({
               repoPath: repo.rootPath,
@@ -4447,6 +4456,7 @@ export class SessionManager {
           command: {
             type: "RecordWorktreeCreated",
             projectId: request.projectId,
+            ...(pin ? { reviewTargetTreeHash: pin.reviewTargetTreeHash } : {}),
             worktree,
           },
         });
@@ -4561,7 +4571,12 @@ export class SessionManager {
       const project = state.projects[request.projectId];
       const repo = this.commandQueue.getRepositoryForThread(worker, state);
       const existingWt = this.mainDb.getThreadWorktree(request.workerThreadId);
-      if (repo && repo.kind !== "folder" && (!existingWt || !existsSync(existingWt.worktreePath))) {
+      if (
+        repo &&
+        repo.kind !== "folder" &&
+        !worker.routing?.reviewOfThreadId &&
+        (!existingWt || !existsSync(existingWt.worktreePath))
+      ) {
         const outcome = await this.ensureApprovedWorkerWorktree(request, worker, project, repo);
         if (outcome !== "ready") continue;
       }
@@ -4788,6 +4803,29 @@ export class SessionManager {
       }
     }
 
+    const targetId = worker.routing?.slot === "review" ? worker.routing.reviewOfThreadId : null;
+    const repo = this.commandQueue.getRepositoryForThread(worker, state);
+    if (targetId && repo && repo.kind !== "folder") {
+      const target = state.threads[targetId];
+      if (
+        target &&
+        (["running", "queued", "awaiting_permission"].includes(target.status) ||
+          this.commandQueue.hasActiveTurnForThread(targetId))
+      ) {
+        this.queuedWorkers.push(request);
+        this.scheduleQueuedWorkerRetry(request.projectId);
+        return false;
+      }
+      if (
+        (await this.ensureApprovedWorkerWorktree(
+          request,
+          worker,
+          state.projects[request.projectId],
+          repo,
+        )) !== "ready"
+      )
+        return false;
+    }
     const hasTask = Boolean(state.tasks[request.taskId]);
     if (!this.isDaemonAcceptingNewTurns()) {
       if (!this.queuedWorkers.some((w) => w.workerThreadId === request.workerThreadId)) {
@@ -5010,7 +5048,11 @@ export class SessionManager {
                   projectId,
                   threadId,
                   baseBranch,
-                  ...(fromCommit ? { fromCommit } : {}),
+                  ...(thread.routing?.reviewTargetSha
+                    ? { fromCommit: thread.routing.reviewTargetSha, refresh: true }
+                    : fromCommit
+                      ? { fromCommit }
+                      : {}),
                 })
               : await this.gitWorktree.createWorktree({
                   repoPath: repo.rootPath,
@@ -6084,12 +6126,7 @@ export class SessionManager {
       }
 
       // Coordinator Layer 2: ensure isolated detached-HEAD `coordinator-ro` worktree so main checkout is never touched
-      if (
-        thread.role === "coordinator" &&
-        repo &&
-        existsSync(repo.rootPath) &&
-        (!worktree || !existsSync(worktree.worktreePath))
-      ) {
+      if (thread.role === "coordinator" && repo && existsSync(repo.rootPath)) {
         const isGitRepo =
           (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--is-inside-work-tree"])) === "true";
         if (isGitRepo) {
@@ -6110,14 +6147,18 @@ export class SessionManager {
             baseBranch: createdRo.baseBranch,
             baseCommit: createdRo.baseCommit,
           };
-          await this.commandQueue.enqueue({
-            source: "runtime",
-            command: {
-              type: "RecordWorktreeCreated",
-              projectId,
-              worktree: wtInfo,
-            },
-          });
+          if (
+            worktree?.baseCommit !== wtInfo.baseCommit ||
+            worktree.worktreePath !== wtInfo.worktreePath
+          )
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "RecordWorktreeCreated",
+                projectId,
+                worktree: wtInfo,
+              },
+            });
           worktree = wtInfo;
         }
       }
@@ -7859,7 +7900,9 @@ export class SessionManager {
       thread.role === "worker" &&
       (thread.routing?.slot === "review" || planNodeForRole?.stage === "audit")
         ? ("review" as const)
-        : undefined;
+        : thread.role === "worker" && thread.routing?.slot === "explore"
+          ? ("explore" as const)
+          : undefined;
     const catalogRole =
       thread.projectId === CHAT_SCOPE ? "unfiled_chat" : (workerIntentRole ?? thread.role);
     const { client, getShimmed } = this.createAcpClient(
@@ -9151,7 +9194,11 @@ export class SessionManager {
                   ? "read_only"
                   : policy,
             );
-            session.client.resolvePermission(event.requestId, { decision: "denied" });
+            const hint = "Use read_repo_file, git_diff, search_files, list_files, git_summary.";
+            session.client.resolvePermission(event.requestId, {
+              decision: "denied",
+              ...(policy === "deny_coordinator" ? { hint } : {}),
+            });
             const subject = role === "coordinator" ? "Coordinator" : "read-only worker";
             await this.commandQueue.enqueue({
               source: "runtime",
@@ -9165,7 +9212,7 @@ export class SessionManager {
                 detail:
                   policy === "deny_secret"
                     ? SECRET_PATH_DENIAL
-                    : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}): ${summarizeInput(event.title, event.rawInput, html)}`,
+                    : `Mechanically denied ${subject} tool "${recordedToolName}" (kind=${event.toolKind}). ${hint} ${summarizeInput(event.title, event.rawInput, html)}`,
               },
             });
             return;

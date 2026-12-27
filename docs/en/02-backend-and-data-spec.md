@@ -650,6 +650,8 @@ CREATE TABLE inflight_messages (
 
 ---
 
+For Git `reviewOf`, require an idle target and resolve its worktree or checkpoint before dispatch. Capture outstanding edits and store the immutable commit and tree IDs in routing metadata. Repeat resolution on queue promotion, including after recovery. Never substitute the base branch. At Coordinator turn boundaries, refresh the clean managed detached worktree under the repository lock, preferring the local origin tracking ref over the local branch.
+
 ## 5. `coordinator_inbox` and Turn Scheduler
 
 | Coordinator state | Incoming event | Scheduler action |

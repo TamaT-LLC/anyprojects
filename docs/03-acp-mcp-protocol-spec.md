@@ -110,6 +110,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
 | `archive_worker` | `{ workerThreadId?, allCompleted? }` | 完了・非アクティブな単体 Worker をアーカイブし、競合解除・紐づきタスク同期（採用済みのみ `merged`、未採用は `cancelled`）・`REMOVE_WORKTREE` を実行する（`allCompleted: true` は採用済み・readOnly・worktree 無しの完了 Worker のみを対象にし、未マージ worktree はスキップする。未採用 Worker を明示指定してアーカイブする場合は `ap/*` ブランチを保持する。`untrusted` ターンでは拒否） |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
+| `read_repo_file` | `{ repoId?, path, ref?, startLine?, endLine? }` | 割当先のテキストまたは Git の通常ファイルを読み、`{ repoId, path, ref, startLine, endLine, totalLines, truncated, content }` を返す。行番号は 1 から始まり両端を含む。1 回につき 800 行、UTF-8 で 131072 バイトまで。 |
 | `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | 2つの ref / コミット / チェックポイント間の差分を読み取り専用で返す（オプションインジェクション・パストラバーサルを拒否し、`maxBytes` 上限で切り詰め） |
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
@@ -152,8 +153,8 @@ Shared Context を変更する Coordinator ツールは権限トークンと現�
 | `get_verification_playbook` | `{ phase, layer? }` | 診断と実装の静的な手順を返す。信頼されていないターンでも参照できる。実装時は層の指定が必須。引数が不正なら JSON-RPC の `-32602` を返す。 |
 | `propose_context_update` | `{ targetDoc: "architecture" \| "decisions" \| "discoveries", title, body }` | 実装中に発見した仕様や決定事項を Coordinator へ提案する（直接書き込みによる競合を防止） |
 | `attach_artifact` | `{ path, label? }` | 自身の Worktree / Workspace 配下に生成した画像・動画・音声の相対パスを Media CAS へ登録し、`{ artifactId, kind, mimeType, byteLength }`（または容量超過・対象外形式の構造化エラー）を返す。`finish` の成否を阻害しないよう終端ツールとは分離し、最初の非同期 I/O 前に当ターンの `turnId` とサーバー導出 `trustLevel` を同期固定する。読み取り専用の `review` Worker には公開しない |
-| `list_files` / `search_files` / `git_summary` / `git_diff`（`review` Worker 専用） | Coordinator と同じ読み取り専用スキーマ | 読み取り専用 `review` Worker はシェル実行が機械拒否されるため、チェックポイント比較とコード調査を内蔵 MCP ツールで完結できるようにする |
-| `submit_review`（`review` Worker 専用） | `{ targetThreadId, targetTreeHash, verdict, summary, findingsJson? }` | 対象 Worker とツリーハッシュに束縛した構造化レビュー判定を記録する |
+| `list_files` / `search_files` / `git_summary` / `git_diff` / `read_repo_file`（`review`・`explore` Worker） | Coordinator と同じ読み取り専用スキーマ | 読み取り専用 `review` Worker はシェル実行が機械拒否されるため、チェックポイント比較とコード調査を内蔵 MCP ツールで完結できるようにする |
+| `submit_review`（`review` Worker 専用） | `{ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }` | 対象 Worker とツリーハッシュに束縛した構造化レビュー判定を記録する |
 
 ---
 
@@ -271,3 +272,7 @@ SessionManager が画像対応エンジンに image ブロックを渡す。一�
 題名・本文・差分を信頼しないデータとして区切り、入力は合計256 KiB、各ファイル32 KiB 以内とする。JSON の `purpose`、`steps[{title, reason, refs[{id, side?, line?, note}]}]`、`humanDecisions[]`、`testFocus[]` を検証する。送信済みのファイル ID とハンク ID からパスを解決し、旧行・新行を照合する。不確かな行はハンクまたはファイル参照に降格し、未知の ID は捨てる。参照済みと未参照を重複なく合計して全件に一致させる。失敗理由は `auth_required`、`engine_unavailable`、`engine_version_unverified`、`diff_unavailable`、`invalid_output`、`tool_attempted`、`timeout`、`engine_error` に限る。
 
 上記の目標・購読提案と再確認予約は trusted の Coordinator 専用。引数不正は `-32602`、権限不足は `-32004`。目標・購読提案は保留中の Decision を1枚作る。解決できるのは local または full の所有者に限り、承認と変更を同時に確定する。
+
+### 読み取り専用の調査とレビュー対象の固定
+
+Coordinator と review・explore は上記の調査ツール 5 種を使う。秘密パス、親への移動、シンボリックリンク、サブモジュール、バイナリを拒否する。フォルダと Git のない Workspace では `ref` を指定できない。Git の既定の読み取り先は固定したレビューコミット、割当作業ツリー、コミット済みの blob の順に選ぶ。HEAD、ブランチ、タグ、origin、そこから到達できるコミットとツリー、呼出元の固定 SHA、同じ Project のチェックポイント参照を許可する。`submit_review` は review 専用で、`git_diff` の既定の比較先と判定はともに固定した内容を指す。別の Worker やツリーへの判定は拒否する。

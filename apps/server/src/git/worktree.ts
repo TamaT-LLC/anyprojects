@@ -153,6 +153,7 @@ export interface CreateCoordinatorReadOnlyWorktreeOptions {
 }
 
 export interface CreateDetachedReadOnlyWorktreeOptions {
+  readonly refresh?: boolean;
   readonly repoPath: string;
   readonly repoId?: string;
   readonly worktreesRoot: string;
@@ -1759,6 +1760,72 @@ export class GitWorktreeService {
     return checkpoints.cleanupThreadVerificationRefs(options);
   }
 
+  async readRepositoryBlob(
+    root: string,
+    path: string,
+    ref: string,
+    pins: readonly string[],
+    ownsCheckpoint: (id: string) => boolean,
+  ) {
+    const denied = () => new Error("Repository revision or file is not allowed");
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(ref) || ref.includes("..")) throw denied();
+    const git = async (args: string[]) =>
+      (await this.runGit(root, ["--no-replace-objects", ...args], false, false)).stdout;
+    const checkpoint = /^refs\/anyprojects\/checkpoints\/([^/]+)\/.+$/.exec(ref);
+    if (checkpoint && !ownsCheckpoint(checkpoint[1] ?? "")) throw denied();
+    const raw = /^[a-f0-9]{40}$/.test(ref);
+    let oid: string | undefined;
+    if (raw) {
+      if (pins.includes(ref)) oid = ref;
+      else {
+        // 判定対象の SHA を直接照会せず、公開された履歴から commit / tree を選ぶ。
+        const history = await git([
+          "log",
+          "--format=%H %T",
+          "--no-notes",
+          "--no-show-signature",
+          "--branches",
+          "--tags",
+          "--remotes=origin/*",
+          "HEAD",
+        ]);
+        if (history.split(/\s+/).includes(ref)) oid = ref;
+      }
+    } else {
+      const names =
+        ref === "HEAD" || checkpoint || /^refs\/(heads|tags|remotes\/origin)\//.test(ref)
+          ? [ref]
+          : ref.startsWith("refs/")
+            ? []
+            : [
+                `refs/heads/${ref}`,
+                `refs/tags/${ref}`,
+                ...(ref.startsWith("origin/") ? [`refs/remotes/${ref}`] : []),
+              ];
+      for (const name of names) {
+        const r = await this.runGit(
+          root,
+          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${name}^{tree}`],
+          true,
+        );
+        if (!r.exitCode && /^[a-f0-9]{40}$/.test(r.stdout)) {
+          oid = r.stdout;
+          break;
+        }
+      }
+    }
+    if (!oid) throw denied();
+    const entry = await git(["--literal-pathspecs", "ls-tree", "-z", oid, "--", path]);
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t/.exec(entry)?.[1];
+    if (
+      !blob ||
+      entry.slice(entry.indexOf("\t") + 1) !== `${path}\0` ||
+      (await git(["cat-file", "-t", blob])).trim() !== "blob"
+    )
+      throw denied();
+    return git(["cat-file", "blob", blob]);
+  }
+
   async resolveCommit(repoPath: string, ref: string): Promise<string | null> {
     assertSafeGitRefArg("ref", ref);
     const res = await this.runGit(
@@ -2287,7 +2354,14 @@ export class GitWorktreeService {
         }
         baseCommit = baseCommitRes.stdout.trim();
       } else {
-        baseCommit = await this.resolveBranchStartCommit(repoPath, options.baseBranch);
+        const remote =
+          options.refresh && options.baseBranch !== "HEAD"
+            ? await this.resolveCommit(
+                repoPath,
+                `refs/remotes/origin/${normalizeBranchName(options.baseBranch)}`,
+              )
+            : null;
+        baseCommit = remote ?? (await this.resolveBranchStartCommit(repoPath, options.baseBranch));
       }
 
       if (await pathExists(worktreePath)) {
@@ -2325,7 +2399,52 @@ export class GitWorktreeService {
           if (headRes.exitCode !== 0 || currentHead.length === 0) {
             throw new Error(`Failed to resolve HEAD in detached worktree ${worktreePath}`);
           }
-          if (fromCommitArg && fromCommitArg.length > 0 && currentHead !== baseCommit) {
+          if (options.refresh && currentHead !== baseCommit) {
+            if (
+              directoryName !== buildDetachedReadOnlyDirName(options.threadId) &&
+              directoryName !== `coordinator-ro-${repoId}` &&
+              directoryName !== "coordinator-ro"
+            )
+              throw new Error("Refusing unmanaged detached worktree refresh");
+            const gitDir = await this.resolveWorktreeGitDir(worktreePath);
+            const markers = [
+              "index.lock",
+              "HEAD.lock",
+              "rebase-apply",
+              "rebase-merge",
+              "MERGE_HEAD",
+              "CHERRY_PICK_HEAD",
+              "REVERT_HEAD",
+              "sequencer",
+              "BISECT_LOG",
+            ];
+            if (
+              (await lstat(worktreePath)).isSymbolicLink() ||
+              !(await lstat(join(worktreePath, ".git"))).isFile() ||
+              (await realpath((await readFile(join(gitDir, "gitdir"), "utf8")).trim())) !==
+                (await realpath(join(worktreePath, ".git"))) ||
+              (await Promise.all(markers.map((name) => pathExists(join(gitDir, name))))).some(
+                Boolean,
+              ) ||
+              (
+                await this.runGit(worktreePath, [
+                  "status",
+                  "--porcelain",
+                  "--untracked-files=all",
+                  "--ignored",
+                ])
+              ).stdout
+            )
+              throw new Error("Cannot refresh busy or dirty detached worktree");
+            await this.runGit(worktreePath, [
+              "-c",
+              "core.hooksPath=/dev/null",
+              "checkout",
+              "--detach",
+              "--force",
+              baseCommit,
+            ]);
+          } else if (fromCommitArg && fromCommitArg.length > 0 && currentHead !== baseCommit) {
             throw new Error(
               `Detached read-only worktree at ${worktreePath} is at ${currentHead}, expected ${baseCommit}`,
             );
@@ -2336,7 +2455,7 @@ export class GitWorktreeService {
             worktreePath,
             branchName: null,
             baseBranch: normalizeBranchName(options.baseBranch),
-            baseCommit: currentHead,
+            baseCommit: options.refresh ? baseCommit : currentHead,
             alreadyExisted: true,
           };
         }
@@ -2368,6 +2487,7 @@ export class GitWorktreeService {
   ): Promise<CoordinatorWorktreeCreationResult> {
     return this.createDetachedReadOnlyWorktree({
       ...options,
+      refresh: true,
       directoryName: options.directoryName ?? "coordinator-ro",
     });
   }

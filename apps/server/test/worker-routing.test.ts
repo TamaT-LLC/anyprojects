@@ -54,7 +54,10 @@ rl.on("line", (line) => {
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "silent-" + process.pid } });
     return;
   }
-  if (msg.method === "session/prompt") {
+  if(msg.method==="session/set_config_option"||msg.method==="session/set_model"||msg.method==="session/set_mode"){
+ send({jsonrpc:"2.0",id:msg.id,result:{configOptions:[]}});return;
+ }
+ if (msg.method === "session/prompt") {
     send({
       jsonrpc: "2.0",
       method: "session/update",
@@ -436,6 +439,43 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
         },
       });
 
+      // 実際の失敗ターンから MCP が再試行の系譜を判定し、品質エラーだけを昇格させる。
+      const implTurn = Object.values(queue.getState().turns).find(
+        (t) => t.threadId === implThreadId,
+      );
+      expect(implTurn).toBeDefined();
+      if (implTurn) {
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "DispatchTurn",
+            projectId: "proj-r",
+            threadId: implThreadId,
+            turnId: implTurn.id,
+            engineSessionId: "es-impl-2",
+          },
+        });
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            projectId: "proj-r",
+            threadId: implThreadId,
+            turnId: implTurn.id,
+            errorKind: scenario.errorKind,
+            errorDetail: scenario.errorKind,
+          },
+        });
+      }
+      execFileSync("git", [
+        "-C",
+        repoPath,
+        "worktree",
+        "add",
+        "--detach",
+        join(baseDir, "wt-feature"),
+        "HEAD",
+      ]);
       // Spawn reviewer omitting reviewOf, passing baseBranch="ap/feature-x" -> auto-binds to implThreadId,
       // sees BOTH anthropic + openai in author history, so selects antigravity (google) readOnly=true!
       const reviewRes = await callTool("spawn_worker", {
@@ -478,34 +518,6 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
         implThreadId,
       );
 
-      // 実際の失敗ターンから MCP が再試行の系譜を判定し、品質エラーだけを昇格させる。
-      const implTurn = Object.values(queue.getState().turns).find(
-        (t) => t.threadId === implThreadId,
-      );
-      expect(implTurn).toBeDefined();
-      if (implTurn) {
-        await queue.enqueue({
-          source: "runtime",
-          command: {
-            type: "DispatchTurn",
-            projectId: "proj-r",
-            threadId: implThreadId,
-            turnId: implTurn.id,
-            engineSessionId: "es-impl-2",
-          },
-        });
-        await queue.enqueue({
-          source: "runtime",
-          command: {
-            type: "FailTurn",
-            projectId: "proj-r",
-            threadId: implThreadId,
-            turnId: implTurn.id,
-            errorKind: scenario.errorKind,
-            errorDetail: scenario.errorKind,
-          },
-        });
-      }
       const retryRes = await callTool("spawn_worker", {
         taskTitle: "Retry Feature",
         prompt: "Retry the implementation",
@@ -808,6 +820,26 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
       });
       expect(db.listEngineSessions(authorId)[0]?.model).toBe("claude-sonnet-4-6");
 
+      const settle = async (threadId: string) => {
+        const turnId = queue.getActiveTurnsForThread(threadId)[0]?.id;
+        if (!turnId) throw new Error("ターンなし");
+        const args = { threadId, projectId: "proj-h", turnId };
+        await queue.enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...args, engineSessionId: null },
+        });
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "CompleteTurn",
+            ...args,
+            endCheckpointRef: execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+              encoding: "utf8",
+            }).trim(),
+          },
+        });
+      };
+      await settle(authorId);
       // Reviewer spawned for authorId: authorFamilies includes BOTH openai AND anthropic (via session.model!),
       // so antigravity (google) is chosen instead of claude-high!
       const reviewRes = await callTrusted({
@@ -940,6 +972,7 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
         role: "implement",
       });
       const author2Id = String(author2.payload["workerThreadId"]);
+      await settle(author2Id);
       const review2 = await callTrusted({
         taskTitle: "Review2",
         prompt: "Review author2",
@@ -1137,6 +1170,7 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
     const server = await startAnyProjectsServer({
       dataDir: join(baseDir, "data"),
       port: 0,
+      enableWorkerFinishNudge: false,
       enableControlSocket: true,
       scanThreadMarkersOnStartup: false,
       engineSpecs: {
@@ -1212,6 +1246,9 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
         ),
     ).toBe(true);
 
+    await vi.waitFor(() => expect(queue.hasActiveTurnForThread(implId)).toBe(false), {
+      timeout: 10000,
+    });
     // Findings #2 & #3: reusing taskTitle + prompt in same turn with DIFFERENT role ("review") does NOT dedup onto writable implId,
     // and resending identical review request returns deduplicated=true & readOnly=true even with all circuits open.
     const reviewRes = await callTool({

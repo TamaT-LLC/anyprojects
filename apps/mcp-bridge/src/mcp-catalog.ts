@@ -85,6 +85,24 @@ const GIT_SUMMARY_TOOL: McpToolDefinition = {
   },
 };
 
+export const READ_REPO_FILE_TOOL: McpToolDefinition = {
+  name: "read_repo_file",
+  description:
+    "Read a text file in the assigned workspace or allowed Git revision. Defaults to the pinned review commit. Up to 800 lines and 131072 bytes.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      repoId: { description: "Assigned repository ID", type: "string" },
+      path: { description: "Relative file path", type: "string" },
+      ref: { description: "Allowed Git revision", type: "string" },
+      startLine: { description: "First line, inclusive", type: "integer", minimum: 1 },
+      endLine: { description: "Last line, inclusive", type: "integer", minimum: 1 },
+    },
+    required: ["path"],
+    additionalProperties: false,
+  },
+};
+
 export const GIT_DIFF_TOOL: McpToolDefinition = {
   name: "git_diff",
   description:
@@ -103,7 +121,7 @@ export const GIT_DIFF_TOOL: McpToolDefinition = {
       targetRef: {
         type: "string",
         description:
-          "Git ref, commit SHA, or tree SHA (targetTreeHash). Defaults to the review target’s latest checkpoint or branch for reviewers, HEAD for coordinators.",
+          "Git ref, commit SHA, or tree SHA (targetTreeHash). Defaults to the pinned review commit for reviewers, HEAD for coordinators.",
       },
       path: {
         type: "string",
@@ -502,6 +520,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   ARCHIVE_WORKER_TOOL,
   GIT_SUMMARY_TOOL,
   GIT_DIFF_TOOL,
+  READ_REPO_FILE_TOOL,
   LIST_FILES_TOOL,
   SEARCH_FILES_TOOL,
   READ_SHARED_CONTEXT_TOOL,
@@ -1158,7 +1177,7 @@ export const WORKER_TOOLS: readonly McpToolDefinition[] = [
 export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
   name: "submit_review",
   description:
-    "Record an independent structured review verdict bound to a target Worker thread and tree hash. Pass targetTreeHash from git_diff to pin the reviewed tree. If omitted, the latest checkpoint or worktree HEAD tree is used. Required for review workers before calling finish.",
+    "Record an independent structured review verdict bound to a target Worker thread and tree hash. Pass targetTreeHash from git_diff to pin the reviewed tree. If omitted, the pinned review tree when available, otherwise the latest checkpoint or worktree HEAD tree is used. Required for review workers before calling finish.",
   inputSchema: {
     type: "object",
     properties: {
@@ -1169,7 +1188,7 @@ export const SUBMIT_REVIEW_TOOL: McpToolDefinition = {
       targetTreeHash: {
         type: "string",
         description:
-          "Optional reviewed tree hash. Commit SHAs and refs are normalized to ^{tree}. If omitted, the server resolves the target Worker’s latest checkpoint tree or worktree HEAD tree.",
+          "Optional reviewed tree hash. For pinned reviews omit it or supply the exact pinned tree hash.",
       },
       verdict: {
         type: "string",
@@ -1204,13 +1223,21 @@ export const REVIEW_WORKER_TOOLS: readonly McpToolDefinition[] = [
   SEARCH_FILES_TOOL,
   GIT_SUMMARY_TOOL,
   GIT_DIFF_TOOL,
+  READ_REPO_FILE_TOOL,
   SUBMIT_REVIEW_TOOL,
 ] as const;
 
 export const COORDINATOR_TOOL_NAMES: readonly string[] = COORDINATOR_TOOLS.map((tool) => tool.name);
-const EXPLORE_TOOLS = WORKER_TOOLS.filter(
-  (t) => t !== REQUEST_PRIVILEGED_COMMAND_TOOL && t !== GET_PRIVILEGED_COMMAND_RESULT_TOOL,
-);
+const EXPLORE_TOOLS = [
+  LIST_FILES_TOOL,
+  SEARCH_FILES_TOOL,
+  GIT_SUMMARY_TOOL,
+  GIT_DIFF_TOOL,
+  READ_REPO_FILE_TOOL,
+  ...WORKER_TOOLS.filter(
+    (t) => t !== REQUEST_PRIVILEGED_COMMAND_TOOL && t !== GET_PRIVILEGED_COMMAND_RESULT_TOOL,
+  ),
+];
 export const WORKER_TOOL_NAMES: readonly string[] = WORKER_TOOLS.map((tool) => tool.name);
 export const REVIEW_WORKER_TOOL_NAMES: readonly string[] = REVIEW_WORKER_TOOLS.map(
   (tool) => tool.name,
@@ -1225,7 +1252,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "1. NEVER edit files, create files, or run shell commands. You run in a read-only project workspace or detached HEAD worktree.",
   "2. Delegate all code edits, builds, and tests to Workers via spawn_worker or fork_arena. Use list_workers for repository IDs. Each Worker has one target. Use workspace=true for non-Git tasks.",
   "3. All anyprojects MCP tools are non-blocking and return immediately. Do NOT poll or wait for Workers; end your turn and the inbox will wake you when Workers report back.",
-  "4. Inspect repositories and Worker results with list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
+  "4. Inspect repositories and Worker results with read_repo_file, list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals. Use curate_shared_context to distill durable rules and retire shipped specs. Keep PR reports and SHAs in Git. Pull-only discoveries are for non-obvious traps.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
   "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, role='explore' for read-only investigation, and role='chore' for light errands that need commands (gh lookups, log checks, cleanup).",
@@ -1250,9 +1277,12 @@ const WORKER_INSTRUCTIONS = [
   "6. Use attach_artifact({ path, label? }) to attach generated media files (images, videos, or audio) from your workspace to this turn.",
 ].join("\n");
 
+const EXPLORE_WORKER_INSTRUCTIONS =
+  WORKER_INSTRUCTIONS +
+  "\nRead-only exploration. Shell/execute tools (Bash, exec_command, run_command) are mechanically denied. Inspect files and history with read_repo_file, list_files, search_files, git_summary and git_diff.";
 const REVIEW_WORKER_INSTRUCTIONS = [
   BASE_WORKER_INSTRUCTIONS,
-  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff with optional targetRef to override the review target’s latest checkpoint or branch, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }) before calling finish.",
+  "6. REVIEW CONTRACT: You are a read-only reviewer. Shell/execute tools (Bash, run_command) are mechanically denied. Always inspect diffs and files with built-in MCP tools (git_diff and read_repo_file default to the pinned review commit, git_summary, list_files, search_files), then call submit_review({ targetThreadId, targetTreeHash?, verdict, summary, findingsJson? }) before calling finish.",
 ].join("\n");
 
 // Chat は所属先を参照できるが、Worker の起動と変更は Coordinator に集約する。
@@ -1298,6 +1328,8 @@ export function getServerInstructionsForRole(
   if (role === "chat")
     return "Chat workspace. Read the current project's shared context, repositories and worker status. Only the project coordinator manages workers.";
   if (role === "coordinator") return COORDINATOR_INSTRUCTIONS;
+  if (role === "explore" || (role === "worker" && workerIntentRole === "explore"))
+    return EXPLORE_WORKER_INSTRUCTIONS;
   return isReviewRole(role, workerIntentRole) ? REVIEW_WORKER_INSTRUCTIONS : WORKER_INSTRUCTIONS;
 }
 

@@ -388,7 +388,7 @@ describe("MCP tool catalog", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(30);
+    expect(coordTools).toHaveLength(31);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -401,6 +401,7 @@ describe("MCP tool catalog", () => {
       "archive_worker",
       "git_summary",
       "git_diff",
+      "read_repo_file",
       "list_files",
       "search_files",
       "read_shared_context",
@@ -539,6 +540,21 @@ describe("MCP tool catalog", () => {
     expect(isToolAllowedForRole("chat", "list_files")).toBe(false);
 
     // Review workers receive read-only inspection tools + submit_review without attach_artifact.
+    for (const intent of ["explore", "review", "implement", "chore"] as const) {
+      const tools = getToolsForRole("worker", intent).map((t) => t.name);
+      for (const name of [
+        "list_files",
+        "search_files",
+        "git_summary",
+        "git_diff",
+        "read_repo_file",
+      ]) {
+        expect(tools.includes(name)).toBe(intent === "explore" || intent === "review");
+        expect(isToolAllowedForRole("worker", name, intent)).toBe(tools.includes(name));
+      }
+      expect(tools.includes("submit_review")).toBe(intent === "review");
+    }
+    expect(getServerInstructionsForRole("worker", "explore")).toContain("exec_command");
     const reviewTools = getToolsForRole("review");
     const expectedReviewToolNames = [
       ...WORKER_TOOL_NAMES.filter(
@@ -552,9 +568,10 @@ describe("MCP tool catalog", () => {
       "search_files",
       "git_summary",
       "git_diff",
+      "read_repo_file",
       "submit_review",
     ];
-    expect(reviewTools).toHaveLength(10);
+    expect(reviewTools).toHaveLength(11);
     expect(reviewTools.map((t) => t.name)).toEqual(expectedReviewToolNames);
     expect(REVIEW_WORKER_TOOL_NAMES).toEqual(expectedReviewToolNames);
     expect(ARCHIVE_WORKER_TOOL.inputSchema.additionalProperties).toBe(false);
@@ -587,7 +604,14 @@ describe("MCP tool catalog", () => {
     expect(getServerInstructionsForRole("review")).not.toContain("attach_artifact");
     expect(getToolsForRole("worker", "review")).toEqual(reviewTools);
     expect(getToolsForRole("worker", "implement")).toEqual(workerTools);
-    const explore = workerTools.filter((t) => !t.name.includes("privileged_command"));
+    const explore = [
+      ...reviewTools.filter((t) =>
+        ["list_files", "search_files", "git_summary", "git_diff", "read_repo_file"].includes(
+          t.name,
+        ),
+      ),
+      ...workerTools.filter((t) => !t.name.includes("privileged_command")),
+    ];
     expect(getToolsForRole("worker", "explore")).toEqual(explore);
     expect(getToolsForRole("implement")).toEqual(workerTools);
     expect(getToolsForRole("explore")).toEqual(explore);
