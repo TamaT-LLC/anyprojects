@@ -1,17 +1,25 @@
-import type {
-  buildSpaceFloorViewModel,
-  ProjectThreadSummary,
-  UiLocale,
+import {
+  type buildSpaceFloorViewModel,
+  classifySpaceAttention,
+  type ProjectThreadSummary,
+  type UiLocale,
 } from "@anyprojects/contracts";
-import { type Accessor, createMemo, For, type JSX, Show } from "solid-js";
+import { type Accessor, createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import { t } from "../../i18n/index.js";
 import { Icon } from "../Icon.js";
 import { Badge, Button, Card } from "../ui/index.js";
+import {
+  type DirectoryTarget,
+  directoryShortcut,
+  SpaceDirectoryDialog,
+} from "./SpaceDirectoryDialog.js";
 import {
   deriveSpaceAgentState,
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
   formatSpaceStateLabel,
   resolveSpaceBaseAvatarSlot,
+  roomSeats,
   spaceIcon,
   spaceText,
 } from "./space-meta.js";
@@ -75,6 +83,63 @@ export function Space2DFloor(p: Space2DFloorProps) {
     ),
   );
   const rooms = createMemo(() => [...p.floor.rooms].sort((a, b) => a.index - b.index));
+  const [active, setActive] = createSignal(false);
+  const [directory, setDirectory] = createSignal(false);
+  const [located, setLocated] = createSignal<string>();
+  let root!: HTMLFieldSetElement;
+  const owners = createMemo(
+    () => new Set(Object.values(locks()).map((lock) => lock.ownerThreadId)),
+  );
+  const visible = (a: Agent) => {
+    const id = a.threadId;
+    if (
+      !active() ||
+      owners().has(id) ||
+      id === located() ||
+      id === p.selectedThreadId ||
+      id === p.floor.you?.threadId
+    )
+      return true;
+    const summary = p.summariesById[id];
+    if (!summary || (summary.status !== "idle" && summary.status !== "completed")) return true;
+    return !["idle", "completed"].includes(
+      deriveSpaceAgentState(
+        summary,
+        locks(),
+        p.nowMs ?? Date.now(),
+        p.recentCompletedUntilByThreadId,
+      ).state,
+    );
+  };
+  const showPair = (a: Seat) => visible(a) || a.reviewers.some(visible);
+  const hidden = createMemo(() =>
+    rooms().reduce(
+      (n, r) =>
+        n +
+        r.shelved.filter((a) => !visible(a)).length +
+        [...r.worktreeDesks, ...r.folderStudios.flatMap((s) => s.agents)].reduce(
+          (count, a) => count + (showPair(a) ? 0 : 1 + a.reviewers.length),
+          0,
+        ),
+      0,
+    ),
+  );
+  function locate(target: DirectoryTarget) {
+    setLocated(target.threadId);
+    queueMicrotask(() => {
+      const el = Array.from(root.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+        target.threadId
+          ? b.dataset.spaceThreadId === target.threadId
+          : target.arenaId
+            ? b.dataset.spaceBoothId === target.arenaId
+            : b.dataset.spaceRoomButton === target.projectId,
+      );
+      const shelf = el?.closest("details");
+      if (shelf) shelf.open = true;
+      el?.scrollIntoView({ block: "center" });
+      el?.focus({ preventScroll: true });
+    });
+  }
   function project(room: Accessor<Room>) {
     const id = room().projectId;
     const agents = createMemo(() => {
@@ -87,6 +152,19 @@ export function Space2DFloor(p: Space2DFloorProps) {
         ...seats.flatMap((s) => [s, ...s.reviewers]),
         ...room().booths.flatMap((b) => b.candidates),
       ];
+    });
+    const shelf = createMemo(() => room().shelved.filter(visible));
+    const counts = createMemo(() => {
+      let running = 0,
+        attention = 0;
+      for (const { threadId } of roomSeats(room())) {
+        const summary = p.summariesById[threadId];
+        if (!summary) continue;
+        if (classifySpaceAttention(summary)) attention++;
+        if (deriveSpaceAgentState(summary, locks(), p.nowMs ?? Date.now()).state === "running")
+          running++;
+      }
+      return { running, attention };
     });
     function pill(a: Accessor<Agent>, review = false) {
       return (
@@ -188,14 +266,22 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 class="min-h-11"
                 style={selectionStyle(p.focusedProjectId === id)}
                 aria-pressed={p.focusedProjectId === id}
+                data-space-room-button={id}
                 onClick={() => p.onSelectRoom(id)}
               >
                 <strong>
                   {String(room().index + 1).padStart(2, "0")} · {room().name}
                 </strong>
               </Button>
-              <Show when={room().beacon}>
-                <Badge tone="privileged">● {tr("Attention")}</Badge>
+              <Show when={counts().running}>
+                <Badge tone="accent">
+                  {tr("Running")} {counts().running}
+                </Badge>
+              </Show>
+              <Show when={counts().attention}>
+                <Badge tone="privileged">
+                  {tr("Attention")} {counts().attention}
+                </Badge>
               </Show>
               <Show when={p.floor.you?.projectId === id}>
                 <Badge tone="accent">YOU</Badge>
@@ -220,7 +306,9 @@ export function Space2DFloor(p: Space2DFloorProps) {
             <div data-space-zone="worktree-desks" class="grid min-w-0 gap-2">
               <ById
                 by={threadKey}
-                each={[...room().worktreeDesks].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))}
+                each={room()
+                  .worktreeDesks.filter(showPair)
+                  .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))}
               >
                 {(desk) => (
                   <Card padding="sm" tone="inset" data-space-desk-slot={desk().index}>
@@ -252,7 +340,10 @@ export function Space2DFloor(p: Space2DFloorProps) {
                           ● {studio().lock.held ? tr("LOCKED (1 writer)") : tr("Available")}
                         </Badge>
                       </div>
-                      <ById by={threadKey} each={studio().agents.filter((a) => !waiting(a))}>
+                      <ById
+                        by={threadKey}
+                        each={studio().agents.filter((a) => !waiting(a) && showPair(a))}
+                      >
                         {pair}
                       </ById>
                       <ById
@@ -296,6 +387,26 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 );
               }}
             </ById>
+            <Show when={shelf().length}>
+              <details
+                data-space-shelved="true"
+                open={
+                  shelf().some(
+                    (a) =>
+                      a.threadId === p.selectedThreadId ||
+                      a.threadId === located() ||
+                      a.threadId === p.floor.you?.threadId,
+                  ) || active()
+                }
+              >
+                <summary>{t("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
+                <div class={row}>
+                  <ById by={threadKey} each={shelf()}>
+                    {(a) => pill(a)}
+                  </ById>
+                </div>
+              </details>
+            </Show>
             <ById by={(b) => b.id} each={room().booths}>
               {(b) => (
                 <Card
@@ -331,10 +442,18 @@ export function Space2DFloor(p: Space2DFloorProps) {
     );
   }
   return (
-    <div
+    <fieldset
+      aria-label={tr("Space")}
+      ref={root}
+      onKeyDown={(e) => {
+        if (directoryShortcut(e)) {
+          e.preventDefault();
+          setDirectory(true);
+        }
+      }}
       data-space-floor="true"
       data-space-renderer="2d"
-      class="grid min-w-0 items-start gap-4 p-3"
+      class="m-0 border-0 grid min-w-0 items-start gap-4 p-3"
       style={{
         "grid-template-columns":
           "repeat(auto-fill,minmax(min(100%,max(20rem,calc(25% - 0.75rem))),1fr))",
@@ -343,6 +462,33 @@ export function Space2DFloor(p: Space2DFloorProps) {
           "repeating-linear-gradient(30deg,var(--bg-canvas) 0 23px,var(--border-subtle) 23px 24px)",
       }}
     >
+      <div class={row} style={{ "grid-column": "1 / -1" }}>
+        <Button size="sm" data-space-open-directory="true" onClick={() => setDirectory(true)}>
+          {tr("Find room or agent…")}
+        </Button>
+        <For each={["all", "active"] as const}>
+          {(mode) => (
+            <Button
+              size="sm"
+              variant={active() === (mode === "active") ? "primary" : "secondary"}
+              data-space-2d-filter={mode}
+              aria-pressed={active() === (mode === "active")}
+              onClick={() => {
+                setLocated(undefined);
+                setActive(mode === "active");
+              }}
+            >
+              {mode === "all" ? tr("All") : tr("Active & Attention")}
+            </Button>
+          )}
+        </For>
+        <Show when={hidden()}>
+          <small>{t("{p0} hidden", { p0: hidden() })}</small>
+        </Show>
+        <Show when={directory()}>
+          <SpaceDirectoryDialog {...p} close={() => setDirectory(false)} locate={locate} />
+        </Show>
+      </div>
       <ById
         by={(r) => r.projectId}
         each={rooms()}
@@ -350,6 +496,6 @@ export function Space2DFloor(p: Space2DFloorProps) {
       >
         {project}
       </ById>
-    </div>
+    </fieldset>
   );
 }

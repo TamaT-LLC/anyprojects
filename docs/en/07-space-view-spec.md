@@ -85,3 +85,13 @@ Rooms measure 16 × 12 and share a floor with 1.5 units between rooms. Doorways 
 Colors come from UI tokens. Only Eco orbs use model family colors. Room edges dim when quiet and brighten during activity. Attention and errors also light a beacon. Outer, middle and inner seat rings indicate selection, proximity and status respectively. Overhead markers show a sign for attention, an exclamation mark for errors, a dot for running and a dash for completion. Selection, proximity and status updates reuse the furniture.
 
 Local avatar settings accept .vrm drops anywhere on a card. Enter a model ID directly or choose from trimmed, deduplicated suggestions. The library lists usage and identifies the slots and models that deletion will clear.
+
+### Finding rooms and completed work
+
+Press `/` on the floor or choose Find room or agent… `[data-space-open-directory]`. Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. Shelved agents and booths take you to their room in 3D. Open `[data-space-directory-open]` or Enter opens the drawer. Enter in the search field uses the first result.
+
+Each 2D room shows Running and Attention counts. The default for `[data-space-2d-filter]` is All. Active & Attention retains the Command Desk, selection, YOU, attention items, lock waiters, agents celebrating completion and Compare booths. N and Shift+N focus attention items.
+
+Completed & Chats `[data-space-shelved]` groups idle and completed Chats. When desks, studios and booths exceed eight stations, completed Workers move to the shelf in order of oldest update, prioritizing those without conflicts. Review pairs, studio occupants, Compare candidates, agents needing attention, lock participants and selected existing desks stay in place. Vacancies leave shelved Workers on the shelf. Opening a shelved agent from the roster or directory adds no desk. Activity or attention restores their seat.
+
+The synchronized drawer groups Compare, changes and full thread actions in a row. Follow `[data-space-related-thread]` to visible review partners, lock holders and waiters, conflict peers and the Coordinator in the same room. A redacted holder shows only “In use by another writer”.

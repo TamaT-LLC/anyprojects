@@ -95,6 +95,11 @@ export function inspectSpace(doc: Document) {
 }
 
 const activateSpace = registerCustomAction("activateSpace", async (doc, _win, selector: string) => {
+  const dialog = doc.querySelector<HTMLDialogElement>("dialog[open]");
+  if (dialog) {
+    dialog.close();
+    return;
+  }
   const button = doc.querySelector<HTMLButtonElement>(selector);
   if (button && !button.closest("[hidden],[inert]")) button.click();
 });

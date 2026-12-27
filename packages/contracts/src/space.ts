@@ -100,6 +100,7 @@ export function buildSpaceFloorViewModel(input: {
   focusedProjectId: string | null;
   selectedThreadId: string | null;
   maxFullAvatars?: number;
+  previousShelvedIds?: ReadonlySet<string>;
   previousSlots?: SpaceSlots;
   variants?: Readonly<Record<string, string>>;
 }) {
@@ -157,6 +158,13 @@ export function buildSpaceFloorViewModel(input: {
     ),
     lod: full.has(t.id) ? "full" : "orb",
   });
+  const shelvedIds = new Set<string>();
+  const locked = new Set(
+    Object.values(input.folderLocksByRepoId).flatMap((l) => [
+      l.ownerThreadId,
+      ...(l.waitingThreadIds ?? []),
+    ]),
+  );
   const rooms = projects.map((p) => {
     const local = threads.filter((t) => t.projectId === p.id);
     const repos = input.repositorySummaries.filter((r) => r.projectId === p.id);
@@ -188,9 +196,39 @@ export function buildSpaceFloorViewModel(input: {
       attached.add(t.id);
     }
     const paired = (t: ProjectThreadSummary) => attached.has(t.id);
-    const workers = occupants.filter(
+    const standalone = occupants.filter(
       (t) => t.role !== "coordinator" && !paired(t) && !studios.some((s) => s.id === t.repoId),
     );
+    const eligible = standalone.filter(
+      (t) =>
+        !reviewers.has(t.id) &&
+        !attention(t) &&
+        !locked.has(t.id) &&
+        (t.id !== input.selectedThreadId ||
+          input.previousSlots?.desks[p.id]?.[`thread:${t.id}`] === undefined),
+    );
+    const completed: ProjectThreadSummary[] = [];
+    let excess = studios.length + standalone.length + booths.length - 8;
+    for (const t of eligible) {
+      if (
+        (t.role === "chat" && (t.status === "idle" || t.status === "completed")) ||
+        (t.role === "worker" && t.status === "completed" && input.previousShelvedIds?.has(t.id))
+      ) {
+        shelvedIds.add(t.id);
+        excess--;
+      } else if (t.role === "worker" && t.status === "completed") completed.push(t);
+    }
+    completed.sort(
+      (a, b) =>
+        Number(a.conflictCount > 0) - Number(b.conflictCount > 0) ||
+        a.updatedAt - b.updatedAt ||
+        a.id.localeCompare(b.id),
+    );
+    for (const t of completed.slice(0, Math.max(0, excess))) shelvedIds.add(t.id);
+    const workers = standalone.filter((t) => !shelvedIds.has(t.id));
+    const shelved = standalone
+      .filter((t) => shelvedIds.has(t.id))
+      .map((t) => ({ ...avatar(t), lod: "orb" as const }));
     const keys = [
       ...studios.map((r) => `folder:${r.id}`),
       ...workers.map((t) => `thread:${t.id}`),
@@ -209,6 +247,7 @@ export function buildSpaceFloorViewModel(input: {
       index,
       x: index % 4,
       y: Math.floor(index / 4),
+      shelved,
       beacon: local.some(attention),
       commandDesk: occupants.filter((t) => t.role === "coordinator").map(seat),
       worktreeDesks: workers.map((t) => ({
@@ -229,6 +268,7 @@ export function buildSpaceFloorViewModel(input: {
   });
   return {
     rooms,
+    shelvedIds: shelvedIds as ReadonlySet<string>,
     you: you ? { ...you, lod: budget > 0 ? "full" : "orb" } : null,
     slots: { rooms: slots, desks },
   };

@@ -16,7 +16,10 @@ import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { expect, it, onTestFinished } from "vitest";
-import { deriveSpaceAgentState } from "../src/components/space/space-meta.js";
+import {
+  buildSpaceAttentionQueue,
+  deriveSpaceAgentState,
+} from "../src/components/space/space-meta.js";
 import { getBundledVrmaBinary, getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
 
 function parse(bytes: Uint8Array) {
@@ -214,6 +217,7 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
       expect(html).not.toContain('<div aria-hidden="true"');
       expect(html).toMatch(/desk-slot="0".*desk-slot="2"/s);
       const pressed = html.match(/<button[^>]*aria-pressed="true"[^>]*>.*?<\/button>/gs) ?? [];
+      expect(pressed.shift()).toContain('data-space-2d-filter="all"');
       expect(pressed).toHaveLength(2);
       expect(pressed[0]).toContain("Alpha");
       expect(pressed[1]).toContain('data-space-thread-id="code"');
@@ -272,7 +276,8 @@ import {render} from "solid-js/web"
 import {createSignal} from "solid-js"
 import {Space2DFloor} from "./components/space/Space2DFloor"
 const [props,setProps]=createSignal(${JSON.stringify(snapshot("review"))})
-render(()=><Space2DFloor {...props()} onSelectAgent={()=>setProps(${JSON.stringify(snapshot("code"))})}/>,document.getElementById("root"))
+let opened;
+render(()=><Space2DFloor {...props()} onSelectAgent={(_,id)=>{opened=id;setProps(${JSON.stringify(snapshot("code"))})}}/>,document.getElementById("root"))
 const buttons=()=>Array.from(document.querySelectorAll("[data-space-thread-id]"))
 const before=buttons()
 const code=document.querySelector('[data-space-thread-id="code"]')
@@ -288,9 +293,21 @@ if(code.dataset.spaceLod!=="full"||code.getAttribute("aria-pressed")!=="true")th
 setProps(${JSON.stringify(snapshot("code", true))})
 check()
 if(code.dataset.spaceState!=="error"||document.querySelector("section").ariaLabel!=="Updated")throw Error("state stale")
+const slash=()=>code.dispatchEvent(new KeyboardEvent("keydown",{key:"/",bubbles:true}))
+slash()
+document.querySelector('[data-space-directory-locate="queue"]').click()
+queueMicrotask(()=>{
+if(document.activeElement?.dataset.spaceThreadId!=="queue"||opened!=="code")throw Error("2D Locate")
+slash()
+const search=document.querySelector("[data-space-directory-search]")
+search.value="WRITER"
+search.dispatchEvent(new Event("input",{bubbles:true}))
+search.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
+if(opened!=="writer"||document.querySelector("dialog[open]"))throw Error("2D Open")
 setProps({...props(),floor:{rooms:[],you:null}})
 if(buttons().length)throw Error("room not removed")
 document.body.textContent="focus preserved"
+})
 `;
 async function runSpaceFixture() {
   const temp = await mkdtemp(join(tmpdir(), "space-chrome-"));
@@ -351,3 +368,41 @@ it.skipIf(!chrome)(
   runSpaceFixture,
   60_000,
 );
+it("混雑した部屋の棚は選択・退席で揺れず、要対応の Chat は復席する", () => {
+  const threads = Array.from({ length: 12 }, (_, i) =>
+    worker(`w${i}`, {
+      updatedAt: i,
+      status: i < 6 ? "completed" : "running",
+      conflictCount: i === 0 ? 1 : 0,
+    }),
+  );
+  const chat = worker("chat", { role: "chat", status: "idle" });
+  const input = {
+    projects: [{ id: "p", name: "P" }],
+    repositorySummaries: [],
+    arenaSummaries: [],
+    folderLocksByRepoId: {},
+    focusedProjectId: "p",
+    selectedThreadId: null,
+    threadSummaries: [...threads, chat],
+  };
+  const first = buildSpaceFloorViewModel(input);
+  expect(first.rooms[0]?.worktreeDesks).toHaveLength(8);
+  expect([...first.shelvedIds].sort()).toEqual(["chat", "w1", "w2", "w3", "w4"]);
+  const selected = {
+    ...input,
+    previousSlots: first.slots,
+    previousShelvedIds: first.shelvedIds,
+    selectedThreadId: "w1",
+  };
+  expect(buildSpaceFloorViewModel(selected).slots).toEqual(first.slots);
+  const fewer = buildSpaceFloorViewModel({
+    ...selected,
+    threadSummaries: input.threadSummaries.filter((t) => t.id !== "w11"),
+  });
+  expect(fewer.shelvedIds).toEqual(first.shelvedIds);
+  const active = worker("chat", { role: "chat", status: "needs_input" });
+  const next = buildSpaceFloorViewModel({ ...selected, threadSummaries: [...threads, active] });
+  expect(next.rooms[0]?.worktreeDesks.some((a) => a.threadId === "chat")).toBe(true);
+  expect(buildSpaceAttentionQueue(next, { chat: active })[0]?.threadId).toBe("chat");
+});

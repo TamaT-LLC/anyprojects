@@ -1097,14 +1097,21 @@ export function createSpaceStage(
     input?.onProximity?.(target);
   }
   function jump(target: SpaceTarget) {
-    const a = office.people.find((person) => person.threadId === target.threadId);
-    if (!a) return;
+    const room = office.rooms.find((r) => r.id === target.projectId);
+    const person = target.threadId
+      ? office.people.find(
+          (a) => a.projectId === target.projectId && a.threadId === target.threadId,
+        )
+      : undefined;
+    if (!room || (target.threadId && !person)) return;
+    const center = person ?? room;
     clearArrows();
     manualYou = manualCamera = true;
     destination = target;
     publishProximity(target);
-    walk(a.x, a.z + 1.9 * a.scale);
-    goal.set(a.x, a.z, Math.max(view.z, Math.min(width / 12, height / 10)));
+    if (person) walk(person.x, person.z + 1.9 * person.scale);
+    else walk(room.x + 2.1, room.z + 1.4);
+    goal.set(center.x, center.z, Math.max(view.z, Math.min(width / 12, height / 10)));
     loop.refresh();
   }
   function resize() {
@@ -1660,7 +1667,7 @@ export function createSpaceStage(
       canvas.closest("[inert], [hidden]") ||
       document.querySelector("dialog[open]") ||
       el?.closest(
-        'input, textarea, select, [contenteditable="true"], [contenteditable=""], #ap-right, [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"], [role="radiogroup"], [role="slider"], [role="tree"]',
+        'input, textarea, select, [data-space-open-directory], [contenteditable="true"], [contenteditable=""], #ap-right, [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"], [role="radiogroup"], [role="slider"], [role="tree"]',
       ) ||
       (el?.closest("#ap-left") && !el.closest("[data-space-nav]"))
     );

@@ -18,7 +18,8 @@ import type {
   StageView,
 } from "../../space/vrm-stage-runtime.js";
 import { Icon } from "../Icon.js";
-import { Badge, Button, Card, Notice, Select } from "../ui/index.js";
+import { Badge, Button, Card, Notice } from "../ui/index.js";
+import { directoryShortcut, SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
 import {
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
@@ -27,7 +28,6 @@ import {
   spaceIcon,
   spaceText,
 } from "./space-meta.js";
-
 export interface Space3DStageProps extends StageInput {
   bindStageView?: (read: (() => StageView) | undefined) => void;
   takeStageView?: () => StageView | null | undefined;
@@ -246,6 +246,7 @@ export function Space3DStage(p: Space3DStageProps) {
         ),
       ),
   );
+  const [directory, setDirectory] = createSignal(false);
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
     if (a?.threadId) onSelectAgent(a.projectId, a.threadId);
@@ -259,6 +260,12 @@ export function Space3DStage(p: Space3DStageProps) {
     >
       <canvas
         ref={canvas}
+        onKeyDown={(e) => {
+          if (directoryShortcut(e)) {
+            e.preventDefault();
+            setDirectory(true);
+          }
+        }}
         tabIndex={0}
         class="absolute inset-0 h-full w-full"
         aria-label={tr(
@@ -428,34 +435,29 @@ export function Space3DStage(p: Space3DStageProps) {
           class="absolute flex flex-wrap items-center justify-between gap-2 p-2"
           style={{ inset: "auto 0 0" }}
         >
-          <Select
-            aria-label={tr("Go to room or agent")}
-            style={{ width: "13rem", "max-width": "100%" }}
-            value=""
-            onChange={(e) => {
-              const value = e.currentTarget.value;
-              e.currentTarget.value = "";
-              if (value.startsWith("r:")) onSelectRoom(value.slice(2));
-              else if (value) select(value.slice(2));
-            }}
-          >
-            <option value="">{tr("Room or agent…")}</option>
-            <ById each={layout()?.rooms}>
-              {(roomId, r) => (
-                <optgroup label={r().name}>
-                  <option value={`r:${roomId}`}>{r().name}</option>
-                  <ById each={layout()?.people.filter((a) => a.threadId && a.projectId === roomId)}>
-                    {(id, a) => (
-                      <option value={`a:${id}`}>
-                        {formatSpaceSlotLabel(a().slot, p.locale)} · {p.summariesById[id]?.title} ·{" "}
-                        {formatSpaceStateLabel(a().state.state, p.locale)}
-                      </option>
-                    )}
-                  </ById>
-                </optgroup>
-              )}
-            </ById>
-          </Select>
+          <Button size="sm" data-space-open-directory="true" onClick={() => setDirectory(true)}>
+            {tr("Find room or agent…")}
+          </Button>
+          <Show when={directory()}>
+            <SpaceDirectoryDialog
+              {...p}
+              onSelectRoom={onSelectRoom}
+              onSelectAgent={onSelectAgent}
+              onSelectBooth={(pid, id) => snapshot()?.input.onSelectBooth?.(pid, id)}
+              close={() => setDirectory(false)}
+              locate={(target) => {
+                origin = "jump";
+                readyStage()?.jump({
+                  projectId: target.projectId,
+                  threadId:
+                    target.threadId && !p.floor.shelvedIds.has(target.threadId)
+                      ? target.threadId
+                      : null,
+                });
+                canvas.focus({ preventScroll: true });
+              }}
+            />
+          </Show>
           <Show when={proximateTarget()}>
             {(target) => (
               <Card

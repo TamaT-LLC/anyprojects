@@ -81,6 +81,7 @@ export function roomSeats(r: Floor["rooms"][number]) {
     ...r.booths.flatMap((b) =>
       b.candidates.map((a) => ({ threadId: a.threadId, deskSlot: b.index ?? -1 })),
     ),
+    ...r.shelved.map((a) => ({ threadId: a.threadId, deskSlot: 1_000_000 })),
   ];
 }
 export function buildSpaceAttentionQueue(

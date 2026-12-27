@@ -643,6 +643,7 @@ import {Space3DStage} from "./components/space/Space3DStage";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
+initial.floor.shelvedIds=new Set(initial.floor.rooms.flatMap(r=>r.shelved.map(a=>a.threadId)));
 const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
 let readView,restore,latestReqGen=0;let pairTarget=null;const [jump,setJump]=createSignal(visual==="startup"?{projectId:"p",threadId:"ask"}:undefined);
 const [opened,setOpened]=createSignal(false);
@@ -785,9 +786,9 @@ function checkYouWalk(){
     setProjection(updated);
     settle();
     assert(String(up)===String(pos()),"background snap "+JSON.stringify([up,pos(),readView()]));
-    get("[data-space-floor] select").focus();
+    get("[data-space-open-directory]").focus();
     tap("ArrowDown");
-    assert(String(up)===String(pos()),"select moved YOU");
+    assert(String(up)===String(pos()),"directory moved YOU");
     room.focus();
     const dialog=document.createElement("dialog");
     document.body.append(dialog);
@@ -888,11 +889,32 @@ lead.click();settle();setJump(undefined);pairTarget=null;
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
-  assert(get('option[value="a:code"]').textContent.includes("Codex"),"HUD family");
+  const generation=latestReqGen;
+  const withFilters=structuredClone(projection());
+  withFilters.readyArenas=new Set(["ab"]);
+  withFilters.summariesById.code.conflictCount=1;
+  setProjection(withFilters);
+  get("[data-space-open-directory]").click();
+  const search=get("dialog[open] [data-space-directory-search]");
+  assert(search&&get("dialog[open]").textContent.includes("Codex"),"directory family");
+  for(const f of ["attention","ready","conflicts","waiting","all"]){
+    const chip=get('[data-space-directory-filter="'+f+'"]');
+    chip.click();
+    assert(chip.getAttribute("aria-pressed")==="true","filter "+f);
+    const result={attention:"ask",ready:"ab",conflicts:"code",waiting:"queue",all:"lead"}[f];
+    assert(get('[data-space-directory-open="'+result+'"]'),"missing "+f);
+    if(f!=="all")assert(!get('[data-space-directory-open="lead"]'),"unexpected lead "+f);
+  }
+  search.value="CoDeX";search.dispatchEvent(new Event("input",{bubbles:true}));
+  get('[data-space-directory-locate="code"]').click();
+  assert(!get("dialog[open]")&&latestReqGen===generation,"Locate subscribed");
+  get("[data-space-open-directory]").click();
+  get('[data-space-directory-open="lead"]').click();
+  assert(latestReqGen===generation+1&&selected==="lead","Open missed subscription");
   assert(!get("[data-space-floor]").outerHTML.includes("a26a47fc-b82d-47a2-b83a-d7d65a127994"),"HUD asset ID");
   const room=get('[data-space-project-id="p"]'),agent=get('[data-space-thread-id="lead"]');
   const studio=get('[data-space-zone="studio"]'),lock=get("[data-space-folder-locked]");
-  const select=get("[data-space-floor] select"),option=get('option[value="a:lead"]');
+  const select=get("[data-space-open-directory]");
   const nodes=()=>Array.from(document.querySelectorAll("[data-space-floor] :is(button, select, optgroup, option, [data-space-zone])"));
   const before=nodes();
   for(const focused of [agent,room,select]){
@@ -908,7 +930,7 @@ function checkProjection(){
     assert(before.length===after.length && before.every((el,i)=>el===after[i]),"HUD node replaced");
     assert(document.activeElement===focused,"HUD lost focus");
     assert(studio.contains(lock) && lock.dataset.spaceFolderLocked===String(studioState.held),"desk label stale");
-    assert(room.textContent.includes(next.floor.rooms[0].name) && option.textContent.includes(next.summariesById.lead.title),"HUD stale");
+    assert(room.textContent.includes(next.floor.rooms[0].name) && agent.textContent.includes(next.summariesById.lead.title),"HUD stale");
   }
 }
 async function checkFallback(){
@@ -973,9 +995,9 @@ async function run(){
  if(visual==="startup"){
     assert(!selected&&get("[data-space-context-dock]")?.innerText.includes("ask"),"pending jump lost");
     assert(document.activeElement===get("canvas"),"pending jump focus");
-    get("[data-space-floor] select").focus();
+    get("[data-space-open-directory]").focus();
     setProjection(structuredClone(projection()));
-    assert(document.activeElement===get("[data-space-floor] select"),"jump replayed");
+    assert(document.activeElement===get("[data-space-open-directory]"),"jump replayed");
     return;
   }
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
