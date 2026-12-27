@@ -168,6 +168,7 @@ export function WorkspaceHeader(props: {
   onOpenUsage?: (anchor: HTMLElement) => void;
 }) {
   const hostLabel = useContext(HostLabelContext);
+  const focusLabel = () => (props.space.canReturn() ? tr("Back to Space") : tr("Focus in Space"));
   const inSpace = () => props.space.open();
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
   const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
@@ -340,14 +341,16 @@ export function WorkspaceHeader(props: {
         <Show when={!inSpace()}>
           <Show when={props.projectName !== undefined}>
             <Button
-              size="icon"
+              size={props.space.canReturn() ? "sm" : "icon"}
               variant="ghost"
               data-focus-in-space="true"
-              aria-label={tr("Focus in Space")}
-              title={tr("Focus in Space")}
+              aria-label={focusLabel()}
+              title={focusLabel()}
               onClick={props.onFocusInSpace}
             >
-              <Icon name={Blocks} size={17} />
+              <Show when={props.space.canReturn()} fallback={<Icon name={Blocks} size={17} />}>
+                {focusLabel()}
+              </Show>
             </Button>
           </Show>
           <Show when={props.canEdit && !props.panels.left()}>

@@ -24,6 +24,7 @@ interface Harness {
   space: SpaceController;
   store: WorkspaceStore;
   send: (data: unknown) => void;
+  calls: string[][];
   subscriptions: Extract<ClientFrame, { t: "subscribe" }>[];
   reconnect: () => void;
   setHost: (id: string) => void;
@@ -49,6 +50,7 @@ beforeAll(async () => {
     import {createSpaceController} from "/src/space/controller.ts";
     import {WorkspaceHeader} from "/src/components/WorkspaceHeader.tsx";
     import {SpaceStage} from "/src/components/space/SpaceStage.tsx";
+    import {ResumeContext} from "/src/components/ProjectActivity.tsx";
     import {SpaceThreadDrawer} from "/src/components/space/SpaceThreadDrawer.tsx";
     import {setLocalePreference} from "/src/i18n/index.ts";
     export {createHostSessionPool as createPool} from "/src/host-session-pool.ts";
@@ -58,6 +60,8 @@ beforeAll(async () => {
       const noop=()=>{};
       const [host,setHost]=createSignal("local");
       const [drawer,setDrawer]=createSignal(false);
+const calls=[];
+const [drafts,setDrafts]=createSignal({});
       const subscriptions=[];
       const socket={readyState:1,close:noop,send(raw){
         const frame=JSON.parse(raw);
@@ -72,18 +76,23 @@ beforeAll(async () => {
         return [
           createComponent(WorkspaceHeader,{
             space,panels:{left:()=>true,right:drawer},projectName:"Alpha",connected:true,
-            onFocusInSpace:()=>space.enter(store.state.projectId,store.state.selectedThreadId),
+            onFocusInSpace:()=>space.canReturn()?space.returnToSpace(()=>setDrawer(true)):space.enter(store.state.projectId,store.state.selectedThreadId),
             onExitSpace:space.close
           }),
           createComponent(Show,{get when(){return space.open()},get children(){
             return createComponent(SpaceStage,{space,get summaries(){return store.state.threadSummaries},onOpenDrawer:()=>setDrawer(true)});
           }}),
           createComponent(Show,{get when(){return drawer()},get children(){
-            return createComponent(SpaceThreadDrawer,{space,store,privileged:ws.privileged,onResolvePermission,onOpenFull:space.close});
+            const interrupted=id=>store.state.threads[id]?.role==="worker"&&store.state.threads[id]?.status==="idle"&&store.state.threadSummaries[id]?.interruptedByRestart;
+return createComponent(ResumeContext.Provider,{value:{interrupted,canResume:interrupted,onResumeInterruptedThread:id=>calls.push(["resume",id])},get children(){
+return createComponent(SpaceThreadDrawer,{space,store,privileged:ws.privileged,onResolvePermission,
+getDraft:id=>drafts()[id]??"",setDraft:(id,value)=>setDrafts(d=>({...d,[id]:value})),hasAttachments:()=>false,
+canSendPrompt:()=>true,onSendPrompt:(...args)=>!!calls.push(["send",...args]),onCancelTurn:(...args)=>calls.push(["stop",...args]),
+onOpenCompare:id=>space.leaveForDetail(()=>store.selectArena(id),id),onOpenFull:()=>space.leaveForDetail(()=>store.selectArena(null))})}});
           }}),
         ];
       },root);
-      return {root,space,store,subscriptions,setHost,reconnect(){ws.switchEndpoint({url:"ws://localhost/ws",localToken:"apl_test",resetSubscription:true,initialProjectId:"A"});socket.onopen({})},send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();if(!runtime){ws.dispose();store.dispose()}}};
+      return {root,space,store,calls,subscriptions,setHost,reconnect(){ws.switchEndpoint({url:"ws://localhost/ws",localToken:"apl_test",resetSubscription:true,initialProjectId:"A"});socket.onopen({})},send(frame){socket.onmessage({data:JSON.stringify(frame)})},dispose(){unmount();if(!runtime){ws.dispose();store.dispose()}}};
     }
   `;
   const result = await build({
@@ -542,6 +551,7 @@ it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期�
   const { space, agent, by, send, approve, resolve, subscriptions, decisions, root } = setup();
   space.enter();
   agent("a");
+  const staleSend = by("data-space-reply-send");
   const a1 = approve();
   const first = space.stamp();
   agent("b");
@@ -552,6 +562,13 @@ it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期�
     collectNodes(
       root,
       (n) => !!n.props["data-item-gen"] || !!n.props["data-space-open-full-thread"],
+    ),
+  ).toHaveLength(0);
+  expect(by("data-space-reply-send").props.disabled).toBe(true);
+  expect(
+    collectNodes(
+      root,
+      (n) => !!n.props["data-space-reply-resume"] || !!n.props["data-space-reply-stop"],
     ),
   ).toHaveLength(0);
   expect(by("data-space-drawer-syncing")).toBeDefined();
@@ -569,6 +586,11 @@ it("A₁ → B₂ → A₃ で解除済みの決裁を再実行せず、同期�
   expect(space.stamp()?.itemGen).toBe(3);
   expect(first && space.canAct(first)).toBe(false);
   expect(second && space.canAct(second)).toBe(false);
+  (by("data-space-reply-input").props.onInput as (e: unknown) => void)({
+    currentTarget: { value: "draft" },
+  });
+  click(staleSend);
+  expect(by("data-space-reply-input").props.value).toBe("draft");
   click(a1);
   click(b2);
   expect(resolve).not.toHaveBeenCalled();
@@ -871,4 +893,114 @@ it("初回取得失敗後も設定を開くたびに再取得し最新の割当�
     space.setAvatarsOpen(false);
   }
   expect(get).toHaveBeenCalledTimes(3);
+});
+
+it("返信の宛先と下書きを維持し、コマンドと IME 確定では送信しない", () => {
+  const { space, agent, by, calls } = setup();
+  space.enter();
+  agent("a");
+  const input = by("data-space-reply-input");
+  const type = (value: string) =>
+    (input.props.onInput as (e: unknown) => void)({ currentTarget: { value } });
+  const enter = (isComposing = false) =>
+    (input.props.onKeyDown as (e: unknown) => void)({
+      key: "Enter",
+      isComposing,
+      preventDefault: vi.fn(),
+    });
+  type(" /help");
+  enter();
+  expect(calls).toEqual([]);
+  type("確認");
+  enter(true);
+  expect(calls).toEqual([]);
+  space.select("A", "a");
+  expect(by("data-space-reply-input")).toBe(input);
+  click(by("data-space-open-full-thread"));
+  expect(getText(by("data-focus-in-space"))).toContain("Back to Space");
+  click(by("data-focus-in-space"));
+  expect(by("data-space-reply-input").props.value).toBe("確認");
+  click(by("data-space-reply-send"));
+  expect(calls).toEqual([["send", "A", "a", "確認"]]);
+  expect(by("data-space-reply-input").props.value).toBe("");
+});
+it("最新ターンだけ停止し、再起動中断の Worker は Space 内で再開する", () => {
+  const { space, by, calls, send, agent } = setup();
+  const frame = snapshot("A");
+  Object.assign(frame.state.threads.a ?? {}, { role: "worker", status: "idle" });
+  Object.assign(frame.state.threadSummaries.a ?? {}, {
+    role: "worker",
+    status: "idle",
+    pendingPermissionCount: 0,
+  });
+  const turn = { id: "first", threadId: "a", status: "streaming", startedAt: 10, ordinal: 1 };
+  send({ ...frame, state: { ...frame.state, turns: { first: turn } } });
+  space.enter();
+  agent("a");
+  const old = by("data-space-reply-stop");
+  send({
+    ...frame,
+    state: { ...frame.state, turns: { second: { ...turn, id: "second", ordinal: 2 } } },
+  });
+  click(old);
+  expect(calls).toEqual([]);
+  click(by("data-space-reply-stop"));
+  expect(calls).toEqual([["stop", "A", "a", "second"]]);
+  Object.assign(frame.state.threadSummaries.a ?? {}, { interruptedByRestart: true });
+  send(frame);
+  click(by("data-space-reply-resume"));
+  expect(calls.at(-1)).toEqual(["resume", "a"]);
+  expect(space.open()).toBe(true);
+});
+it("2D で要対応を前後に巡回し、入力中の N を無視する", () => {
+  const { space, by, send } = setup();
+  const frame = snapshot("A");
+  send({
+    t: "threadSummaries",
+    summaries: Object.values(frame.state.threadSummaries).map((t) => ({ ...t, conflictCount: 2 })),
+  });
+  space.enter();
+  expect(getText(by("data-space-thread-id", "a"))).toContain("Conflicts 2");
+  const key = (shiftKey: boolean, inside = false) =>
+    (by("data-space-motion", "live").props.onKeyDown as (e: unknown) => void)({
+      key: "n",
+      shiftKey,
+      preventDefault: vi.fn(),
+      target: { closest: () => inside },
+    });
+  key(false);
+  expect(space.jump()?.threadId).toBe("a");
+  key(false, true);
+  expect(space.jump()?.threadId).toBe("a");
+  key(true);
+  expect(space.jump()?.threadId).toBe("b");
+});
+it("Compare の候補から比較画面へ移り、新世代で部屋に戻る", () => {
+  const { space, by, send, store } = setup();
+  const frame = snapshot("A");
+  const arena = {
+    id: "arena",
+    projectId: "A",
+    status: "ready",
+    engines: ["codex"],
+    workerThreadIds: ["a"],
+    title: "sample",
+  };
+  send({ ...frame, state: { ...frame.state, arenas: { arena } } });
+  send({
+    t: "threadSummaries",
+    summaries: Object.values(frame.state.threadSummaries),
+    arenaSummaries: [{ ...arena, candidateThreadIds: ["a"] }],
+  });
+  space.enter();
+  click(by("data-space-booth-id", "arena"));
+  expect(space.selectedArenaId()).toBe("arena");
+  expect(by("data-space-roster-thread", "a")).toBeDefined();
+  const gen = space.latestReqGen();
+  click(by("data-space-open-compare", "arena"));
+  expect(store.state.selectedArenaId).toBe("arena");
+  click(by("data-focus-in-space"));
+  expect(space.latestReqGen()).toBeGreaterThan(gen);
+  expect(space.selectedArenaId()).toBe("arena");
+  expect(by("data-space-room-roster")).toBeDefined();
 });

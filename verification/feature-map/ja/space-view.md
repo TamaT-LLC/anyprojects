@@ -19,13 +19,17 @@
 
 `[data-space-thread-id]` を選ぶと `#ap-right #tab-thread` が開く。`[data-space-drawer-syncing]` の表示中は決裁できない。同期後は `[data-space-thread-drawer]` で直近のメッセージとツール呼び出し、権限の承認待ち、特権コマンドの個別確認、エージェントの質問を確認できる。自由入力や対話画面は **スレッドを全画面で開く**（`[data-space-open-full-thread]`）から使う。**戻る**（`[data-exit-space]`）やサイドバーの移動でも Space を終了する。
 
+短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
+
+2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+
 ## 検証する
 
 `spaceShellAndDrawerIntegrity` で左右のサイドバー、フロア上の決裁ボタンが 0 個であること、決裁可能なドロワーの対象の一致を確認する。`exercisesSpaceView` でモード切替、エージェント選択、同じスレッドへの復帰を確認する。検証用データには Release planning の部屋、notes フォルダ、初期の Compare が含まれる。
 
 ## YOU と Context Dock
 
-矢印キーで歩くか、フロアにフォーカスして N（次）または Shift+N（前）を押す。ヘッダの「要対応」でも特権、承認、質問・操作画面、エラーの順に移動できる。2D では対象の名札にフォーカスする。移動だけでは購読も `data-space-request-generation` も変わらない。
+矢印キーで歩くか、フロアにフォーカスして N（次）または Shift+N（前）を押す。2D と 3D で共通の順序を使う。まず人の入力が必要な特権、承認、質問・操作画面・Worker 以外の入力待ちを順に巡る。次に確認が必要な Worker の入力待ち、ブロック・失敗・再起動中断を巡る。対象が解決したら直前の位置から続ける。再起動中断でもビーコンが点灯し、アバターを優先表示する。2D では対象の名札にフォーカスする。移動だけでは購読も `data-space-request-generation` も変わらない。
 
 Context Dock の `[data-space-dock-open]` または Enter で、現在の位置と倍率を保って担当者か部屋を開く。部屋では `[data-space-roster-thread]` から担当者を選ぶ。同じ対象で再度 Enter を押すとドロワー本体にフォーカスする。「次の要対応を開く」は購読も切り替える。決裁後に自動で次へ進まない。同期後に停止理由、Markdown 本文、折りたたんだ思考と連続する完了ツールを表示する。変更は `[data-space-open-changes]` から確認する。
 

@@ -1,5 +1,6 @@
 import {
   type buildSpaceFloorViewModel,
+  classifySpaceAttention,
   type ProjectThreadSummary,
   resolveSpaceAvatarSlot,
   SPACE_AVATAR_SLOTS,
@@ -14,24 +15,15 @@ export function deriveSpaceAgentState(
   nowMs: number,
   until: Readonly<Record<string, number>> = {},
 ) {
-  if (
-    [
-      t.pendingPermissionCount,
-      t.pendingPrivilegedCount,
-      t.pendingInteractiveCount,
-      t.pendingElicitationCount,
-    ].some((n) => (n ?? 0) > 0) ||
-    t.status === "needs_input" ||
-    t.status === "awaiting_permission"
-  )
+  const tier = classifySpaceAttention(t);
+  if (tier === "needs_human" || t.status === "needs_input")
     return {
       state: "needs_human",
       motion: "hand_raise",
       tone: "privileged",
       isPrivileged: (t.pendingPrivilegedCount ?? 0) > 0,
     } as const;
-  if (t.interruptedByRestart || t.status === "failed" || t.status === "blocked")
-    return { state: "error", motion: "idle", tone: "danger" } as const;
+  if (tier === "needs_review") return { state: "error", motion: "idle", tone: "danger" } as const;
   if (Object.values(locks).some((l) => l.waitingThreadIds?.includes(t.id)))
     return { state: "waiting_lock", motion: "idle", tone: "neutral" } as const;
   if (t.status === "running")
@@ -94,15 +86,14 @@ export function roomSeats(r: Floor["rooms"][number]) {
 export function buildSpaceAttentionQueue(
   floor: Floor,
   summaries: Readonly<Record<string, ProjectThreadSummary>>,
-  locks: Readonly<Record<string, SpaceFolderLockEntry>>,
 ) {
   return floor.rooms
     .flatMap((r) =>
       roomSeats(r).flatMap(({ threadId, deskSlot }) => {
         const t = summaries[threadId];
         if (!t) return [];
-        const { state } = deriveSpaceAgentState(t, locks, 0);
-        if (state !== "needs_human" && state !== "error") return [];
+        const tier = classifySpaceAttention(t);
+        if (!tier) return [];
         return [
           {
             threadId,
@@ -110,11 +101,13 @@ export function buildSpaceAttentionQueue(
             room: r.index,
             deskSlot,
             priority:
-              state === "error"
-                ? 3
-                : t.pendingPrivilegedCount
+              tier === "needs_review"
+                ? t.status === "needs_input"
+                  ? 3
+                  : 4
+                : (t.pendingPrivilegedCount ?? 0) > 0
                   ? 0
-                  : t.pendingPermissionCount || t.status === "awaiting_permission"
+                  : t.pendingPermissionCount > 0 || t.status === "awaiting_permission"
                     ? 1
                     : 2,
           },
@@ -133,11 +126,12 @@ export function cycleAttention(
   queue: ReturnType<typeof buildSpaceAttentionQueue>,
   cursor: string | null,
   step: 1 | -1 = 1,
+  previousIndex = 0,
 ) {
+  if (!queue.length) return;
   const i = queue.findIndex((a) => a.threadId === cursor);
-  return queue[
-    i < 0 ? (step === 1 ? 0 : queue.length - 1) : (i + step + queue.length) % queue.length
-  ];
+  const next = i >= 0 ? i + step : previousIndex + (step === 1 ? 0 : -1);
+  return queue[(next + queue.length) % queue.length];
 }
 type Point = { x: number; z: number };
 export type SpaceTarget = { projectId: string; threadId: string | null };

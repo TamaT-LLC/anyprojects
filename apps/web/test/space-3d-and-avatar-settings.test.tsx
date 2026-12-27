@@ -383,8 +383,13 @@ it("特権、承認、質問、エラーの順に両方向へ循環し、順番�
   Object.assign(s.orb0, { pendingPrivilegedCount: 1 });
   Object.assign(s.code, { pendingElicitationCount: 1 });
   Object.assign(s.lead, { interruptedByRestart: true });
-  const queue = buildSpaceAttentionQueue(floor, s, {});
+  const queue = buildSpaceAttentionQueue(floor, s);
   expect(queue.map((a) => a.threadId)).toEqual(["orb0", "ask", "code", "lead"]);
+  const resolved = queue.filter((a) => a.threadId !== "ask");
+  expect(cycleAttention(resolved, "ask", 1, 1)?.threadId).toBe("code");
+  expect(cycleAttention(resolved, "ask", -1, 1)?.threadId).toBe("orb0");
+  Object.assign(s.two, { role: "worker", status: "needs_input" });
+  expect(buildSpaceAttentionQueue(floor, s).map((a) => a.priority)).toEqual([0, 1, 2, 3, 4]);
   expect(cycleAttention(queue, "lead")?.threadId).toBe("orb0");
   expect(cycleAttention(queue, "orb0", -1)?.threadId).toBe("lead");
   expect(deriveSpaceAgentState(s.ask, {}, 0)).toMatchObject({
@@ -963,18 +968,25 @@ async function run(){
       const msg={id:"msg",kind:"message",role:"assistant",threadId:"lead",turnId:"turn",status:"complete",text:ja?"### 検証結果\\n**12 件**のテストが通りました。\\n- 検索結果を確認\\n- 配色を確認":"### Verification results\\n**12 tests** passed.\\n- Check search results\\n- Review contrast"};
       const tools=Array.from({length:16},(_,i)=>({kind:"toolCall",id:"tool"+i,threadId:"lead",status:"completed",toolName:"test"}));
       const items=[msg,{...msg,id:"note",role:"thought"},...tools];
-      const [state,update]=createStore({threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}});
+      const [state,update]=createStore({latestTurnIdByThread:{},turns:{},threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}});
       const panel=document.createElement("aside");panel.id="ap-right";panel.className="p-4";panel.style.cssText="width:380px;background:var(--bg-panel)";
       if(visual){document.body.style.display="flex";get("#root").style.flex="1"}
       document.body.append(panel);
-      const closeDrawer=render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+      const [ready,setReady]=createSignal(true),[draft,setDraft]=createSignal("");
+const closeDrawer=render(()=><SpaceThreadDrawer getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
       assert(get("[data-space-stop-reason]")&&get("[data-space-timeline] .ap-md-heading")&&panel.querySelectorAll("details").length>=2,"drawer groups");
     if(!visual){
+const reply=get("[data-space-reply-input]");
+reply.focus();reply.value="draft";reply.dispatchEvent(new Event("input",{bubbles:true}));
 const expanded=[...panel.querySelectorAll("details")];expanded.forEach(el=>el.open=true);
 update("items","msg","text","Updated");
 update("items","next",{...msg,id:"next",status:"streaming"});
 update("timeline","lead",ids=>[...ids,"next"]);
 assert(expanded.every(el=>el.isConnected&&el.open)&&get('[data-space-message="next"]'),"details remounted");
+setReady(false);
+assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-reply-send]").disabled,"reply lost on sync");
+setReady(true);
+assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
 closeDrawer();panel.remove();
 }
 }

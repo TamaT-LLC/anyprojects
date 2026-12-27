@@ -19,7 +19,17 @@ import {
 import type { WorkspaceWsClient } from "../ws-client.js";
 import type { SpaceAvatarState } from "./vrm-stage-runtime.js";
 
+interface LastView {
+  hostId: string;
+  projectId: string;
+  threadId: string | null;
+  arenaId: string | null;
+  drawerOpen: boolean;
+  scrollTop2d: number;
+  stageView?: { youX: number; youZ: number; goalX: number; goalY: number; zoom: number } | null;
+}
 interface Selection {
+  arenaId?: string | null;
   hostId: string;
   projectId: string;
   threadId: string | null;
@@ -139,7 +149,8 @@ export function createSpaceController(
   let generation = 0;
   const targetProjectId = () => selection()?.projectId ?? null;
   const selectedThreadId = () => selection()?.threadId ?? null;
-  const latestReqGen = () => selection()?.generation ?? 0;
+  const [overviewGeneration, setOverviewGeneration] = createSignal(0);
+  const latestReqGen = () => selection()?.generation ?? overviewGeneration();
   const projection = createMemo(
     (
       previous:
@@ -166,18 +177,85 @@ export function createSpaceController(
     },
   );
   const floor = () => projection().floor;
-  const queue = createMemo(() =>
-    buildSpaceAttentionQueue(floor(), state.threadSummaries, state.spaceFolderLocksByRepoId),
-  );
+  const queue = createMemo(() => buildSpaceAttentionQueue(floor(), state.threadSummaries));
   const readyArenas = createMemo(
     () => new Set(state.spaceArenaSummaries.filter((a) => a.status === "ready").map((a) => a.id)),
   );
   const [jump, setJump] = createSignal<{ threadId: string; projectId: string }>();
   let cursor: string | null = null;
+  let cursorIndex = 0;
+  let selectionIndex = 0;
+  const position = (id: string | null) => queue().findIndex((a) => a.threadId === id);
+  createEffect(() => {
+    const i = position(cursor);
+    if (i >= 0) cursorIndex = i;
+    const k = position(selectedThreadId());
+    if (k >= 0) selectionIndex = k;
+  });
+  const [lastView, setLastView] = createSignal<LastView>();
+  const selectedArenaId = () => selection()?.arenaId ?? null;
+  let view: Pick<LastView, "scrollTop2d" | "stageView"> = { scrollTop2d: 0 };
+  let restoring = false;
+  function canReturn() {
+    const v = lastView();
+    return (
+      !!v &&
+      !open() &&
+      v.hostId === currentHostId() &&
+      v.projectId === state.projectId &&
+      !state.composingChat &&
+      state.selectedArenaId === v.arenaId &&
+      (!v.threadId ||
+        state.selectedThreadId === v.threadId ||
+        !isActiveThread(state.threadSummaries[v.threadId], v.projectId))
+    );
+  }
+  createEffect(() => {
+    if (lastView() && !canReturn()) setLastView(undefined);
+  });
+  function leaveForDetail(navigate: () => void, arenaId: string | null = null) {
+    const item = selection();
+    if (!item) return;
+    batch(() => {
+      setLastView({
+        ...view,
+        hostId: item.hostId,
+        projectId: item.projectId,
+        threadId: item.threadId,
+        arenaId,
+        drawerOpen: true,
+      });
+      close();
+      navigate();
+    });
+  }
+  function returnToSpace(openDrawer: () => void) {
+    const v = lastView();
+    if (!v || !canReturn()) return;
+    batch(() => {
+      const room = floor().rooms.find((r) => r.projectId === v.projectId);
+      const tid =
+        v.threadId && isActiveThread(state.threadSummaries[v.threadId], v.projectId)
+          ? v.threadId
+          : null;
+      const arena = room?.booths.find((b) => b.id === v.arenaId);
+      enter(room?.projectId, tid, arena?.id);
+      if (!room) setOverviewGeneration(++generation);
+      view = { scrollTop2d: v.scrollTop2d, stageView: v.stageView ?? null };
+      restoring = true;
+      if (room && v.drawerOpen) openDrawer();
+    });
+  }
   function nextAttention(step: 1 | -1 = 1, openThread = false) {
-    const target = cycleAttention(queue(), openThread ? selectedThreadId() : cursor, step);
+    const target = cycleAttention(
+      queue(),
+      openThread ? selectedThreadId() : cursor,
+      step,
+      openThread ? selectionIndex : cursorIndex,
+    );
     if (!target || (openThread && ws.spaceRequest())) return;
     cursor = target.threadId;
+    cursorIndex = position(cursor);
     batch(() => {
       if (openThread) select(target.projectId, target.threadId);
       setJump({ ...target });
@@ -187,6 +265,7 @@ export function createSpaceController(
 
   function close() {
     cursor = null;
+    setOverviewGeneration(0);
     setJump(undefined);
     setAvatarsOpen(false);
     setOpen(false);
@@ -214,12 +293,16 @@ export function createSpaceController(
     on(
       currentHostId,
       (hostId) => {
+        setLastView(undefined);
         setAvatarsOpen(false);
         setSelection(undefined);
         resetTab();
         setFallback(undefined);
         setRenderer(loadSpaceRenderer(hostId ?? ""));
         generation = 0;
+        setOverviewGeneration(0);
+        view = { scrollTop2d: 0 };
+        restoring = false;
         setMotion(loadSpaceMotion(hostId ?? ""));
       },
       { defer: true },
@@ -227,14 +310,15 @@ export function createSpaceController(
   );
   onCleanup(close);
 
-  function select(projectId: string, threadId: string | null) {
+  function select(projectId: string, threadId: string | null, arenaId: string | null = null) {
+    selectionIndex = cursorIndex = Math.max(0, position(threadId));
     cursor = threadId;
     setJump(undefined);
     const hostId = currentHostId();
     if (!hostId) return;
     const switching = state.projectId !== projectId || state.loadedProjectId !== projectId;
     batch(() => {
-      setSelection({ hostId, projectId, threadId, generation: ++generation });
+      setSelection({ hostId, projectId, threadId, arenaId, generation: ++generation });
       if (threadId) store.selectProjectThread(projectId, threadId);
       else store.selectProject(projectId);
       // A → B → A の場合も HostRuntime の購読と同じキーで一度だけ全量を要求する。
@@ -242,7 +326,15 @@ export function createSpaceController(
         ws.setSubscription(projectId, state.selectedThreadId ? [state.selectedThreadId] : [], true);
     });
   }
-  function enter(projectId?: string, threadId: string | null = null) {
+  function enter(
+    projectId?: string,
+    threadId: string | null = null,
+    arenaId: string | null = null,
+  ) {
+    setLastView(undefined);
+    view = { scrollTop2d: 0 };
+    restoring = false;
+    selectionIndex = cursorIndex = 0;
     cursor = threadId;
     setJump(undefined);
     batch(() => {
@@ -252,7 +344,7 @@ export function createSpaceController(
       if (!projectId || !hostId) setSelection(undefined);
       else if (state.composingChat && state.projectId === projectId && !threadId)
         setSelection({ hostId, projectId, threadId: null, generation: ++generation });
-      else select(projectId, threadId);
+      else select(projectId, threadId, arenaId);
     });
   }
 
@@ -342,6 +434,7 @@ export function createSpaceController(
       !!projectId &&
       !!threadId &&
       active !== null &&
+      !state.composingChat &&
       stamp() === item &&
       canExecuteSpaceDrawerAction({
         ...item,
@@ -364,6 +457,17 @@ export function createSpaceController(
     enter,
     close,
     attachView,
+    selectedArenaId,
+    canReturn,
+    leaveForDetail,
+    returnToSpace,
+    saveScroll: (top: number) => {
+      view.scrollTop2d = top;
+    },
+    saveStageView: (value: NonNullable<LastView["stageView"]>) => {
+      view.stageView = value;
+    },
+    restoredView: () => (restoring ? view : null),
     select,
     queue,
     jump,

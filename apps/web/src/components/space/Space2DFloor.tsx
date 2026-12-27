@@ -47,6 +47,7 @@ export interface Space2DFloorProps {
   locale: UiLocale;
   selectedThreadId: string | null;
   focusedProjectId: string | null;
+  onSelectBooth?: (projectId: string, arenaId: string) => void;
   onSelectRoom: (projectId: string) => void;
   onSelectAgent: (projectId: string, threadId: string) => void;
   onRequestNewWorker?: (projectId: string) => void;
@@ -133,6 +134,11 @@ export function Space2DFloor(p: Space2DFloorProps) {
                   {summary().title}
                 </span>
                 <Badge tone={state().tone}>{formatSpaceStateLabel(state().state, p.locale)}</Badge>
+                <Show when={summary().conflictCount > 0}>
+                  <Badge tone="danger">
+                    {tr("Conflicts")} {summary().conflictCount}
+                  </Badge>
+                </Show>
                 <Show when={p.floor.you?.threadId === a().threadId}>
                   <Badge tone="accent">YOU</Badge>
                 </Show>
@@ -301,12 +307,16 @@ export function Space2DFloor(p: Space2DFloorProps) {
                     "border-color": "var(--accent-border)",
                   }}
                 >
-                  <strong>
+                  <Button
+                    data-space-booth-id={b().id}
+                    style={touch}
+                    onClick={() => p.onSelectBooth?.(id, b().id)}
+                  >
                     Compare {(b().index ?? 0) + 1}{" "}
                     <Show when={p.readyArenas?.has(b().id)}>
                       <Badge tone="privileged">{tr("Ready for selection")}</Badge>
                     </Show>
-                  </strong>
+                  </Button>
                   <div class={row}>
                     <ById by={threadKey} each={b().candidates}>
                       {(a) => <div class="min-w-0 flex-1">{pill(a)}</div>}

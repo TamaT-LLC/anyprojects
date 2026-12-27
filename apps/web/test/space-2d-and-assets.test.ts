@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   buildSpaceFloorViewModel,
+  classifySpaceAttention,
   type ProjectThreadSummary,
   SPACE_AVATAR_SLOTS,
   validateVrmGlbBinary,
@@ -94,6 +95,28 @@ function worker(id: string, fields: Partial<ProjectThreadSummary> = {}): Project
     ...fields,
   };
 }
+it("再起動で中断した待機 Worker にビーコンと優先 LOD を割り当てる", () => {
+  const idle = worker("z", { status: "idle", interruptedByRestart: true });
+  expect(classifySpaceAttention(idle)).toBe("needs_review");
+  expect(classifySpaceAttention({ ...idle, pendingInteractiveCount: 1 })).toBe("needs_human");
+  expect(classifySpaceAttention(worker("w", { status: "needs_input" }))).toBe("needs_review");
+  expect(classifySpaceAttention(worker("c", { role: "chat", status: "needs_input" }))).toBe(
+    "needs_human",
+  );
+  const floor = buildSpaceFloorViewModel({
+    projects: [{ id: "p", name: "p" }],
+    threadSummaries: [worker("a"), idle],
+    repositorySummaries: [],
+    arenaSummaries: [],
+    folderLocksByRepoId: {},
+    focusedProjectId: null,
+    selectedThreadId: null,
+    maxFullAvatars: 1,
+  });
+  expect(floor.rooms[0]?.beacon).toBe(true);
+  expect(floor.rooms[0]?.worktreeDesks.find((t) => t.threadId === "z")?.lod).toBe("full");
+  expect(floor.rooms[0]?.worktreeDesks.find((t) => t.threadId === "a")?.lod).toBe("orb");
+});
 const locks = { folder: { held: true, ownerThreadId: "writer", waitingThreadIds: ["queue"] } };
 it("要対応、異常、待機、実行、完了の順に判定する", () => {
   const state = (fields: Partial<ProjectThreadSummary>) =>

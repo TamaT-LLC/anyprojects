@@ -19,13 +19,17 @@ Choose **Space** at the top of the sidebar (`#ap-left [data-space-nav]`). Its ba
 
 Select `[data-space-thread-id]` to open `#ap-right #tab-thread`. While `[data-space-drawer-syncing]` is present, decisions are unavailable. After synchronization, `[data-space-thread-drawer]` shows recent messages and tool calls, pending permissions, individual privileged commands and agent questions. Use **Open full thread** (`[data-space-open-full-thread]`) to write a message or open an interactive surface. **Back** (`[data-exit-space]`) and sidebar navigation also leave Space.
 
+Quick reply `[data-space-reply-input]` shares the full thread draft and keeps focus and text during resynchronization. Enter sends, Shift+Enter inserts a line break and IME composition never sends. Use the full thread for attachments and slash commands outside Chat. Send, Stop `[data-space-reply-stop]` and Resume `[data-space-reply-resume]` require synchronization. Stop targets only the latest live turn shown. Resume applies only to idle Workers interrupted by a restart.
+
+Select a 2D or 3D Compare booth `[data-space-booth-id]` to inspect each candidate’s model, status and conflicts. Choose Open Compare `[data-space-open-compare]` after the room synchronizes. Only opening Compare here or the full thread from the drawer enables Back to Space `[data-focus-in-space]`. It restores the selection, drawer and 2D scroll position with a fresh subscription generation. Changing Host or navigating elsewhere clears this memory.
+
 ## Verify
 
 `spaceShellAndDrawerIntegrity` checks both sidebars, the absence of floor approvals and the identity of actionable drawer items. `exercisesSpaceView` follows the mode switch, agent selection and return to the same thread. The harness includes the Release planning room, the notes folder and the default comparison.
 
 ## YOU and the Context Dock
 
-Walk with the arrow keys. With the canvas focused, press N for the next agent or Shift+N for the previous one. The Attention button also cycles through privileged commands, approvals, questions or interactive surfaces, then errors. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
+Walk with the arrow keys. Focus either floor and press N or Shift+N to cycle forward or backward. Human input comes first in order of privilege, approval, then questions, interactive surfaces and non-Worker input requests. Review follows with Worker input requests, then blocked, failed or restart-interrupted threads. Continue from the previous position when an item resolves. Restart interruptions light the beacon and receive avatar priority. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
 
 Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
 

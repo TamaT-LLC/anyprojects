@@ -3,9 +3,10 @@ import {
   pendingInteractiveSurfaces,
   type TimelineItem,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, For, on, onCleanup, Show, useContext } from "solid-js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
+import { isLiveTurn } from "../../running-turn.js";
 import type { SpaceController } from "../../space/controller.js";
 import { isPrivilegedTerminal, type WorkspaceStore } from "../../store.js";
 import { groupCompletedSteps } from "../../timeline-groups.js";
@@ -19,7 +20,8 @@ import { Icon } from "../Icon.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { PermissionCard } from "../PermissionCard.js";
 import { PrivilegedCommandCard } from "../PrivilegedCommandCard.js";
-import { Badge, Button, Card, CodeWell, Notice } from "../ui/index.js";
+import { ResumeContext } from "../ProjectActivity.js";
+import { Badge, Button, Card, CodeWell, Notice, Textarea } from "../ui/index.js";
 import {
   deriveSpaceAgentState,
   formatSpaceRoleLabel,
@@ -76,6 +78,13 @@ export function SpaceThreadDrawer(props: {
   drafts: ElicitationDraftManager;
   submitting: boolean;
   onOpenDiff: (tid: string) => void;
+  getDraft: (tid: string) => string;
+  setDraft: (tid: string, value: string) => void;
+  hasAttachments: (tid: string) => boolean;
+  canSendPrompt: (pid: string, tid: string) => boolean;
+  onSendPrompt: (pid: string, tid: string, text: string) => boolean;
+  onCancelTurn: (pid: string, tid: string, turnId: string) => void;
+  onOpenCompare: (arenaId: string) => void;
   onOpenFull: () => void;
   onResolvePermission: (id: string, decision: PermissionDecision) => void;
   onGrantFolder: (id: string, repoId: string, stillCurrent: () => boolean) => void;
@@ -85,6 +94,7 @@ export function SpaceThreadDrawer(props: {
 }) {
   const { space, store } = props;
   const { state } = store;
+  const resumeActions = useContext(ResumeContext);
   const summary = (id: string) => state.threadSummaries[id];
   const status = (id: string) => {
     const t = summary(id);
@@ -110,10 +120,25 @@ export function SpaceThreadDrawer(props: {
           </Badge>
           <EngineBadge engine={t().preferredEngine} compact />
           {t().executionModel}
+          <Show when={t().conflictCount > 0}>
+            <Badge tone="danger">
+              {tr("Conflicts")} {t().conflictCount}
+            </Badge>
+          </Show>
         </div>
       )}
     </Show>
   );
+  const booths = createMemo(() => {
+    const room = space.floor().rooms.find((r) => r.projectId === space.targetProjectId());
+    return [...(room?.booths ?? [])].sort(
+      (a, b) => Number(b.id === space.selectedArenaId()) - Number(a.id === space.selectedArenaId()),
+    );
+  });
+  const roomReady = () =>
+    !space.syncing() &&
+    space.activeSubGen() === space.latestReqGen() &&
+    state.loadedProjectId === space.targetProjectId();
   const roster = createMemo(() => {
     const room = space.floor().rooms.find((r) => r.projectId === space.targetProjectId());
     const rank = (id: string) =>
@@ -123,7 +148,10 @@ export function SpaceThreadDrawer(props: {
     return room
       ? roomSeats(room)
           .map((a) => a.threadId)
-          .filter((id) => summary(id))
+          .filter(
+            (id) =>
+              summary(id) && !booths().some((b) => b.candidates.some((c) => c.threadId === id)),
+          )
           .sort((a, b) => rank(a) - rank(b))
       : [];
   });
@@ -169,9 +197,60 @@ export function SpaceThreadDrawer(props: {
         fallback={
           <div class="grid gap-2" data-space-room-roster="true">
             <h2>{tr("Room roster")}</h2>
+            <Show when={space.targetProjectId() && !roomReady()}>
+              <p role="status" data-space-drawer-syncing="true">
+                {tr("Syncing…")}
+              </p>
+            </Show>
+            <For each={booths()}>
+              {(b) => {
+                const generation = space.latestReqGen();
+                const ready = () =>
+                  roomReady() &&
+                  generation === space.latestReqGen() &&
+                  !!state.arenas[b.id] &&
+                  booths().includes(b);
+                return (
+                  <Card padding="sm">
+                    <div class="grid min-w-0 gap-2">
+                      <strong>
+                        Compare {(b.index ?? 0) + 1} · {state.arenas[b.id]?.title}
+                      </strong>
+                      <For each={b.candidates}>
+                        {(candidate) => (
+                          <Button
+                            data-space-roster-thread={candidate.threadId}
+                            style={{ height: "auto", "white-space": "normal" }}
+                            onClick={() => {
+                              const t = summary(candidate.threadId);
+                              if (t) space.select(t.projectId, t.id);
+                            }}
+                          >
+                            {heading(candidate.threadId)}
+                          </Button>
+                        )}
+                      </For>
+                      <Button
+                        data-space-open-compare={b.id}
+                        disabled={!ready()}
+                        onClick={() => {
+                          if (ready()) props.onOpenCompare(b.id);
+                        }}
+                      >
+                        {tr("Open Compare")}
+                      </Button>
+                    </div>
+                  </Card>
+                );
+              }}
+            </For>
             <For
               each={roster()}
-              fallback={<p>{tr("Select an agent in Space to view its thread.")}</p>}
+              fallback={
+                <Show when={!booths().length}>
+                  <p>{tr("Select an agent in Space to view its thread.")}</p>
+                </Show>
+              }
             >
               {(id) => (
                 <Button
@@ -436,6 +515,128 @@ export function SpaceThreadDrawer(props: {
                       </Show>
                     )}
                   </For>
+                </div>
+              </div>
+            );
+          }}
+        </Show>
+        <Show keyed when={space.selectedThreadId()}>
+          {(tid) => {
+            let mounted = true;
+            onCleanup(() => {
+              mounted = false;
+            });
+            const draft = () => props.getDraft(tid);
+            const blocked = () =>
+              props.hasAttachments(tid) ||
+              (state.threads[tid]?.role !== "chat" && draft().trimStart().startsWith("/"));
+            const enabled = () => {
+              const item = synced();
+              return (
+                mounted &&
+                item?.itemThreadId === tid &&
+                space.canAct(item) &&
+                !blocked() &&
+                !!draft().trim() &&
+                props.canSendPrompt(item.itemProjectId, tid)
+              );
+            };
+            const send = () => {
+              const item = synced();
+              if (!item || !enabled()) return;
+              const text = draft();
+              if (props.onSendPrompt(item.itemProjectId, tid, text) && draft() === text)
+                props.setDraft(tid, "");
+            };
+            return (
+              <div
+                class="sticky bottom-0 mt-2 grid min-w-0 gap-2 py-2"
+                style={{ background: "var(--bg-panel)" }}
+              >
+                <Textarea
+                  data-space-reply-input="true"
+                  aria-label={tr("Quick reply")}
+                  placeholder={tr("Quick reply")}
+                  rows={2}
+                  class="min-w-0 w-full"
+                  style={{ "max-height": "7.5rem" }}
+                  value={draft()}
+                  onInput={(e) => props.setDraft(tid, e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                      e.preventDefault();
+                      if (!e.repeat) send();
+                    }
+                  }}
+                />
+                <Show when={blocked()}>
+                  <Notice>
+                    {tr("Open the full thread to send attachments or use slash commands.")}
+                  </Notice>
+                </Show>
+                <div class="flex flex-wrap justify-end gap-2">
+                  <Show
+                    keyed
+                    when={synced()}
+                    fallback={
+                      <Button variant="primary" data-space-reply-send="true" disabled>
+                        {tr("Send")}
+                      </Button>
+                    }
+                  >
+                    {(item) => {
+                      const live = () => {
+                        const turn = state.turns[state.latestTurnIdByThread[tid] ?? ""];
+                        return turn?.threadId === tid && isLiveTurn(turn) ? turn.id : undefined;
+                      };
+                      return (
+                        <>
+                          <Show keyed when={live()}>
+                            {(turnId) => (
+                              <Button
+                                data-space-reply-stop="true"
+                                disabled={
+                                  !space.canAct(item) || !store.isCommandAllowed("CancelTurn")
+                                }
+                                onClick={() => {
+                                  if (
+                                    space.canAct(item) &&
+                                    live() === turnId &&
+                                    store.isCommandAllowed("CancelTurn")
+                                  )
+                                    props.onCancelTurn(item.itemProjectId, tid, turnId);
+                                }}
+                              >
+                                {tr("Stop")}
+                              </Button>
+                            )}
+                          </Show>
+                          <Show when={resumeActions?.interrupted(tid)}>
+                            <Button
+                              data-space-reply-resume="true"
+                              disabled={!space.canAct(item) || !resumeActions?.canResume(tid)}
+                              onClick={() => {
+                                if (space.canAct(item) && resumeActions?.canResume(tid))
+                                  resumeActions.onResumeInterruptedThread(tid);
+                              }}
+                            >
+                              {tr("Resume")}
+                            </Button>
+                          </Show>
+                          <Button
+                            variant="primary"
+                            data-space-reply-send="true"
+                            disabled={!enabled()}
+                            onClick={() => {
+                              if (space.canAct(item)) send();
+                            }}
+                          >
+                            {tr("Send")}
+                          </Button>
+                        </>
+                      );
+                    }}
+                  </Show>
                 </div>
               </div>
             );

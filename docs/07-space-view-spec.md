@@ -30,6 +30,10 @@ threadSummaries は任意の repoId、additionalWriteRepoIds、arenaGroupId、re
 
 要求ごとに latestReqGen を増やし、旧カードを外す。loadedProjectId と targetProjectId、activeSubGen と latestReqGen がそれぞれ一致するまで決裁を無効にする。実行直前にもカードの Host、Project、Thread、購読世代を照合する。A₁ → B₂ → A₃ では A₁ の遅延応答も古いクリックも破棄する。
 
+短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
+
+2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+
 ## 5. アバターと描画予算（INV-SPC-003、INV-SPC-008）
 
 ドラッグ＆ドロップ枠は Claude / anthropic、Codex / openai、Gemini / google、Grok / xai、YOU / you の5つ。個別モデル指定、ファミリー枠（欠落時は engine と model から推定）、同梱の自作ローポリ人型 GLB の順に解決する。同梱 .vrma は typing、hand_raise、walk、celebrate、idle の5種。
@@ -64,7 +68,7 @@ PR-3 は日英 UI と Feature Map、Live / Eco 切替、Bombadil の `spaceShell
 
 ## YOU と Context Dock
 
-矢印キーで歩くか、フロアにフォーカスして N（次）または Shift+N（前）を押す。ヘッダの「要対応」でも特権、承認、質問・操作画面、エラーの順に移動できる。2D では対象の名札にフォーカスする。移動だけでは購読も `data-space-request-generation` も変わらない。
+矢印キーで歩くか、フロアにフォーカスして N（次）または Shift+N（前）を押す。2D と 3D で共通の順序を使う。まず人の入力が必要な特権、承認、質問・操作画面・Worker 以外の入力待ちを順に巡る。次に確認が必要な Worker の入力待ち、ブロック・失敗・再起動中断を巡る。対象が解決したら直前の位置から続ける。再起動中断でもビーコンが点灯し、アバターを優先表示する。2D では対象の名札にフォーカスする。移動だけでは購読も `data-space-request-generation` も変わらない。
 
 Context Dock の `[data-space-dock-open]` または Enter で、現在の位置と倍率を保って担当者か部屋を開く。部屋では `[data-space-roster-thread]` から担当者を選ぶ。同じ対象で再度 Enter を押すとドロワー本体にフォーカスする。「次の要対応を開く」は購読も切り替える。決裁後に自動で次へ進まない。同期後に停止理由、Markdown 本文、折りたたんだ思考と連続する完了ツールを表示する。変更は `[data-space-open-changes]` から確認する。
 

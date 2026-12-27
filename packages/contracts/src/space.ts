@@ -126,12 +126,7 @@ export function buildSpaceFloorViewModel(input: {
           slot: "you" as const,
         }
       : null;
-  const attention = (t: ProjectThreadSummary) =>
-    t.pendingPermissionCount > 0 ||
-    !!t.pendingElicitationCount ||
-    !!t.pendingPrivilegedCount ||
-    !!t.pendingInteractiveCount ||
-    ["needs_input", "awaiting_permission", "blocked", "failed"].includes(t.status);
+  const attention = (t: ProjectThreadSummary) => classifySpaceAttention(t) !== null;
   const priority = (t: ProjectThreadSummary) =>
     t.id === you?.threadId
       ? 0
@@ -544,4 +539,35 @@ export function validatedVrmVersion(
   } catch {
     return null;
   }
+}
+
+export function classifySpaceAttention(
+  t: Pick<
+    ProjectThreadSummary,
+    | "role"
+    | "status"
+    | "pendingPermissionCount"
+    | "pendingPrivilegedCount"
+    | "pendingElicitationCount"
+    | "pendingInteractiveCount"
+    | "interruptedByRestart"
+  >,
+): "needs_human" | "needs_review" | null {
+  if (
+    (t.pendingPrivilegedCount ?? 0) > 0 ||
+    t.pendingPermissionCount > 0 ||
+    (t.pendingElicitationCount ?? 0) > 0 ||
+    (t.pendingInteractiveCount ?? 0) > 0 ||
+    t.status === "awaiting_permission" ||
+    (t.status === "needs_input" && t.role !== "worker")
+  )
+    return "needs_human";
+  if (
+    t.status === "needs_input" ||
+    t.status === "blocked" ||
+    t.status === "failed" ||
+    t.interruptedByRestart
+  )
+    return "needs_review";
+  return null;
 }
