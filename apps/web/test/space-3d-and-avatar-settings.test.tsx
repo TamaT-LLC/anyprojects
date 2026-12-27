@@ -1119,6 +1119,20 @@ moved.floor.rooms[0].commandDesk=[];
 setProjection(moved);settle();
 assert(get('[data-space-thread-id="lead"]')&&!get("[data-space-context-dock]").innerText.includes("lead"),"stale arrival");
 enter();assert(selected==="p","moved agent "+selected);
+const shelved=structuredClone(moved);
+const shelfRoom=shelved.floor.rooms[0];
+for(const id of ["done1","done2"]){
+  shelved.summariesById[id]={...initial.summariesById.code,id,title:id,status:"completed"};
+  shelfRoom.shelved.push({threadId:id,slot:"openai",lod:"orb"});
+  shelved.floor.shelvedIds.add(id);
+}
+shelved.selectedThreadId="done1";
+shelved.floor.you.threadId="done1";
+setProjection(shelved);settle();
+const roomDock=get("[data-space-context-dock]")?.innerText;
+assert(roomDock?.includes(shelfRoom.name)&&roomDock.includes("Open room · Enter"),"shelved selection missed room "+roomDock);
+assert(roomDock.includes("Completed 2"),"shelved completions missing "+roomDock);
+selected="";enter();assert(selected==="p","shelved Enter opened "+selected);
 }finally{window.requestAnimationFrame=frame}
 return;
 }
