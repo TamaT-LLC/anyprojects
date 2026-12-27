@@ -551,6 +551,8 @@ export function Space3DStage(p: Space3DStageProps) {
                   "--card-padding": sameDrawer() ? "0" : undefined,
                   background: sameDrawer() ? "transparent" : undefined,
                   "border-color": sameDrawer() ? "transparent" : undefined,
+                  contain: sameDrawer() ? "none" : undefined,
+                  overflow: sameDrawer() ? "visible" : undefined,
                   "box-shadow": sameDrawer() ? "none" : undefined,
                 }}
               >

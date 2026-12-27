@@ -175,8 +175,10 @@
   flex: 1;
 }
 .ap-main {
-  isolation: isolate;
   container: workspace / inline-size;
+}
+.ap-main[data-space-view="true"] {
+  isolation: isolate;
 }
 .ap-icon,
 .ap-small,

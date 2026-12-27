@@ -961,7 +961,11 @@ function checkProjection(){
   const open=dock.querySelector("[data-space-dock-open]")
   assert(open.classList.contains("w-full")&&open.offsetWidth>=dock.clientWidth-1,"stacked action width")
   const clear=getComputedStyle(dock.firstElementChild).backgroundColor
-  const singleFrame=()=>{const style=getComputedStyle(dock);return style.borderTopColor===clear&&style.backgroundColor===clear&&style.boxShadow==="none"}
+  const singleFrame=()=>{
+    const style=getComputedStyle(dock)
+    return style.borderTopColor===clear&&style.backgroundColor===clear&&style.boxShadow==="none"
+      &&style.contain==="none"&&style.overflow==="visible"
+  }
   assert(singleFrame(),"stacked dock frame "+dock.style.cssText)
   hud.style.width="620px";resizeHud()
   assert(singleFrame()&&!open.classList.contains("w-full"),"wide dock frame")
@@ -1081,7 +1085,7 @@ async function run(){
    dispose()
    render(()=><div class="ap-root flex flex-col">
      <div class="ap-workspace">
-       <main class="ap-main"><Space2DFloor {...projection()}/></main>
+       <main class="ap-main" data-space-view="true"><Space2DFloor {...projection()}/></main>
        <div class="ap-backdrop"/>
        <aside id="ap-right" class="ap-inspector"/>
      </div>
@@ -1089,6 +1093,9 @@ async function run(){
    </div>,get("#root"))
    const main=get(".ap-main"),right=get("#ap-right"),bar=get("[data-space-toolbar]")
    assert(innerWidth===390&&getComputedStyle(main).isolation==="isolate","mobile isolation")
+   main.removeAttribute("data-space-view")
+   assert(getComputedStyle(main).isolation==="auto","non-Space isolation")
+   main.dataset.spaceView="true"
    const rect=bar.getBoundingClientRect()
    const hit=()=>document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)
    assert(right.contains(hit()),"toolbar above inspector")
@@ -1152,6 +1159,11 @@ if(visual==="hud"){
  hud.style.minHeight="40%"
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
  const plates=[...document.querySelectorAll("[data-space-thread-id]")].filter(el=>el.style.visibility==="visible")
+ const canvasRect=canvas.getBoundingClientRect()
+ for(const plate of plates){
+   const plateRect=plate.getBoundingClientRect()
+   assert(plateRect.left>=canvasRect.left+7.5&&plateRect.right<=canvasRect.right-7.5&&plateRect.top>=canvasRect.top+7.5,"nameplate inset "+plate.dataset.spaceThreadId)
+ }
  assert(hud.offsetHeight>76&&plates.length&&plates.every(el=>el.getBoundingClientRect().bottom<=hud.getBoundingClientRect().top-7),"wrapped HUD overlap")
  return
 }
