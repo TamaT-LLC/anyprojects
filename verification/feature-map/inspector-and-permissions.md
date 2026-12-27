@@ -1,14 +1,20 @@
-English | [日本語](./ja/permission-tray.md)
+English | [日本語](./ja/inspector-and-permissions.md)
 
-# Permission Approval Tray & Daemon Telemetry
+# Decisions and permissions
 
-## Changing permission modes
+Start at `#ap-right[hidden]`. Use `[data-open-inbox]` to open `#tab-inspector`. Blocking approvals take precedence over suggestions in the count. Worker reminders `[data-remind-disclosure]` and resolved history `[data-recent-decisions-disclosure]` start collapsed.
+
+Use the gear for `#tab-context`, `#tab-tasks`, `#tab-subs`, `#tab-settings` and `#tab-remote`. Unfiled chats offer only General and Remote. Expand `[data-manual-subscription-disclosure]` in Subscriptions for manual setup.
+
+## Permission Approval Tray & Daemon Telemetry
+
+### Changing permission modes
 
 1. Set the project default in Project settings or the Coordinator composer. The Coordinator remains read-only. The English settings selector is `select[aria-label="Default tool execution permissions"]`.
 2. In Worker and Chat threads choose standard approval, automatic approval within the worktree, or automatic approval for all permitted tools. Use project default clears the override. On mobile, check the effective default and explanation below the selector. Unfiled chats cannot inherit a project default. The English thread selector is `select[aria-label="Tool execution permissions"]`.
 3. The selector is disabled while disconnected, in supervisor mode and before chat creation. Read-only threads hide it. Automatic approval never expands permissions for untrusted turns such as external subscriptions.
 
-## Sub-features
+### Sub-features
 
 - Each card explains the requested action and shows the input, source and conversation. **Tool details** discloses the underlying tool. **Bulk actions** keeps trusted approvals separate from external requests. **Deny All** includes both.
 - Privileged permission and Decision cards show a badge, full input and a warning about individual approval and forced stopping in `[data-privileged-review]`. Supervisors see a disabled approval button and the reason, and can deny in the tray. Mode upgrade actions are hidden. Check the excluded count in `[data-privileged-excluded]` in Compare and Bulk actions. Deny All includes privileged requests.
@@ -20,7 +26,7 @@ English | [日本語](./ja/permission-tray.md)
 - `perm-recent-decisions`: Moves resolved permissions (`approved`, `denied`, `cancelled`, `expired`) into the `"Recent Decisions"` list and updates pending badge counts in both `LeftSidebar` and `RightInspector`.
 - `daemon-sync-telemetry`: Displays WebSocket status (`connected` / `connecting` / `reconnecting` / `disconnected`), endpoint URL, truncated `epoch`, monotonic `durable seq`, and latest turn status/checkpoint.
 
-## How to get to it (user POV)
+### How to get to it (user POV)
 
 1. Open **Inbox** or the approval notice above **Message**.
 2. Verify the badge counts individual requests. The Inbox total also includes pending proposals, handoffs, blocked threads and reviews.
@@ -29,7 +35,7 @@ English | [日本語](./ja/permission-tray.md)
 
 5. For connection diagnostics, open **Settings & status** or use **Project settings** in project details.
 
-## Driving it with harness
+### Driving it with harness
 
 - **Preconditions**:
   - Harness initializes with seed pending permission `perm-seed-01` (`shell.exec`) and emits additional pending `fs.write` permissions during `SendPrompt` turns (capped at 4 concurrent pending requests). Locate the initial card with `[data-permission-card="perm-seed-01"]`.
@@ -45,7 +51,7 @@ English | [日本語](./ja/permission-tray.md)
   2. Choose `[data-privileged-action="allow-once"]` or `[data-privileged-action="deny"]`. Both are disabled for supervisors and direct remote connections. The stub simulates execution and issues at most five requests including the seed.
   3. Enter a test value in `input[data-privileged-secret]` only for `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]`. Choose `submit` or `cancel` via `data-privileged-action`, check the terminal `data-privileged-status` and close with `dismiss`.
 
-## Invariants & Gotchas
+### Invariants & Gotchas
 
 - **Bombadil properties**: `privilegedCommandControlsValid`, `exercisesPrivilegedCommand`, `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
 - **Button symmetry**: Every pending permission card must render both `"Approve"` and `"Deny"` (`approveButtonCount === denyButtonCount`). Both buttons are disabled whenever `!isConnected`.

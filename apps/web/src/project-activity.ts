@@ -324,9 +324,9 @@ export function projectActivity(input: ActivityInput) {
     elicitations.length +
     failovers.length +
     waiting.length +
+    ready.length +
     blockingDecisionsCount;
-  const advisoryAttention =
-    proposals.length + ready.length + review.length + advisoryDecisionsCount;
+  const advisoryAttention = proposals.length + review.length + advisoryDecisionsCount;
   return {
     byId,
     threadSummaries: input.threadSummaries,
@@ -373,7 +373,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       kind: "privileged" as const,
       id: privileged.operationId,
       label: tr("Privileged command"),
-      action: tr("Open inbox"),
+      action: tr("Workspace decisions"),
     };
   let permCount = 0;
   let externalCount = 0;
@@ -479,7 +479,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       kind: "input" as const,
       id: waiting.id,
       label: `${waitingThreadLabel(waiting)} · ${waiting.title}`,
-      action: tr("Open chat"),
+      action: tr("Workspace decisions"),
     };
   const comparison = work.ready[0];
   if (comparison)
@@ -489,6 +489,8 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
       label: comparison.title,
       action: tr("Compare {p0} versions", { p0: comparison.workerThreadIds.length }),
     };
+  if (work.decisions?.length)
+    return { kind: "decision" as const, label: tr("Workspace decisions"), action: tr("Review") };
   const task = work.review[0];
   if (task)
     return {

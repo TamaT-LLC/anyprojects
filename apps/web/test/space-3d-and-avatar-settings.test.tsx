@@ -1450,6 +1450,10 @@ if(visual.includes("-")){
   const narrow=document.createElement("main");
   narrow.style.width="420px";document.body.append(narrow);
   const closeHeader=render(()=><WorkspaceHeader connected focusedProjectName="Studio" panels={{left:()=>true,right:()=>true}} space={{open:()=>true,queue:()=>[1],effectiveRenderer:()=>"3d",motion:()=>"eco"}}/>,narrow);
+  const view=narrow.querySelector("details[data-space-view-menu]");
+  assert(view&&!view.open,"View starts closed");
+  view.querySelector("summary[data-space-view-trigger]").click();
+  assert(view.open,"View opens");
   for(const selector of ["data-space-next-attention","data-space-open-avatars","data-space-renderer-mode","data-space-motion-mode","data-open-details","data-exit-space"]){
     const button=narrow.querySelector("["+selector+"]");
     assert(button.offsetWidth>0&&button.getBoundingClientRect().right<=narrow.getBoundingClientRect().right+1,"narrow "+selector);

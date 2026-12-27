@@ -1,14 +1,20 @@
-[English](../permission-tray.md) | 日本語
+[English](../inspector-and-permissions.md) | 日本語
 
-# 承認トレイとデーモンの稼働情報
+# 要対応と権限
 
-## 権限モードの変更
+初期状態は `#ap-right[hidden]`。ヘッダーの `[data-open-inbox]` で `#tab-inspector` を開く。作業を止めている承認待ちの件数が提案の件数より優先される。Worker の `[data-remind-disclosure]` と解決済み項目の `[data-recent-decisions-disclosure]` は初期状態で閉じる。
+
+歯車から `#tab-context`、`#tab-tasks`、`#tab-subs`、`#tab-settings`、`#tab-remote` を選べる。プロジェクトに属さないチャットは設定とリモート接続のみ。自動トリガーの `[data-manual-subscription-disclosure]` を開いて手動で追加する。
+
+## 承認トレイとデーモンの稼働情報
+
+### 権限モードの変更
 
 1. プロジェクト設定か Coordinator の入力欄でプロジェクトの既定値を指定する。Coordinator 自体は読み取り専用のまま。英語表示時の設定欄は `select[aria-label="Default tool execution permissions"]`。
 2. Worker とチャットの会話で、通常の承認、Worktree 内の自動承認、許可されたすべてのツールの自動承認を選ぶ。プロジェクト既定に戻すと個別指定が解除される。モバイルでは選択欄の下に有効な既定値と説明があることを確認する。未所属のチャットは既定値を継承できない。英語表示時の会話別の設定欄は `select[aria-label="Tool execution permissions"]`。
 3. 切断中、監督者モード、チャットの作成前は選択欄が無効になる。読み取り専用の会話では非表示になる。外部の自動トリガーなど、信頼できないターンの権限は自動承認で拡大しない。
 
-## 機能の詳細
+### 機能の詳細
 
 - 各カードには依頼された操作と入力、依頼元、会話が表示される。「ツールの詳細」で実際のツールを確認できる。「一括操作」では信頼済みの承認と外部要求を区別する。「すべて拒否」は両方を対象にする。
 - 特権要求では承認カードと Decision の `[data-privileged-review]` にバッジ、入力全文、個別承認と開始後の強制停止に関する注意を表示する。監督者では承認が無効で理由が表示され、承認トレイから拒否できる。自動承認への切り替えは表示しない。Compare と一括操作の `[data-privileged-excluded]` で除外件数を確認する。一括拒否には特権要求も含む。
@@ -20,7 +26,7 @@
 - `perm-recent-decisions` は処理済みの要求（`approved`、`denied`、`cancelled`、`expired`）を `"Recent Decisions"` に移し、`LeftSidebar` と `RightInspector` の保留件数を更新する。
 - `daemon-sync-telemetry` は WebSocket の状態（`connected`／`connecting`／`reconnecting`／`disconnected`）、接続先 URL、短縮した `epoch`、単調増加する `durable seq`、最新ターンの状態とチェックポイントを表示する。
 
-## 利用者の操作手順
+### 利用者の操作手順
 
 1. 「受信トレイ」または「メッセージ」欄の上の承認通知を開く。
 2. バッジが要求ごとに数えていることを確認する。受信トレイの合計には保留中の提案、引き継ぎ、作業が止まった会話、レビューも含まれる。
@@ -29,7 +35,7 @@
 
 5. 接続診断は「設定と状態」またはプロジェクト詳細の「プロジェクト設定」から開く。
 
-## 検証環境での操作手順
+### 検証環境での操作手順
 
 - 前提条件
   - 初期の承認待ちは `perm-seed-01`（`shell.exec`）。さらに `fs.write` の承認要求を `SendPrompt` のターン中に発行する。同時に保留できるのは4件まで。初期カードは `[data-permission-card="perm-seed-01"]` で特定する。
@@ -45,7 +51,7 @@
   2. `[data-privileged-action="allow-once"]` または `[data-privileged-action="deny"]` を選ぶ。監督者と直接リモート接続では両方が無効になる。スタブは実行を模擬し、初回を含めて最大5件発行する。
   3. `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]` のときだけ `input[data-privileged-secret]` にテスト値を入力する。`data-privileged-action` の `submit` または `cancel` を選び、`data-privileged-status` の終端を確認して `dismiss` で閉じる。
 
-## 不変条件と注意点
+### 不変条件と注意点
 
 - Bombadil の検査項目: `privilegedCommandControlsValid`、`exercisesPrivilegedCommand`、`permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
 - ボタンの対称性: 各承認待ちカードには必ず `"Approve"` と `"Deny"` の両方を表示する（`approveButtonCount === denyButtonCount`）。`!isConnected` のときは両方とも無効にする。

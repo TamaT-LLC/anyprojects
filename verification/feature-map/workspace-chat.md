@@ -8,7 +8,7 @@ English | [日本語](./ja/workspace-chat.md)
 - **New project** needs only a name. Use **+ Add repository** and **Add this folder** for each folder, then **Make primary** to select a Git repository or local folder. Workers edit local folders directly. Changes shows the path and manifest evidence. Examples populate a draft. Save a goal and select **Plan this goal** to request parallel work.
 - Every message has `data-message-id`, `data-message-role` and `data-message-status`. Consecutive completed tools in the same turn share a single expandable row. Failed, running and cancelled tools stay separate. **Stop Turn** is available during active turns with sufficient scope. Empty interrupted messages are hidden. Interrupted, failed, and empty completed turns render inline recovery banners with `button[data-turn-resume-button]` or `button[data-turn-retry-button]`. Completed workers can be archived individually via `button[data-archive-worker]` or in bulk via `button[data-cleanup-completed-workers]`. Restart-interrupted idle threads show `"Interrupted"` instead of `"Idle"`. Locate individual messages with `[data-message-id]`.
 - **Project progress** shows work in progress, queued work, and items that need attention. When no such items remain, only active Arena comparison buttons are shown. Select a task to open its thread, **Changes** to review it in place, or **Compare** for an Arena. Chat shows up to two active comparisons, counting the action above the composer. **View all … comparisons in Tasks** opens the full queue.
-- **Inbox** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.
+- **Attention** counts outstanding human decisions for this project independently of the coordinator's machine queue. The main composer suggests one action at a time. The priority order is approval, usage limit, input, comparison, task review, and proposed updates.
 
 ## How to get to it
 
@@ -20,7 +20,7 @@ For projects that are not loaded, notifications for `untrusted` approval request
 1. Open `/` to start an unfiled draft. Use **Toggle projects** to open the sidebar.
 2. Enter text in **Message**. Shift+Enter adds a newline. Enter sends after IME composition ends.
 3. Scroll up while streaming. The timeline holds the reading position until **Latest** or scrolling to the bottom resumes following.
-4. Choose **Add to project**, select a project and click **Add chat**. Check history, open the Coordinator and type a draft. Switching the review target in Changes must preserve the draft and `main[data-thread-id]`.
+4. Choose **Add to project**, select a project and click **Add chat**. Check history, open the Coordinator and type a draft. Switching the review target in Evidence must preserve the draft and `main[data-thread-id]`.
 5. Use **New worker** under Workers, fill `#new-worker-title` and add a thread. The count in `[data-worker-count]` matches the Worker rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
 
@@ -101,3 +101,43 @@ Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of 
 ### Silent background checks
 
 Consecutive silent turns share a closed `details[data-silent-turn-group="true"]`. A single check shows its headline when available. Expand it to inspect inputs, tools and replies. Select **Should have notified me** (`[data-flag-silent-turn]`) once per turn. Two flags among the latest 50 background turns propose briefing. New Cron schedules offer **Only wake when project or repo state changed (0 tokens when idle)**.
+
+## Composer and quick actions
+
+Check for at most one `[data-next-action-card]` immediately before `.ap-composer`. Open the permission chip and check the scope of `select[data-permission-mode-select]`. Use both ⌘K / Ctrl+K and `[data-open-command-palette]` to open Shared Context, Task Board and Compare. Check that /compare and /arena suggestions open the same dialog.
+
+## `/btw` Slash Commands & Reminders
+
+### Sub-features
+
+- `slash-command-composer`: Pure parser (`apps/web/src/slash-commands.ts`) intercepts `/btw [--engine <id>] [--read-only] [--from <threadId>] <prompt>`, `/ask [--engine <id>] <question>` (read-only alias), `/fork [--engine <id>] [title]`, and `/arena <engine1,engine2,...> <prompt>` from the composer, backed by quick hint pills above the textarea (`section[aria-label="Slash Command Hints"]`).
+- `btw-timeline-chips`: Renders non-blocking side-task completions in the Coordinator timeline as compact `btwChip` buttons (`button[data-btw-chip-id]`) displaying the `/btw` pill, `EngineBadge`, optional `read-only` badge, live `ThreadStatusDot` + status pill, title, and one-click jump to the spawned worker thread without waking or blocking the Coordinator.
+- `worker-remind-later`: Exposes a `section[aria-label="Remind Later"]` control in `RightInspector` on Worker threads with quick presets (`+15m`, `+1h`, `Tomorrow 9:00`) dispatching `ScheduleReminder`.
+- `reminders-sidebar-section`: Moves `reminded` worker threads out of Active Workers into a dedicated `section[aria-label="Reminders"]` in `LeftSidebar`, showing scheduled target time, optional note, thread jump, and a `"Wake"` (`CancelReminder`) button.
+
+### How to get to it (user POV)
+
+1. In the Coordinator composer, open **Commands** and choose a slash command (`/btw`, `/ask`, `/fork`, `/arena`) or type `/btw --engine codex --read-only Check token expiry` and press `Enter`.
+2. Observe a compact `btwChip` card appear directly in the Coordinator timeline (without starting a Coordinator turn); click the chip to open the `/btw` worker thread.
+3. Select any Worker thread in `LeftSidebar`, open the **Inbox** tab in `RightInspector`, and click `+15m`, `+1h`, or `Tomorrow 9:00` under `"Remind Later"`.
+4. Confirm the worker moves from `Workers` into `Reminders` in `LeftSidebar`, then click `"Wake"` to return it to Active Workers immediately.
+
+### Driving it with harness
+
+- **Preconditions**:
+  - Connected to `verification/bombadil/harness-server.mjs` with active project `proj-harness-01`.
+  - Seed fixture includes `thread-reminded-01` (`"Worker — Deferred Audit"`, `status: reminded`) in `section[aria-label="Reminders"]`.
+- **Scenario 1 — `/btw` and `/ask` non-blocking dispatch**:
+  1. Enter `/btw --engine codex --read-only Check Phase 4 chip rendering` into `main textarea` and click `"Send"`.
+  2. Confirm `harness-server.mjs` increments `btw_spawned`, broadcasts `thread.upserted` + `btw.spawned` without creating a Coordinator turn, and a `button[data-btw-chip-id]` renders in the Coordinator timeline with `data-btw-readonly="true"`.
+- **Scenario 2 — Wake & schedule Reminders**:
+  1. Open project navigation if hidden and locate `[data-reminder-thread="thread-reminded-01"]` inside `section[aria-label="Reminders"]` and click `button[data-reminder-wake]`.
+  2. Confirm `harness-server.mjs` increments `reminders_cancelled`, broadcasts `thread.upserted` with `status: "idle"`, and the thread moves back into Active Workers.
+  3. On a Worker thread in **Inbox**, click `button[data-remind-preset="15m"]` and confirm `reminders_scheduled` increments and the worker re-appears in `Reminders`.
+
+### Invariants & Gotchas
+
+- **Bombadil properties**: `exercisesBtwSlashCommand`, `exercisesReminders`, `threePaneShellIntegrity`, `noDuplicateMessageIds`, `noNaNOrUndefinedText`, `noConsoleErrors`, `noUncaughtExceptions`.
+- **No Coordinator wake on `/btw`**: `BtwRequested` never dispatches a Coordinator turn or inserts a `user` message into the Coordinator timeline; only `btwChip` is appended.
+- **Safe reminder timestamp formatting**: `formatReminderTime` guards against `null` and `NaN`, returning `"Scheduled"` so `noNaNOrUndefinedText` never trips.
+- **Inline slash syntax errors**: Malformed slash commands show a local inline hint (`[data-slash-error="true"]`) near the composer without emitting a server `command.error` banner.

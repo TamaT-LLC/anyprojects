@@ -128,6 +128,9 @@ export {
   type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
 
+const ExecutionPlanCards = lazy(() =>
+  import("./InspectorInboxPanel.js").then((m) => ({ default: m.ExecutionPlanCards })),
+);
 const InspectorInboxPanel = lazy(() =>
   import("./InspectorInboxPanel.js").then((m) => ({ default: m.InspectorInboxPanel })),
 );
@@ -175,12 +178,26 @@ const PROJECT_TABS = [
   {
     id: "inspector",
     get label() {
-      return tr("Inbox");
+      return tr("Workspace decisions");
     },
     get name() {
-      return tr("Inspector & Permissions");
+      return tr("Workspace decisions");
     },
   },
+  {
+    id: "diff",
+    get label() {
+      return tr("Review evidence");
+    },
+    get name() {
+      return tr("Review evidence");
+    },
+  },
+] as const;
+
+const CHAT_ONLY_TABS = [PROJECT_TABS[0]] as const;
+
+const SETTINGS_TABS = [
   {
     id: "tasks",
     get label() {
@@ -199,29 +216,7 @@ const PROJECT_TABS = [
       return tr("Shared Context");
     },
   },
-  {
-    id: "diff",
-    get label() {
-      return tr("Changes");
-    },
-    get name() {
-      return tr("Diff & PR");
-    },
-  },
-  {
-    id: "verify",
-    get label() {
-      return tr("Verify");
-    },
-    get name() {
-      return tr("Formal verification");
-    },
-  },
-] as const;
 
-const CHAT_ONLY_TABS = [PROJECT_TABS[0]] as const;
-
-const SETTINGS_TABS = [
   {
     id: "settings",
     get label() {
@@ -251,7 +246,7 @@ const SETTINGS_TABS = [
   },
 ] as const;
 
-const CHAT_SETTINGS_TABS = [SETTINGS_TABS[0], SETTINGS_TABS[2]] as const;
+const CHAT_SETTINGS_TABS = [SETTINGS_TABS[2], SETTINGS_TABS[4]] as const;
 
 export type RightPaneTab =
   | "thread"
@@ -490,7 +485,18 @@ export function RightInspector(props: RightInspectorProps) {
   const pendingApprovals = () =>
     props.activity.permissions.length + props.activity.pendingPrivileged.length;
   const [localActiveTab, setLocalActiveTab] = createSignal<RightPaneTab>("inspector");
-  const activeTab = () => props.activeTab ?? localActiveTab();
+  let verificationDetails: HTMLDetailsElement | undefined;
+  const requestedTab = () => props.activeTab ?? localActiveTab();
+  const activeTab = () => (requestedTab() === "verify" ? "diff" : requestedTab());
+  createEffect(() => {
+    if (props.visible && requestedTab() === "verify")
+      queueMicrotask(() => {
+        if (verificationDetails?.isConnected && requestedTab() === "verify") {
+          verificationDetails.open = true;
+          verificationDetails.scrollIntoView?.({ block: "nearest" });
+        }
+      });
+  });
   let keyboardTab: RightPaneTab | undefined;
   const setActiveTab = (tab: RightPaneTab, keyboard = false) => {
     keyboardTab = keyboard && tab !== activeTab() ? tab : undefined;
@@ -708,6 +714,16 @@ export function RightInspector(props: RightInspectorProps) {
     return [...props.activity.ready, ...props.activity.comparing];
   });
 
+  const latestPlan = createMemo(
+    () =>
+      Object.values(props.executionPlans ?? {})
+        .filter((p) => p.status !== "cancelled")
+        .sort(
+          (a, b) =>
+            Number(a.status === "completed") - Number(b.status === "completed") ||
+            b.updatedAt - a.updatedAt,
+        )[0],
+  );
   const reviewThreadsList = createMemo<readonly Thread[]>(() => {
     if (!props.visible || activeTab() !== "diff") return EMPTY_THREADS;
     return Array.from(props.activity.byId.values());
@@ -778,13 +794,7 @@ export function RightInspector(props: RightInspectorProps) {
     >
       <div class="ap-pane-head">
         <span class="truncate font-semibold">
-          {inSettings()
-            ? tr("Settings & status")
-            : activeTab() === "inspector"
-              ? props.activeProject
-                ? tr("Project inbox")
-                : tr("Chat inbox")
-              : tabs().find((t) => t.id === activeTab())?.name}
+          {inSettings() ? tr("Settings & status") : tabs().find((t) => t.id === activeTab())?.name}
         </span>
         <Show when={activeTab() !== "inspector" && pendingApprovals()}>
           <Button
@@ -835,11 +845,7 @@ export function RightInspector(props: RightInspectorProps) {
         role="tablist"
         aria-label={tr("Right Inspector Tabs")}
         class="ap-panel-tabs"
-        style={
-          props.spaceActive && !inSettings()
-            ? { "grid-template-columns": "repeat(3,minmax(0,1fr))" }
-            : undefined
-        }
+        style={{ "grid-template-columns": `repeat(${tabs().length},minmax(0,1fr))` }}
         data-settings={inSettings()}
       >
         <For each={tabs()}>
@@ -992,28 +998,6 @@ export function RightInspector(props: RightInspectorProps) {
               </LazyPanelBoundary>
             </Match>
 
-            <Match
-              when={activeTab() === "verify" && props.activeProject && props.requestVerification}
-            >
-              <LazyPanelBoundary label={tr("Loading verification…")}>
-                <FormalVerificationPanel
-                  request={props.requestVerification}
-                  connected={props.isConnected}
-                  repositories={gitRepositories()}
-                  onDetected={props.onHarnessDetected}
-                  onStartOnboarding={props.onStartVerificationOnboarding}
-                  onboardingDisabledReason={props.verificationOnboardingDisabledReason}
-                  onOpenSettings={() => setActiveTab("settings")}
-                  workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
-                    if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId)) return [];
-                    const thread = props.threads[tree.threadId] ?? props.reviewThread;
-                    return thread?.role === "worker" && thread.id === tree.threadId
-                      ? [{ ...tree, title: thread.title }]
-                      : [];
-                  })}
-                />
-              </LazyPanelBoundary>
-            </Match>
             <Match when={activeTab() === "diff"}>
               <FieldLabel class="ap-review-target">
                 <span>{tr("Review changes in")}</span>
@@ -1032,6 +1016,18 @@ export function RightInspector(props: RightInspectorProps) {
                   </For>
                 </Select>
               </FieldLabel>
+              <Show when={latestPlan()} keyed>
+                {(plan) => (
+                  <ExecutionPlanCards
+                    plans={[plan]}
+                    trains={Object.values(props.integrationTrains ?? {})}
+                    pending={props.activity.decisions ?? []}
+                    executionPlanNodes={props.executionPlanNodes}
+                    repositories={props.repositories}
+                    onSelectThread={props.onSelectThread}
+                  />
+                )}
+              </Show>
               <Show
                 when={
                   props.reviewThread?.arenaGroupId &&
@@ -1176,6 +1172,35 @@ export function RightInspector(props: RightInspectorProps) {
                     />
                   </LazyPanelBoundary>
                 </Show>
+              </Show>
+              <Show when={props.activeProject && props.requestVerification}>
+                <details
+                  class="ap-batch"
+                  ref={verificationDetails}
+                  data-evidence-verification="true"
+                  open={requestedTab() === "verify"}
+                >
+                  <summary>{tr("Formal verification")}</summary>
+                  <LazyPanelBoundary label={tr("Loading verification…")}>
+                    <FormalVerificationPanel
+                      request={props.requestVerification}
+                      connected={props.isConnected}
+                      repositories={gitRepositories()}
+                      onDetected={props.onHarnessDetected}
+                      onStartOnboarding={props.onStartVerificationOnboarding}
+                      onboardingDisabledReason={props.verificationOnboardingDisabledReason}
+                      onOpenSettings={() => setActiveTab("settings")}
+                      workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
+                        if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId))
+                          return [];
+                        const thread = props.threads[tree.threadId] ?? props.reviewThread;
+                        return thread?.role === "worker" && thread.id === tree.threadId
+                          ? [{ ...tree, title: thread.title }]
+                          : [];
+                      })}
+                    />
+                  </LazyPanelBoundary>
+                </details>
               </Show>
             </Match>
 

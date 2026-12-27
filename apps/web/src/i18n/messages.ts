@@ -1,5 +1,19 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  View: "View",
+  "Quick actions": "Quick actions",
+  "Search actions": "Search actions",
+  Standard: "Standard",
+  "Full Auto": "Full Auto",
+  "Auto (Worktree)": "Auto (Worktree)",
+  "Manual setup": "Manual setup",
+  "Ask the Coordinator in chat to propose a watch.":
+    "Ask the Coordinator in chat to propose a watch.",
+  "Evidence (Changes & Verification)": "Evidence (Changes & Verification)",
+  "Compare approaches…": "Compare approaches…",
+  "Open Space": "Focus in Space",
+  "Workspace decisions": "Decisions",
+  "Review evidence": "Evidence",
   Unassign: "Unassign",
   "Upload .vrm for {p0}": "Upload .vrm for {p0}",
   "Upload for {p0}": "Upload for {p0}",
@@ -2610,6 +2624,20 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  View: "表示",
+  "Quick actions": "クイック操作",
+  "Search actions": "操作を検索",
+  Standard: "標準",
+  "Full Auto": "全自動",
+  "Auto (Worktree)": "自動 (Worktree)",
+  "Manual setup": "手動で追加",
+  "Ask the Coordinator in chat to propose a watch.":
+    "監視の提案をチャットで Coordinator に依頼できます。",
+  "Evidence (Changes & Verification)": "証拠：差分・検証",
+  "Compare approaches…": "Compare を開始",
+  "Open Space": "Space を開く",
+  "Workspace decisions": "要対応",
+  "Review evidence": "証拠",
   Unassign: "解除",
   "Upload .vrm for {p0}": "{p0} 用の .vrm をアップロード",
   "Upload for {p0}": "アップロード先 {p0}",

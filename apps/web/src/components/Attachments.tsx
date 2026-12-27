@@ -383,7 +383,7 @@ export function createAttachmentView(state: AttachmentState, enabled: () => bool
           stroke-width="1.8"
           aria-hidden="true"
         >
-          <path d="M21 11 12 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8" />
+          <path d="M4 12h16M12 4v16" stroke-linecap="round" />
         </svg>
       </button>
     </>

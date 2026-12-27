@@ -418,7 +418,7 @@ function Workspace(props: {
     isConnected,
     disconnectedForMissingUrl,
     media: { mediaSession, attachmentHttpTransport },
-    verification: { verifiedProject, setVerifiedProject },
+    verification: { setVerifiedProject },
     persistence: { desktopDraftsPersisted, clearHost },
     drafts: {
       draftsByThread,
@@ -499,6 +499,7 @@ function Workspace(props: {
     desktop: { desktopHostsBridge, desktopHostsSnapshot: legacySnapshot },
   } = props.runtime;
   const desktopHostsSnapshot = pool?.snapshot ?? legacySnapshot;
+  let composerAction: ((action: "compare" | "commands") => void) | undefined;
   const panels = createWorkspacePanels();
   const [reviewProposals, setReviewProposals] = createSignal(false);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
@@ -2335,12 +2336,7 @@ function Workspace(props: {
       if (store.state.projectId === CHAT_SCOPE) {
         return;
       }
-      const current = rightTab();
-      openPanel(
-        current === "tasks" || current === "diff" || current === "context" || current === "verify"
-          ? current
-          : "tasks",
-      );
+      openPanel("diff");
     }
   };
 
@@ -2634,9 +2630,6 @@ function Workspace(props: {
                   } else enterSpace(true);
                 }}
                 onExitSpace={exitSpace}
-                hasFormalVerification={
-                  !!verifiedProject() && verifiedProject() === store.state.projectId
-                }
                 panels={panels}
                 usageSummary={usageFooterSummary()}
                 onOpenUsage={openUsagePopover}
@@ -2668,11 +2661,12 @@ function Workspace(props: {
                 arenaTitle={selectedArena()?.title}
                 tab={rightTab()}
                 attention={activity().attention}
+                advisoryAttention={activity().advisoryAttention}
+                onComposerAction={
+                  canControlThread() ? (action) => composerAction?.(action) : undefined
+                }
                 blockingAttention={activity().blockingAttention}
                 connected={isConnected()}
-                unsavedContext={hasUnsavedContextDraft()}
-                unsavedPr={hasUnsavedPrDraft()}
-                conflicts={selectedConflicts().length > 0}
                 onOpenPanel={openPanel}
                 onSelectThread={handleSelectThread}
               />
@@ -2688,6 +2682,9 @@ function Workspace(props: {
                 <Match when={!selectedArena()}>
                   <div class="ap-chat-stage">
                     <ChatTimeline
+                      registerAction={(fn) => {
+                        composerAction = fn;
+                      }}
                       openSurface={setSurfaceId}
                       requestHtmlArtifact={wsClient.requestHtmlArtifact}
                       attachmentState={props.runtime.drafts.attachmentState}
@@ -2702,9 +2699,7 @@ function Workspace(props: {
                       onSelectArena={handleSelectArena}
                       onOpenDiff={openThreadDiff}
                       startingComparison={startingComparison()}
-                      showApprovalNotice={
-                        (!mobileBridge || isWorkspaceCurrent()) && !panels.right()
-                      }
+                      showApprovalNotice={!mobileBridge || isWorkspaceCurrent()}
                       onReconnect={reconnectWorkspace}
                       projectCount={projectsList().length}
                       worktreePath={selectedWorktree()?.worktreePath}

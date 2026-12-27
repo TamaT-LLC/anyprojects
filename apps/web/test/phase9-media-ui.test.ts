@@ -1632,7 +1632,9 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         },
       });
       try {
-        const own = commands.some((c) => c.threadId === thread.id);
+        const own =
+          commands.some((c) => c.threadId === thread.id) &&
+          (commands.includes(workerCommand) || ownCommand.status !== "awaiting_approval");
         const notices = collectNodes(coordinator.root, (n) => !!n.props["data-privileged-notice"]);
         expect(notices.map((n) => n.props["data-privileged-notice"])).toEqual(
           own ? [ownCommand.operationId] : [],
@@ -1641,7 +1643,9 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
           coordinator.root,
           (n) => n.props["data-priority"] === "privileged",
         );
-        expect(actions).toHaveLength(commands.includes(workerCommand) ? 1 : 0);
+        expect(actions).toHaveLength(
+          commands.some((c) => c.status === "awaiting_approval") ? 1 : 0,
+        );
         if (own) {
           expect(notices[0]?.parent?.props["class"]).toBe("ap-privileged-notice-wrap");
           expect(notices[0]?.props["class"]).toContain("w-full");

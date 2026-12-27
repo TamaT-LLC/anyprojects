@@ -1069,15 +1069,21 @@ const switchRightTab = registerCustomAction("switchRightTab", async (doc, _win, 
   }
   const isSettings =
     doc.querySelector("#ap-right .ap-panel-tabs")?.getAttribute("data-settings") === "true";
-  if (isSettings !== (tab === "settings" || tab === "subs" || tab === "remote")) {
+  if (isSettings !== ["settings", "subs", "remote", "context", "tasks"].includes(tab)) {
     doc
       .querySelector<HTMLButtonElement>(
         '#ap-right button:is([aria-label="Project settings"],[aria-label="プロジェクト設定"]),#ap-right button:is([aria-label="Back to project details"],[aria-label="プロジェクト詳細に戻る"])',
       )
       ?.click();
   }
-  const btn = doc.querySelector<HTMLButtonElement>(`#ap-right #tab-${tab}[role="tab"]`);
+  const btn = doc.querySelector<HTMLButtonElement>(
+    `#ap-right #tab-${tab === "verify" ? "diff" : tab}[role="tab"]`,
+  );
   btn?.click();
+  if (tab === "verify")
+    doc
+      .querySelector<HTMLElement>("details[data-evidence-verification]:not([open]) summary")
+      ?.click();
 });
 
 const updateFirstTaskStatus = registerCustomAction(
@@ -1373,6 +1379,7 @@ const wakeFirstReminder = registerCustomAction("wakeFirstReminder", async (doc) 
 });
 
 const scheduleWorkerReminder = registerCustomAction("scheduleWorkerReminder", async (doc) => {
+  doc.querySelector<HTMLElement>("details[data-remind-disclosure]:not([open]) summary")?.click();
   const btn = doc.querySelector(
     'section:is([aria-label="Remind Later"],[aria-label="後で通知"]) button[data-remind-preset="15m"]',
   ) as HTMLButtonElement | null;
@@ -1418,18 +1425,14 @@ const createCronSubscription = registerCustomAction(
     if (!panel) {
       return;
     }
-    let form = panel.querySelector(
+    panel
+      .querySelector<HTMLElement>(
+        "details[data-manual-subscription-disclosure]:not([open]) summary",
+      )
+      ?.click();
+    const form = panel.querySelector(
       'form:is([aria-label="Create Subscription"],[aria-label="自動トリガーを作成"])',
     );
-    if (!form) {
-      const toggleBtn = panel.querySelector(
-        'button:is([aria-label="Toggle Create Subscription Form"],[aria-label="自動トリガー作成フォームを切り替え"])',
-      ) as HTMLButtonElement | null;
-      toggleBtn?.click();
-      form = panel.querySelector(
-        'form:is([aria-label="Create Subscription"],[aria-label="自動トリガーを作成"])',
-      );
-    }
     if (!form) {
       return;
     }
