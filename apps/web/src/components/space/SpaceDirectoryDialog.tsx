@@ -253,8 +253,8 @@ export function SpaceDirectoryDialog(
                                 onClick={() => open(r())}
                               >
                                 <span class="grid min-w-0 text-left">
-                                  <span class="truncate">{r().title}</span>
-                                  <span class="flex flex-wrap gap-1">
+                                  <span class="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <span class="truncate font-medium">{r().title}</span>
                                     <Show when={r().label}>
                                       <Badge
                                         tone={
@@ -275,7 +275,7 @@ export function SpaceDirectoryDialog(
                                     </Show>
                                   </span>
                                   <Show when={r().detail}>
-                                    <small class="truncate">{r().detail}</small>
+                                    <small class="truncate ap-ink-muted">{r().detail}</small>
                                   </Show>
                                 </span>
                               </Button>

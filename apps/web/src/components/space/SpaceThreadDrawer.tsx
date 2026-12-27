@@ -208,6 +208,7 @@ export function SpaceThreadDrawer(props: {
   return (
     <section
       ref={drawerRoot}
+      tabIndex={-1}
       data-space-thread-drawer="true"
       data-target-project={space.targetProjectId()}
       data-selected-thread={space.selectedThreadId()}
@@ -228,7 +229,15 @@ export function SpaceThreadDrawer(props: {
             data-space-drawer-next-attention="true"
             aria-disabled={disabled()}
             onClick={() => {
-              if (!disabled()) space.nextAttention(1, true);
+              if (disabled()) return;
+              space.nextAttention(1, true);
+              queueMicrotask(() => {
+                if (!drawerRoot.isConnected) return;
+                const panel = drawerRoot.closest<HTMLElement>("#ap-right");
+                if ((panel ?? drawerRoot).contains(document.activeElement)) return;
+                const back = drawerRoot.querySelector<HTMLElement>("[data-space-back-to-roster]");
+                (back ?? panel ?? drawerRoot).focus({ preventScroll: true });
+              });
             }}
           >
             {tr("Open next attention")}

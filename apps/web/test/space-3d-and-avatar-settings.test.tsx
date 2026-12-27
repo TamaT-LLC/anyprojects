@@ -909,13 +909,24 @@ function checkProjection(){
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"/"}))
   const field=get("[data-space-directory-search]")
   const oldGen=latestReqGen
-  field.value=get('[data-space-directory-open="ab"] span span').textContent
+  field.value=get('[data-space-directory-open="ab"] .font-medium').textContent
   field.dispatchEvent(new Event("input",{bubbles:true}))
   field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,bubbles:true,cancelable:true}))
   assert(latestReqGen===oldGen&&get("[data-space-context-dock]").textContent.includes("Compare"),"booth locate")
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(selected==="ab"&&latestReqGen===oldGen+1,"booth Enter")
   const generation=latestReqGen;
+  const original=projection()
+  const drawer=document.createElement("aside")
+  drawer.id="ap-right";drawer.tabIndex=-1;document.body.append(drawer)
+  setProjection({...original,selectedThreadId:null,selectedArenaId:"ab"})
+  setOpened(true)
+  const dock=get("[data-space-context-dock]")
+  assert(dock.innerText.includes("Focus drawer")&&dock.querySelectorAll("strong").length===1&&dock.querySelector("strong").textContent.includes("Compare"),"compact booth")
+  get("canvas").focus()
+  get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
+  assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
+  drawer.remove();setOpened(false);setProjection(original)
   const withFilters=structuredClone(projection());
   withFilters.readyArenas=new Set(["ab"]);
   withFilters.summariesById.code.conflictCount=1;
@@ -1242,7 +1253,7 @@ const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{..
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
 const [rosterSelection,selectRoster]=createSignal("chat")
-const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:()=>[],floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:()=>[{threadId:"chat"}],nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
 get("[data-space-back-to-roster]").click()
 await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
@@ -1250,6 +1261,11 @@ assert(shelf.open&&document.activeElement===chat,"roster return focus");
 shelf.open=true;chat.focus();
 update("threadSummaries","lead","title","changed");bump(1);
 assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");
+panel.id="ap-right"
+const nextButton=get("[data-space-drawer-next-attention]")
+nextButton.focus();nextButton.click()
+await Promise.resolve()
+assert(!nextButton.isConnected&&panel.contains(document.activeElement)&&document.activeElement===get("[data-space-back-to-roster]"),"last attention focus escaped")
 disposeRoster();panel.remove();
 }
 }

@@ -124,9 +124,9 @@ export function Space3DStage(p: Space3DStageProps) {
       target &&
       p.drawerOpen?.() &&
       target.projectId === p.focusedProjectId &&
-      !target.arenaId &&
-      target.threadId === p.selectedThreadId &&
-      (target.threadId || !p.selectedArenaId)
+      (target.arenaId
+        ? !p.selectedThreadId && target.arenaId === p.selectedArenaId
+        : target.threadId === p.selectedThreadId && (!!target.threadId || !p.selectedArenaId))
     );
   };
   const inspect = () => {
@@ -532,12 +532,14 @@ export function Space3DStage(p: Space3DStageProps) {
                   <div class="min-w-0 text-xs">
                     <Show when={sameDrawer()}>
                       <strong class="block truncate">
-                        {target().threadId
-                          ? p.summariesById[target().threadId ?? ""]?.title
-                          : layout()?.rooms.find((r) => r.id === target().projectId)?.name}
+                        {target().arenaId
+                          ? nearBooth()?.label
+                          : target().threadId
+                            ? p.summariesById[target().threadId ?? ""]?.title
+                            : layout()?.rooms.find((r) => r.id === target().projectId)?.name}
                       </strong>
                     </Show>
-                    <Show when={nearBooth()}>
+                    <Show when={!sameDrawer() && nearBooth()}>
                       {(b) => (
                         <strong>
                           {b().label} · {b().ready ? tr("Ready for selection") : tr("Running")}
