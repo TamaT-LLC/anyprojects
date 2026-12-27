@@ -28,6 +28,7 @@ interface LastView {
   drawerOpen: boolean;
   activeFilter: boolean;
   openShelves2d: string[];
+  closedShelves2d: string[];
   scrollTop2d: number;
   stageView?: { youX: number; youZ: number; goalX: number; goalY: number; zoom: number } | null;
 }
@@ -72,6 +73,8 @@ export function createSpaceController(
     isMobileCompanion || webGlFallbackReason() ? "2d" : renderer();
   function changeRenderer(mode: SpaceRendererMode) {
     if (isMobileCompanion) return;
+    // 子の破棄で棚の参照が消える前に、表示中の状態を読み取る。
+    if (mode === "3d" && readFloor) Object.assign(view, readFloor());
     setFallback(undefined);
     setRenderer(mode);
     const id = currentHostId();
@@ -204,12 +207,19 @@ export function createSpaceController(
   });
   const [lastView, setLastView] = createSignal<LastView>();
   const selectedArenaId = () => selection()?.arenaId ?? null;
-  let view: Pick<LastView, "scrollTop2d" | "stageView" | "activeFilter" | "openShelves2d"> = {
+  let view: Pick<
+    LastView,
+    "scrollTop2d" | "stageView" | "activeFilter" | "openShelves2d" | "closedShelves2d"
+  > = {
     scrollTop2d: 0,
     activeFilter: false,
     openShelves2d: [],
+    closedShelves2d: [],
   };
   let restoring = false;
+  let readFloor:
+    | (() => Pick<LastView, "activeFilter" | "openShelves2d" | "closedShelves2d">)
+    | undefined;
   let readStageView: (() => NonNullable<LastView["stageView"]>) | undefined;
   function canReturn() {
     const v = lastView();
@@ -234,11 +244,12 @@ export function createSpaceController(
     const item = selection();
     if (!item) return;
     batch(() => {
-      view.stageView = readStageView?.() ?? null;
+      if (readFloor) Object.assign(view, readFloor());
+      const saved = { ...view, stageView: readStageView?.() ?? null };
       close();
       navigate();
       setLastView({
-        ...view,
+        ...saved,
         selectionVersion: store.getSelectionVersion(),
         hostId: item.hostId,
         projectId: item.projectId,
@@ -263,6 +274,7 @@ export function createSpaceController(
       view = {
         activeFilter: v.activeFilter,
         openShelves2d: v.openShelves2d,
+        closedShelves2d: v.closedShelves2d,
         scrollTop2d: v.scrollTop2d,
         stageView: v.stageView ?? null,
       };
@@ -288,6 +300,8 @@ export function createSpaceController(
   const attention = createMemo(() => floor().rooms.filter((room) => room.beacon).length);
 
   function close() {
+    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
+    restoring = false;
     cursor = null;
     setOverviewGeneration(0);
     setJump(undefined);
@@ -325,7 +339,7 @@ export function createSpaceController(
         setRenderer(loadSpaceRenderer(hostId ?? ""));
         generation = 0;
         setOverviewGeneration(0);
-        view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
+        view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
         restoring = false;
         setMotion(loadSpaceMotion(hostId ?? ""));
       },
@@ -356,7 +370,7 @@ export function createSpaceController(
     arenaId: string | null = null,
   ) {
     setLastView(undefined);
-    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
+    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
     restoring = false;
     selectionIndex = cursorIndex = 0;
     cursor = threadId;
@@ -485,9 +499,8 @@ export function createSpaceController(
     canReturn,
     leaveForDetail,
     returnToSpace,
-    saveFloor: (active: boolean, shelves: string[]) => {
-      view.activeFilter = active;
-      view.openShelves2d = shelves;
+    bindFloor: (read: typeof readFloor) => {
+      readFloor = read;
     },
     saveScroll: (top: number) => {
       view.scrollTop2d = top;
@@ -500,6 +513,7 @@ export function createSpaceController(
       restoring = false;
       return view.stageView;
     },
+    floorView: () => view,
     restoredView: () => (restoring ? view : null),
     select,
     queue,

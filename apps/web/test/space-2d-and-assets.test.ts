@@ -12,6 +12,7 @@ import {
   SPACE_AVATAR_SLOTS,
   validateVrmGlbBinary,
 } from "@anyprojects/contracts";
+import tailwindcss from "@tailwindcss/vite";
 import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solidPlugin from "vite-plugin-solid";
@@ -146,7 +147,7 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
     const threadSummaries = [
       worker("lead", { role: "coordinator" }),
       worker("extra", { pendingPermissionCount: 1 }),
-      worker("code"),
+      worker("code", { worktreeBranch: "  feat/search  " }),
       worker("review", { reviewOfThreadId: "code", modelFamily: "anthropic" }),
       worker("writer", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
       worker("queue", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
@@ -187,6 +188,10 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
           selectedThreadId: "code",
         }),
       );
+      expect(html).not.toContain("Worktree");
+      expect(html).toContain("feat/search");
+      expect(html.match(/data-space-zone="command-desk"/g)).toHaveLength(1);
+      expect(html).toMatch(/data-space-zone="command-desk".*?data-space-thread-id="lead"/s);
       for (const token of [
         'data-space-floor="true"',
         'data-space-renderer="2d"',
@@ -297,6 +302,7 @@ it("承認待ちの Worker と入力待ちの Chat は要確認にしない", ()
 const fixture = `
 import {render} from "solid-js/web"
 import {createSignal} from "solid-js"
+import "./styles.css"
 import {Space2DFloor} from "./components/space/Space2DFloor"
 const [props,setProps]=createSignal(${JSON.stringify(snapshot("review"))})
 let opened;const steps=[];
@@ -353,19 +359,51 @@ const chatFloor=props().floor;setProps({...props(),floor:{rooms:[],you:null}})
 if(buttons().length)throw Error("room not removed")
 const host=document.body.appendChild(document.createElement("div"))
 const [selection,select]=createSignal("chat")
-const mount=initialFloor=>render(()=><Space2DFloor {...props()} floor={savedFloor} selectedThreadId={selection()} initialFloor={initialFloor}/>,host)
+let readFloor;const mount=initialFloor=>render(()=><Space2DFloor bindFloor={read=>readFloor=read} {...props()} floor={savedFloor} selectedThreadId={selection()} initialFloor={initialFloor}/>,host)
 const savedFloor={...chatFloor,shelvedIds:new Set(["chat"])}
 const shelf=()=>host.querySelector("[data-space-shelved]")
 const leave=mount(null)
 if(!shelf().open)throw Error("selected shelf not open")
 shelf().open=false
-const memory={activeFilter:false,openShelves2d:shelf().open?["p"]:[]}
+const memory=readFloor()
 leave()
 const close=mount(memory)
 if(shelf().open)throw Error("restored closed shelf reopened")
 select("code");select("chat")
 if(!shelf().open)throw Error("selection did not reopen shelf")
 close()
+const fresh=mount({...memory,closedShelves2d:[]})
+if(!shelf().open)throw Error("new shelf did not open")
+fresh()
+select("code")
+const filter=mode=>host.querySelector('[data-space-2d-filter="'+mode+'"]').click()
+for(const open of [true,false]){
+ const dispose=mount(null)
+ shelf().open=open
+ filter("active")
+ if(shelf())throw Error("idle shelf still visible")
+ filter("all")
+ if(shelf().open!==open)throw Error("filter lost shelf state")
+ filter("active")
+ const hidden=readFloor()
+ if(!hidden.activeFilter||!(open?hidden.openShelves2d:hidden.closedShelves2d).includes("p"))throw Error("hidden shelf missing from snapshot")
+ dispose()
+ const back=mount(hidden)
+ if(shelf())throw Error("active filter lost on return")
+ filter("all")
+ if(shelf().open!==open)throw Error("hidden shelf lost on return")
+ back()
+}
+host.style.cssText="height:240px;width:300px;overflow:auto"
+const rows=[0,1,2].map(index=>({...savedFloor.rooms[0],index,projectId:"room"+index}))
+render(()=><Space2DFloor {...props()} floor={{...savedFloor,rooms:rows}}/>,host)
+const room=host.querySelector('[data-space-project-id="room1"]'),bar=host.querySelector("[data-space-toolbar]")
+room.scrollIntoView({block:"start"})
+if(!host.scrollTop||getComputedStyle(bar).position!=="sticky"||room.getBoundingClientRect().top<bar.getBoundingClientRect().bottom)throw Error("sticky toolbar hides room")
+host.scrollTop=host.scrollHeight
+const pill=room.querySelector("[data-space-thread-id]")
+pill.focus()
+if(pill.getBoundingClientRect().top<bar.getBoundingClientRect().bottom)throw Error("sticky toolbar hides focused pill")
 document.body.textContent="focus preserved"
 })
 `;
@@ -380,6 +418,7 @@ async function runSpaceFixture() {
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
     plugins: [
       solidPlugin(),
+      tailwindcss(),
       {
         name: "space-fixture",
         resolveId(id) {

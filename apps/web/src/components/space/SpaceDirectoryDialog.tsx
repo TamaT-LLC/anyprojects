@@ -257,6 +257,7 @@ export function SpaceDirectoryDialog(
                                     <span class="truncate font-medium">{r().title}</span>
                                     <Show when={r().label}>
                                       <Badge
+                                        class="shrink-0"
                                         tone={
                                           r().state?.tone ??
                                           (r().tags.includes("ready") ? "privileged" : "neutral")
@@ -266,12 +267,12 @@ export function SpaceDirectoryDialog(
                                       </Badge>
                                     </Show>
                                     <Show when={(r().conflicts ?? 0) > 0}>
-                                      <Badge tone="danger">
+                                      <Badge class="shrink-0" tone="danger">
                                         {tr("Conflicts")} {r().conflicts}
                                       </Badge>
                                     </Show>
                                     <Show when={r().shelved}>
-                                      <Badge>{tr("Shelved")}</Badge>
+                                      <Badge class="shrink-0">{tr("Shelved")}</Badge>
                                     </Show>
                                   </span>
                                   <Show when={r().detail}>

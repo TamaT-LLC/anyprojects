@@ -64,14 +64,18 @@ export function SpaceStage(props: {
     if (typeof document === "undefined") return;
     const visibilityChanged = () => setVisible(!document.hidden);
     document.addEventListener("visibilitychange", visibilityChanged);
-    const focus = space.targetProjectId();
-    if (stage && space.restoredView() && space.effectiveRenderer() === "2d")
-      stage.scrollTop = space.restoredView()?.scrollTop2d ?? 0;
-    else if (focus && stage) {
-      Array.from(stage.querySelectorAll<HTMLElement>("[data-space-project-id]"))
-        .find((el) => el.dataset.spaceProjectId === focus)
-        ?.scrollIntoView({ block: "start" });
-    }
+    // 子フロアがツールバーの高さを反映してから初期位置を決める。
+    queueMicrotask(() => {
+      if (!stage?.isConnected) return;
+      const focus = space.targetProjectId();
+      if (stage && space.restoredView() && space.effectiveRenderer() === "2d")
+        stage.scrollTop = space.restoredView()?.scrollTop2d ?? 0;
+      else if (focus && stage) {
+        Array.from(stage.querySelectorAll<HTMLElement>("[data-space-project-id]"))
+          .find((el) => el.dataset.spaceProjectId === focus)
+          ?.scrollIntoView({ block: "start" });
+      }
+    });
     onCleanup(() => {
       document.removeEventListener("visibilitychange", visibilityChanged);
     });
@@ -88,8 +92,10 @@ export function SpaceStage(props: {
   });
   const shared: Space2DFloorProps = {
     onAttention: (step) => space.nextAttention(step),
-    initialFloor: space.restoredView(),
-    saveFloor: space.saveFloor,
+    get initialFloor() {
+      return space.floorView();
+    },
+    bindFloor: space.bindFloor,
     get readyArenas() {
       return space.readyArenas();
     },
