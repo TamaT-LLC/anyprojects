@@ -254,6 +254,7 @@ export interface DecisionOption {
 }
 
 export interface DecisionEvidenceRef {
+  readonly expectedSubscription?: string;
   readonly proposedChange?: import("./commands.js").ProposedChange;
   readonly sources?: readonly {
     subscriptionId: string;

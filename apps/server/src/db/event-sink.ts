@@ -2396,6 +2396,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
               subscriptionId: item.subscriptionId,
               scheduledBy: item.scheduledBy,
               causeKey: item.causeKey,
+              receivedSource: item.receivedSource,
               receivedAt: item.receivedAt,
               coalescedFromIds: item.coalescedFromIds,
               failure: item.failure,

@@ -1568,6 +1568,31 @@ function normalizeSubscriptionName(name: string): string {
   return trimmed;
 }
 
+function subscriptionSnapshot({ name, config, enabled }: SubscriptionRecord) {
+  return JSON.stringify({ name, config, enabled });
+}
+
+function receivedSubscriptionSource(
+  config: SubscriptionConfig,
+  causeKey: string | undefined,
+  dedupeKey: string,
+) {
+  const sourceKind = config.source;
+  let refId = "";
+  if (config.source === "slack" && /^[A-Z][A-Z0-9]{1,63}$/.test(config.channelId))
+    refId = config.channelId;
+  if (
+    (config.source === "github_pr" || config.source === "github_ci") &&
+    GITHUB_REPO_PATTERN.test(config.repo)
+  ) {
+    const match =
+      /^(?:pr|failure):([^#]+)#([1-9][0-9]{0,9})$/.exec(causeKey ?? "") ??
+      /^github_pr:([^#]+)#([1-9][0-9]{0,9}):opened$/.exec(dedupeKey);
+    refId = match ? (match[1] === config.repo ? `${config.repo}#${match[2]}` : "") : config.repo;
+  }
+  return { sourceKind, refId };
+}
+
 function buildSubscriptionInboxSummary(
   subscription: SubscriptionRecord,
   summary: string,
@@ -7239,18 +7264,7 @@ function finishTriage(
     if (verdict !== "ignore") {
       const sources = items.map((item) => {
         const subscriptionId = item.subscriptionId ?? "";
-        const config = state.subscriptions[subscriptionId]?.config;
-        const sourceKind = config?.source ?? "unknown";
-        let refId = "";
-        if (config?.source === "slack" && /^[A-Z][A-Z0-9]{1,63}$/.test(config.channelId))
-          refId = config.channelId;
-        if (config?.source === "github_pr" || config?.source === "github_ci") {
-          const number =
-            item.causeKey?.match(/#([1-9][0-9]{0,9})$/)?.[1] ??
-            item.refId.match(/#([1-9][0-9]{0,9}):opened$/)?.[1];
-          if (GITHUB_REPO_PATTERN.test(config.repo))
-            refId = config.repo + (number ? `#${number}` : "");
-        }
+        const { sourceKind, refId } = item.receivedSource ?? { sourceKind: "unknown", refId: "" };
         return {
           subscriptionId,
           sourceKind,
@@ -7274,16 +7288,8 @@ function finishTriage(
                 d.reason === "untrusted_briefing",
             )
           : undefined;
-        const combined = [...(prior?.evidence?.sources ?? []), ...group];
-        const seen = new Set<string>();
-        const retained = unavailable
-          ? combined.filter(({ sourceKind, refId }) => {
-              const key = JSON.stringify([sourceKind, refId]);
-              if (seen.has(key)) return false;
-              seen.add(key);
-              return true;
-            })
-          : group;
+        // Inbox delivery consumes each event once. Different events can share a channel or PR.
+        const retained = prior ? [...(prior.evidence?.sources ?? []), ...group] : group;
         let summary = unavailable ? `${headline} (${retained.length} references)` : headline;
         for (const [index, source] of retained.entries()) {
           const line = `\n${source.sourceKind} ${source.refId} ${source.excerpt}`;
@@ -14993,6 +14999,11 @@ function decideCommand(
           threadId: coordinator.id,
           kind: "subscription",
           subscriptionId: existing.id,
+          receivedSource: receivedSubscriptionSource(
+            existing.config,
+            trigger.causeKey,
+            trigger.dedupeKey,
+          ),
           causeKey: trigger.causeKey ?? `${existing.source}:${existing.id}`,
           receivedAt: ctx.now,
           failure,
@@ -16457,6 +16468,17 @@ function decideCommand(
                 ).includes(change.type)
               )
                 throw new OrchestratorError("INVALID_STATE", "Invalid proposal");
+              if (change.type === "UpdateSubscription" || change.type === "DeleteSubscription") {
+                const current = state.subscriptions[change.subscriptionId];
+                if (
+                  !current ||
+                  subscriptionSnapshot(current) !== decision.evidence?.expectedSubscription
+                )
+                  throw new OrchestratorError(
+                    "VERSION_CONFLICT",
+                    "Subscription changed. Request a new proposal.",
+                  );
+              }
               const approved = decideCommand(state, change, ctx);
               events.push(...approved.events);
               outboxEffects.push(...approved.outboxEffects);
@@ -21105,6 +21127,7 @@ function decideCommand(
           ctx,
         );
       }
+      let expectedSubscription: string | undefined;
       let change: import("@anyprojects/contracts").ProposedChange;
       let recommendedOptionId: string | null = null;
       let preview: string;
@@ -21139,6 +21162,7 @@ function decideCommand(
         );
         const subscriptionId = action === "create" ? ctx.nextId() : field(a["subscriptionId"], 128);
         const old = state.subscriptions[subscriptionId];
+        if (old) expectedSubscription = subscriptionSnapshot(old);
         check(action === "create" || old?.projectId === projectId);
         const raw = a["config"];
         check(
@@ -21204,7 +21228,7 @@ function decideCommand(
                 config.trustLevel === "trusted" ||
                 config.trustLevel === "untrusted"),
           );
-          if (config.onlyWhenChanged === undefined)
+          if (action === "create" && config.onlyWhenChanged === undefined)
             Object.assign(config, { onlyWhenChanged: true });
         }
         if (config.source === "cron")
@@ -21277,7 +21301,14 @@ function decideCommand(
       });
       emitUpsertDecisionEvent(
         ctx,
-        { ...decision, evidence: { summary: summary + preview, proposedChange: change } },
+        {
+          ...decision,
+          evidence: {
+            summary: summary + preview,
+            proposedChange: change,
+            ...(expectedSubscription ? { expectedSubscription } : {}),
+          },
+        },
         events,
       );
       return finalizeDecision(state, events, outboxEffects);

@@ -1721,6 +1721,16 @@ it.each(["ignore", "briefing", "needs_decision", "malformed", "interrupt", "drai
         },
       },
     });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "UpdateSubscription",
+        projectId,
+        subscriptionId,
+        config: { source: "github_pr", repo: "org/other", events: ["opened"] },
+      },
+    });
+    queue.reloadStateFromDb();
     const result = await scheduler.flushInboxNow(projectId, threadId);
     expect(result?.command.type).toBe("StartTriage");
     if (verdict === "interrupt") scheduler.close();
@@ -2034,6 +2044,61 @@ it("隔離実行は8件ずつ処理し、利用不可の通知を復元後も購
     expect(JSON.parse(handoff?.summary ?? "{}").refs).toEqual(
       expected.map((refId) => ({ subscriptionId, sourceKind: "github_pr", refId })),
     );
+  } finally {
+    scheduler.close();
+    db.close();
+  }
+});
+
+it("同じSlackチャンネルの異なる通知を両方保つ", async () => {
+  const { queue: q, db } = await createCtx();
+  const projectId = "p1",
+    threadId = "coord-p1",
+    subscriptionId = "watch";
+  const scheduler = new InboxScheduler({
+    mainDb: db,
+    commandQueue: q,
+    triage: async () => {
+      throw new GuideFailure("engine_unavailable");
+    },
+    debounceMs: 60000,
+  });
+  try {
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: "watch",
+        enabled: true,
+        config: { source: "slack", channelId: "C123", mentionOnly: true },
+      },
+    });
+    for (const body of ["chatter", "outage"])
+      await q.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId,
+          coordinatorThreadId: threadId,
+          inboxItemId: body,
+          cursorStateJson: null,
+          trigger: {
+            subscriptionId,
+            source: "slack",
+            dedupeKey: body,
+            summary: "event",
+            body,
+            trustLevel: "untrusted",
+          },
+        },
+      });
+    await scheduler.flushInboxNow(projectId, threadId);
+    await scheduler.settleTriage();
+    const evidence = Object.values(q.reloadStateFromDb().decisions)[0]?.evidence;
+    expect(evidence?.summary).toContain("chatter");
+    expect(evidence?.summary).toContain("outage");
   } finally {
     scheduler.close();
     db.close();

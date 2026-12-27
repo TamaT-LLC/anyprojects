@@ -839,6 +839,7 @@ export type InboxItemStatus = "pending" | "delivered" | "superseded";
 export interface CoordinatorInboxItem {
   readonly scheduledBy?: "user" | "coordinator";
   readonly subscriptionId?: string;
+  readonly receivedSource?: { sourceKind: string; refId: string };
   readonly causeKey?: string;
   readonly receivedAt?: number;
   readonly coalescedFromIds?: readonly string[];

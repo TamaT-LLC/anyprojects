@@ -739,6 +739,8 @@ A hidden read-only Chat row per project holds the turn history for disposable un
 
 Each batch accepts up to eight items and 16,000 prompt characters. Event text and templates have separate limits. Coordinator-scheduled reminders count against the background budget even for Worker targets. Human reminders are exempt. Only disable and delete proposals recommend approval.
 
+Triage uses validated references saved on receipt and retains separate excerpts for events sharing a channel. Approval rejects changes to the subscription name, configuration or enabled state since proposal. Polling cursors do not affect approval. Only new cron proposals default to onlyWhenChanged.
+
 A valid ignore verdict counts as an observation. Briefings produce low-risk advisory Decisions. An unavailable runner produces one pending medium-risk advisory per subscription. Requests for action and invalid output require a blocking Decision. Both cards carry untrusted evidence and no recommendation. Owner handoff sends only validated references and the owner's note. External text and model headlines stay out of Coordinator prompts and Shared Context.
 
 With automatic repair disabled, a running plan or a nonblank goal permits one repair per Worker since the last user turn. The existing trust, checkpoint and verification guards still apply. A second failure requires human review. Repair grants no push or merge permission.

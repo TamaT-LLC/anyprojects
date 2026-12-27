@@ -405,6 +405,57 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     return { dir, repoPath, server, sockPath, udsMcpServer, coordBridge };
   }
 
+  it.each([false, true])(
+    "旧cronの改名は省略設定を保ち、競合を検知する (競合=%s)",
+    async (conflict) => {
+      const { server, coordBridge } = await setupProject();
+      const q = server.commandQueue,
+        projectId = "proj-mcp",
+        subscriptionId = "legacy";
+      const config = { source: "cron" as const, schedule: "0 1 * * *", prompt: "check" };
+      await q.enqueue({
+        source: "external",
+        command: {
+          type: "CreateSubscription",
+          projectId,
+          subscriptionId,
+          name: "old",
+          config,
+          enabled: true,
+        },
+      });
+      const proposal = await coordBridge.callTool("propose_subscription", {
+        action: "update",
+        subscriptionId,
+        name: "new",
+      });
+      if (conflict)
+        await q.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateSubscription",
+            projectId,
+            subscriptionId,
+            config: { ...config, schedule: "0 2 * * *" },
+          },
+        });
+      const approval = q.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId,
+          decisionId: String(proposal.payload["decisionId"]),
+          optionId: "approve",
+        },
+      });
+      if (conflict) await expect(approval).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+      else await approval;
+      expect(q.getState().subscriptions[subscriptionId]?.config).toEqual(
+        conflict ? { ...config, schedule: "0 2 * * *" } : config,
+      );
+      await coordBridge.close();
+    },
+  );
   it("Coordinator の提案は承認まで未適用で、外部入力からの操作を拒否する", async () => {
     const { server, coordBridge, udsMcpServer, sockPath } = await setupProject();
     const projectId = "proj-mcp",
