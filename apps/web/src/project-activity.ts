@@ -220,6 +220,21 @@ export function projectActivity(input: ActivityInput) {
       (projectId === CHAT_SCOPE && d.projectId === null && (!d.threadId || byId.has(d.threadId)));
     if (!matchesProject) continue;
     decisions.push(d);
+    if (
+      d.kind === "question" &&
+      d.reason !== "routing_recommendation" &&
+      d.reason !== "elicitation"
+    ) {
+      for (const id of [d.threadId, ...d.blockingScope.blockedThreadIds]) {
+        if (!id) continue;
+        const worker = byId.get(id);
+        if (
+          worker?.role === "worker" &&
+          (worker.status === "blocked" || worker.status === "needs_input")
+        )
+          actionThreads.add(id);
+      }
+    }
     const alreadyCounted =
       (d.kind === "permission" && permissionIds.has(d.sourceRefId)) ||
       (d.kind === "question" && d.reason === "elicitation" && elicitationIds.has(d.sourceRefId)) ||

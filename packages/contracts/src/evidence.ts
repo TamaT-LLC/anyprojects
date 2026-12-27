@@ -254,6 +254,8 @@ export interface DecisionOption {
 }
 
 export interface DecisionEvidenceRef {
+  /** この質問が扱った Worker の停止通知。別の停止には回答を引き継がない。 */
+  readonly blockedInboxItemIds?: readonly string[];
   readonly verificationRunId?: string | null;
   readonly reviewVerdictId?: string | null;
   readonly baseSha?: string | null;

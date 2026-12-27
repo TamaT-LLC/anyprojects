@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import type {
   ArenaGroup,
+  Decision,
   FailoverSuggestion,
   Permission,
   PrivilegedCommandSummary,
@@ -124,6 +125,50 @@ const empty = {
 };
 
 describe("Project progress and inbox", () => {
+  it.each(["blocked", "needs_input"] as const)(
+    "停止通知単位で質問と待機行を重複計上しない %s",
+    (status) => {
+      const question: Decision = {
+        id: "q",
+        projectId: "a",
+        threadId: "w",
+        kind: "question",
+        reason: "needs_input",
+        status: "pending",
+        trustLevel: "trusted",
+        sourceRefId: "w",
+        question: "Choose",
+        options: [],
+        recommendedOptionId: null,
+        evidence: null,
+        blockingScope: {
+          blockedThreadIds: ["w"],
+          blockedNodeIds: [],
+          continuingCount: 0,
+          impactSummary: "",
+        },
+        defaultOnIdle: "hold_blocked_continue_others",
+        chosenOptionId: null,
+        responseNote: null,
+        createdAt: 1,
+        resolvedAt: null,
+      };
+      const activity = (decisions: Decision[]) =>
+        projectActivity({ ...empty, threads: [worker("w", status)], decisions });
+      for (const work of [
+        activity([]),
+        activity([{ ...question, status: "resolved", chosenOptionId: "dismiss" }]),
+      ]) {
+        expect(work.waiting).toHaveLength(1);
+        expect(work.attention).toBe(1);
+      }
+      expect(activity([question])).toMatchObject({
+        waiting: [],
+        attention: 1,
+        blockingAttention: 1,
+      });
+    },
+  );
   it("特権要求を最優先で示し通常の一括操作リストから除外する", () => {
     const request: PrivilegedCommandSummary = {
       threadId: "blocked",

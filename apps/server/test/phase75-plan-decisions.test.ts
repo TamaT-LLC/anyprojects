@@ -372,6 +372,110 @@ afterEach(async () => {
 });
 
 describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
+  it.each(["Coordinator先行", "完了前Dismiss"])(
+    "停止通知単位で一度だけ昇格する %s",
+    async (scenario) => {
+      const nextId = makeSeqIds("race");
+      const { db, sink, now } = seedProject(nextId);
+      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
+      const scheduler = new InboxScheduler({
+        mainDb: db,
+        commandQueue: queue,
+        nextId,
+        debounceMs: 60000,
+      });
+      cleanups.push(() => scheduler.close());
+      const projectId = "proj-1",
+        threadId = "coord-1";
+      await createAndStartWorker(queue, "w-1", "tw", nextId);
+      const block = async (turnId: string) => {
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "RecordWorkerFinished",
+            projectId,
+            workerThreadId: "w-1",
+            turnId,
+            status: "blocked",
+            summary: "blocked",
+            nextSteps: null,
+          },
+        });
+        await scheduler.flushInboxNow(projectId, threadId);
+        const turn = queue.getActiveTurnForThread(threadId);
+        if (!turn) throw Error("missing coordinator turn");
+        return turn.id;
+      };
+      const finish = (turnId: string) =>
+        queue.enqueue({
+          source: "runtime",
+          command: { type: "CompleteTurn", projectId, threadId: "w-1", turnId },
+        });
+      const questions = () =>
+        Object.values(queue.getState().decisions).filter(
+          (d) => d.kind === "question" && d.status === "pending",
+        );
+      const coord = await block("tw");
+      if (scenario === "Coordinator先行") {
+        await completeQueuedTurn(queue, threadId, coord);
+        expect(questions()).toHaveLength(0);
+        await finish("tw");
+        expect(questions()).toHaveLength(1);
+        return;
+      }
+      await finish("tw");
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "EscalateDecision",
+          projectId,
+          coordinatorThreadId: threadId,
+          decisionId: "manual",
+          blockedThreadIds: ["w-1"],
+          question: "Choose",
+          options: [
+            { id: "reply", label: "Reply", riskLevel: "low" },
+            { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
+          ],
+        },
+      });
+      await queue.enqueue({
+        source: "external",
+        command: { type: "ResolveDecision", projectId, decisionId: "manual", optionId: "dismiss" },
+      });
+      await completeQueuedTurn(queue, threadId, coord);
+      expect(questions()).toHaveLength(0);
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          projectId,
+          threadId: "w-1",
+          turnId: "again",
+          userMessageId: nextId(),
+          text: "retry",
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          projectId,
+          threadId: "w-1",
+          turnId: "again",
+          engineSessionId: null,
+        },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "StartTurnStreaming", projectId, threadId: "w-1", turnId: "again" },
+      });
+      const second = await block("again");
+      await finish("again");
+      await completeQueuedTurn(queue, threadId, second);
+      expect(questions()).toHaveLength(1);
+    },
+  );
   it("未信頼通知は保留し、Context 提案のある blocked を一度だけ昇格して Dismiss 後は再生成しない", async () => {
     const nextId = makeSeqIds("split");
     const { db, sink, now } = seedProject(nextId);
