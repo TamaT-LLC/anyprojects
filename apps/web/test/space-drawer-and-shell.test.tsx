@@ -1102,65 +1102,71 @@ it.each([true, false])(
     }
   },
 );
-it("部屋の件数、選択中の棚、関連リンクと匿名ロックを同期する", () => {
-  const { space, agent, by, send, root } = setup();
-  const frame = snapshot("A");
-  const base = {
-    ...frame.state.threadSummaries.a,
-    role: "worker",
-    pendingPermissionCount: 0,
-    status: "idle",
-  };
-  const peers = [
-    { ...base, id: "lead", role: "coordinator" },
-    {
-      ...base,
-      id: "a",
-      repoId: "folder",
-      reviewOfThreadId: "subject",
-      conflictThreadIds: ["peer", "b"],
-    },
-    { ...base, id: "subject", status: "running" },
-    { ...base, id: "peer", status: "failed" },
-    { ...base, id: "holder" },
-    { ...base, id: "chat", role: "chat" },
-  ];
-  const threads = Object.fromEntries(peers.map((t) => [t.id, t]));
-  send({ ...frame, state: { ...frame.state, threads, threadSummaries: threads } });
-  space.enter();
-  const lock = (revision: number, ownerThreadId: string | null) =>
-    send({
-      t: "space.folderLocks",
-      epoch: "e",
-      revision,
-      byRepoId: { folder: { held: true, ownerThreadId, waitingThreadIds: ["a"] } },
-    });
-  lock(1, "holder");
-  agent("a");
-  const related = (id: string) => by("data-space-related-thread", id);
-  expect(getText(related("subject"))).toContain("Reviews:");
-  expect(getText(related("peer"))).toContain("Conflict:");
-  expect(getText(related("lead"))).toContain("Coordinator:");
-  const holder = related("holder");
-  expect(getText(holder)).toContain("Lock holder:");
-  send({ t: "threadSummaries", summaries: peers.map((t) => ({ ...t, title: t.id })) });
-  expect(related("holder")).toBe(holder);
-  lock(2, null);
-  expect(getText(by("data-space-related-agents"))).toContain("In use by another writer");
-  expect(
-    collectNodes(root, (n) =>
-      ["holder", "b"].includes(String(n.props["data-space-related-thread"])),
-    ),
-  ).toHaveLength(0);
-  click(related("subject"));
-  expect(getText(related("a"))).toContain("Reviewer:");
-  agent("chat");
-  expect(space.selectedThreadId()).toBe("chat");
-  expect(space.floor().shelvedIds.has("chat")).toBe(true);
-  expect(getText(by("data-space-floor"))).toContain("Running 1");
-  expect(getText(by("data-space-floor"))).toContain("Attention 1");
-  click(by("data-space-2d-filter", "active"));
-  expect(by("data-space-thread-id", "lead")).toBeDefined();
-  expect(by("data-space-thread-id", "chat")).toBeDefined();
-  expect(collectNodes(root, (n) => n.props["data-space-thread-id"] === "holder")).toHaveLength(0);
-});
+it.each(["folder", "shared"])(
+  "部屋の件数、選択中の棚、関連リンクと匿名ロックを同期する (%s)",
+  (repo) => {
+    const { space, agent, by, send, root } = setup();
+    const frame = snapshot("A");
+    const base = {
+      ...frame.state.threadSummaries.a,
+      role: "worker",
+      pendingPermissionCount: 0,
+      status: "idle",
+    };
+    const peers = [
+      { ...base, id: "lead", role: "coordinator" },
+      {
+        ...base,
+        id: "a",
+        repoId: "folder",
+        reviewOfThreadId: "subject",
+        conflictThreadIds: ["peer", "b"],
+      },
+      { ...base, id: "subject", status: "running" },
+      { ...base, id: "peer", status: "failed" },
+      { ...base, id: "holder" },
+      { ...base, id: "chat", role: "chat" },
+    ];
+    const threads = Object.fromEntries(peers.map((t) => [t.id, t]));
+    send({ ...frame, state: { ...frame.state, threads, threadSummaries: threads } });
+    space.enter();
+    const lock = (revision: number, ownerThreadId: string | null) =>
+      send({
+        t: "space.folderLocks",
+        epoch: "e",
+        revision,
+        byRepoId: { [repo]: { held: true, ownerThreadId, waitingThreadIds: ["a"] } },
+      });
+    lock(1, "holder");
+    agent("a");
+    const related = (id: string) => by("data-space-related-thread", id);
+    expect(getText(related("subject"))).toContain("Reviews:");
+    expect(getText(related("peer"))).toContain("Conflict:");
+    expect(getText(related("lead"))).toContain("Coordinator:");
+    const holder = related("holder");
+    expect(getText(holder)).toContain("Lock holder:");
+    send({ t: "threadSummaries", summaries: peers.map((t) => ({ ...t, title: t.id })) });
+    expect(related("holder")).toBe(holder);
+    click(holder);
+    expect(getText(related("a"))).toContain("Waiting:");
+    agent("a");
+    lock(2, null);
+    expect(getText(by("data-space-related-agents"))).toContain("In use by another writer");
+    expect(
+      collectNodes(root, (n) =>
+        ["holder", "b"].includes(String(n.props["data-space-related-thread"])),
+      ),
+    ).toHaveLength(0);
+    click(related("subject"));
+    expect(getText(related("a"))).toContain("Reviewer:");
+    agent("chat");
+    expect(space.selectedThreadId()).toBe("chat");
+    expect(space.floor().shelvedIds.has("chat")).toBe(true);
+    expect(getText(by("data-space-floor"))).toContain("Running 1");
+    expect(getText(by("data-space-floor"))).toContain("Attention 1");
+    click(by("data-space-2d-filter", "active"));
+    expect(by("data-space-thread-id", "lead")).toBeDefined();
+    expect(by("data-space-thread-id", "chat")).toBeDefined();
+    expect(collectNodes(root, (n) => n.props["data-space-thread-id"] === "holder")).toHaveLength(0);
+  },
+);

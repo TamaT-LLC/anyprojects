@@ -692,7 +692,7 @@ for (const key of ["drawElements","deleteBuffer"]) {
   }
 }
 const dispose=render(()=><>
-  <Space3DStage takeStageView={()=>{const value=restore;restore=null;return value}} bindStageView={read=>readView=read} onSelectBooth={(p,id)=>{latestReqGen++;selected=id}} jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+  <Space3DStage takeStageView={()=>{const value=restore;restore=null;return value}} bindStageView={read=>readView=read} onSelectBooth={(p,id)=>{latestReqGen++;selected=id;if(visual==="directory")setOpened(true)}} jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
     onSelectRoom={id=>{latestReqGen++;selected=id}} onSelectAgent={(p,t)=>{latestReqGen++;selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
   <SpaceAvatarSettingsDialog modelSuggestions={["codex-dev","gemini-pro"]} locale={initial.locale} open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
@@ -986,6 +986,25 @@ function checkAssignments(){
  assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
 }
 async function run(){
+  // 同じタスク内で操作して動的 import の解決より先にクリックする。
+  if(visual==="directory"){
+    assert(!readView,"runtime already loaded");
+    get("[data-space-open-directory]").click();
+    get('[data-space-directory-open="ab"]').click();
+    const boothOpened=opened()&&selected==="ab"&&latestReqGen===1;
+    const generation=latestReqGen;
+    get("[data-space-open-directory]").click();
+    get('[data-space-directory-locate="ask"]').click();
+    assert(!readView&&!get("dialog[open]"),"startup directory");
+    await wait(()=>renders>=24||fallback,"startup render");
+    const located=get("[data-space-context-dock]")?.innerText.includes("ask");
+    assert(boothOpened&&located,"startup booth="+boothOpened+" locate="+located);
+    assert(latestReqGen===generation&&selected==="ab"&&opened(),"Locate changed subscription or drawer");
+    get("[data-space-open-directory]").focus();
+    setProjection(structuredClone(projection()));
+    assert(document.activeElement===get("[data-space-open-directory]")&&latestReqGen===1,"startup replay");
+    return;
+  }
   await wait(()=>renders>=24 || fallback,"VRM render");
   assert(!fallback,"fallback "+fallback);
   if(visual.startsWith("dialog")){
@@ -1442,6 +1461,7 @@ it.skipIf(!chrome)(
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
     const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, `${url}#directory`);
     await runChrome(chrome ?? "", args, `${url}#spatial`);
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);

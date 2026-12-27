@@ -137,16 +137,28 @@ export function Space3DStage(p: Space3DStageProps) {
     });
   };
   const [readyStage, setReadyStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
-  const jumpRequest = createMemo(() => p.jumpTarget?.());
+  const [jumpRequest, requestJump] = createSignal<SpaceTarget>();
+  // 再投影で同じ巡回先が再通知されても Directory の移動を上書きしない。
+  const attentionTarget = createMemo(() => p.jumpTarget?.());
+  createEffect(() => {
+    requestJump(attentionTarget());
+  });
   createEffect(() => {
     const target = jumpRequest();
     const current = readyStage();
     if (target && current) {
+      requestJump(undefined);
       origin = "jump";
       untrack(() => current.jump(target));
       canvas.focus({ preventScroll: true });
     }
   });
+  const onSelectBooth = (pid: string, aid: string) =>
+    batch(() => {
+      origin = "pointer";
+      p.onSelectBooth?.(pid, aid);
+      bumpSelection((n) => n + 1);
+    });
   const onSelectRoom = (id: string) =>
     batch(() => {
       origin = "pointer";
@@ -173,12 +185,7 @@ export function Space3DStage(p: Space3DStageProps) {
       if (!module) return;
       const input: StageInput = {
         ...p,
-        onSelectBooth: (pid, aid) =>
-          batch(() => {
-            origin = "pointer";
-            p.onSelectBooth?.(pid, aid);
-            bumpSelection((n) => n + 1);
-          }),
+        onSelectBooth,
         onSelectRoom,
         onSelectAgent,
         selectionOrigin: previous?.input.selectionToken === selectionToken() ? "pointer" : origin,
@@ -316,7 +323,7 @@ export function Space3DStage(p: Space3DStageProps) {
                   class="pointer-events-auto"
                   size="sm"
                   data-space-booth-id={b().id}
-                  onClick={() => snapshot()?.input.onSelectBooth?.(b().projectId, b().id)}
+                  onClick={() => onSelectBooth(b().projectId, b().id)}
                 >
                   {d().label} · {d().ready ? tr("Ready for selection") : tr("Running")}
                 </Button>
@@ -459,18 +466,16 @@ export function Space3DStage(p: Space3DStageProps) {
               {...p}
               onSelectRoom={onSelectRoom}
               onSelectAgent={onSelectAgent}
-              onSelectBooth={(pid, id) => snapshot()?.input.onSelectBooth?.(pid, id)}
+              onSelectBooth={onSelectBooth}
               close={() => setDirectory(false)}
               locate={(target) => {
-                origin = "jump";
-                readyStage()?.jump({
+                requestJump({
                   projectId: target.projectId,
                   threadId:
                     target.threadId && !p.floor.shelvedIds.has(target.threadId)
                       ? target.threadId
                       : null,
                 });
-                canvas.focus({ preventScroll: true });
               }}
             />
           </Show>

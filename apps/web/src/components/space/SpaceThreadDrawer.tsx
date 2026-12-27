@@ -354,17 +354,13 @@ export function SpaceThreadDrawer(props: {
               add("Reviews: {p0}", typeof target === "string" ? target : self?.reviewOfThreadId);
               const peers = Object.values(state.threadSummaries).filter((t) => t.projectId === pid);
               for (const t of peers) if (t.reviewOfThreadId === tid) add("Reviewer: {p0}", t.id);
-              for (const repo of [
-                thread()?.repoId ?? self?.repoId,
-                ...(thread()?.additionalWriteRepoIds ?? self?.additionalWriteRepoIds ?? []),
-              ]) {
-                if (!repo) continue;
-                const lock = state.spaceFolderLocksByRepoId[repo];
-                if (lock?.waitingThreadIds?.includes(tid)) {
+              // sharedWrite の参加者はスレッドの明示的な書き込み先に含まれない。
+              for (const lock of Object.values(state.spaceFolderLocksByRepoId)) {
+                if (lock.waitingThreadIds?.includes(tid)) {
                   if (lock.ownerThreadId) add("Lock holder: {p0}", lock.ownerThreadId);
                   else if (lock.held) hidden = true;
                 }
-                if (lock?.ownerThreadId === tid)
+                if (lock.ownerThreadId === tid)
                   for (const id of lock.waitingThreadIds ?? []) add("Waiting: {p0}", id);
               }
               for (const id of thread()?.conflictThreadIds ?? []) add("Conflict: {p0}", id);
