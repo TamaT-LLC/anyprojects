@@ -28,6 +28,10 @@ export function inspectSpace(doc: Document) {
   const decision = (button: Element) =>
     ["Approve", "Deny", "承認", "拒否"].includes(button.textContent?.trim() ?? "");
   const valid =
+    (!drawer?.querySelector("[data-space-drawer-syncing]") ||
+      !drawer.querySelector(
+        "button:enabled:is([data-space-reply-send],[data-space-reply-stop],[data-space-reply-resume],[data-space-open-compare])",
+      )) &&
     (!main ||
       (doc.querySelectorAll("aside").length === 2 &&
         !!doc.querySelector("aside#ap-left") &&

@@ -22,7 +22,7 @@ export function SpaceStage(props: {
   createEffect(() => {
     if (space.avatarTarget()) void SpaceAvatarSettingsDialog.preload().catch(() => undefined);
   });
-  let stage: HTMLDivElement | undefined;
+  let stage: HTMLFieldSetElement | undefined;
   let previous = new Map<string, string>();
   const [until, setUntil] = createSignal<Record<string, number>>({});
   const [visible, setVisible] = createSignal(typeof document === "undefined" || !document.hidden);
@@ -65,7 +65,9 @@ export function SpaceStage(props: {
     const visibilityChanged = () => setVisible(!document.hidden);
     document.addEventListener("visibilitychange", visibilityChanged);
     const focus = space.targetProjectId();
-    if (focus && stage) {
+    if (stage && space.restoredView() && space.effectiveRenderer() === "2d")
+      stage.scrollTop = space.restoredView()?.scrollTop2d ?? 0;
+    else if (focus && stage) {
       Array.from(stage.querySelectorAll<HTMLElement>("[data-space-project-id]"))
         .find((el) => el.dataset.spaceProjectId === focus)
         ?.scrollIntoView({ block: "start" });
@@ -112,6 +114,10 @@ export function SpaceStage(props: {
     get nowMs() {
       return performance.now();
     },
+    onSelectBooth: (pid, aid) => {
+      space.select(pid, null, aid);
+      props.onOpenDrawer();
+    },
     onSelectRoom: (id) => {
       space.select(id, null);
       props.onOpenDrawer();
@@ -122,9 +128,28 @@ export function SpaceStage(props: {
     },
   };
   return (
-    <div
+    <fieldset
       ref={stage}
-      class="ap-scroll min-h-0 flex-1 overflow-auto"
+      aria-label={tr("Space")}
+      onScroll={(e) => {
+        if (space.effectiveRenderer() === "2d") space.saveScroll(e.currentTarget.scrollTop);
+      }}
+      onKeyDown={(e) => {
+        if (
+          space.effectiveRenderer() !== "2d" ||
+          e.repeat ||
+          e.isComposing ||
+          e.metaKey ||
+          e.ctrlKey ||
+          e.altKey ||
+          e.key.toLowerCase() !== "n" ||
+          e.target.closest("input,textarea,select,[contenteditable],dialog[open],#ap-right")
+        )
+          return;
+        e.preventDefault();
+        space.nextAttention(e.shiftKey ? -1 : 1);
+      }}
+      class="ap-scroll m-0 border-0 p-0 min-h-0 min-w-0 flex-1 overflow-auto"
       data-space-motion={space.motion()}
       data-space-renderer={space.effectiveRenderer()}
     >
@@ -178,6 +203,6 @@ export function SpaceStage(props: {
           />
         </LazyPanelBoundary>
       </Show>
-    </div>
+    </fieldset>
   );
 }

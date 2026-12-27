@@ -214,6 +214,21 @@ export function Space3DStage(p: Space3DStageProps) {
         }),
       ),
   );
+  // 描画側の desk ID は中央の Coordinator 席を飛ばす。
+  const booths = createMemo(
+    () =>
+      new Map<string, { projectId: string; id: string }>(
+        p.floor.rooms.flatMap((room) =>
+          room.booths.map((b) => {
+            const index = b.index ?? 0;
+            return [
+              `${room.projectId}:${index >= 4 ? index + 1 : index}`,
+              { projectId: room.projectId, id: b.id },
+            ] as const;
+          }),
+        ),
+      ),
+  );
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
     if (a?.threadId) onSelectAgent(a.projectId, a.threadId);
@@ -248,12 +263,26 @@ export function Space3DStage(p: Space3DStageProps) {
               "border-radius": "var(--radius-md)",
             }}
           >
-            <Badge class="truncate" style={{ "max-width": "9rem" }}>
-              {d().label}
-            </Badge>
-            <Show when={d().ready}>
-              <Badge tone="privileged">{tr("Ready for selection")}</Badge>
+            <Show
+              when={d().kind === "booth" && booths().get(id)}
+              fallback={
+                <Badge class="truncate" style={{ "max-width": "9rem" }}>
+                  {d().label}
+                </Badge>
+              }
+            >
+              {(b) => (
+                <Button
+                  class="pointer-events-auto"
+                  size="sm"
+                  data-space-booth-id={b().id}
+                  onClick={() => p.onSelectBooth?.(b().projectId, b().id)}
+                >
+                  {d().label} · {d().ready ? tr("Ready for selection") : tr("Running")}
+                </Button>
+              )}
             </Show>
+
             <Show when={d().kind === "studio"}>
               <Badge
                 tone={d().locked ? "privileged" : "success"}

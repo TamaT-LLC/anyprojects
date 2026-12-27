@@ -1638,6 +1638,26 @@ function Workspace(props: {
   };
 
   const { uploadThreadId } = props.runtime.drafts;
+  const spaceTargetCurrent = (pid: string, tid: string) =>
+    isWorkspaceCurrent() &&
+    !store.state.composingChat &&
+    store.state.projectId === pid &&
+    store.state.loadedProjectId === pid &&
+    store.state.selectedThreadId === tid &&
+    store.state.threads[tid]?.projectId === pid;
+  const hasSpaceAttachments = (tid: string) =>
+    uploadThreadId() === tid && props.runtime.drafts.attachmentState.hasEntries();
+  const canSendSpacePrompt = (pid: string, tid: string) =>
+    spaceTargetCurrent(pid, tid) &&
+    store.isCommandAllowed("SendPrompt") &&
+    !hasSpaceAttachments(tid) &&
+    canSubmitPrompt({
+      workspaceCurrent: isWorkspaceCurrent(),
+      blockedReason: composerBlockedReason(),
+      role: store.state.threads[tid]?.role,
+      turnPending: turnPending(),
+      turnActive: isLiveTurn(store.state.turns[store.state.latestTurnIdByThread[tid] ?? ""]),
+    });
   const handleSendPrompt = (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
@@ -2604,7 +2624,12 @@ function Workspace(props: {
               <WorkspaceHeader
                 space={space}
                 focusedProjectName={store.state.projects[space.targetProjectId() ?? ""]?.name}
-                onFocusInSpace={() => enterSpace(true)}
+                onFocusInSpace={() => {
+                  if (space.canReturn()) {
+                    panels.closeOverlay();
+                    space.returnToSpace(() => openPanel("thread"));
+                  } else enterSpace(true);
+                }}
                 onExitSpace={exitSpace}
                 hasFormalVerification={
                   !!verifiedProject() && verifiedProject() === store.state.projectId
@@ -2899,7 +2924,34 @@ function Workspace(props: {
                   onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
                   onResolveElicitation={handleResolveElicitation}
                   onOpenDiff={openThreadDiff}
-                  onOpenFull={exitSpace}
+                  getDraft={(tid) => draftsByThread()[tid] ?? ""}
+                  setDraft={(tid, value) =>
+                    setDraftsByThread((prev) => ({ ...prev, [tid]: value }))
+                  }
+                  hasAttachments={hasSpaceAttachments}
+                  canSendPrompt={canSendSpacePrompt}
+                  onSendPrompt={(projectId, threadId, text) =>
+                    canSendSpacePrompt(projectId, threadId) &&
+                    (wsClient?.sendPrompt({ projectId, threadId, text }).sent ?? false)
+                  }
+                  onCancelTurn={(projectId, threadId, turnId) => {
+                    const turn = store.state.turns[turnId];
+                    if (
+                      spaceTargetCurrent(projectId, threadId) &&
+                      store.isCommandAllowed("CancelTurn") &&
+                      store.state.latestTurnIdByThread[threadId] === turnId &&
+                      turn?.threadId === threadId &&
+                      isLiveTurn(turn)
+                    )
+                      wsClient?.cancelTurn({
+                        projectId,
+                        threadId,
+                        turnId,
+                        reason: "Cancelled by user",
+                      });
+                  }}
+                  onOpenCompare={(id) => space.leaveForDetail(() => handleSelectArena(id), id)}
+                  onOpenFull={() => space.leaveForDetail(exitSpace)}
                 />
               )}
               onLocateSurface={(threadId, id) => {
