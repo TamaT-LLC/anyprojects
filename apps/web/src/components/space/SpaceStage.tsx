@@ -167,6 +167,9 @@ export function SpaceStage(props: {
       <Show when={space.effectiveRenderer() === "3d"} fallback={<Space2DFloor {...shared} />}>
         <Space3DStage
           {...shared}
+          selectedArenaId={space.selectedArenaId()}
+          bindStageView={space.bindStageView}
+          takeStageView={space.takeStageView}
           jumpTarget={space.jump}
           drawerOpen={() => !!props.drawerOpen?.()}
           onAttention={(step) => space.nextAttention(step)}

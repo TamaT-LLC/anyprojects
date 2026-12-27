@@ -25,7 +25,22 @@ import {
   YOU_MARKER_Y,
 } from "../src/space/vrm-stage-runtime.js";
 
+import { loadSpaceMotion as loadMode, saveSpaceMotion } from "../src/ui-session-storage.js";
+
 afterEach(() => vi.unstubAllGlobals());
+
+it("動きの軽減より Host ごとの保存値を優先する", () => {
+  const values = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (k: string) => values.get(k),
+    setItem: (k: string, v: string) => values.set(k, v),
+  });
+  vi.stubGlobal("window", { matchMedia: () => ({ matches: true }) });
+  expect(loadMode("a")).toBe("eco");
+  saveSpaceMotion("a", "live");
+  expect(loadMode("a")).toBe("live");
+  expect(loadMode("b")).toBe("eco");
+});
 
 it("全5枠に5つの VRMA をリターゲットし、着席中は SpringBone を更新しない", async () => {
   const pool = createSpaceAvatarPool();
@@ -629,7 +644,7 @@ import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
 const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
-let pairTarget=null;const [jump,setJump]=createSignal(visual==="startup"?{projectId:"p",threadId:"ask"}:undefined);
+let readView,restore,latestReqGen=0;let pairTarget=null;const [jump,setJump]=createSignal(visual==="startup"?{projectId:"p",threadId:"ask"}:undefined);
 const [opened,setOpened]=createSignal(false);
 if(visual.includes("-")){
 if(visual.startsWith("drawer"))initial.summariesById.lead.pendingInteractiveCount=1;initial.readyArenas=new Set(["ab"]);initial.locale=ja?"ja":"en";setLocalePreference(initial.locale);
@@ -676,8 +691,8 @@ for (const key of ["drawElements","deleteBuffer"]) {
   }
 }
 const dispose=render(()=><>
-  <Space3DStage jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
-    onSelectRoom={id=>selected=id} onSelectAgent={(p,t)=>{selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
+  <Space3DStage takeStageView={()=>{const value=restore;restore=null;return value}} bindStageView={read=>readView=read} onSelectBooth={(p,id)=>{latestReqGen++;selected=id}} jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+    onSelectRoom={id=>{latestReqGen++;selected=id}} onSelectAgent={(p,t)=>{latestReqGen++;selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
   <SpaceAvatarSettingsDialog modelSuggestions={["codex-dev","gemini-pro"]} locale={initial.locale} open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
     onStateChange={s=>{changes.push(s);setSaved(s)}}/>
@@ -703,6 +718,7 @@ function checkCamera(canvas){
   };
   const same=(a,b)=>a.every((v,i)=>Math.abs(v-b[i])<1);
   try {
+    key("Home");settle();
     const home=position();
     for(const command of ["ArrowRight","+"]){
       key(command);
@@ -768,7 +784,7 @@ function checkYouWalk(){
     updated.summariesById.lead.title+="!";
     setProjection(updated);
     settle();
-    assert(String(up)===String(pos()),"background snap");
+    assert(String(up)===String(pos()),"background snap "+JSON.stringify([up,pos(),readView()]));
     get("[data-space-floor] select").focus();
     tap("ArrowDown");
     assert(String(up)===String(pos()),"select moved YOU");
@@ -830,7 +846,9 @@ function checkYouWalk(){
     assert(pos()[0]<outside-8 && Math.abs(pos(lead)[0]-followed)<1,"inward follow");
     lead.click();
     settle();
-    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"refocus "+[start,pos(),desk,pos(lead)]);
+    assert(Math.abs(pos(lead)[0]-followed)<1,"visible selection shifted camera");
+    tap("Home");
+    assert(String(start)===String(pos()) && String(desk)===String(pos(lead)),"recenter "+[start,pos(),desk,pos(lead)]);
     panLeft(12);
     tap("ArrowRight");
     assert(Math.abs(pos()[0]-innerWidth/2)<40,"offscreen recovery");
@@ -963,6 +981,125 @@ async function run(){
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
   assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
+if(visual==="spatial"){
+const rect=canvas.getBoundingClientRect();
+const start=readView();
+const project=(x,z,y=0)=>{
+const v=readView(),dx=x-v.goalX,dz=z-v.goalY;
+return {clientX:rect.left+rect.width/2+(dx-dz)*v.zoom/Math.SQRT2,clientY:rect.top+rect.height/2+(dx+dz-2*(y-.7))*v.zoom/Math.sqrt(6)};
+};
+canvas.setPointerCapture=()=>{};
+const pointer=(type,point,pointerId=1)=>canvas.dispatchEvent(new PointerEvent("pointer"+type,{...point,pointerId}));
+const tap=p=>{pointer("down",p);pointer("up",p)};
+const frame=window.requestAnimationFrame;
+let next,now=0;
+window.requestAnimationFrame=fn=>{next=fn;return 1};
+const settle=()=>{let count=0;while(next&&count++<8){const fn=next;next=null;fn(now+=3000)}assert(!next,"idle");};
+try{
+const x=start.goalX,z=start.goalY;
+const floor=project(x+7.7,z+4);
+pointer("move",floor);assert(!next&&canvas.style.cursor==="grab","idle hover");
+pointer("down",floor);pointer("down",floor,2);pointer("up",floor,2);pointer("up",floor);
+pointer("down",floor);pointer("cancel",floor);pointer("up",floor);
+assert(!next&&!selected,"cancelled tap");
+tap(floor);settle();
+const at=(a,b)=>Math.hypot(readView().youX-a,readView().youZ-b)<.08;
+assert(at(x+7.7,z+4)&&latestReqGen===0&&!selected&&projection().selectedThreadId==="lead"&&get("[data-space-dock-open]"),"floor "+JSON.stringify(readView()));
+// lead の名札と同じ投影位置にある床を基準にする。
+const anchor=project(x-3.25,z-3.87);
+const labelY=()=>{const r=get('[data-space-thread-id="lead"]').getBoundingClientRect();return r.y+r.height/2};
+const beforeZoom=labelY();
+canvas.dispatchEvent(new WheelEvent("wheel",{...anchor,deltaY:-460}));
+for(const elapsed of [40,90]){
+  const tick=next;next=null;tick(now+=elapsed);
+  assert(Math.abs(labelY()-beforeZoom)<1,"zoom drift "+labelY()+" "+beforeZoom);
+}
+settle();
+const fixed=project(x-3.25,z-3.87);
+assert(Math.hypot(anchor.clientX-fixed.clientX,anchor.clientY-fixed.clientY)<1&&readView().zoom>start.zoom,"wheel anchor");
+const zoom=readView().zoom;
+const desk=project(x-1.8,z+.8,1.55);
+pointer("move",desk);assert(!next&&canvas.style.cursor==="pointer","desk hover");
+pairTarget="lead";tap(desk);settle();
+assert(selected==="lead"&&readView().zoom===zoom,"monitor "+selected);
+const index=initial.floor.rooms[0].booths[0].index;
+const slot=index>=4?index+1:index;
+tap(project(x+(slot%3-1)*4.9-1.85,z+(Math.floor(slot/3)-1)*3.7+1.4,1.55));settle();
+assert(selected==="ab","booth "+selected);
+window.matchMedia=()=>({matches:true});
+tap(project(x+7.7,z+3));
+assert(at(x+7.7,z+3),"instant walk");
+settle();
+const left=project(x-1,z),right=project(x+1,z),out=project(x+2,z);
+pointer("down",left);pointer("down",right,2);pointer("move",out,2);
+pointer("up",out,2);pointer("up",left);settle();
+assert(readView().zoom>zoom&&at(x+7.7,z+3)&&selected==="ab","pinch release");
+const mid=project(x,z);
+assert(Math.abs(mid.clientX-(left.clientX+out.clientX)/2)<2,"pinch midpoint");
+restore=start;
+setProjection(structuredClone(projection()));settle();
+assert(JSON.stringify(readView())===JSON.stringify(start),"restore view");
+// 選択直後は Drawer の幅に合わせ、手動パン後は視点を優先する。
+const drag=()=>{
+  const from={clientX:20,clientY:200},to={clientX:rect.width*.85,clientY:200};
+  pointer("down",from);pointer("move",to);pointer("up",to);settle();
+};
+for(const mode of ["drag","keyboard"]){
+  drag();
+  const away=readView();
+  get('[data-space-thread-id="lead"]').click();settle();
+  const revealed=readView();
+  assert(revealed.goalX>away.goalX,"selection did not reveal agent");
+  canvas.style.width="60%";resizeCanvas();settle();
+  const narrow=readView();
+  assert(narrow.goalX>revealed.goalX,"drawer did not reveal agent");
+  if(mode==="drag")drag();
+  else{
+    for(let i=0;i<12;i++)canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",shiftKey:true,bubbles:true}));
+    settle();
+  }
+  const manual=readView();
+  assert(manual.goalX<revealed.goalX,"manual pan "+mode);
+  canvas.style.removeProperty("width");resizeCanvas();settle();
+  assert(JSON.stringify(readView())===JSON.stringify(manual),"drawer reset "+mode);
+}
+window.matchMedia=()=>({matches:false});
+restore=start;
+const sparse=structuredClone(initial);
+const room=sparse.floor.rooms[0];
+room.worktreeDesks=[];room.booths=[];room.folderStudios=[];
+setProjection(sparse);settle();
+const enter=()=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+for(const action of ["drag","zoom"]){
+tap(project(x+2.4,z-.62));settle();
+assert(get("[data-space-context-dock]").innerText.includes("lead"),"near lead");
+const previous=latestReqGen;
+tap(floor);
+assert(next&&latestReqGen===previous,"floor subscription");
+enter();
+assert(selected==="p","stale Enter "+selected);settle();
+canvas.style.width="60%";resizeCanvas();settle();
+if(action==="drag")drag();
+else{
+  const bounds=canvas.getBoundingClientRect();
+  canvas.dispatchEvent(new WheelEvent("wheel",{clientX:bounds.left+5,clientY:bounds.top+5,deltaY:-900}));
+  settle();
+}
+const dockPan=readView();
+canvas.style.removeProperty("width");resizeCanvas();settle();
+assert(JSON.stringify(readView())===JSON.stringify(dockPan),"dock resize reset "+action);
+restore=start;setProjection(structuredClone(sparse));settle();
+}
+tap(project(x+2.4,z-.62));settle();
+const moved=structuredClone(sparse);
+moved.floor.rooms[0].worktreeDesks=[{...moved.floor.rooms[0].commandDesk[0],index:0}];
+moved.floor.rooms[0].commandDesk=[];
+setProjection(moved);settle();
+assert(get('[data-space-thread-id="lead"]')&&!get("[data-space-context-dock]").innerText.includes("lead"),"stale arrival");
+enter();assert(selected==="p","moved agent "+selected);
+}finally{window.requestAnimationFrame=frame}
+return;
+}
   if(!visual||visual.startsWith("drawer")){
       const t={...initial.summariesById.lead,pendingInteractiveCount:1};
       const msg={id:"msg",kind:"message",role:"assistant",threadId:"lead",turnId:"turn",status:"complete",text:ja?"### 検証結果\\n**12 件**のテストが通りました。\\n- 検索結果を確認\\n- 配色を確認":"### Verification results\\n**12 tests** passed.\\n- Check search results\\n- Review contrast"};
@@ -1258,6 +1395,7 @@ it.skipIf(!chrome)(
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
     const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, `${url}#spatial`);
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);
     const screenshots =
@@ -1279,5 +1417,5 @@ it.skipIf(!chrome)(
         await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
       }
   },
-  180_000,
+  240_000,
 );

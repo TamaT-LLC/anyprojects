@@ -43,7 +43,15 @@ export interface SpaceAvatarState {
   slots: Readonly<Record<string, string>>;
   variants: Readonly<Record<string, string>>;
 }
+export interface StageView {
+  youX: number;
+  youZ: number;
+  goalX: number;
+  goalY: number;
+  zoom: number;
+}
 export interface StageInput extends Space2DFloorProps {
+  selectedArenaId?: string | null;
   selectionToken?: number;
   selectionOrigin?: "pointer" | "proximity" | "jump";
   onProximity?: (target: SpaceTarget | null) => void;
@@ -405,6 +413,8 @@ type Room = StageInput["floor"]["rooms"][number];
 type Agent = Room["commandDesk"][number]["reviewers"][number];
 type Position = { x: number; z: number };
 interface Desk extends Position {
+  projectId: string;
+  arenaId?: string;
   id: string;
   kind: "command" | "worktree" | "studio" | "booth";
   label: string;
@@ -481,6 +491,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
       const slot = index === undefined ? 4 : index >= 4 ? index + 1 : index;
       const desk = {
         kind,
+        projectId: r.projectId,
         id: `${r.projectId}:${slot}`,
         locked,
         label,
@@ -553,13 +564,18 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
     for (const { desk, repoId } of studios) group(desk, waitingByRepo.get(repoId) ?? [], true);
     for (const b of r.booths) {
       const desk: Desk = zone("booth", b.index, `Compare ${(b.index ?? 0) + 1}`);
+      desk.arenaId = b.id;
       desk.screens = Math.max(1, Math.min(b.candidates.length, 6));
       desk.ready = !!p.readyArenas?.has(b.id);
       group(desk, b.candidates);
     }
     if (youProjectId === r.projectId) {
       const selected = people.find((a) => a.threadId === floor.you?.threadId);
-      const destination = selected && desks.find((d) => d.id === selected.deskId);
+      const destination = desks.find((d) =>
+        selected
+          ? d.id === selected.deskId
+          : !!p.selectedArenaId && d.arenaId === p.selectedArenaId && d.projectId === r.projectId,
+      );
       people.push({
         id: "@you",
         threadId: null,
@@ -943,7 +959,18 @@ export function createSpaceStage(
   const you = new THREE.Vector2(),
     from = new THREE.Vector2(),
     to = new THREE.Vector2();
-  let walking = 0;
+  const reduced = () => window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  let walking = 0,
+    walkDuration = 0;
+  function walk(x: number, z: number) {
+    from.copy(you);
+    to.set(x, z);
+    const distance = from.distanceTo(to);
+    if (distance) youHeading = Math.atan2(x - from.x, z - from.y);
+    walkDuration = walking = reduced() ? 0 : Math.min(duration, (distance * 1000) / 6.5);
+    if (!walking) you.copy(to);
+    labelsDirty = true;
+  }
   let manualYou = false,
     youHeading = 0.48;
   const bounds = new THREE.Box2();
@@ -1015,7 +1042,7 @@ export function createSpaceStage(
       }
     } else if (walking > 0) {
       walking = Math.max(0, walking - ms);
-      you.lerpVectors(from, to, ease(1 - walking / duration));
+      you.lerpVectors(from, to, ease(1 - walking / walkDuration));
     }
     marker.position.set(you.x, YOU_MARKER_Y, you.y);
   }
@@ -1045,6 +1072,7 @@ export function createSpaceStage(
 
   function focus() {
     manualCamera = false;
+    keepSelectionVisible = false;
     const selected = office.rooms.find((r) => r.id === input?.focusedProjectId);
     const rooms = selected ? [selected] : office.rooms;
     const bounds = new THREE.Box2();
@@ -1060,28 +1088,23 @@ export function createSpaceStage(
   let proximate: SpaceTarget | null = null;
   let destination: SpaceTarget | null = null;
   let preserve = false;
+  let keepSelectionVisible = false;
   const sizes = new Map<string, { w: number; h: number }>();
+  // 次の描画より先に Enter を受けても移動先を開く。
+  function publishProximity(target: SpaceTarget | null) {
+    proximate = target;
+    meshes.cursors(office, input?.selectedThreadId ?? null, target?.threadId);
+    input?.onProximity?.(target);
+  }
   function jump(target: SpaceTarget) {
     const a = office.people.find((person) => person.threadId === target.threadId);
     if (!a) return;
     clearArrows();
     manualYou = manualCamera = true;
     destination = target;
-    // 次の描画より先に Enter を受けても移動先を開く。
-    proximate = target;
-    meshes.cursors(office, input?.selectedThreadId ?? null, target.threadId);
-    input?.onProximity?.(target);
-    from.copy(you);
-    to.set(a.x, a.z + 1.9 * a.scale);
+    publishProximity(target);
+    walk(a.x, a.z + 1.9 * a.scale);
     goal.set(a.x, a.z, Math.max(view.z, Math.min(width / 12, height / 10)));
-    walking = duration;
-    youHeading = Math.atan2(to.x - from.x, to.y - from.y);
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      walking = 0;
-      you.copy(to);
-      view.copy(goal);
-    }
-    labelsDirty = true;
     loop.refresh();
   }
   function resize() {
@@ -1100,6 +1123,7 @@ export function createSpaceStage(
     labelsDirty = true;
     if (!input) return;
     // パネル開閉で表示領域が変わっても、手動操作後は中心と倍率を維持する。
+    if (keepSelectionVisible && !manualYou) revealSelection();
     if (preserve) {
       camera.updateProjectionMatrix();
       pixel.set(you.x, 0.7, you.y).project(camera);
@@ -1226,7 +1250,14 @@ export function createSpaceStage(
     transition = Math.max(0, transition - ms);
     if (stepping() || moving() || walking > 0) labelsDirty = true;
     if (moving()) {
-      view.lerp(goal, 1 - Math.exp(-ms / 130));
+      if (reduced()) view.copy(goal);
+      else {
+        // 正投影の画面座標は (位置 − 中心) × 倍率。中心と倍率の積を線形補間する。
+        const t = 1 - Math.exp(-ms / 130);
+        const zoom = THREE.MathUtils.lerp(view.z, goal.z, t);
+        view.lerp(goal, (t * goal.z) / zoom);
+        view.z = zoom;
+      }
       if (!moving()) view.copy(goal);
     }
     const center = camera.position.set(view.x, 0.7, view.y).clone();
@@ -1237,16 +1268,14 @@ export function createSpaceStage(
     camera.updateMatrixWorld();
     advanceYou(ms);
     if (labelsDirty) {
-      const next =
-        destination && (walking > 0 || destination.threadId)
-          ? destination
-          : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms);
       if (!walking && !destination?.threadId) destination = null;
-      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId) {
-        proximate = next;
-        meshes.cursors(office, input?.selectedThreadId ?? null, next?.threadId);
-        input?.onProximity?.(next);
-      }
+      const next =
+        destination ??
+        (walking
+          ? proximate
+          : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms));
+      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId)
+        publishProximity(next);
     }
     const live = input?.motionMode === "live";
     for (const o of occupants.values()) {
@@ -1334,9 +1363,16 @@ export function createSpaceStage(
     const visitor = layout.people.find((a) => !a.threadId);
     const selected =
       input?.focusedProjectId !== next.focusedProjectId ||
+      input?.selectedArenaId !== next.selectedArenaId ||
       input?.selectedThreadId !== next.selectedThreadId ||
       explicitSelect;
+    const pointer =
+      initialized &&
+      office.rooms.length > 0 &&
+      next.selectionOrigin === "pointer" &&
+      !!next.focusedProjectId;
     if (selected) {
+      keepSelectionVisible = pointer;
       preserve = next.selectionOrigin === "proximity";
       if (preserve) manualYou = manualCamera = true;
       else
@@ -1365,10 +1401,7 @@ export function createSpaceStage(
         (!manualYou && (visitor.x !== to.x || visitor.z !== to.y))
       ) {
         manualYou = false;
-        from.copy(you);
-        to.set(visitor.x, visitor.z);
-        walking = from.equals(to) ? 0 : duration;
-        if (walking) youHeading = Math.atan2(to.x - from.x, to.y - from.y);
+        walk(visitor.x, visitor.z);
       } else if (manualYou) you.clamp(bounds.min, bounds.max);
     }
     running = layout.people.some(
@@ -1406,14 +1439,26 @@ export function createSpaceStage(
     sizes.clear();
     labelsDirty = true;
     furniture = meshes.update(layout, next.selectedThreadId, proximate?.threadId);
-    if (refocus && !preserve && (selected || !manualYou)) focus();
+    if (selected && pointer) {
+      revealSelection();
+      if (keepSelectionVisible) manualCamera = true;
+      loop.refresh();
+    } else if (refocus && !preserve && (selected || !manualYou)) focus();
     else loop.refresh();
   }
 
-  function zoom(factor: number) {
+  function scaleGoal(factor: number) {
+    keepSelectionVisible = preserve = false;
     manualCamera = true;
     goal.z = THREE.MathUtils.clamp(goal.z * factor, 1, 220);
+  }
+  function zoom(factor: number) {
+    scaleGoal(factor);
     loop.refresh();
+  }
+  function manualPan(dx: number, dy: number) {
+    keepSelectionVisible = preserve = false;
+    pan(dx, dy);
   }
   function pan(dx: number, dy: number) {
     manualCamera = true;
@@ -1421,49 +1466,141 @@ export function createSpaceStage(
     goal.y += (dx - dy * Math.sqrt(3)) / (Math.SQRT2 * goal.z);
     loop.refresh();
   }
-  function pick(event: PointerEvent) {
-    if (!input || !furniture) return;
-    const rect = canvas.getBoundingClientRect();
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(
-      new THREE.Vector2(
-        ((event.clientX - rect.left) * 2) / width - 1,
-        1 - ((event.clientY - rect.top) * 2) / height,
-      ),
-      camera,
-    );
-    const orbHit = ray.intersectObject(furniture.orbMesh)[0];
-    let agent = furniture.orbPeople[orbHit?.instanceId ?? -1];
-    let nearest = orbHit?.distance ?? Infinity;
-    for (const { person, rig } of occupants.values()) {
-      if (!rig) continue;
-      const hit = ray.intersectObject(rig.vrm.scene)[0];
-      if (hit && hit.distance < nearest) {
-        agent = person;
-        nearest = hit.distance;
+  const targetCamera = camera.clone();
+  function goalCamera() {
+    targetCamera.copy(camera);
+    const center = new THREE.Vector3(goal.x, 0.7, goal.y);
+    targetCamera.position.copy(center).addScaledVector(direction, 1800);
+    targetCamera.lookAt(center);
+    targetCamera.zoom = goal.z;
+    targetCamera.updateProjectionMatrix();
+    targetCamera.updateMatrixWorld();
+    return targetCamera;
+  }
+  function revealSelection() {
+    const a =
+      office.people.find((p) => p.threadId && p.threadId === input?.selectedThreadId) ??
+      office.desks.find((d) => d.arenaId && d.arenaId === input?.selectedArenaId) ??
+      office.rooms.find((room) => room.id === input?.focusedProjectId);
+    if (!a) return;
+    pixel.set(a.x, "scale" in a ? 0.85 * a.scale : 0.7, a.z).project(goalCamera());
+    if (!("scale" in a) && !manualCamera) {
+      const span = (ROOM_WIDTH + ROOM_DEPTH) * goal.z;
+      if (
+        Math.abs(pixel.x) > 1 + span / (Math.SQRT2 * width) ||
+        Math.abs(pixel.y) > 1 + span / (Math.sqrt(6) * height)
+      ) {
+        focus();
+        return;
       }
     }
-    if (agent?.threadId) return input.onSelectAgent(agent.projectId, agent.threadId);
-    const ground = ray.ray.intersectPlane(
-      new THREE.Plane(new THREE.Vector3(0, 1, 0)),
-      new THREE.Vector3(),
+    const dx = ((pixel.x - THREE.MathUtils.clamp(pixel.x, -0.78, 0.78)) * width) / 2;
+    const dy = ((pixel.y - THREE.MathUtils.clamp(pixel.y, -0.74, 0.74)) * height) / 2;
+    if (dx || dy) pan(-dx, dy);
+  }
+  const ray = new THREE.Raycaster(),
+    plane = new THREE.Plane(new THREE.Vector3(0, 1, 0));
+  function aim(x: number, y: number, cam = camera) {
+    const rect = canvas.getBoundingClientRect();
+    ray.setFromCamera(
+      new THREE.Vector2(((x - rect.left) * 2) / width - 1, 1 - ((y - rect.top) * 2) / height),
+      cam,
     );
-    const room = office.rooms.find(
-      (r) =>
-        ground &&
-        Math.abs(ground.x - r.x) <= ROOM_WIDTH / 2 &&
-        Math.abs(ground.z - r.z) <= ROOM_DEPTH / 2,
-    );
-    if (room) input.onSelectRoom(room.id);
+  }
+  function anchoredZoom(factor: number, start: THREE.Vector2, end = start) {
+    aim(start.x, start.y, goalCamera());
+    const before = ray.ray.intersectPlane(plane, new THREE.Vector3());
+    scaleGoal(factor);
+    aim(end.x, end.y, goalCamera());
+    const after = ray.ray.intersectPlane(plane, new THREE.Vector3());
+    if (before && after) {
+      goal.x += before.x - after.x;
+      goal.y += before.z - after.z;
+    }
+    loop.refresh();
+  }
+  const box = new THREE.Box3(),
+    hit = new THREE.Vector3();
+  function boxDistance(a: Position & { scale: number }, w: number, h: number, depth: number) {
+    const { x, z, scale: s } = a;
+    box.min.set(x - w * s, 0, z - depth * s);
+    box.max.set(x + w * s, h * s, z + depth * s);
+    return ray.ray.intersectBox(box, hit) ? hit.distanceTo(ray.ray.origin) : Infinity;
+  }
+  function pick(event: PointerEvent, hover = false) {
+    if (!input || !furniture) return;
+    aim(event.clientX, event.clientY);
+    let agent: Person | undefined;
+    let nearest = Infinity;
+    if (!hover) {
+      const orb = ray.intersectObject(furniture.orbMesh)[0];
+      agent = furniture.orbPeople[orb?.instanceId ?? -1];
+      if (agent?.threadId) nearest = orb?.distance ?? Infinity;
+      for (const { person, rig } of occupants.values()) {
+        if (!rig || !person.threadId) continue;
+        const mesh = ray.intersectObject(rig.vrm.scene)[0];
+        if (mesh && mesh.distance < nearest) {
+          agent = person;
+          nearest = mesh.distance;
+        }
+      }
+    }
+    for (const a of office.people) {
+      if (!a.threadId) continue;
+      const distance = boxDistance(a, 0.5, 1.65, 0.5);
+      if (distance < nearest) {
+        agent = a;
+        nearest = distance;
+      }
+    }
+    if (agent?.threadId) return hover ? true : input.onSelectAgent(agent.projectId, agent.threadId);
+    let desk: Desk | undefined;
+    for (const d of office.desks) {
+      const distance = boxDistance(d, 2.24, 1.55, 1.61);
+      if (distance < nearest) {
+        desk = d;
+        nearest = distance;
+      }
+    }
+    if (desk?.arenaId) return hover ? true : input.onSelectBooth?.(desk.projectId, desk.arenaId);
+    if (desk) {
+      ray.ray.at(nearest, hit);
+      let best = Infinity;
+      for (const a of office.people) {
+        if (!a.threadId || a.deskId !== desk.id) continue;
+        const distance = (a.x - hit.x) ** 2 + (a.z - hit.z) ** 2;
+        if (distance < best) {
+          best = distance;
+          agent = a;
+        }
+      }
+      if (agent?.threadId)
+        return hover ? true : input.onSelectAgent(agent.projectId, agent.threadId);
+    }
+    if (hover) return false;
+    const ground = desk
+      ? { x: desk.x, z: desk.z + 1.9 * desk.scale }
+      : ray.ray.intersectPlane(plane, hit);
+    if (!ground || !bounds.containsPoint(new THREE.Vector2(ground.x, ground.z))) return;
+    clearArrows();
+    manualYou = true;
+    // 床から推定した対象は歩行中だけ維持し、到着後は現在位置で判定する。
+    destination = null;
+    publishProximity(resolveSpaceProximity(proximate, ground, office.people, office.rooms));
+    walk(ground.x, ground.z);
+    canvas.focus({ preventScroll: true });
+    loop.refresh();
   }
   const pointers = new Map<number, THREE.Vector2>();
-  let dragged = false;
+  let suppressTap = false,
+    dragged = false;
   canvas.addEventListener(
     "pointerdown",
     (e) => {
       if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
-      dragged = pointers.size > 0;
+      if (!pointers.size) dragged = suppressTap = false;
+      else suppressTap = true;
       pointers.set(e.pointerId, new THREE.Vector2(e.clientX, e.clientY));
     },
     { signal },
@@ -1471,31 +1608,49 @@ export function createSpaceStage(
   canvas.addEventListener(
     "pointermove",
     (e) => {
+      if (!pointers.size) {
+        canvas.style.cursor = pick(e, true) ? "pointer" : "grab";
+        return;
+      }
       const prev = pointers.get(e.pointerId);
       if (!prev) return;
       const point = new THREE.Vector2(e.clientX, e.clientY);
-      if (!dragged && prev.distanceTo(point) < 4) return;
-      dragged = true;
+      if (!dragged && pointers.size === 1 && prev.distanceTo(point) <= 4) return;
+      suppressTap = dragged = true;
+      canvas.style.cursor = "grabbing";
       const other = [...pointers.values()].find((p) => p !== prev);
-      if (other) zoom(point.distanceTo(other) / Math.max(1, prev.distanceTo(other)));
-      else pan(point.x - prev.x, point.y - prev.y);
+      if (other)
+        anchoredZoom(
+          point.distanceTo(other) / Math.max(1, prev.distanceTo(other)),
+          prev.clone().lerp(other, 0.5),
+          point.clone().lerp(other, 0.5),
+        );
+      else manualPan(point.x - prev.x, point.y - prev.y);
       prev.copy(point);
     },
     { signal },
   );
-  canvas.addEventListener(
-    "pointerup",
-    (e) => {
-      if (pointers.delete(e.pointerId) && !dragged) pick(e);
-    },
-    { signal },
-  );
-  canvas.addEventListener("lostpointercapture", (e) => pointers.delete(e.pointerId), { signal });
+  function release(e: PointerEvent) {
+    const start = pointers.get(e.pointerId);
+    if (!start) return;
+    if (e.type !== "pointerup" || Math.hypot(start.x - e.clientX, start.y - e.clientY) > 4)
+      suppressTap = true;
+    pointers.delete(e.pointerId);
+    if (!pointers.size) {
+      canvas.style.cursor = "grab";
+      if (!suppressTap) pick(e);
+    }
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const)
+    canvas.addEventListener(type, release, { signal });
   canvas.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
-      zoom(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+      anchoredZoom(
+        Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)),
+        new THREE.Vector2(e.clientX, e.clientY),
+      );
     },
     { passive: false, signal },
   );
@@ -1578,16 +1733,16 @@ export function createSpaceStage(
       } else
         switch (e.key) {
           case "ArrowLeft":
-            pan(65, 0);
+            manualPan(65, 0);
             break;
           case "ArrowRight":
-            pan(-65, 0);
+            manualPan(-65, 0);
             break;
           case "ArrowUp":
-            pan(0, 65);
+            manualPan(0, 65);
             break;
           case "ArrowDown":
-            pan(0, -65);
+            manualPan(0, -65);
             break;
           case "+":
           case "=":
@@ -1644,6 +1799,26 @@ export function createSpaceStage(
     renderer.dispose();
   }
   return {
+    getView: (): StageView => ({
+      youX: you.x,
+      youZ: you.y,
+      goalX: goal.x,
+      goalY: goal.y,
+      zoom: goal.z,
+    }),
+    restoreView(v: StageView) {
+      clearArrows();
+      walking = 0;
+      destination = null;
+      proximate = null;
+      input?.onProximity?.(null);
+      manualYou = manualCamera = true;
+      keepSelectionVisible = preserve = false;
+      you.set(v.youX, v.youZ);
+      view.copy(goal.set(v.goalX, v.goalY, v.zoom));
+      labelsDirty = true;
+      loop.refresh();
+    },
     update,
     jump,
     zoom,

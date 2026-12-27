@@ -15,6 +15,7 @@ import type {
   SpaceAvatarFallback,
   SpaceAvatarTarget,
   StageInput,
+  StageView,
 } from "../../space/vrm-stage-runtime.js";
 import { Icon } from "../Icon.js";
 import { Badge, Button, Card, Notice, Select } from "../ui/index.js";
@@ -28,6 +29,8 @@ import {
 } from "./space-meta.js";
 
 export interface Space3DStageProps extends StageInput {
+  bindStageView?: (read: (() => StageView) | undefined) => void;
+  takeStageView?: () => StageView | null | undefined;
   hostId?: string;
   jumpTarget?: () => SpaceTarget | undefined;
   drawerOpen?: () => boolean;
@@ -95,8 +98,11 @@ export function Space3DStage(p: Space3DStageProps) {
         (reason) => p.onWebGlFallback?.(reason),
         setFallbacks,
       );
+      const bind = untrack(() => p.bindStageView);
+      bind?.(current.getView);
       setStage(current);
       onCleanup(() => {
+        bind?.(undefined);
         current.dispose();
         setStage(undefined);
       });
@@ -165,6 +171,12 @@ export function Space3DStage(p: Space3DStageProps) {
       if (!module) return;
       const input: StageInput = {
         ...p,
+        onSelectBooth: (pid, aid) =>
+          batch(() => {
+            origin = "pointer";
+            p.onSelectBooth?.(pid, aid);
+            bumpSelection((n) => n + 1);
+          }),
         onSelectRoom,
         onSelectAgent,
         selectionOrigin: previous?.input.selectionToken === selectionToken() ? "pointer" : origin,
@@ -188,7 +200,12 @@ export function Space3DStage(p: Space3DStageProps) {
   createEffect(() => {
     const next = snapshot(),
       current = stage();
-    if (next && current) untrack(() => current.update(next.input, next.layout));
+    if (next && current)
+      untrack(() => {
+        current.update(next.input, next.layout);
+        const saved = next.layout.rooms.length ? p.takeStageView?.() : null;
+        if (saved) current.restoreView(saved);
+      });
     // 初回配置前の要求を保持し、同じランタイムの再投影では再実行しない。
     setReadyStage(next ? current : undefined);
   });
@@ -276,7 +293,7 @@ export function Space3DStage(p: Space3DStageProps) {
                   class="pointer-events-auto"
                   size="sm"
                   data-space-booth-id={b().id}
-                  onClick={() => p.onSelectBooth?.(b().projectId, b().id)}
+                  onClick={() => snapshot()?.input.onSelectBooth?.(b().projectId, b().id)}
                 >
                   {d().label} · {d().ready ? tr("Ready for selection") : tr("Running")}
                 </Button>
@@ -470,7 +487,7 @@ export function Space3DStage(p: Space3DStageProps) {
                             <>
                               <div class="flex items-center gap-1">
                                 <strong class="truncate">{summary().title}</strong>
-                                <Badge tone={agent().state.tone}>
+                                <Badge class="shrink-0 whitespace-nowrap" tone={agent().state.tone}>
                                   <Show keyed when={spaceIcon(agent().state)}>
                                     {(icon) => <Icon name={icon} size={13} />}
                                   </Show>
@@ -510,7 +527,12 @@ export function Space3DStage(p: Space3DStageProps) {
                       )}
                     </Show>
                   </div>
-                  <Button size="sm" data-space-dock-open="true" onClick={inspect}>
+                  <Button
+                    class="shrink-0 whitespace-nowrap"
+                    size="sm"
+                    data-space-dock-open="true"
+                    onClick={inspect}
+                  >
                     {target().threadId ? tr("Inspect · Enter") : tr("Open room · Enter")}
                   </Button>
                 </div>

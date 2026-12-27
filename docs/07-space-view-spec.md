@@ -32,13 +32,17 @@ threadSummaries は任意の repoId、additionalWriteRepoIds、arenaGroupId、re
 
 短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
 
-2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置または 3D の YOU 座標・カメラ中心・倍率を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+
+3D で人物や机を選ぶと、倍率を保ち、必要な分だけ視点を移す。人物、机・ブース、床の順に立体判定する。ブース本体で候補一覧を開き、同期済みの候補からも「Compare を開く」を使える。
+
+空き床・通路・空席をクリックすると YOU だけが最長 1.5 秒で移動する。移動中は行き先の情報を表示し、購読世代とドロワーは維持する。部屋は名札か Dock の Enter で開く。ホイールはカーソル、ピンチは指の中点を基準に拡大縮小する。ドラッグやピンチの終了、操作のキャンセルでは歩かない。ホバーだけでは描画を再開しない。OS の動きの軽減が有効なら移動と視点変更は即時になり、Host ごとに未設定の場合は Eco、それ以外の環境では Live が初期値になる。
 
 ## 5. アバターと描画予算（INV-SPC-003、INV-SPC-008）
 
 ドラッグ＆ドロップ枠は Claude / anthropic、Codex / openai、Gemini / google、Grok / xai、YOU / you の5つ。個別モデル指定、ファミリー枠（欠落時は engine と model から推定）、同梱の自作ローポリ人型 GLB の順に解決する。同梱 .vrma は typing、hand_raise、walk、celebrate、idle の5種。
 
-既定の Live は前面の入力動作、レビューの頷き、挙手、歩行、祝福、カメラ移動・ズームを24〜30 FPSで再生する。着席時は SpringBone を休止し CPU を1 ms/frame 未満にする。全員 idle で操作・遷移がなければ0 FPS。ヘッダで Eco にすると running でも静止着席と CSS バッジを使い、1.5秒の状態遷移、カメラ操作、YOU の歩行を最大30 FPSで描画する。キーを離すと歩行を止め、短押しの一歩や他の動作が残っていなければ即座に0 FPSに戻る。
+Live は前面の入力動作、レビューの頷き、挙手、歩行、祝福、カメラ移動・ズームを24〜30 FPSで再生する。着席時は SpringBone を休止し CPU を1 ms/frame 未満にする。全員 idle で操作・遷移がなければ0 FPS。ヘッダで Eco にすると running でも静止着席と CSS バッジを使い、1.5秒の状態遷移、カメラ操作、YOU の歩行を最大30 FPSで描画する。キーを離すと歩行を止め、短押しの一歩や他の動作が残っていなければ即座に0 FPSに戻る。
 
 setTimeout / setInterval は使わず rAF(now) の時刻差で駆動する。非表示・document.hidden では即0 FPSとしテクスチャを保持する。離脱、Host 切替、webglcontextlost では dispose() で GPU 資源を解放し、表示継続時は2Dへ退避する。
 

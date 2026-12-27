@@ -975,6 +975,38 @@ it("2D で要対応を前後に巡回し、入力中の N を無視する", () =
   key(true);
   expect(space.jump()?.threadId).toBe("b");
 });
+it("同期済み候補から Compare を開き、3D の視点を一度だけ復元する", () => {
+  const { space, send, by, agent, store } = setup();
+  const frame = snapshot("A");
+  const arena = {
+    id: "ab",
+    projectId: "A",
+    workerThreadIds: ["a"],
+    status: "ready",
+    title: "Compare",
+    engines: ["codex"],
+  };
+  send({
+    ...frame,
+    state: {
+      ...frame.state,
+      threads: { a: { ...frame.state.threads.a, arenaGroupId: "ab" } },
+      arenas: { ab: arena },
+    },
+  });
+  space.enter();
+  agent("a");
+  const view = { youX: 4, youZ: 6, goalX: 3, goalY: 2, zoom: 78 };
+  space.bindStageView(() => view);
+  const gen = space.latestReqGen();
+  click(by("data-space-open-compare", "ab"));
+  expect(store.state.selectedArenaId).toBe("ab");
+  click(by("data-focus-in-space"));
+  expect(space.latestReqGen()).toBeGreaterThan(gen);
+  expect(space.takeStageView()).toEqual(view);
+  expect(space.takeStageView()).toBeUndefined();
+});
+
 it("Compare の候補から比較画面へ移り、新世代で部屋に戻る", () => {
   const { space, by, send, store } = setup();
   const frame = snapshot("A");

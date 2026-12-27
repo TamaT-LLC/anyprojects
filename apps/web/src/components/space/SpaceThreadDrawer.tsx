@@ -381,6 +381,26 @@ export function SpaceThreadDrawer(props: {
                     {state.worktrees[tid]?.branchName ?? summary(tid)?.worktreeBranch}{" "}
                     {state.arenas[thread()?.arenaGroupId ?? ""]?.title}
                   </small>
+                  <Show keyed when={thread()?.arenaGroupId}>
+                    {(id) => (
+                      <Show when={state.arenas[id]?.projectId === pid}>
+                        <Button
+                          size="sm"
+                          data-space-open-compare={id}
+                          onClick={() => {
+                            if (
+                              current() &&
+                              thread()?.arenaGroupId === id &&
+                              state.arenas[id]?.projectId === pid
+                            )
+                              props.onOpenCompare(id);
+                          }}
+                        >
+                          {tr("Open Compare")}
+                        </Button>
+                      </Show>
+                    )}
+                  </Show>
                   <Show when={state.worktrees[tid] || thread()?.repoId}>
                     <Button
                       size="sm"
