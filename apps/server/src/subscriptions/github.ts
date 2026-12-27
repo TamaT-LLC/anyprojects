@@ -429,7 +429,11 @@ async function commentEvents(
 
 /** Events per configured stream; a stream whose fetch failed carries its error instead. */
 export type StreamFetchResult =
-  | { readonly stream: string; readonly events: readonly ExternalEvent[] }
+  | {
+      readonly stream: string;
+      readonly events: readonly ExternalEvent[];
+      readonly latestHead?: CiHead;
+    }
   | { readonly stream: string; readonly error: string };
 
 function errorMessage(err: unknown): string {
@@ -624,10 +628,15 @@ async function resolveRepoDefaultBranch(ctx: GhContext, repo: string): Promise<s
   return branch;
 }
 
+interface CiHead {
+  key: string;
+  oid: string;
+  time: number;
+}
 export async function fetchGithubCiFailures(
   ctx: GhContext,
   config: GithubCiSubscriptionConfig,
-): Promise<ExternalEvent[]> {
+): Promise<{ events: ExternalEvent[]; latestHead?: CiHead }> {
   const explicitBranch = config.branch?.trim() || null;
   const branch =
     explicitBranch ??
@@ -658,6 +667,27 @@ export async function fetchGithubCiFailures(
       ]),
     ),
   );
+  // A newer successful or in-flight run also supersedes older failures.
+  const recent = await runGhJsonArray(ctx, [
+    "run",
+    "list",
+    "--repo",
+    config.repo,
+    "--branch",
+    branch,
+    "--limit",
+    "1",
+    "--json",
+    "headSha,headBranch,createdAt",
+  ]);
+  let latestHead: CiHead | undefined;
+  for (const row of recent) {
+    if (!isRecord(row) || (row.headBranch && row.headBranch !== branch)) continue;
+    const oid = asString(row.headSha),
+      time = parseTimestamp(row.createdAt);
+    if (oid && time !== null && (!latestHead || time > latestHead.time))
+      latestHead = { key: `ci:${config.repo}:${branch}`, oid, time };
+  }
   const rows: unknown[] = [];
   for (const batch of batches) {
     rows.push(...batch);
@@ -668,6 +698,7 @@ export async function fetchGithubCiFailures(
     if (!isRecord(row)) {
       continue;
     }
+    if ("conclusion" in row && row.conclusion !== "failure") continue;
     const runId = asNumber(row.databaseId);
     // A run that started before the cursor but failed after it is still new: prefer updatedAt.
     const createdAtMs = parseTimestamp(row.updatedAt) ?? parseTimestamp(row.createdAt);
@@ -709,5 +740,5 @@ export async function fetchGithubCiFailures(
       ...(url ? { url } : {}),
     });
   }
-  return events;
+  return { events, ...(latestHead ? { latestHead } : {}) };
 }

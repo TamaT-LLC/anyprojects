@@ -3225,6 +3225,7 @@ function applyEventsToState(
         break;
       }
 
+      case "TurnUsageRecorded":
       case "TurnDispositionDeclared":
       case "BackgroundTurnFeedbackRecorded": {
         const turn = turns[event.payload.turnId];
@@ -6961,7 +6962,7 @@ function progressSnapshot(state: OrchestratorState, projectId: string) {
       .sort(),
   ]);
 }
-function hasActiveBackgroundChild(state: OrchestratorState, projectId: string) {
+export function hasActiveBackgroundChild(state: OrchestratorState, projectId: string) {
   return Object.values(state.turns).some(
     (t) =>
       t.backgroundParentId &&
@@ -7158,6 +7159,9 @@ function finalizeTurnAttention(initial: OrchestratorState, result: DecisionResul
             decisionKind: d.kind,
             decisionReason: d.reason ?? "",
           }) !== "briefing",
+      ) ||
+      Object.values(state.privilegedCommands).some(
+        (c) => c.projectId === pid && c.status === "awaiting_approval",
       ) ||
       [...Object.values(state.permissions), ...Object.values(state.elicitations)].some(
         (p) => p.status === "pending" && state.threads[p.threadId]?.projectId === pid,
@@ -8537,6 +8541,12 @@ function decideCommand(
       }
 
       const triggerKind = command.triggerKind ?? "user";
+      const nudgeParent =
+        triggerKind === "finish_nudge"
+          ? findLatestTurnForThread(state, thread.id)?.backgroundParentId
+          : undefined;
+      if (nudgeParent && hasActiveBackgroundChild(state, command.projectId))
+        throw new OrchestratorError("THREAD_BUSY", "Another background Worker is active");
       if (
         triggerKind === "subscription" &&
         (command.backgroundSources?.length ? command.backgroundSources : [{ causeKey: "" }]).some(
@@ -8583,6 +8593,7 @@ function decideCommand(
         threadId: command.threadId,
         engineSessionId: null,
         triggerKind,
+        ...(nudgeParent ? { backgroundParentId: nudgeParent } : {}),
         ...(command.backgroundSources
           ? {
               backgroundSources: command.backgroundSources,
@@ -10076,6 +10087,32 @@ function decideCommand(
       return { events, outboxEffects, nextState: nextCancelState };
     }
 
+    case "RecordTurnUsage": {
+      const { turnId, threadId, projectId, reportedTokens } = command;
+      const turn = state.turns[turnId];
+      if (
+        !turn ||
+        turn.threadId !== threadId ||
+        state.threads[threadId]?.projectId !== projectId ||
+        !Number.isSafeInteger(reportedTokens) ||
+        reportedTokens < 0
+      )
+        throw new OrchestratorError("INVALID_STATE", "Invalid turn usage");
+      if (turn.reportedTokens === undefined)
+        events.push({
+          eventType: "TurnUsageRecorded",
+          eventId: ctx.nextId(),
+          eventVersion: 1,
+          aggregateKind: "turn",
+          aggregateId: turnId,
+          projectId,
+          repoId: null,
+          createdAt: ctx.now,
+          commandId: ctx.commandId,
+          payload: { turnId, threadId, attention: { reportedTokens } },
+        });
+      return finalizeDecision(state, events, outboxEffects);
+    }
     case "DeclareTurnDisposition":
     case "RecordBackgroundTurnFeedback": {
       const { projectId, threadId, turnId } = command;
@@ -10513,7 +10550,7 @@ function decideCommand(
               turn,
               command.projectId,
               "failed",
-              !!command.endCheckpointRef && command.endCheckpointRef !== turn.startCheckpointRef,
+              command.checkpointChanged === true,
             ),
           }
         : {};
@@ -14550,9 +14587,12 @@ function decideCommand(
         },
       });
       if (!isDuplicate) {
+        const failure =
+          trigger.source === "github_ci" || trigger.causeKey?.startsWith("failure:") === true;
+        const windowMs = failure ? 120000 : 90000;
         const refId = buildSubscriptionInboxRefId(
           existing.id,
-          getGithubPrOneShotWatch(existing.config)
+          getGithubPrOneShotWatch(existing.config) || trigger.dedupeKey.endsWith(":opened")
             ? trigger.dedupeKey
             : (trigger.causeKey ?? trigger.dedupeKey),
         );
@@ -14561,7 +14601,14 @@ function decideCommand(
           coordinator.id,
           "subscription",
           refId,
-        );
+        ).filter((id) => {
+          const previous = state.inboxItems[id];
+          return (
+            previous?.receivedAt !== undefined &&
+            previous.failure === failure &&
+            ctx.now - previous.receivedAt < windowMs
+          );
+        });
         const pendingCount =
           countPendingInboxForThread(state, coordinator.id, new Set(supersededItemIds)) + 1;
         const item: CoordinatorInboxItem = {
@@ -14572,8 +14619,8 @@ function decideCommand(
           subscriptionId: existing.id,
           causeKey: trigger.causeKey ?? `cron:${existing.id}`,
           receivedAt: ctx.now,
-          failure:
-            trigger.source === "github_ci" || trigger.causeKey?.startsWith("failure:") === true,
+          failure,
+          ...(supersededItemIds.length ? { coalescedFromIds: supersededItemIds } : {}),
           refId,
           refRev: 0,
           wakes: true,

@@ -210,6 +210,7 @@ export async function execProbeCommand(
 }
 
 export interface AcpTurnModelUsage {
+  readonly uncachedInputTokens?: number;
   readonly model: string | null;
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -629,7 +630,16 @@ function parseTokenCountObject(raw: unknown): Omit<AcpTurnModelUsage, "model"> |
   if (total <= 0 && input <= 0 && output <= 0 && cached <= 0) {
     return null;
   }
+  const separateCache =
+    raw["cache_read_input_tokens"] !== undefined ||
+    raw["cache_creation_input_tokens"] !== undefined ||
+    raw["cachedReadTokens"] !== undefined ||
+    raw["cachedWriteTokens"] !== undefined ||
+    (explicitTotal !== null && explicitTotal >= input + output + cached);
   return {
+    ...(cached > 0
+      ? { uncachedInputTokens: Math.max(0, Math.round(separateCache ? input : input - cached)) }
+      : {}),
     inputTokens: Math.max(0, Math.round(input)),
     outputTokens: Math.max(0, Math.round(output)),
     cachedTokens: Math.max(0, Math.round(cached)),

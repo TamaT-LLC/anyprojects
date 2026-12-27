@@ -1737,6 +1737,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "TurnUsageRecorded":
       case "TurnDispositionDeclared":
       case "BackgroundTurnFeedbackRecorded": {
         const row = this.db.writer
@@ -2381,6 +2382,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
               subscriptionId: item.subscriptionId,
               causeKey: item.causeKey,
               receivedAt: item.receivedAt,
+              coalescedFromIds: item.coalescedFromIds,
               failure: item.failure,
             }),
             item.id,

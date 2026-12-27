@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { extractTurnUsageMeta } from "@anyprojects/acp-adapters";
 import type { SubscriptionConfig } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1135,7 +1136,12 @@ async function backgroundTurn(
   });
   await ctx.queue.enqueue({
     source: "runtime",
-    command: { type: "DispatchTurn", ...target, engineSessionId: null },
+    command: {
+      type: "DispatchTurn",
+      ...target,
+      engineSessionId: null,
+      startCheckpointRef: `${turnId}-start`,
+    },
   });
   if (mode === "silent" || mode === "briefing")
     await ctx.queue.enqueue({
@@ -1153,7 +1159,14 @@ async function backgroundTurn(
             reason: mode === "preempted" ? "interrupted_by_user_message" : "cancelled",
           }
         : mode === "failed"
-          ? { type: "FailTurn", ...target, errorKind: "error", errorDetail: "failed" }
+          ? {
+              type: "FailTurn",
+              ...target,
+              errorKind: "QuotaExceededError",
+              errorDetail: "failed",
+              endCheckpointRef: `${turnId}-quota`,
+              checkpointChanged: false,
+            }
           : { type: "CompleteTurn", ...target },
   });
   return target;
@@ -1424,3 +1437,228 @@ it("再起動後の Cron 冷却待ち中でも単発 PR 監視は直ちに通常
     db.close();
   }
 });
+
+it("ACP の別計上キャッシュを二重控除しない", () => {
+  expect(
+    uncachedTurnTokens(
+      extractTurnUsageMeta({
+        _meta: {
+          quota: {
+            token_count: {
+              input_tokens: 50000,
+              cache_read_input_tokens: 70000,
+              cache_creation_input_tokens: 10000,
+              output_tokens: 100,
+            },
+          },
+        },
+      }),
+    ),
+  ).toBe(50100);
+});
+const target203 = { projectId: "p1", threadId: "coord-p1", turnId: "bg" };
+const decision203 = { commandId: "cmd", now: 10100, nextId: () => "evt" };
+it("別 Worker の特権承認待ちは同一プロジェクトのみ割込みにする", async () => {
+  const ctx = await createCtx();
+  await backgroundTurn(ctx, "bg");
+  const state = ctx.queue.getState(),
+    turn = state.turns.bg;
+  if (!turn) throw Error();
+  for (const projectId of ["other", "p1"]) {
+    const result = decide(
+      {
+        ...state,
+        turns: { bg: { ...turn, status: "dispatched", endedAt: null } },
+        privilegedCommands: {
+          op: {
+            operationId: "op",
+            projectId,
+            hostId: "host",
+            threadId: "worker",
+            status: "awaiting_approval",
+            requestDigest: "a".repeat(64),
+            argv: ["/usr/bin/true"],
+            cwd: "/tmp",
+            reason: "test",
+            mutableInputs: [],
+            createdAt: 1,
+            updatedAt: 1,
+            approvalExpiresAt: 20000,
+            outcome: "not_started",
+            commandMayHaveRun: false,
+          },
+        },
+      },
+      { type: "CompleteTurn", ...target203 },
+      decision203,
+    );
+    expect(result.nextState.turns.bg?.disposition).toBe(
+      projectId === "p1" ? "interrupt" : "silent",
+    );
+  }
+  ctx.db.close();
+});
+it("中断済みの購読使用量を一度だけ記録し再起動後も予算に含める", async () => {
+  const ctx = await createCtx();
+  await backgroundTurn(ctx, "bg", "sub", "preempted");
+  for (let i = 0; i < 2; i++) {
+    const res = await ctx.queue.enqueue({
+      source: "runtime",
+      command: { type: "RecordTurnUsage", ...target203, reportedTokens: 50000 },
+    });
+    expect(res.events).toHaveLength(1 - i);
+  }
+  ctx.db.close();
+  const reopened = reopenQueue(ctx.dbPath);
+  expect(backgroundDelay(reopened.queue.getState(), "p1", "other", 20000)).toBeGreaterThan(0);
+  reopened.db.close();
+});
+it("finish_nudge は親を継承し別の背景 Worker が先に起動した場合は待つ", async () => {
+  const ctx = await createCtx();
+  await backgroundTurn(ctx, "bg");
+  const state = ctx.queue.getState(),
+    turn = state.turns.bg,
+    thread = state.threads["coord-p1"];
+  if (!turn || !thread) throw Error();
+  const base = {
+    ...state,
+    threads: {
+      ...state.threads,
+      w: { ...thread, id: "w", role: "worker" as const, status: "running" as const },
+    },
+    turns: { bg: { ...turn, threadId: "w", backgroundParentId: "parent" } },
+  };
+  const cmd = {
+    type: "SendPrompt",
+    projectId: "p1",
+    threadId: "w",
+    turnId: "nudge",
+    userMessageId: "m",
+    text: "finish",
+    triggerKind: "finish_nudge",
+  } as const;
+  expect(decide(base, cmd, decision203).nextState.turns.nudge?.backgroundParentId).toBe("parent");
+  expect(() =>
+    decide(
+      {
+        ...base,
+        turns: {
+          ...base.turns,
+          other: { ...turn, id: "other", status: "streaming", backgroundParentId: "parent" },
+        },
+      },
+      cmd,
+      decision203,
+    ),
+  ).toThrow(/background Worker/);
+  ctx.db.close();
+});
+it.each(["disable", "delete"])("待機後の購読を配送しない %s", async (action) => {
+  const ctx = await createCtx();
+  const projectId = "p1",
+    subscriptionId = "sub",
+    threadId = "coord-p1";
+  await ctx.queue.enqueue({
+    source: "external",
+    command: {
+      type: "CreateSubscription",
+      projectId,
+      subscriptionId,
+      name: "test",
+      enabled: true,
+      config: { source: "cron", schedule: "0 * * * *", prompt: "check" },
+    },
+  });
+  await ctx.queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "RecordSubscriptionTrigger",
+      projectId,
+      coordinatorThreadId: threadId,
+      inboxItemId: "i",
+      cursorStateJson: null,
+      trigger: {
+        subscriptionId,
+        source: "cron",
+        dedupeKey: "tick",
+        body: "check",
+        summary: "check",
+        trustLevel: "trusted",
+      },
+    },
+  });
+  await ctx.queue.enqueue({
+    source: "external",
+    command:
+      action === "delete"
+        ? { type: "DeleteSubscription", projectId, subscriptionId }
+        : { type: "UpdateSubscription", projectId, subscriptionId, enabled: false },
+  });
+  const scheduler = new InboxScheduler({ commandQueue: ctx.queue, mainDb: ctx.db });
+  try {
+    expect(await scheduler.flushInboxNow(projectId, threadId)).toBeNull();
+  } finally {
+    scheduler.close();
+    ctx.db.close();
+  }
+});
+it.each(["github_pr", "github_ci"] as const)(
+  "未信頼の %s は時間内かつ同種の通知だけを集約する",
+  async (source) => {
+    const ctx = await createCtx();
+    const projectId = "p1",
+      subscriptionId = "sub",
+      repo = "acme/app",
+      ms = source === "github_pr" ? 90000 : 120000;
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: "test",
+        enabled: true,
+        config:
+          source === "github_pr"
+            ? { source, repo, events: ["opened", "review_comment"] }
+            : { source, repo, branch: "main" },
+      },
+    });
+    const fire = (id: string) =>
+      ctx.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId,
+          coordinatorThreadId: "coord-p1",
+          inboxItemId: id,
+          cursorStateJson: null,
+          trigger: {
+            subscriptionId,
+            source,
+            dedupeKey:
+              id === "opened"
+                ? "github_pr:acme/app#1:opened"
+                : `${source}:acme/app:${source === "github_pr" ? "review_comment" : "run"}:${id}`,
+            causeKey: "shared",
+            body: id,
+            summary: id,
+            trustLevel: "untrusted",
+          },
+        },
+      });
+    if (source === "github_pr") await fire("opened");
+    await fire("1");
+    ctx.advanceClock(ms - 1);
+    await fire("2");
+    ctx.advanceClock(ms + 1);
+    await fire("3");
+    const items = ctx.queue.getState().inboxItems;
+    expect(items["2"]?.coalescedFromIds).toEqual(["1"]);
+    expect(items["1"]?.status).toBe("superseded");
+    expect(items["2"]?.status).toBe("pending");
+    expect(items["3"]?.trustLevel).toBe("untrusted");
+    if (source === "github_pr") expect(items.opened?.status).toBe("pending");
+    ctx.db.close();
+  },
+);

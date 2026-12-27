@@ -547,7 +547,7 @@ export class SubscriptionRunner {
       return [];
     }
     try {
-      return [{ stream: CI_STREAM, events: await fetchGithubCiFailures(this.ghContext(), config) }];
+      return [{ stream: CI_STREAM, ...(await fetchGithubCiFailures(this.ghContext(), config)) }];
     } catch (err) {
       return [{ stream: CI_STREAM, error: errorMessage(err) }];
     }
@@ -654,6 +654,13 @@ export class SubscriptionRunner {
         streams: Object.fromEntries(streams),
         ...(heads.size ? { heads: Object.fromEntries(heads) } : {}),
       });
+    const beforeHeads = cursorJson();
+    for (const result of results) {
+      if ("latestHead" in result && result.latestHead) {
+        const { key, oid, time } = result.latestHead;
+        if (time > (heads.get(key)?.time ?? -1)) heads.set(key, { oid, time });
+      }
+    }
     const candidates = results.flatMap((r) =>
       "error" in r
         ? []
@@ -737,7 +744,11 @@ export class SubscriptionRunner {
       return { triggered, error: null };
     }
     const error = errors.length > 0 ? errors.join("; ") : null;
-    await this.reportState(latest, error);
+    await this.reportState(
+      latest,
+      error,
+      heads.size && beforeHeads !== cursorJson() ? cursorJson() : undefined,
+    );
     return { triggered, error };
   }
 

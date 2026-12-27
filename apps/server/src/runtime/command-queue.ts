@@ -1414,6 +1414,7 @@ export class CommandQueue {
           break;
         }
         case "TurnDispatched":
+        case "TurnUsageRecorded":
         case "TurnDispositionDeclared":
         case "BackgroundTurnFeedbackRecorded":
         case "TurnStreaming": {

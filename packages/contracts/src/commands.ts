@@ -423,6 +423,7 @@ export interface CompleteTurnCommand {
 }
 
 export interface FailTurnCommand {
+  readonly checkpointChanged?: boolean;
   readonly type: "FailTurn";
   readonly projectId: string;
   readonly threadId: string;
@@ -1339,6 +1340,13 @@ export type Command =
   | RecordElicitationDeliveredCommand
   | RecordElicitationDeliveryFailedCommand
   | CancelElicitationCommand
+  | {
+      readonly type: "RecordTurnUsage";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly reportedTokens: number;
+    }
   | BackgroundFeedback
   | {
       readonly type: "DeclareTurnDisposition";

@@ -839,6 +839,7 @@ export interface CoordinatorInboxItem {
   readonly subscriptionId?: string;
   readonly causeKey?: string;
   readonly receivedAt?: number;
+  readonly coalescedFromIds?: readonly string[];
   readonly failure?: boolean;
   readonly id: string;
   readonly projectId?: string;

@@ -149,11 +149,13 @@ function createGh(): { fixtures: GhFixtures; calls: string[][]; runner: CommandR
       const branch = argFlag(args, "--branch");
       const limitRaw = argFlag(args, "--limit");
       const limit = limitRaw ? Number(limitRaw) : fixtures.runList.length;
+      const status = argFlag(args, "--status");
       const filtered = fixtures.runList.filter((row) => {
         if (typeof row !== "object" || row === null) {
           return false;
         }
         const rec = row as Record<string, unknown>;
+        if (status && "conclusion" in rec && rec.conclusion !== status) return false;
         if (workflow !== null && rec.workflowName !== workflow) {
           return false;
         }
@@ -1637,3 +1639,20 @@ it("本人のPR作成とCI失敗を残し同一ブランチの古い失敗だけ
   ]);
   expect(h.gh.calls.some((c) => c[0] === "api")).toBe(false);
 });
+
+it.each(["success", null])(
+  "新 head の CI が %s の場合も旧 head の遅い失敗を除外する",
+  async (conclusion) => {
+    const h = createHarness([record("ci", { source: "github_ci", repo: REPO, branch: "main" })]);
+    const run = { name: "CI", workflowName: "CI", headBranch: "main", updatedAt: NEWER };
+    h.gh.fixtures.runList = [
+      { ...run, databaseId: 2, headSha: "new", createdAt: NEWER, conclusion },
+    ];
+    await h.runner.tick(NOW);
+    h.gh.fixtures.runList = [
+      { ...run, databaseId: 1, headSha: "old", createdAt: NEW, conclusion: "failure" },
+    ];
+    await h.runner.tick(NOW + 120000);
+    expect(h.triggers).toEqual([]);
+  },
+);

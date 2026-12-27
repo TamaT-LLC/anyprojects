@@ -198,7 +198,7 @@ export class InboxScheduler {
   getPendingNotificationPointers(threadId: string): InboxNotificationPointer[] {
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
     const excludeUntrusted = activeTurn?.trustLevel !== "untrusted";
-    const pending = this.commandQueue.getPendingInboxItemsForThread(threadId);
+    const pending = this.getPendingInboxItems(threadId);
     if (pending.length === 0) {
       return [];
     }
@@ -446,7 +446,13 @@ export class InboxScheduler {
   }
 
   private getPendingInboxItems(threadId: string): CoordinatorInboxItem[] {
-    return this.commandQueue.getPendingInboxItemsForThread(threadId);
+    const { subscriptions } = this.commandQueue.getState();
+    return this.commandQueue.getPendingInboxItemsForThread(threadId).filter((item) => {
+      if (item.kind !== "subscription") return true;
+      const id = item.subscriptionId ?? item.refId.split(":")[0];
+      const sub = id ? subscriptions[id] : undefined;
+      return !!sub && (sub.enabled || getGithubPrOneShotWatch(sub.config) !== null);
+    });
   }
 
   private clearQuestionBatchTimer(threadId: string): void {

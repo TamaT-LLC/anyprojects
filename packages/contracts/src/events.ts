@@ -980,7 +980,7 @@ export type PrivilegedCommandEvent =
 
 export type DomainEvent =
   | DomainEventBase<
-      "TurnDispositionDeclared" | "BackgroundTurnFeedbackRecorded",
+      "TurnUsageRecorded" | "TurnDispositionDeclared" | "BackgroundTurnFeedbackRecorded",
       { turnId: string; threadId: string; attention: TurnAttention }
     >
   | PrivilegedCommandEvent
