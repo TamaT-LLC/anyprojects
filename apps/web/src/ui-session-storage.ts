@@ -322,10 +322,15 @@ export type SpaceMotionMode = "live" | "eco";
 const SPACE_MOTION_KEY = "anyprojects.ui.space.motion:";
 export function loadSpaceMotion(hostId: string): SpaceMotionMode {
   try {
-    return resolveDefaultStorage()?.getItem(SPACE_MOTION_KEY + hostId) === "eco" ? "eco" : "live";
+    const saved = resolveDefaultStorage()?.getItem(SPACE_MOTION_KEY + hostId);
+    if (saved === "live" || saved === "eco") return saved;
   } catch {
-    return "live";
+    // 保存先を利用できない場合も OS の設定に従う。
   }
+  return typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    ? "eco"
+    : "live";
 }
 
 export function saveSpaceMotion(hostId: string, mode: SpaceMotionMode) {

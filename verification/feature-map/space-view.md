@@ -13,7 +13,7 @@ Choose **Space** at the top of the sidebar (`#ap-left [data-space-nav]`). Its ba
 - Open **Avatars** (`[data-space-open-avatars]`) locally. Drop a VRM on one of five `[data-space-slot]` targets (Claude, Codex, Gemini, Grok, YOU). Model overrides (`[data-space-variant]`) take precedence. Remote hosts use bundled avatars.
 - `main[data-space-view="true"] [data-space-floor]` shows a room per active project. Select its name to focus it. Check `data-space-room-slot` and `data-space-desk-slot` across attention changes and Worker archival.
 - Look for the Coordinator at the Command Desk, Workers at worktree desks and Compare candidates in the booth. In Folder Studio, `[data-space-folder-locked="true"]` marks a writer and `[data-space-waiting-sofa]` lists waiting agents.
-- Choose **Live** (default) or **Eco** with `[data-space-motion-mode]`. The pressed button identifies the mode for this Host in this browser session. The 2D floor keeps completed badges visible in either mode.
+- Choose **Live** or **Eco** with `[data-space-motion-mode]`. The pressed button identifies the mode for this Host in this browser session. The 2D floor keeps completed badges visible in either mode.
 
 ## Inspect a thread
 
@@ -21,7 +21,11 @@ Select `[data-space-thread-id]` to open `#ap-right #tab-thread`. While `[data-sp
 
 Quick reply `[data-space-reply-input]` shares the full thread draft and keeps focus and text during resynchronization. Enter sends, Shift+Enter inserts a line break and IME composition never sends. Use the full thread for attachments and slash commands outside Chat. Send, Stop `[data-space-reply-stop]` and Resume `[data-space-reply-resume]` require synchronization. Stop targets only the latest live turn shown. Resume applies only to idle Workers interrupted by a restart.
 
-Select a 2D or 3D Compare booth `[data-space-booth-id]` to inspect each candidate’s model, status and conflicts. Choose Open Compare `[data-space-open-compare]` after the room synchronizes. Only opening Compare here or the full thread from the drawer enables Back to Space `[data-focus-in-space]`. It restores the selection, drawer and 2D scroll position with a fresh subscription generation. Changing Host or navigating elsewhere clears this memory.
+Select a 2D or 3D Compare booth `[data-space-booth-id]` to inspect each candidate’s model, status and conflicts. Choose Open Compare `[data-space-open-compare]` after the room synchronizes. Only opening Compare here or the full thread from the drawer enables Back to Space `[data-focus-in-space]`. It restores the selection, drawer and either the 2D scroll position or the 3D YOU position, camera center and zoom with a fresh subscription generation. Changing Host or navigating elsewhere clears this memory.
+
+Selecting a person or desk in 3D preserves zoom and pans only as needed. Hit testing checks people, then desks and booths, then the floor. Select the booth body for its roster. Open Compare is also available from a synchronized candidate.
+
+Click empty floor, a corridor or a vacant desk to move only YOU in up to 1.5 seconds. The dock shows the destination during travel. The subscription generation and drawer stay unchanged. Open a room from its nameplate or with Enter in the dock. Wheel zoom anchors to the cursor and pinch zoom to the midpoint. Ending a drag, pinch or cancelled gesture never triggers a walk. Hover alone never restarts rendering. With reduced motion, walks and camera changes are immediate and an unset Host defaults to Eco. Otherwise the default is Live.
 
 ## Verify
 

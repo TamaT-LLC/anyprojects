@@ -13,7 +13,7 @@
 - ローカルで **アバター**（`[data-space-open-avatars]`）を開き、Claude、Codex、Gemini、Grok、YOU の5枠（`[data-space-slot]`）に VRM をドロップする。モデル別の指定（`[data-space-variant]`）が優先される。リモートでは同梱の素体を使う。
 - `main[data-space-view="true"] [data-space-floor]` にアクティブなプロジェクトごとの部屋が並ぶ。部屋の名前で移動する。要対応状態の変化や Worker のアーカイブの前後で `data-space-room-slot` と `data-space-desk-slot` を確認できる。
 - 指揮デスクには Coordinator、Worktree の机には Worker、Compare ブースには比較候補がいる。フォルダスタジオでは `[data-space-folder-locked="true"]` が書き込み中の状態を示し、`[data-space-waiting-sofa]` に待機中のエージェントが並ぶ。
-- `[data-space-motion-mode]` で **Live**（既定）か **Eco** を選ぶ。押されたボタンが現在のモードを示し、ブラウザのセッション内で Host ごとに保持する。2D フロアではどちらのモードでも完了表示を維持する。
+- `[data-space-motion-mode]` で **Live**か **Eco** を選ぶ。押されたボタンが現在のモードを示し、ブラウザのセッション内で Host ごとに保持する。2D フロアではどちらのモードでも完了表示を維持する。
 
 ## スレッドを確認する
 
@@ -21,7 +21,11 @@
 
 短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
 
-2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置または 3D の YOU 座標・カメラ中心・倍率を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
+
+3D で人物や机を選ぶと、倍率を保ち、必要な分だけ視点を移す。人物、机・ブース、床の順に立体判定する。ブース本体で候補一覧を開き、同期済みの候補からも「Compare を開く」を使える。
+
+空き床・通路・空席をクリックすると YOU だけが最長 1.5 秒で移動する。移動中は行き先の情報を表示し、購読世代とドロワーは維持する。部屋は名札か Dock の Enter で開く。ホイールはカーソル、ピンチは指の中点を基準に拡大縮小する。ドラッグやピンチの終了、操作のキャンセルでは歩かない。ホバーだけでは描画を再開しない。OS の動きの軽減が有効なら移動と視点変更は即時になり、Host ごとに未設定の場合は Eco、それ以外の環境では Live が初期値になる。
 
 ## 検証する
 

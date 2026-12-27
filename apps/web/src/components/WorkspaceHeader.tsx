@@ -181,6 +181,7 @@ export function WorkspaceHeader(props: {
     <header
       class="ap-header"
       classList={{ "flex-wrap": inSpace() }}
+      style={inSpace() ? { gap: "0.25rem" } : undefined}
       data-chat={!inSpace() && chat()}
     >
       <Show when={hostLabel()}>
@@ -231,6 +232,7 @@ export function WorkspaceHeader(props: {
         <Button
           data-exit-space="true"
           size="sm"
+          style={{ "padding-inline": "0.25rem" }}
           variant="ghost"
           aria-label={tr("Back")}
           title={tr("Back")}
@@ -239,11 +241,14 @@ export function WorkspaceHeader(props: {
           <Icon name={ArrowLeft} size={16} />
           {tr("Back")}
         </Button>
-        <div class="flex min-w-0 flex-wrap items-center gap-1" style={{ "margin-right": "auto" }}>
+        <div
+          class="flex min-w-0 flex-auto items-center gap-1"
+          style={{ "flex-basis": "4rem", "margin-right": "auto" }}
+        >
           <h1 class="text-sm font-semibold">{tr("Space")}</h1>
           <Show when={props.focusedProjectName}>
             {(name) => (
-              <Badge class="max-w-full">
+              <Badge class="min-w-0 truncate" style={{ "max-width": "11rem" }}>
                 <span class="truncate">{name()}</span>
               </Badge>
             )}
@@ -251,6 +256,7 @@ export function WorkspaceHeader(props: {
         </div>
         <Button
           size="sm"
+          style={{ "padding-inline": "0.25rem" }}
           data-space-next-attention="true"
           disabled={!props.space.queue().length}
           onClick={() => props.space.nextAttention()}
@@ -263,6 +269,7 @@ export function WorkspaceHeader(props: {
               {(mode) => (
                 <Button
                   size="sm"
+                  style={{ "padding-inline": "0.25rem" }}
                   variant={props.space.effectiveRenderer() === mode ? "secondary" : "ghost"}
                   data-space-renderer-mode={mode}
                   aria-pressed={props.space.effectiveRenderer() === mode}
@@ -275,6 +282,7 @@ export function WorkspaceHeader(props: {
           </fieldset>
           <Button
             size="sm"
+            style={{ "padding-inline": "0.25rem" }}
             variant="ghost"
             data-space-open-avatars="true"
             onClick={() => props.space.setAvatarsOpen(true)}
@@ -287,6 +295,7 @@ export function WorkspaceHeader(props: {
             {(mode) => (
               <Button
                 size="sm"
+                style={{ "padding-inline": "0.25rem" }}
                 variant={props.space.motion() === mode ? "secondary" : "ghost"}
                 data-space-motion-mode={mode}
                 aria-pressed={props.space.motion() === mode}

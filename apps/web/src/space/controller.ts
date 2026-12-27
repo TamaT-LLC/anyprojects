@@ -197,6 +197,7 @@ export function createSpaceController(
   const selectedArenaId = () => selection()?.arenaId ?? null;
   let view: Pick<LastView, "scrollTop2d" | "stageView"> = { scrollTop2d: 0 };
   let restoring = false;
+  let readStageView: (() => NonNullable<LastView["stageView"]>) | undefined;
   function canReturn() {
     const v = lastView();
     return (
@@ -220,6 +221,7 @@ export function createSpaceController(
     const item = selection();
     if (!item) return;
     batch(() => {
+      view.stageView = readStageView?.() ?? null;
       close();
       navigate();
       setLastView({
@@ -468,8 +470,13 @@ export function createSpaceController(
     saveScroll: (top: number) => {
       view.scrollTop2d = top;
     },
-    saveStageView: (value: NonNullable<LastView["stageView"]>) => {
-      view.stageView = value;
+    bindStageView: (read: typeof readStageView) => {
+      readStageView = read;
+    },
+    takeStageView: () => {
+      if (!restoring) return;
+      restoring = false;
+      return view.stageView;
     },
     restoredView: () => (restoring ? view : null),
     select,
