@@ -1090,16 +1090,19 @@ export function createSpaceStage(
   let preserve = false;
   let keepSelectionVisible = false;
   const sizes = new Map<string, { w: number; h: number }>();
+  // 次の描画より先に Enter を受けても移動先を開く。
+  function publishProximity(target: SpaceTarget | null) {
+    proximate = target;
+    meshes.cursors(office, input?.selectedThreadId ?? null, target?.threadId);
+    input?.onProximity?.(target);
+  }
   function jump(target: SpaceTarget) {
     const a = office.people.find((person) => person.threadId === target.threadId);
     if (!a) return;
     clearArrows();
     manualYou = manualCamera = true;
     destination = target;
-    // 次の描画より先に Enter を受けても移動先を開く。
-    proximate = target;
-    meshes.cursors(office, input?.selectedThreadId ?? null, target.threadId);
-    input?.onProximity?.(target);
+    publishProximity(target);
     walk(a.x, a.z + 1.9 * a.scale);
     goal.set(a.x, a.z, Math.max(view.z, Math.min(width / 12, height / 10)));
     loop.refresh();
@@ -1248,7 +1251,13 @@ export function createSpaceStage(
     if (stepping() || moving() || walking > 0) labelsDirty = true;
     if (moving()) {
       if (reduced()) view.copy(goal);
-      else view.lerp(goal, 1 - Math.exp(-ms / 130));
+      else {
+        // 正投影の画面座標は (位置 − 中心) × 倍率。中心と倍率の積を線形補間する。
+        const t = 1 - Math.exp(-ms / 130);
+        const zoom = THREE.MathUtils.lerp(view.z, goal.z, t);
+        view.lerp(goal, (t * goal.z) / zoom);
+        view.z = zoom;
+      }
       if (!moving()) view.copy(goal);
     }
     const center = camera.position.set(view.x, 0.7, view.y).clone();
@@ -1259,16 +1268,14 @@ export function createSpaceStage(
     camera.updateMatrixWorld();
     advanceYou(ms);
     if (labelsDirty) {
-      const next =
-        walking > 0 || destination?.threadId
-          ? destination
-          : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms);
       if (!walking && !destination?.threadId) destination = null;
-      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId) {
-        proximate = next;
-        meshes.cursors(office, input?.selectedThreadId ?? null, next?.threadId);
-        input?.onProximity?.(next);
-      }
+      const next =
+        destination ??
+        (walking
+          ? proximate
+          : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms));
+      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId)
+        publishProximity(next);
     }
     const live = input?.motionMode === "live";
     for (const o of occupants.values()) {
@@ -1441,7 +1448,7 @@ export function createSpaceStage(
   }
 
   function scaleGoal(factor: number) {
-    keepSelectionVisible = false;
+    keepSelectionVisible = preserve = false;
     manualCamera = true;
     goal.z = THREE.MathUtils.clamp(goal.z * factor, 1, 220);
   }
@@ -1450,7 +1457,7 @@ export function createSpaceStage(
     loop.refresh();
   }
   function manualPan(dx: number, dy: number) {
-    keepSelectionVisible = false;
+    keepSelectionVisible = preserve = false;
     pan(dx, dy);
   }
   function pan(dx: number, dy: number) {
@@ -1577,7 +1584,9 @@ export function createSpaceStage(
     if (!ground || !bounds.containsPoint(new THREE.Vector2(ground.x, ground.z))) return;
     clearArrows();
     manualYou = true;
-    destination = resolveSpaceProximity(proximate, ground, office.people, office.rooms);
+    // 床から推定した対象は歩行中だけ維持し、到着後は現在位置で判定する。
+    destination = null;
+    publishProximity(resolveSpaceProximity(proximate, ground, office.people, office.rooms));
     walk(ground.x, ground.z);
     canvas.focus({ preventScroll: true });
     loop.refresh();

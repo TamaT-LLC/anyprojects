@@ -1005,10 +1005,17 @@ assert(!next&&!selected,"cancelled tap");
 tap(floor);settle();
 const at=(a,b)=>Math.hypot(readView().youX-a,readView().youZ-b)<.08;
 assert(at(x+7.7,z+4)&&latestReqGen===0&&!selected&&projection().selectedThreadId==="lead"&&get("[data-space-dock-open]"),"floor "+JSON.stringify(readView()));
-const anchor=project(x+2,z+1);
-canvas.dispatchEvent(new WheelEvent("wheel",{...anchor,deltaY:-230}));
+// lead の名札と同じ投影位置にある床を基準にする。
+const anchor=project(x-3.25,z-3.87);
+const labelY=()=>{const r=get('[data-space-thread-id="lead"]').getBoundingClientRect();return r.y+r.height/2};
+const beforeZoom=labelY();
+canvas.dispatchEvent(new WheelEvent("wheel",{...anchor,deltaY:-460}));
+for(const elapsed of [40,90]){
+  const tick=next;next=null;tick(now+=elapsed);
+  assert(Math.abs(labelY()-beforeZoom)<1,"zoom drift "+labelY()+" "+beforeZoom);
+}
 settle();
-const fixed=project(x+2,z+1);
+const fixed=project(x-3.25,z-3.87);
 assert(Math.hypot(anchor.clientX-fixed.clientX,anchor.clientY-fixed.clientY)<1&&readView().zoom>start.zoom,"wheel anchor");
 const zoom=readView().zoom;
 const desk=project(x-1.8,z+.8,1.55);
@@ -1056,6 +1063,40 @@ for(const mode of ["drag","keyboard"]){
   canvas.style.removeProperty("width");resizeCanvas();settle();
   assert(JSON.stringify(readView())===JSON.stringify(manual),"drawer reset "+mode);
 }
+window.matchMedia=()=>({matches:false});
+restore=start;
+const sparse=structuredClone(initial);
+const room=sparse.floor.rooms[0];
+room.worktreeDesks=[];room.booths=[];room.folderStudios=[];
+setProjection(sparse);settle();
+const enter=()=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+for(const action of ["drag","zoom"]){
+tap(project(x+2.4,z-.62));settle();
+assert(get("[data-space-context-dock]").innerText.includes("lead"),"near lead");
+const previous=latestReqGen;
+tap(floor);
+assert(next&&latestReqGen===previous,"floor subscription");
+enter();
+assert(selected==="p","stale Enter "+selected);settle();
+canvas.style.width="60%";resizeCanvas();settle();
+if(action==="drag")drag();
+else{
+  const bounds=canvas.getBoundingClientRect();
+  canvas.dispatchEvent(new WheelEvent("wheel",{clientX:bounds.left+5,clientY:bounds.top+5,deltaY:-900}));
+  settle();
+}
+const dockPan=readView();
+canvas.style.removeProperty("width");resizeCanvas();settle();
+assert(JSON.stringify(readView())===JSON.stringify(dockPan),"dock resize reset "+action);
+restore=start;setProjection(structuredClone(sparse));settle();
+}
+tap(project(x+2.4,z-.62));settle();
+const moved=structuredClone(sparse);
+moved.floor.rooms[0].worktreeDesks=[{...moved.floor.rooms[0].commandDesk[0],index:0}];
+moved.floor.rooms[0].commandDesk=[];
+setProjection(moved);settle();
+assert(get('[data-space-thread-id="lead"]')&&!get("[data-space-context-dock]").innerText.includes("lead"),"stale arrival");
+enter();assert(selected==="p","moved agent "+selected);
 }finally{window.requestAnimationFrame=frame}
 return;
 }
