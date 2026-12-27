@@ -958,7 +958,13 @@ function checkProjection(){
   const hud=get("[data-space-hud]"),find=get("[data-space-open-directory]"),zoom=get("[data-space-all-rooms]")
   hud.style.width="420px";resizeHud()
   assert(hud.offsetHeight<=100&&dock.offsetTop<find.offsetTop&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<2,"stacked HUD")
+  const open=dock.querySelector("[data-space-dock-open]")
+  assert(open.classList.contains("w-full")&&open.offsetWidth>=dock.clientWidth-1,"stacked action width")
+  const clear=getComputedStyle(dock.firstElementChild).backgroundColor
+  const singleFrame=()=>{const style=getComputedStyle(dock);return style.borderTopColor===clear&&style.backgroundColor===clear&&style.boxShadow==="none"}
+  assert(singleFrame(),"stacked dock frame "+dock.style.cssText)
   hud.style.width="620px";resizeHud()
+  assert(singleFrame()&&!open.classList.contains("w-full"),"wide dock frame")
   assert(hud.offsetHeight<=52&&dock.offsetLeft>find.offsetLeft&&Math.abs(dock.getBoundingClientRect().top-find.getBoundingClientRect().top)<14,"wide HUD")
   hud.style.removeProperty("width");resizeHud()
   get("canvas").focus()
@@ -1071,6 +1077,29 @@ function checkAssignments(){
  assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
 }
 async function run(){
+ if(visual==="mobile"){
+   dispose()
+   render(()=><div class="ap-root flex flex-col">
+     <div class="ap-workspace">
+       <main class="ap-main"><Space2DFloor {...projection()}/></main>
+       <div class="ap-backdrop"/>
+       <aside id="ap-right" class="ap-inspector"/>
+     </div>
+     <nav class="ap-mobile-nav"/>
+   </div>,get("#root"))
+   const main=get(".ap-main"),right=get("#ap-right"),bar=get("[data-space-toolbar]")
+   assert(innerWidth===390&&getComputedStyle(main).isolation==="isolate","mobile isolation")
+   const rect=bar.getBoundingClientRect()
+   const hit=()=>document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)
+   assert(right.contains(hit()),"toolbar above inspector")
+   right.remove()
+   get(".ap-backdrop").remove()
+   assert(bar.contains(hit()),"toolbar hit point invalid")
+   get("[data-space-open-directory]").click()
+   const dialog=get("dialog[open]")
+   assert(dialog.matches(":modal"),"directory modal")
+   return
+ }
  if(visual.startsWith("floor-")||visual.startsWith("find-")){
  dispose()
  render(()=><Space2DFloor {...projection()}/>,get("#root"))
@@ -1116,6 +1145,8 @@ async function run(){
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
 assert(!document.body.textContent.includes("Worktree")&&get('[data-space-zone="worktree"]')?.textContent==="feat/search","worktree labels")
 if(visual==="hud"){
+ setJump({projectId:"p",threadId:"code"})
+ assert(get("[data-space-context-dock]").innerText.includes(" · feat/search"),"branch separator")
  const hud=get("[data-space-hud]")
  hud.style.width="420px"
  hud.style.minHeight="40%"
@@ -1333,13 +1364,26 @@ const [revision,bump]=createSignal(0);
 const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{...initial.floor.rooms[0],name:String(revision()),booths:[],shelved:[{threadId:"chat",slot:"openai",lod:"orb"}]}]});
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
-const [rosterSelection,selectRoster]=createSignal("chat")
+const [rosterSelection,selectRoster]=createSignal("lead")
 const [attention,setAttention]=createSignal([{threadId:"chat"}])
 const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:attention,nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+panel.style.height="200px"
+const spacer=document.createElement("div")
+spacer.style.height="600px"
+panel.append(spacer)
+panel.scrollTop=120
+assert(panel.scrollTop>0,"thread scroll setup")
+get("[data-space-back-to-roster]").click()
+await Promise.resolve()
+assert(panel.scrollTop===0&&document.activeElement.dataset.spaceRosterThread==="lead","top roster return")
+assert(panel.querySelector("[data-space-drawer-topbar]").style.borderBottom,"roster divider")
+spacer.remove()
+selectRoster("chat")
 get("[data-space-back-to-roster]").click()
 await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
 assert(shelf.open&&document.activeElement===chat,"roster return focus");
+assert(panel.scrollTop>0&&chat.getBoundingClientRect().bottom<=panel.getBoundingClientRect().bottom+1,"shelved agent visible")
 setAttention([])
 assert(rosterSelection()===null&&panel.querySelector("[data-space-drawer-topbar]")===null&&panel.style.scrollPaddingTop==="","empty roster top bar")
 setAttention([{threadId:"chat"}])
@@ -1548,6 +1592,13 @@ async function runChrome(executable: string, args: string[], url: string, screen
     if (!sessionId) throw new Error("Chrome のテストページに接続できません");
     await call("Runtime.enable");
     await call("Runtime.addBinding", { name: "spaceResult" });
+    if (new URL(url).hash === "#mobile")
+      await call("Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
     send("Page.navigate", { url });
     const done = await receive((m) => {
       if (m.result?.errorText) throw new Error(m.result.errorText);
@@ -1624,6 +1675,7 @@ it.skipIf(!chrome)(
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
     const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, `${url}#mobile`);
     await runChrome(chrome ?? "", args, `${url}#directory`);
     await runChrome(chrome ?? "", args, `${url}#spatial`);
     await runChrome(chrome ?? "", args, `${url}#hud`);

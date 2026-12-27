@@ -251,6 +251,7 @@ export function SpaceDirectoryDialog(
                                 class="min-w-0 flex-1 justify-start"
                                 style={{
                                   height: "auto",
+                                  "padding-block": "0.375rem",
                                   "border-color": chosen() === key ? "var(--accent-fg)" : undefined,
                                   background:
                                     chosen() === key ? "var(--accent-surface)" : undefined,

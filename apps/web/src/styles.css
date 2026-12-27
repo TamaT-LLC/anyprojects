@@ -175,6 +175,7 @@
   flex: 1;
 }
 .ap-main {
+  isolation: isolate;
   container: workspace / inline-size;
 }
 .ap-icon,
