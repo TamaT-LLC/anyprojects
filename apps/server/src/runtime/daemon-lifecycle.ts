@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import {
   CONTROL_SOCKET_PROTOCOL_VERSION,
   canDaemonAcceptNewTurns,
+  classifyAttentionTier,
   type DaemonPhase,
   type DaemonStatusSnapshot,
   type DomainEvent,
@@ -12,6 +13,7 @@ import {
   resolvePermissionNotificationKind,
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
+import { hasInflightVerificationForThread } from "../orchestrator/evidence.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
@@ -265,7 +267,8 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
 
   private handleCommitted(result: ExecutedCommandResult): void {
     for (const event of result.events) {
-      this.publishNotificationForEvent(event, result.state);
+      if (!isSupersededNotification(event, result.events, result.state))
+        this.publishNotificationForEvent(event, result.state);
     }
     if (this.phase === "draining") {
       this.checkDrainReady();
@@ -413,6 +416,10 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
             elicitationRequiresInteractiveReview(linkedElicitation));
         this.options.notifications.publish({
           kind: "decision_requested",
+          decisionKind: decision.kind,
+          ...(decision.reason === "routing_recommendation"
+            ? { decisionReason: decision.reason }
+            : {}),
           projectId: decision.projectId,
           ...(decision.threadId ? { threadId: decision.threadId } : {}),
           decisionId: decision.id,
@@ -448,6 +455,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
               : `Command=${run.failedCommandId ?? "none"} exit=${run.exitCode ?? "n/a"}${run.errorKind ? ` (${run.errorKind})` : ""}`;
         this.options.notifications.publish({
           kind: "verification_ready",
+          verifiedDeliverable: run.status === "passed" && run.adoptable,
           projectId: event.projectId,
           threadId: run.threadId,
           verificationRunId: run.id,
@@ -461,4 +469,50 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
         return;
     }
   }
+}
+
+export function isSupersededNotification(
+  event: DomainEvent,
+  batch: readonly DomainEvent[],
+  state: OrchestratorState,
+): boolean {
+  if (event.eventType === "VerificationRecorded") {
+    const { run } = event.payload;
+    return batch.some((other) => {
+      if (other.eventType !== "DecisionUpserted") return false;
+      const { decision } = other.payload;
+      return (
+        decision.status === "pending" &&
+        decision.kind === "adopt" &&
+        (decision.evidence?.verificationRunId === run.id ||
+          decision.sourceRefId === run.id ||
+          decision.threadId === run.threadId)
+      );
+    });
+  }
+  if (event.eventType !== "WorkerFinished" || event.payload.status === "blocked") return false;
+  const { threadId, status } = event.payload;
+  const thread = state.threads[threadId];
+  const verifying =
+    status === "done" &&
+    ((!thread?.readOnly && !!thread?.pendingVerificationTurnId) ||
+      hasInflightVerificationForThread(state, threadId));
+  const superseded =
+    verifying ||
+    batch.some((other) => {
+      if (other.eventType === "VerificationRecorded")
+        return (
+          status === "done" &&
+          other.payload.run.threadId === threadId &&
+          other.payload.run.status !== "rejected"
+        );
+      if (other.eventType !== "DecisionUpserted") return false;
+      const { decision } = other.payload;
+      return (
+        decision.status === "pending" &&
+        (decision.threadId === threadId ||
+          decision.blockingScope.blockedThreadIds.includes(threadId))
+      );
+    });
+  return classifyAttentionTier({ kind: "worker_finished", superseded }) === "silent";
 }

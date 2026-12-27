@@ -249,6 +249,18 @@ describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and
 
       // 2. Foreground suppression + filter check (worker_finished disabled on p1, foreground suppresses p2)
       delivered.length = 0;
+      for (const kind of ["worker_failed", "conflict_detected", "decision_requested"] as const) {
+        hub.publish({
+          kind,
+          projectId: "proj-1",
+          threadId: "thread-w",
+          title: "Briefing",
+          body: "update",
+          ...(kind === "decision_requested" ? { decisionKind: "context_proposal" as const } : {}),
+        });
+      }
+      await dispatcher.flush();
+      expect(delivered).toHaveLength(0);
       foregroundDeviceId = p2.device.id;
       hub.publish({
         kind: "worker_finished",

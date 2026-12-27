@@ -2513,6 +2513,7 @@ function Workspace(props: {
             <LeftSidebar
               spaceActive={space.open()}
               spaceAttention={space.attention()}
+              spaceBlocking={space.queue().some((item) => item.priority < 3)}
               onSpace={() => enterSpace(false)}
               pool={pool}
               workerDrafts={props.runtime.drafts.workerDrafts}
@@ -2667,6 +2668,7 @@ function Workspace(props: {
                 arenaTitle={selectedArena()?.title}
                 tab={rightTab()}
                 attention={activity().attention}
+                blockingAttention={activity().blockingAttention}
                 connected={isConnected()}
                 unsavedContext={hasUnsavedContextDraft()}
                 unsavedPr={hasUnsavedPrDraft()}
@@ -2720,6 +2722,7 @@ function Workspace(props: {
                       projectName={activeProject()?.name}
                       threads={store.state.threads}
                       activeTurn={activeTurn()}
+                      turns={store.state.turns}
                       itemIds={activeTimelineIds()}
                       items={store.state.items}
                       timelineVersion={store.timelineVersion()}

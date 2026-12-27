@@ -655,7 +655,7 @@ CREATE TABLE inflight_messages (
 | Coordinator の現在状態 | 到着イベント | スケジューラの動作 |
 | :--- | :--- | :--- |
 | `idle` | `wakes = 0` の通知（`/btw` 等） | `pending` として保存するのみ。ターンは起動しない |
-| `idle` | `wakes = 1` の Worker / System 通知 | 500ms デバウンス窓を開き、窓内に届いた全 `pending` 項目を1ターンにバッチ合成して起動（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
+| `idle` | `wakes = 1` の Worker / System 通知 | 500ms デバウンス窓を開き、同じ信頼レベルの項目だけをまとめる。起床対象は trusted を優先し、untrusted のポインタは untrusted ターン実行中だけ渡す（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
 | `idle` | ユーザー発話 | デバウンスなしで即座に `trusted` な `pending` 項目のみをマージしてターン起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず、独立した `untrusted` ターンで処理する） |
 | `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、`trusted` な `pending` 項目のみをマージしユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず独立した `untrusted` ターンで処理する。待機中に daemon が drain へ入った場合はターンを開始せずキューへ保留） |
 | `running` (`trigger_kind == 'user'`) | ユーザー発話 | キューに積み、現ターン完了直後に次ターンを起動（UI に明示的な `[Interrupt & Send Now]` ボタンも併設） |

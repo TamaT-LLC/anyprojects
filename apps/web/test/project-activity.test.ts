@@ -148,7 +148,7 @@ describe("Project progress and inbox", () => {
       permissions: [permission],
       privilegedCommands: [request],
     });
-    expect(activity.attention).toBe(2);
+    expect(activity).toMatchObject({ attention: 2, blockingAttention: 2, advisoryAttention: 0 });
     expect(activity.permissions.map((p) => p.id)).toEqual(["gate"]);
     expect(nextProjectAction(activity, "blocked")).toMatchObject({
       kind: "privileged",
@@ -391,7 +391,13 @@ describe("One next action per project", () => {
       const running = projectActivity({ ...input, arenas: [{ ...group, status: "running" }] });
       expect(running).toMatchObject({ attention: 0, inProgress: 1, tasks: [], independent: [] });
       const ready = projectActivity({ ...input, arenas: [group] });
-      expect(ready).toMatchObject({ attention: 1, inProgress: 0, review: [] });
+      expect(ready).toMatchObject({
+        attention: 1,
+        blockingAttention: 0,
+        advisoryAttention: 1,
+        inProgress: 0,
+        review: [],
+      });
       expect(nextProjectAction(ready)?.action).toBe(`Compare ${size} versions`);
       const adopted = projectActivity({
         ...input,
@@ -462,6 +468,29 @@ it("renders only active progress and keeps completed edits accessible in NextAct
     ],
   });
   try {
+    const { WorkspaceHeader } = await server.ssrLoadModule("/src/components/WorkspaceHeader.tsx");
+    for (const blockingAttention of [0, 1]) {
+      const header = renderToString(() =>
+        WorkspaceHeader({
+          panels: { left: () => true, right: () => false },
+          projectName: "Project",
+          attention: 1,
+          blockingAttention,
+          space: { open: () => false, canReturn: () => false },
+        }),
+      );
+      expect(header).toContain(`data-tone="${blockingAttention ? "privileged" : "accent"}"`);
+    }
+    const { BackgroundTrigger } = await server.ssrLoadModule("/src/components/ChatTimeline.tsx");
+    const trace = renderToString(() =>
+      BackgroundTrigger({
+        trigger: "inbox",
+        item: { id: "m", text: "[Inbox Batch: 1 notification(s)]" },
+      }),
+    );
+    expect(trace).toContain('data-background-trigger="inbox"');
+    expect(trace).toContain("[Inbox Batch");
+    expect(trace).not.toMatch(/ap-bubble|<details[^>]* open/);
     const { WorkSummary, NextAction } = await server.ssrLoadModule(
       "/src/components/ProjectActivity.tsx",
     );

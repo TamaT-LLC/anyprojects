@@ -1,5 +1,5 @@
 import { isUntrustedPermission, type Permission, type TrustLevel } from "./domain.js";
-import type { DecisionRiskLevel } from "./evidence.js";
+import type { DecisionKind, DecisionRiskLevel } from "./evidence.js";
 
 /**
  * Phase 5 daemon lifecycle and `control.sock` IPC (docs/02-backend-and-data-spec.md §1, §1.2, §1.4).
@@ -258,10 +258,41 @@ export function resolvePermissionNotificationKind(
   return isUntrustedPermission(permission) ? "untrusted_approval" : "permission_requested";
 }
 
+export type AttentionTier = "silent" | "briefing" | "interrupt" | "deliverable";
+
+export function classifyAttentionTier(
+  event: Pick<
+    DesktopNotificationEvent,
+    "decisionKind" | "decisionReason" | "verifiedDeliverable"
+  > & { readonly kind: DesktopNotificationKind | "question"; readonly superseded?: boolean },
+): AttentionTier {
+  if (event.superseded) return "silent";
+  switch (event.kind) {
+    case "decision_requested":
+      if (
+        event.decisionKind === "context_proposal" ||
+        event.decisionReason === "routing_recommendation"
+      )
+        return "briefing";
+      return event.decisionKind === "adopt" ? "deliverable" : "interrupt";
+    case "verification_ready":
+      return event.verifiedDeliverable ? "deliverable" : "briefing";
+    case "worker_failed":
+    case "conflict_detected":
+    case "worker_finished":
+      return "briefing";
+    default:
+      return "interrupt";
+  }
+}
+
 export interface DesktopNotificationEvent {
   readonly repoId?: string | null;
   readonly id: string;
   readonly kind: DesktopNotificationKind;
+  readonly decisionKind?: DecisionKind;
+  readonly decisionReason?: string;
+  readonly verifiedDeliverable?: boolean;
   /** `null` only for daemon-wide notifications such as `drain_ready`. */
   readonly projectId: string | null;
   readonly threadId?: string;

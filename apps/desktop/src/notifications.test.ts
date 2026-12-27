@@ -21,6 +21,26 @@ function createHost(supported = true) {
 }
 
 describe("buildNativeNotificationSpec", () => {
+  it("競合・失敗・提案は静かに表示し、採用と質問は音で知らせる", () => {
+    for (const event of [
+      makeEvent({ id: "test", kind: "worker_failed" }),
+      makeEvent({ id: "test", kind: "conflict_detected" }),
+      makeEvent({ id: "test", kind: "decision_requested", decisionKind: "context_proposal" }),
+      makeEvent({
+        id: "test",
+        kind: "decision_requested",
+        decisionReason: "routing_recommendation",
+      }),
+    ]) {
+      expect(buildNativeNotificationSpec(event)).toMatchObject({ silent: true, urgency: "low" });
+    }
+    for (const decisionKind of ["adopt", "question"] as const)
+      expect(
+        buildNativeNotificationSpec(
+          makeEvent({ id: "test", kind: "decision_requested", decisionKind, riskLevel: "low" }),
+        ).silent,
+      ).toBe(false);
+  });
   it("highlights untrusted approvals as critical", () => {
     const spec = buildNativeNotificationSpec(
       makeEvent({ id: "u1", kind: "untrusted_approval", title: "PR #12 asks to run tests" }),

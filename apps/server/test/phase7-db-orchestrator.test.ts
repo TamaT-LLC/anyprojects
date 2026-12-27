@@ -29,6 +29,7 @@ import {
   composeTurnPrompt,
   composeVerificationRepairPreamble,
 } from "../src/prompt/composer.js";
+import { isSupersededNotification } from "../src/runtime/daemon-lifecycle.js";
 
 const tempDirs: string[] = [];
 
@@ -2410,7 +2411,7 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
 
       // 8. Passing auto-reverify on the same checkpointRef does NOT duplicate worker_finished inbox items,
       //    and RecordPullRequestCreated with decisionResolution resolves the adopt decision atomically.
-      state = commitDecide(
+      const verified = commitDecide(
         db,
         sink,
         state,
@@ -2431,7 +2432,12 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         "cmd-res-v3-pass1",
         2_260,
         nextId,
-      ).nextState;
+      );
+      state = verified.nextState;
+      const recorded = verified.events.find((event) => event.eventType === "VerificationRecorded");
+      if (!recorded) throw new Error("missing verification");
+      expect(isSupersededNotification(recorded, verified.events, state)).toBe(true);
+      expect(isSupersededNotification(recorded, [recorded], state)).toBe(false);
       const workerFinishedAfter1 = Object.values(state.inboxItems).filter(
         (i) => i.refId === "w-1" && i.kind === "worker_finished",
       ).length;

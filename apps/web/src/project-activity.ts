@@ -1,6 +1,7 @@
 import {
   type ArenaGroup,
   CHAT_SCOPE,
+  classifyAttentionTier,
   type Decision,
   type Elicitation,
   type FailoverSuggestion,
@@ -210,7 +211,8 @@ export function projectActivity(input: ActivityInput) {
   const failoverIds = new Set(failovers.map((f) => f.id));
   const proposalIds = new Set(proposals.map((p) => p.id));
   const decisions: Decision[] = [];
-  let extraDecisionsCount = 0;
+  let blockingDecisionsCount = 0;
+  let advisoryDecisionsCount = 0;
   for (const d of input.decisions ?? []) {
     if (d.status !== "pending") continue;
     const matchesProject =
@@ -225,7 +227,15 @@ export function projectActivity(input: ActivityInput) {
       (d.kind === "context_proposal" && proposalIds.has(d.sourceRefId)) ||
       (d.kind === "adopt" && readyArenaIds.has(d.sourceRefId));
     if (!alreadyCounted) {
-      extraDecisionsCount += 1;
+      if (
+        classifyAttentionTier({
+          kind: "decision_requested",
+          decisionKind: d.kind,
+          decisionReason: d.reason ?? "",
+        }) === "briefing"
+      )
+        advisoryDecisionsCount++;
+      else blockingDecisionsCount++;
     }
   }
   if (decisions.length > 1) {
@@ -292,6 +302,16 @@ export function projectActivity(input: ActivityInput) {
     }
   }
 
+  const blockingAttention =
+    pendingInteractiveCount +
+    pendingPrivileged.length +
+    permissions.length +
+    elicitations.length +
+    failovers.length +
+    waiting.length +
+    blockingDecisionsCount;
+  const advisoryAttention =
+    proposals.length + ready.length + review.length + advisoryDecisionsCount;
   return {
     byId,
     threadSummaries: input.threadSummaries,
@@ -314,17 +334,9 @@ export function projectActivity(input: ActivityInput) {
     decisions,
     pendingInteractive,
     pendingInteractiveCount,
-    attention:
-      pendingInteractiveCount +
-      pendingPrivileged.length +
-      permissions.length +
-      elicitations.length +
-      failovers.length +
-      proposals.length +
-      ready.length +
-      review.length +
-      waiting.length +
-      extraDecisionsCount,
+    blockingAttention,
+    advisoryAttention,
+    attention: blockingAttention + advisoryAttention,
     inProgress: comparing.length + taskInProgress + independentInProgress,
     queued: taskQueued + independentQueued,
     done: taskDone + independentDone,

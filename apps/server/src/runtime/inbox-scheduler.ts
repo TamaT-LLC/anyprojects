@@ -14,6 +14,12 @@ import type { MainDb } from "../db/main-db.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
+export function selectAutonomousBatch(items: readonly CoordinatorInboxItem[]) {
+  const trustedPending = items.filter((item) => item.trustLevel !== "untrusted");
+  if (trustedPending.some((item) => item.wakes)) return trustedPending;
+  return items.filter((item) => item.trustLevel === "untrusted");
+}
+
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
 export const DEFAULT_QUESTION_BATCH_WINDOW_MS = 15_000;
 export const RESPOND_TO_USER_FIRST_DIRECTIVE =
@@ -68,7 +74,7 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
 /**
  * Coordinator Durable Inbox Scheduler implementing docs/02-backend-and-data-spec.md §5:
  * - Idle + wakes=0 -> stays pending, no turn.
- * - Idle + wakes=1 -> configurable debounce (default 500ms) -> batch all pending items into one inbox turn.
+ * - Idle + wakes=1 -> configurable debounce (default 500ms) -> batch pending items of one trust level into one inbox turn.
  * - Idle + user message -> immediate merge with all pending items (no debounce).
  * - Running (triggerKind !== "user") + user message -> CancelTurn + RequeueInboxBatch + immediate merged
  *   user turn with "Respond to the user first" directive.
@@ -169,11 +175,11 @@ export class InboxScheduler {
 
   /**
    * Lists pending inbox pointer summaries for piggybacking on Coordinator MCP tool responses (`_pendingNotifications`).
-   * Untrusted items are omitted while a trusted turn is active so untrusted bodies cannot enter a trusted turn.
+   * Untrusted pointers require an explicitly untrusted active turn.
    */
   getPendingNotificationPointers(threadId: string): InboxNotificationPointer[] {
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
-    const excludeUntrusted = activeTurn?.trustLevel === "trusted";
+    const excludeUntrusted = activeTurn?.trustLevel !== "untrusted";
     const pending = this.commandQueue.getPendingInboxItemsForThread(threadId);
     if (pending.length === 0) {
       return [];
@@ -592,7 +598,9 @@ export class InboxScheduler {
       return;
     }
 
-    const pendingWaking = this.getPendingInboxItems(threadId).filter((item) => item.wakes);
+    const pendingWaking = selectAutonomousBatch(this.getPendingInboxItems(threadId)).filter(
+      (item) => item.wakes,
+    );
     const hasUrgentNonQuestion = pendingWaking.some((item) => item.kind !== "worker_question");
     const runningWorkers = this.countRunningWorkersInProject(state, projectId);
 
@@ -605,6 +613,8 @@ export class InboxScheduler {
       if (this.questionBatchTimers.has(threadId)) {
         return;
       }
+      // untrusted の先着で開いた短い窓が trusted の質問待ちを打ち切らないようにする。
+      this.clearDebounceTimer(threadId);
       const timer = setTimeout(() => {
         this.questionBatchTimers.delete(threadId);
         void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
@@ -662,7 +672,7 @@ export class InboxScheduler {
         return null;
       }
 
-      const pending = this.getPendingInboxItems(threadId);
+      const pending = selectAutonomousBatch(this.getPendingInboxItems(threadId));
       if (!pending.some((item) => item.wakes)) {
         return null;
       }

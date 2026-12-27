@@ -28,6 +28,7 @@ import {
   composeDecisionAnswerPrompt,
 } from "../src/prompt/composer.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { isSupersededNotification } from "../src/runtime/daemon-lifecycle.js";
 import {
   DEFAULT_QUESTION_BATCH_WINDOW_MS,
   InboxScheduler,
@@ -371,6 +372,72 @@ afterEach(async () => {
 });
 
 describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () => {
+  it("信頼済み通知を先に配送し、未解決の blocked を Coordinator 完了時に一度だけ昇格する", async () => {
+    const nextId = makeSeqIds("split");
+    const { db, sink, now } = seedProject(nextId);
+    const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now });
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      nextId,
+      debounceMs: 60000,
+    });
+    cleanups.push(() => scheduler.close());
+    const projectId = "proj-1",
+      threadId = "coord-1";
+    await createAndStartWorker(queue, "w-1", "tw", nextId);
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        projectId,
+        threadId,
+        itemId: "external",
+        kind: "subscription",
+        refId: "ext",
+        refRev: 1,
+        wakes: true,
+        trustLevel: "untrusted",
+      },
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "RecordWorkerFinished",
+        projectId,
+        workerThreadId: "w-1",
+        turnId: "tw",
+        status: "blocked",
+        summary: "blocked",
+        nextSteps: "Choose a branch",
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: { type: "CompleteTurn", projectId, threadId: "w-1", turnId: "tw" },
+    });
+    expect(scheduler.getPendingNotificationPointers(threadId).map((p) => p.refId)).toEqual(["w-1"]);
+    await scheduler.flushInboxNow(projectId, threadId);
+    const trusted = queue.getActiveTurnForThread(threadId);
+    if (!trusted) throw new Error("missing trusted turn");
+    expect(trusted.trustLevel).toBe("trusted");
+    expect(queue.getState().inboxItems.external?.status).toBe("pending");
+    const questions = () =>
+      Object.values(queue.getState().decisions).filter(
+        (d) => d.threadId === "w-1" && d.kind === "question",
+      );
+    expect(questions()).toHaveLength(0);
+    await completeQueuedTurn(queue, threadId, trusted.id);
+    expect(questions()).toMatchObject([
+      { reason: "needs_input", status: "pending", question: "Choose a branch" },
+    ]);
+    await scheduler.flushInboxNow(projectId, threadId);
+    const external = queue.getActiveTurnForThread(threadId);
+    if (!external) throw new Error("missing untrusted turn");
+    expect(external.trustLevel).toBe("untrusted");
+    await completeQueuedTurn(queue, threadId, external.id);
+    expect(questions()).toHaveLength(1);
+  });
   it("Safe Mode では自律起動を止めても待機中のユーザー入力は配送する", async () => {
     const nextId = makeSeqIds("safe");
     const { db, sink, now } = seedProject(nextId);
@@ -453,8 +520,22 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
       await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
 
-      // w-1 asks a question while w-2 is still running
+      // 先着の外部通知で開いた debounce 窓は trusted の質問待ちに引き継がない。
       await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "EnqueueInboxItem",
+          projectId: "proj-1",
+          threadId: "coord-1",
+          itemId: "external",
+          kind: "subscription",
+          refId: "ext",
+          refRev: 1,
+          wakes: true,
+          trustLevel: "untrusted",
+        },
+      });
+      const result = await queue.enqueue({
         source: "external",
         command: {
           type: "RecordWorkerFinished",
@@ -467,6 +548,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         },
       });
 
+      const finished = result.events.find((event) => event.eventType === "WorkerFinished");
+      if (!finished) throw new Error("missing finish");
+      expect(isSupersededNotification(finished, result.events, result.state)).toBe(true);
+      expect(isSupersededNotification(finished, [finished], result.state)).toBe(false);
       // Past debounceMs (20ms) but inside questionBatchWindowMs (500ms) -> still held!
       await vi.advanceTimersByTimeAsync(100);
       expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();

@@ -451,3 +451,5 @@ Phase 10A では自然言語による自動宛先推論 LLM（Phase 10B）を意
 1. Fail-closed `isolated` 既定: 全 Project は既定で Router LLM 非公開とし、人間が明示的に公開設定（静的 `RoutingProfile`：別名・領域タグ・1行スコープ）を記入した Project のみ候補とする（動的 `SharedContext` や `untrusted` 由来文字列は一切入力しない）。
 2. Substring Purity（生成ゼロの原文スパン抽出）: Router の出力は `{ projectId, spans: { start, end }[] }[]` の文字オフセット範囲のみとし、自由生成 `brief` を禁止して原文上の色分けハイライトで人間が 1 タップ確定する。
 3. 10A 基盤の再利用: 確定後の配送はすべて本仕様 §3.3 の `EnqueueProjectIntake` をそのまま用いる。
+
+受信トレイの合計には、対応が必要な P2 と提案・レビュー待ちの P1 を含める。P2 があるときだけ琥珀色で示す。
