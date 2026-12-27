@@ -1080,6 +1080,10 @@ export const en = {
   "Create Subscription": "Create Subscription",
   "Subscription Source": "Subscription Source",
   "Slack Mentions Only": "Slack Mentions Only",
+  "Only wake when project or repo state changed (0 tokens when idle)":
+    "Only wake when project or repo state changed (0 tokens when idle)",
+  "Checked {p0} background event(s) · all clear": "Checked {p0} background event(s) · all clear",
+  "Should have notified me": "Should have notified me",
   "Hourly progress check": "Hourly progress check",
   "Delete “{p0}”?": "Delete “{p0}”?",
   "Weekday Morning Digest": "Weekday Morning Digest",
@@ -3697,6 +3701,10 @@ export const ja = {
   "Create Subscription": "自動トリガーを作成",
   "Subscription Source": "トリガーの種類",
   "Slack Mentions Only": "Slack のメンションのみ",
+  "Only wake when project or repo state changed (0 tokens when idle)":
+    "プロジェクトかリポジトリに変更があるときだけ起動（変更なしなら 0 トークン）",
+  "Checked {p0} background event(s) · all clear": "裏で {p0} 件確認・異常なし",
+  "Should have notified me": "これは知らせてほしかった",
   "Hourly progress check": "1 時間ごとに進捗を確認",
   "Delete “{p0}”?": "「{p0}」を削除しますか？",
   "Weekday Morning Digest": "平日朝のまとめ",

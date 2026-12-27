@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SubscriptionConfig } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import {
+  backgroundDelay,
   decide,
   getSubscriptionDedupeInboxItemId,
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
@@ -14,6 +15,7 @@ import {
   validateSubscriptionConfig,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
 
 const tempDirs: string[] = [];
 
@@ -1108,4 +1110,163 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
     ]);
     db2.close();
   });
+});
+
+async function backgroundTurn(ctx: TestCtx, turnId: string, subscriptionId?: string) {
+  const target = { projectId: "p1", threadId: "coord-p1", turnId };
+  await ctx.queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "SendPrompt",
+      ...target,
+      userMessageId: `msg-${turnId}`,
+      text: "Check",
+      triggerKind: subscriptionId ? "subscription" : "inbox",
+      ...(subscriptionId
+        ? { backgroundSources: [{ subscriptionId, causeKey: subscriptionId }] }
+        : {}),
+    },
+  });
+  await ctx.queue.enqueue({
+    source: "runtime",
+    command: { type: "DispatchTurn", ...target, engineSessionId: null },
+  });
+  await ctx.queue.enqueue({
+    source: "external",
+    command: { type: "DeclareTurnDisposition", ...target, outcome: "silent", headline: "Checked" },
+  });
+  expect(ctx.queue.getState().turns[turnId]?.status).toBe("dispatched");
+  await ctx.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...target } });
+  return target;
+}
+it("静かな確認の報告は再起動を越えて一度だけ提案し、未解決の質問は interrupt にする", async () => {
+  const ctx = await createCtx();
+  for (const id of ["first", "second"]) {
+    const target = await backgroundTurn(ctx, id);
+    expect(ctx.queue.getState().turns[id]?.disposition).toBe("silent");
+    for (let i = 0; i < 2; i++)
+      await ctx.queue.enqueueClientCommand(id + i, {
+        type: "RecordBackgroundTurnFeedback",
+        ...target,
+      });
+  }
+  expect(Object.values(ctx.queue.getState().decisions)).toHaveLength(1);
+  await backgroundTurn(ctx, "third");
+  ctx.db.close();
+  const reopened = reopenQueue(ctx.dbPath);
+  expect(reopened.queue.getState().turns.first).toMatchObject({
+    feedbackRecorded: true,
+    dispositionHeadline: "Checked",
+    disposition: "silent",
+  });
+  expect(reopened.queue.getState().turns.third?.disposition).toBe("interrupt");
+  reopened.db.close();
+});
+it("同じ原因の冷却期間と進捗なし2回での停止を永続化する", async () => {
+  const ctx = await createCtx();
+  await ctx.queue.enqueue({
+    source: "external",
+    command: {
+      type: "CreateSubscription",
+      projectId: "p1",
+      name: "scheduled",
+      subscriptionId: "sub",
+      config: { source: "cron", schedule: "0 * * * *", prompt: "check" },
+      enabled: true,
+    },
+  });
+  await backgroundTurn(ctx, "a", "sub");
+  await expect(backgroundTurn(ctx, "too-soon", "sub")).rejects.toThrow(/budget/);
+  ctx.advanceClock(600000);
+  await backgroundTurn(ctx, "b", "sub");
+  expect(ctx.queue.getState().subscriptions.sub?.enabled).toBe(false);
+  expect(Object.values(ctx.queue.getState().decisions)).toHaveLength(1);
+  ctx.db.close();
+});
+it("時間・日次・トークンの予算に人間の依頼による inbox を含めない", async () => {
+  const ctx = await createCtx();
+  const now = 86400000;
+  await backgroundTurn(ctx, "base");
+  const base = ctx.queue.getState();
+  const sample = base.turns.base;
+  if (!sample) throw new Error("missing sample");
+  const delay = (
+    count: number,
+    spacing: number,
+    reportedTokens = 0,
+    triggerKind: "subscription" | "inbox" = "subscription",
+  ) =>
+    backgroundDelay(
+      {
+        ...base,
+        turns: Object.fromEntries(
+          Array.from({ length: count }, (_, i) => [
+            String(i),
+            { ...sample, id: String(i), startedAt: now - i * spacing, reportedTokens, triggerKind },
+          ]),
+        ),
+      },
+      "p1",
+      "other",
+      now,
+    );
+  expect(delay(3, 600000)).toBe(2400000);
+  expect(delay(10, 3600000)).toBe(54000000);
+  expect(delay(1, 0, 50000)).toBe(86400000);
+  expect(delay(20, 1000, 50000, "inbox")).toBe(0);
+  ctx.db.close();
+});
+it.each([90000, 120000])("同じ原因の保留を集約し %i ms 待つ", async (ms) => {
+  const ctx = await createCtx();
+  vi.useFakeTimers();
+  vi.setSystemTime(10000);
+  const scheduler = new InboxScheduler({
+    mainDb: ctx.db,
+    commandQueue: ctx.queue,
+    commentCoalesceMs: 90000,
+    failureCoalesceMs: 120000,
+    debounceMs: 1,
+  });
+  try {
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "p1",
+        name: "cron",
+        subscriptionId: "sub",
+        config: { source: "cron", schedule: "0 * * * *", prompt: "check" },
+        enabled: true,
+      },
+    });
+    for (const id of ["old", "new"])
+      await ctx.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordSubscriptionTrigger",
+          projectId: "p1",
+          coordinatorThreadId: "coord-p1",
+          inboxItemId: id,
+          cursorStateJson: null,
+          trigger: {
+            subscriptionId: "sub",
+            source: "cron",
+            dedupeKey: id,
+            causeKey: ms === 120000 ? "failure:test" : "comment:test",
+            summary: "check",
+            body: "check",
+            trustLevel: "trusted",
+          },
+        },
+      });
+    expect(ctx.queue.getState().inboxItems.old?.status).toBe("superseded");
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(ctx.queue.getActiveTurnForThread("coord-p1")).toBeFalsy();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.queue.getActiveTurnForThread("coord-p1")?.triggerKind).toBe("subscription");
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+    ctx.db.close();
+  }
 });

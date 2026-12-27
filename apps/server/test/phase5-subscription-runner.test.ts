@@ -205,6 +205,8 @@ class FakeSlack implements SlackConnector {
 }
 
 interface HarnessOptions {
+  readonly digest?: () => string;
+  readonly viewerLogin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly failRecordTrigger?: boolean | ((subscriptionId: string, dedupeKey: string) => boolean);
 }
@@ -224,6 +226,8 @@ function createHarness(subscriptions: SubscriptionRecord[], options: HarnessOpti
     }
   };
   const runner = new SubscriptionRunner({
+    ...(options.digest ? { getProjectStateDigest: options.digest } : {}),
+    ...(options.viewerLogin ? { viewerLogin: options.viewerLogin } : {}),
     listSubscriptions: () => [...store.values()],
     getSubscription: (id) => store.get(id) ?? null,
     recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
@@ -1562,4 +1566,48 @@ describe("SubscriptionRunner gating", () => {
     expect(h.triggers.length).toBe(triggersAtStop);
     expect(h.gh.calls.length).toBe(callsAtStop);
   });
+});
+
+it("変更なしの24時間は毎時スロットだけを更新する", async () => {
+  let digest = "A";
+  const h = createHarness(
+    [
+      record("idle", {
+        source: "cron",
+        schedule: "5 * * * *",
+        timezone: "UTC",
+        prompt: "check",
+        onlyWhenChanged: true,
+      }),
+    ],
+    { digest: () => digest },
+  );
+  await h.runner.tick(NOW);
+  expect(h.triggers).toHaveLength(1);
+  const initial = h.store.get("idle")?.cursorStateJson;
+  for (let i = 1; i <= 24; i++) await h.runner.tick(NOW + i * 3600000);
+  expect(h.triggers).toHaveLength(1);
+  expect(h.store.get("idle")?.cursorStateJson).not.toBe(initial);
+  digest = "B";
+  await h.runner.tick(NOW + 25 * 3600000);
+  expect(h.triggers).toHaveLength(2);
+});
+it("自分のコメントと既に更新された head のコメントを除外する", async () => {
+  const h = createHarness(
+    [record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] })],
+    { viewerLogin: "me" },
+  );
+  h.gh.fixtures.reviewComments = [
+    { ...reviewComment(1, 2, NEW), commit_id: "old" },
+    { ...reviewComment(2, 2, NEWER), commit_id: "new" },
+    { ...reviewComment(3, 2, NEWER), user: { login: "ME" } },
+  ];
+  await h.runner.tick(NOW);
+  expect(h.triggers.map((t) => t.trigger.headOid)).toEqual(["new"]);
+  h.gh.fixtures.reviewComments.push({
+    ...reviewComment(4, 2, "2026-12-04T00:00:00Z"),
+    commit_id: "old",
+  });
+  await h.runner.tick(NOW + 120000);
+  expect(h.triggers).toHaveLength(1);
 });

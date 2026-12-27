@@ -280,7 +280,19 @@ export class EventSink {
     (input: EventSinkCommitInput, now: number) => EventSinkCommitResult
   >;
 
-  constructor(mainDb: MainDb, upcasters = new EventUpcasterRegistry()) {
+  constructor(
+    mainDb: MainDb,
+    upcasters = ["TurnCompleted", "TurnFailed", "TurnInterrupted"].reduce(
+      (registry, eventType) =>
+        registry.register({
+          eventType,
+          fromVersion: 1,
+          toVersion: 2,
+          upcast: (payload) => payload,
+        }),
+      new EventUpcasterRegistry(),
+    ),
+  ) {
     this.db = mainDb;
     this.upcasters = upcasters;
 
@@ -1229,6 +1241,24 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     );
   }
 
+  private saveTurnAttention(
+    payload: import("@anyprojects/contracts").TurnAttention & { turnId: string },
+  ) {
+    const { disposition, dispositionHeadline, dispositionReason, madeProgress } = payload;
+    if (disposition !== undefined)
+      this.db.writer
+        .prepare(
+          "UPDATE turns SET attention_json=json_set(json_patch(coalesce(attention_json,'{}'),?),'$.disposition',?,'$.dispositionHeadline',?,'$.dispositionReason',?) WHERE id=?",
+        )
+        .run(
+          JSON.stringify({ reportedTokens: payload.reportedTokens, madeProgress }),
+          disposition,
+          dispositionHeadline ?? null,
+          dispositionReason ?? null,
+
+          payload.turnId,
+        );
+  }
   private mapTurnRow(row: Record<string, unknown> | undefined): Turn | null {
     if (!row) {
       return null;
@@ -1242,6 +1272,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       status: row.status as Turn["status"],
       preambleBlobSha256: (row.preamble_blob_sha256 as string | null) ?? null,
       startCheckpointRef: (row.start_checkpoint_ref as string | null) ?? null,
+      ...(typeof row.attention_json === "string" ? JSON.parse(row.attention_json) : {}),
       endCheckpointRef: (row.end_checkpoint_ref as string | null) ?? null,
       errorKind: (row.error_kind as string | null) ?? null,
       errorDetail: (row.error_detail as string | null) ?? null,
@@ -1651,6 +1682,15 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           turn.executionModel ?? null,
           turn.executionEffort ?? null,
         );
+        if (turn.backgroundSources || turn.backgroundParentId)
+          this.db.writer.prepare("UPDATE turns SET attention_json=? WHERE id=?").run(
+            JSON.stringify({
+              backgroundSources: turn.backgroundSources,
+              backgroundParentId: turn.backgroundParentId,
+              progressBaseline: turn.progressBaseline,
+            }),
+            turn.id,
+          );
         ops.push({ op: "turn.upserted", turn });
         if (turn.triggerKind === "user") {
           const resetRow = this.stmtResetThreadRepairAttempts.get(event.createdAt, turn.threadId) as
@@ -1697,7 +1737,21 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "TurnDispositionDeclared":
+      case "BackgroundTurnFeedbackRecorded": {
+        const row = this.db.writer
+          .prepare(
+            "UPDATE turns SET attention_json=json_patch(coalesce(attention_json,'{}'),?) WHERE id=? RETURNING *",
+          )
+          .get(JSON.stringify(event.payload.attention), event.payload.turnId) as
+          | Record<string, unknown>
+          | undefined;
+        const turn = this.mapTurnRow(row);
+        if (turn) ops.push({ op: "turn.upserted", turn });
+        break;
+      }
       case "TurnCompleted": {
+        this.saveTurnAttention(event.payload);
         const updatedRow = this.stmtUpdateTurnCompleted.get(
           event.payload.endCheckpointRef,
           event.payload.endedAt,
@@ -1727,6 +1781,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "TurnFailed": {
+        this.saveTurnAttention(event.payload);
         const updatedRow = this.stmtUpdateTurnFailed.get(
           event.payload.errorKind,
           event.payload.errorDetail,
@@ -1758,6 +1813,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "TurnInterrupted": {
+        this.saveTurnAttention(event.payload);
         const updatedRow = this.stmtUpdateTurnInterrupted.get(
           event.payload.reason,
           event.payload.endedAt,
@@ -2319,6 +2375,16 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           item.createdSeq > 0 ? item.createdSeq : eventSeq,
           item.summary ?? null,
         );
+        if (item.subscriptionId)
+          this.db.writer.prepare("UPDATE coordinator_inbox SET trigger_json=? WHERE id=?").run(
+            JSON.stringify({
+              subscriptionId: item.subscriptionId,
+              causeKey: item.causeKey,
+              receivedAt: item.receivedAt,
+              failure: item.failure,
+            }),
+            item.id,
+          );
         ops.push({ op: "inbox.summaryUpdated", threadId: item.threadId, pendingCount });
         break;
       }

@@ -8,6 +8,11 @@ import type { CommandRunner } from "../git/pr.js";
 
 /** A normalized external event before it is turned into a trigger payload. */
 export interface ExternalEvent {
+  readonly causeKey?: string;
+  readonly headOid?: string;
+  readonly authorLogin?: string;
+  readonly prNumber?: number;
+  readonly headTime?: number;
   /** Unique id within its stream (PR number, comment id, run id, ...). */
   readonly id: string;
   readonly createdAtMs: number;
@@ -151,6 +156,7 @@ interface PullRequestSummary {
   readonly number: number;
   readonly title: string;
   readonly url: string;
+  readonly headOid?: string;
   readonly author: string;
   readonly createdAtMs: number;
   readonly baseRefName: string;
@@ -178,7 +184,7 @@ async function listPullRequests(
     "--limit",
     String(PR_LIST_LIMIT),
     "--json",
-    "number,title,url,author,createdAt,updatedAt,baseRefName,state",
+    "number,title,url,author,createdAt,updatedAt,baseRefName,state,headRefOid",
   ]);
   const prs: PullRequestSummary[] = [];
   for (const row of rows) {
@@ -195,6 +201,7 @@ async function listPullRequests(
       title: asString(row.title) ?? "",
       url: asString(row.url) ?? "",
       author: loginOf(row.author),
+      ...(typeof row.headRefOid === "string" ? { headOid: row.headRefOid } : {}),
       createdAtMs,
       baseRefName: asString(row.baseRefName) ?? "",
       state: (asString(row.state) ?? "OPEN").toUpperCase(),
@@ -214,6 +221,10 @@ function openedEvents(repo: string, prs: readonly PullRequestSummary[]): Externa
   return prs.map((pr) => ({
     id: String(pr.number),
     createdAtMs: pr.createdAtMs,
+    authorLogin: pr.author,
+    prNumber: pr.number,
+    causeKey: `pr:${repo}#${pr.number}`,
+    ...(pr.headOid ? { headOid: pr.headOid } : {}),
     dedupeKey: `github_pr:${repo}#${pr.number}:opened`,
     summary: `PR #${pr.number} opened in ${repo} by ${pr.author}: ${pr.title}`,
     body: truncateBody(
@@ -277,6 +288,9 @@ async function commentEvents(
       events.push({
         id: String(id),
         prNumber,
+        authorLogin: author,
+        causeKey: `pr:${repo}#${prNumber}`,
+        ...(typeof row.commit_id === "string" ? { headOid: row.commit_id } : {}),
         createdAtMs,
         dedupeKey: `github_pr:${repo}:${kind}:${id}`,
         summary: `${label} on ${repo}#${prNumber} by ${author}${path ? ` (${path})` : ""}`,
@@ -675,6 +689,11 @@ export async function fetchGithubCiFailures(
     events.push({
       id: String(runId),
       createdAtMs,
+      causeKey: `ci:${config.repo}:${branch}`,
+      headTime: parseTimestamp(row.createdAt) ?? createdAtMs,
+      ...(typeof row.headSha === "string" ? { headOid: row.headSha } : {}),
+      ...(config.prNumber ? { prNumber: config.prNumber } : {}),
+      ...(isRecord(row.actor) ? { authorLogin: loginOf(row.actor) } : {}),
       dedupeKey: `github_ci:${config.repo}:run:${runId}`,
       summary: `CI failed in ${config.repo}: ${workflowName || name} on ${headBranch || "unknown branch"}`,
       body: truncateBody(

@@ -10,7 +10,7 @@ import {
 } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
-import { OrchestratorError } from "../orchestrator/state-machine.js";
+import { backgroundDelay, OrchestratorError } from "../orchestrator/state-machine.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
 export function selectAutonomousBatch(items: readonly CoordinatorInboxItem[]) {
@@ -25,6 +25,8 @@ export const RESPOND_TO_USER_FIRST_DIRECTIVE =
   "Respond to the user first. Address the user's message directly before acting on the pending inbox notifications.";
 
 export interface InboxSchedulerOptions {
+  readonly commentCoalesceMs?: number;
+  readonly failureCoalesceMs?: number;
   readonly mainDb: MainDb;
   readonly commandQueue: CommandQueue;
   /** Debounce window before launching an autonomous inbox batch turn (default: 500ms). */
@@ -99,7 +101,11 @@ export class InboxScheduler {
   private readonly unsubscribeQueue: () => void;
   private closed = false;
 
+  private readonly commentMs: number;
+  private readonly failureMs: number;
   constructor(options: InboxSchedulerOptions) {
+    this.commentMs = options.commentCoalesceMs ?? 0;
+    this.failureMs = options.failureCoalesceMs ?? 0;
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
     this.questionBatchWindowMs = Math.max(
@@ -132,6 +138,17 @@ export class InboxScheduler {
     }
   }
 
+  resumeSubscriptionWindows(): void {
+    for (const thread of this.commandQueue.getCoordinatorThreads()) {
+      if (
+        this.getPendingInboxItems(thread.id).some(
+          (i) =>
+            i.kind === "subscription" && i.receivedAt !== undefined && i.trustLevel === "trusted",
+        )
+      )
+        this.scheduleOrEvaluateCoordinator(thread.projectId, thread.id);
+    }
+  }
   /** Re-evaluates all waking coordinator inboxes and queued prompts (used when drain is cancelled). */
   resumePendingInboxes(): void {
     if (this.closed) {
@@ -625,6 +642,7 @@ export class InboxScheduler {
       this.clearQuestionBatchTimer(threadId);
     }
 
+    if (pendingWaking.some((i) => i.kind !== "subscription")) this.clearDebounceTimer(threadId);
     // Open (or keep open) the debounce window
     if (this.debounceTimers.has(threadId)) {
       return;
@@ -663,7 +681,42 @@ export class InboxScheduler {
         return null;
       }
 
-      const pending = selectAutonomousBatch(this.getPendingInboxItems(threadId));
+      const candidates = selectAutonomousBatch(this.getPendingInboxItems(threadId));
+      const now = Date.now();
+      const immediate = candidates.some((i) => i.kind !== "subscription" && i.wakes);
+      let retry = Infinity;
+      const pending = candidates.filter((item) => {
+        if (item.kind !== "subscription") return true;
+        if (immediate) return false;
+        const delay = Math.max(
+          backgroundDelay(state, projectId, item.causeKey ?? item.refId, now),
+          item.receivedAt === undefined
+            ? 0
+            : item.receivedAt + (item.failure ? this.failureMs : this.commentMs) - now,
+        );
+        if (delay > 0) {
+          retry = Math.min(retry, delay);
+          return false;
+        }
+        return true;
+      });
+      if (!pending.some((i) => i.wakes) && Number.isFinite(retry)) {
+        this.clearDebounceTimer(threadId);
+        const timer = setTimeout(() => {
+          this.debounceTimers.delete(threadId);
+          void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
+        }, retry);
+        timer.unref();
+        this.debounceTimers.set(threadId, timer);
+        return null;
+      }
+      const backgroundSources = pending
+        .filter((i) => i.kind === "subscription")
+        .map((i) => ({
+          subscriptionId: i.subscriptionId ?? i.refId,
+          causeKey: i.causeKey ?? i.refId,
+        }));
+      const triggerKind = backgroundSources.length ? "subscription" : "inbox";
       if (!pending.length) {
         return null;
       }
@@ -717,7 +770,8 @@ export class InboxScheduler {
             turnId,
             userMessageId,
             text: summaryPrompt,
-            triggerKind: "inbox",
+            triggerKind,
+            ...(backgroundSources.length ? { backgroundSources } : {}),
             trustLevel: "trusted",
           },
         });
@@ -730,7 +784,7 @@ export class InboxScheduler {
             threadId,
             turnId,
             itemIds,
-            triggerKind: "inbox",
+            triggerKind,
           },
         });
 

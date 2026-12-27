@@ -104,6 +104,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   SetPrimaryRepository: "full",
   CreateThread: "full",
   SendPrompt: "full",
+  RecordBackgroundTurnFeedback: "full",
   CancelTurn: "full",
   UpdateThreadPermissionMode: "full",
   SwitchEngine: "full",

@@ -1,9 +1,11 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, statSync } from "node:fs";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { promisify } from "node:util";
 import {
   type AcpProcessSpawner,
   buildEngineSpawnSpec,
@@ -802,6 +804,8 @@ export async function startAnyProjectsServer(
         wsGatewayRef = wsGateway;
 
         const inboxScheduler = new InboxScheduler({
+          commentCoalesceMs: 90000,
+          failureCoalesceMs: 120000,
           isSafeMode: () => safeMode.active,
           mainDb,
           commandQueue,
@@ -974,6 +978,42 @@ export async function startAnyProjectsServer(
         const subscriptionCallbacks = buildSubscriptionRunnerCallbacks(commandQueue);
         const ghRunner = options.subscriptionGhRunner ?? options.prRunner;
         const subscriptionRunner = new SubscriptionRunner({
+          getProjectStateDigest: async (projectId) => {
+            const state = commandQueue.getState();
+            const heads = await Promise.all(
+              Object.values(state.repositories)
+                .filter((r) => r.projectId === projectId && r.kind !== "folder")
+                .map(async (r) => [
+                  r.id,
+                  await promisify(execFile)("git", ["rev-parse", "HEAD"], {
+                    cwd: r.rootPath,
+                    timeout: 5000,
+                  }).then(
+                    (v) => v.stdout.trim(),
+                    () => "unavailable",
+                  ),
+                ]),
+            );
+            const rows = <T extends { projectId: string | null; id: string; status: string }>(
+              map: Readonly<Record<string, T>>,
+            ) =>
+              Object.values(map)
+                .filter((t) => t.projectId === projectId)
+                .map((t) => [t.id, t.status])
+                .sort();
+            return createHash("sha256")
+              .update(
+                JSON.stringify([
+                  heads.sort(),
+                  rows(state.threads),
+                  rows(state.tasks),
+                  rows(state.verificationRuns),
+                  rows(state.decisions),
+                  state.sharedContextByProject[projectId],
+                ]),
+              )
+              .digest("hex");
+          },
           listSubscriptions: () => {
             const projects = commandQueue.getState().projects;
             return mainDb.listSubscriptions().filter((sub) => !isHidden(projects[sub.projectId]));
@@ -1316,6 +1356,7 @@ export async function startAnyProjectsServer(
         }
 
         // Start wall-clock reminder evaluation and subscription runner immediately on boot
+        inboxScheduler.resumeSubscriptionWindows();
         reminderScheduler.start();
         subscriptionRunner.start();
       },

@@ -377,6 +377,7 @@ interface ToolCallDisplay {
 
 interface ActiveTurnContext {
   abortReadiness?: (reason: "user_cancel" | "session_switched" | "process_exited") => void;
+  reportedTokens?: number;
   usageModel?: string | null;
   readonly completedReplies: { readonly id: string; readonly model: string | null }[];
   readonly projectId: string;
@@ -6139,6 +6140,7 @@ export class SessionManager {
 
       // Pre-turn invisible Git checkpoint (non-fatal if directory is not a git repo)
       let startCheckpointRef: string | null = null;
+      let initialSnapshot: string | undefined;
       if (repo && existsSync(cwd)) {
         try {
           const cp = await this.gitCheckpoint.createCheckpoint({
@@ -6149,6 +6151,7 @@ export class SessionManager {
             message: `anyprojects turn start thread=${threadId} turn=${turnId}`,
           });
           startCheckpointRef = cp.refName;
+          initialSnapshot = JSON.stringify([cp.treeSha, cp.parentSha]);
         } catch {
           startCheckpointRef = null;
         }
@@ -6552,6 +6555,7 @@ export class SessionManager {
 
       // Post-turn invisible Git checkpoint -> refs/anyprojects/checkpoints/<threadId>/<turnId>
       let endCheckpointRef: string | null = null;
+      let checkpointChanged = false;
       let unresolvedMergeConflicts: readonly string[] | undefined;
       if (repo && existsSync(cwd)) {
         try {
@@ -6564,6 +6568,9 @@ export class SessionManager {
           });
           if (cpRes.ok) {
             endCheckpointRef = cpRes.refName;
+            checkpointChanged =
+              initialSnapshot !== undefined &&
+              initialSnapshot !== JSON.stringify([cpRes.treeSha, cpRes.parentSha]);
             if (cpRes.secondParentSha && worktree) {
               await this.commandQueue
                 .enqueue({
@@ -6594,6 +6601,10 @@ export class SessionManager {
         source: "runtime",
         command: {
           type: "CompleteTurn",
+          checkpointChanged,
+          ...(turnCtx.reportedTokens !== undefined
+            ? { reportedTokens: turnCtx.reportedTokens }
+            : {}),
           projectId,
           threadId,
           turnId,
@@ -9405,6 +9416,11 @@ export class SessionManager {
         if (event.turnUsage && event.turnUsage.length > 0 && turnCtx) {
           const models = new Set(
             event.turnUsage.map((row) => resolvedModel(row.model)).filter(Boolean),
+          );
+          turnCtx.reportedTokens = event.turnUsage.reduce(
+            (sum, row) =>
+              sum + (row.totalTokens ?? (row.inputTokens ?? 0) + (row.outputTokens ?? 0)),
+            0,
           );
           turnCtx.usageModel = models.size === 1 ? ([...models][0] ?? null) : null;
           const session = this.sessions.get(threadId);

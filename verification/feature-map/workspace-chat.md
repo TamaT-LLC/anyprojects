@@ -97,3 +97,7 @@ Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of 
 4. Selecting 11 files or over 50 MiB in total shows a composer error. Supervisor mode blocks attachments.
 
 - Background inputs appear in collapsed `details[data-background-trigger]`. Expand to inspect the original text.
+
+### Silent background checks
+
+Consecutive silent turns share a closed `details[data-silent-turn-group="true"]`. A single check shows its headline when available. Expand it to inspect inputs, tools and replies. Select **Should have notified me** (`[data-flag-silent-turn]`) once per turn. Two flags among the latest 50 background turns propose briefing. New Cron schedules offer **Only wake when project or repo state changed (0 tokens when idle)**.

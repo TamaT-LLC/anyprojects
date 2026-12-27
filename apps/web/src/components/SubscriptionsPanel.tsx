@@ -64,6 +64,7 @@ const SLACK_CHANNEL_PATTERN = /^[A-Z0-9]{3,}$/;
 const CRON_WHITESPACE_RE = /\s+/;
 
 export interface SubscriptionDraft {
+  readonly onlyWhenChanged?: boolean;
   readonly source: SubscriptionSource;
   readonly name: string;
   readonly repo: string;
@@ -294,7 +295,7 @@ export function buildSubscriptionConfigFromDraft(
       if (prompt.length === 0) {
         return { ok: false, error: tr("Cron prompt is required.") };
       }
-      config = { source: "cron", schedule, prompt };
+      config = { source: "cron", schedule, prompt, onlyWhenChanged: draft.onlyWhenChanged ?? true };
       break;
     }
   }
@@ -625,6 +626,14 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                   </FieldLabel>
                 </Match>
                 <Match when={draft().source === "cron"}>
+                  <FieldLabel class="flex items-center gap-1.5">
+                    <Input
+                      type="checkbox"
+                      checked={draft().onlyWhenChanged ?? true}
+                      onChange={(ev) => patchDraft({ onlyWhenChanged: ev.currentTarget.checked })}
+                    />
+                    {tr("Only wake when project or repo state changed (0 tokens when idle)")}
+                  </FieldLabel>
                   <div class="flex flex-wrap gap-1">
                     <For each={presets}>
                       {([label, schedule]) => (

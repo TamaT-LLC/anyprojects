@@ -616,4 +616,26 @@ theorem turnContractAndSafety_invariants
   · exact push_isolation_and_revocation callerDeviceId targetDeviceId revoked binding
   · exact untrusted_never_lockscreen_approved
 
+-- 0 = silent, 1 = briefing, 2 = interrupt. 人間の入力には分類を付けない。
+def backgroundFloor (pending untrusted incomplete advisory : Bool) : Nat :=
+  if pending then 2 else if untrusted || incomplete || advisory then 1 else 0
+
+def finalDisposition (user pending untrusted incomplete advisory : Bool)
+    (declaredSilent : Bool) : Option Nat :=
+  if user then none else some (max (if declaredSilent then 0 else 1)
+    (backgroundFloor pending untrusted incomplete advisory))
+
+theorem disposition_safety (u p t f a d : Bool) :
+    finalDisposition true p t f a d = none ∧
+    finalDisposition false true t f a d = some 2 ∧
+    finalDisposition u p true f a d ≠ some 0 ∧
+    backgroundFloor p t f a ≤ (finalDisposition false p t f a d).getD 0 := by
+  constructor
+  · rfl
+  constructor
+  · cases d <;> rfl
+  constructor
+  · cases u <;> cases p <;> cases d <;> simp [finalDisposition, backgroundFloor]
+  · exact Nat.le_max_right _ _
+
 end TurnContract

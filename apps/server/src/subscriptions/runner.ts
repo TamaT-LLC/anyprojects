@@ -28,6 +28,7 @@ import {
   isEventNew,
   isRecord,
   parseStreamCursor,
+  runGhJson,
   type StreamCursor,
   type StreamFetchResult,
   selectNewEvents,
@@ -54,6 +55,8 @@ import {
 } from "./slack.js";
 
 export interface SubscriptionRunnerDeps {
+  readonly getProjectStateDigest?: (projectId: string) => string | Promise<string>;
+  readonly viewerLogin?: string;
   /** All subscriptions of all projects (including disabled ones); the runner filters `enabled`. */
   listSubscriptions(): readonly SubscriptionRecord[];
   getSubscription(subscriptionId: string): SubscriptionRecord | null;
@@ -160,11 +163,15 @@ function readCronLastSlot(subscription: SubscriptionRecord): string | null {
 
 function buildTrigger(
   subscription: SubscriptionRecord,
-  event: Pick<ExternalEvent, "dedupeKey" | "summary" | "body" | "url">,
+  event: Omit<ExternalEvent, "id" | "createdAtMs">,
 ): SubscriptionTriggerPayload {
   return {
     subscriptionId: subscription.id,
     source: subscription.config.source,
+    ...(event.authorLogin ? { authorLogin: event.authorLogin } : {}),
+    ...(event.headOid ? { headOid: event.headOid } : {}),
+    ...(event.prNumber ? { prNumber: event.prNumber } : {}),
+    ...(event.causeKey ? { causeKey: event.causeKey } : {}),
     dedupeKey: event.dedupeKey,
     summary: event.summary,
     body: event.body,
@@ -604,7 +611,12 @@ export class SubscriptionRunner {
     });
     return this.recordSingleTrigger(
       subscription,
-      buildTrigger(subscription, event),
+      buildTrigger(subscription, {
+        ...event,
+        prNumber: watch.prNumber,
+        ...(snapshot ? { headOid: snapshot.headOid } : {}),
+        causeKey: `${snapshot?.failedChecks ? "failure" : "pr"}:${config.repo}#${watch.prNumber}`,
+      }),
       cursorStateJson,
     );
   }
@@ -627,6 +639,52 @@ export class SubscriptionRunner {
       return EMPTY_OUTCOME;
     }
     const streams = readStreams(subscription);
+    const heads = new Map<string, { oid: string; time: number; older: string[] }>();
+    try {
+      const saved = JSON.parse(subscription.cursorStateJson ?? "{}")?.heads;
+      if (isRecord(saved))
+        for (const [key, value] of Object.entries(saved))
+          if (
+            isRecord(value) &&
+            typeof value.oid === "string" &&
+            typeof value.time === "number" &&
+            Array.isArray(value.older)
+          )
+            heads.set(key, { oid: value.oid, time: value.time, older: value.older });
+    } catch {
+      heads.clear();
+    }
+    const cursorJson = () =>
+      JSON.stringify({
+        streams: Object.fromEntries(streams),
+        ...(heads.size ? { heads: Object.fromEntries(heads) } : {}),
+      });
+    const candidates = results.flatMap((r) =>
+      "error" in r
+        ? []
+        : selectNewEvents(
+            streams.get(r.stream) ?? initialStreamCursor(subscription.createdAt),
+            r.events,
+          ),
+    );
+    let viewer = this.deps.viewerLogin;
+    if (!viewer && candidates.some((e) => e.authorLogin || e.dedupeKey.startsWith("github_ci:"))) {
+      const user = await runGhJson(this.ghContext(), ["api", "user"]).catch(() => null);
+      if (isRecord(user) && typeof user.login === "string") viewer = user.login;
+    }
+    for (const event of candidates) {
+      const key = event.causeKey,
+        oid = event.headOid;
+      if (!key || !oid) continue;
+      const old = heads.get(key),
+        time = event.headTime ?? event.createdAtMs;
+      if (!old || (time > old.time && !old.older.includes(oid)))
+        heads.set(key, {
+          oid,
+          time,
+          older: old && old.oid !== oid ? [old.oid, ...old.older].slice(0, 32) : (old?.older ?? []),
+        });
+    }
     const errors: string[] = [];
     let triggered = 0;
     for (const result of results) {
@@ -645,11 +703,32 @@ export class SubscriptionRunner {
         }
         cursor = advanceStreamCursor(cursor, event);
         streams.set(result.stream, cursor);
+        let author = event.authorLogin;
+        if (
+          viewer &&
+          !author &&
+          subscription.config.source === "github_ci" &&
+          /^\d+$/.test(event.id)
+        ) {
+          const run = await runGhJson(this.ghContext(), [
+            "api",
+            `repos/${subscription.config.repo}/actions/runs/${event.id}`,
+          ]).catch(() => null);
+          if (isRecord(run) && isRecord(run.actor) && typeof run.actor.login === "string")
+            author = run.actor.login;
+        }
+        if (
+          (viewer && author?.toLowerCase() === viewer.toLowerCase()) ||
+          (event.causeKey && event.headOid && heads.get(event.causeKey)?.oid !== event.headOid)
+        ) {
+          await this.reportState(current, null, cursorJson());
+          continue;
+        }
         try {
           await this.deps.recordTrigger({
             subscription: current,
-            trigger: buildTrigger(current, event),
-            cursorStateJson: serializeStreams(streams),
+            trigger: buildTrigger(current, author ? { ...event, authorLogin: author } : event),
+            cursorStateJson: cursorJson(),
           });
           triggered += 1;
         } catch (err) {
@@ -759,6 +838,20 @@ export class SubscriptionRunner {
       }
       return EMPTY_OUTCOME;
     }
+    let lastDigest: string | undefined;
+    if (config.onlyWhenChanged && this.deps.getProjectStateDigest) {
+      lastDigest = await this.deps.getProjectStateDigest(subscription.projectId);
+      let previous: unknown;
+      try {
+        previous = JSON.parse(subscription.cursorStateJson ?? "{}")?.lastDigest;
+      } catch {
+        previous = null;
+      }
+      if (previous === lastDigest) {
+        await this.reportState(subscription, null, JSON.stringify({ lastSlot: slot, lastDigest }));
+        return EMPTY_OUTCOME;
+      }
+    }
     return this.recordSingleTrigger(
       subscription,
       buildTrigger(subscription, {
@@ -766,7 +859,7 @@ export class SubscriptionRunner {
         summary: `Scheduled run "${subscription.name}" (${config.schedule}) at ${slot}`,
         body: config.prompt,
       }),
-      JSON.stringify({ lastSlot: slot }),
+      JSON.stringify({ lastSlot: slot, lastDigest }),
     );
   }
 

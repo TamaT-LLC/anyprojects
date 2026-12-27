@@ -2796,6 +2796,14 @@ function Workspace(props: {
                       onResolveMcpReadiness={(threadId, turnId, attempt, action) =>
                         wsClient?.resolveMcpReadiness(threadId, turnId, attempt, action)
                       }
+                      canFlagSilentTurn={store.isCommandAllowed("RecordBackgroundTurnFeedback")}
+                      onFlagSilentTurn={(turn) =>
+                        wsClient?.recordBackgroundTurnFeedback(
+                          turn.projectId,
+                          turn.threadId,
+                          turn.turnId,
+                        )
+                      }
                       onCancelTurn={handleCancelTurn}
                       onSwitchEngine={handleSwitchEngine}
                       project={activeProject()}
