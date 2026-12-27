@@ -106,7 +106,18 @@ export function Space2DFloor(p: Space2DFloorProps) {
   let root!: HTMLFieldSetElement;
   let toolbar!: HTMLDivElement;
   const shelves = new Map<string, HTMLDetailsElement>();
-  const initial = p.initialFloor;
+  // 絞り込みで DOM が消えても、部屋に棚がある間は開閉状態を保持する。
+  const hiddenShelves = new Map<string, boolean>();
+  for (const id of p.initialFloor?.openShelves2d ?? []) hiddenShelves.set(id, true);
+  for (const id of p.initialFloor?.closedShelves2d ?? []) hiddenShelves.set(id, false);
+  createEffect(() => {
+    const existing = new Set(
+      rooms()
+        .filter((r) => r.shelved.length)
+        .map((r) => r.projectId),
+    );
+    for (const id of hiddenShelves.keys()) if (!existing.has(id)) hiddenShelves.delete(id);
+  });
   let restoringShelves = !!p.initialFloor;
   onMount(() => {
     restoringShelves = false;
@@ -114,7 +125,12 @@ export function Space2DFloor(p: Space2DFloorProps) {
     bind?.(() => {
       const openShelves2d: string[] = [],
         closedShelves2d: string[] = [];
-      for (const [id, el] of shelves) (el.open ? openShelves2d : closedShelves2d).push(id);
+      for (const room of rooms()) {
+        if (!room.shelved.length) continue;
+        const id = room.projectId;
+        const open = shelves.get(id)?.open ?? hiddenShelves.get(id);
+        if (open !== undefined) (open ? openShelves2d : closedShelves2d).push(id);
+      }
       return { activeFilter: active(), openShelves2d, closedShelves2d };
     });
     onCleanup(() => bind?.(undefined));
@@ -510,11 +526,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
               <details
                 data-space-shelved="true"
                 ref={(el) => {
+                  const saved = hiddenShelves.get(id);
                   shelves.set(id, el);
                   onCleanup(() => {
+                    hiddenShelves.set(id, el.open);
                     shelves.delete(id);
                   });
-                  if (restoringShelves && initial?.openShelves2d.includes(id)) el.open = true;
+                  if (saved) el.open = true;
                   const target = createMemo(
                     () =>
                       [p.selectedThreadId, located(), p.floor.you?.threadId].find(
@@ -528,7 +546,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
                       (value) => {
                         if (value) el.open = true;
                       },
-                      { defer: restoringShelves && !!initial?.closedShelves2d.includes(id) },
+                      { defer: restoringShelves && saved === false },
                     ),
                   );
                 }}
