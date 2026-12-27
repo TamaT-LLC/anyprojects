@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -631,6 +631,11 @@ const chrome = [
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
 ].find((path) => path && existsSync(path));
+it("共通スタイルに Space 専用の属性セレクターを追加しない", async () => {
+  const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
+  expect(css.match(/\[data-space-[\w-]+/g)).toBeNull();
+});
+
 const fixture = `
 import {render} from "solid-js/web";
 import {createSignal} from "solid-js";
@@ -641,6 +646,7 @@ import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
 import {setLocalePreference} from "./i18n/index";
 import {Space3DStage} from "./components/space/Space3DStage";import {Space2DFloor} from "./components/space/Space2DFloor";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
+import {spaceMainProps} from "./components/space/space-view";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
 initial.floor.shelvedIds=new Set(initial.floor.rooms.flatMap(r=>r.shelved.map(a=>a.threadId)));
@@ -952,19 +958,37 @@ function checkProjection(){
   const drawer=document.createElement("aside")
   drawer.id="ap-right";drawer.tabIndex=-1;document.body.append(drawer)
   setProjection({...original,selectedThreadId:null,selectedArenaId:"ab"})
-  setOpened(true)
   const dock=get("[data-space-context-dock]")
+  const open=dock.querySelector("[data-space-dock-open]")
+  open.focus()
+  setOpened(true)
+  assert(document.activeElement===open,"compact dock lost focus")
   assert(dock.innerText.includes("Focus drawer")&&!dock.querySelector("strong"),"compact booth")
   const hud=get("[data-space-hud]"),find=get("[data-space-open-directory]"),zoom=get("[data-space-all-rooms]")
   hud.style.width="420px";resizeHud()
   assert(hud.offsetHeight<=100&&dock.offsetTop<find.offsetTop&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<2,"stacked HUD")
+  assert(open.classList.contains("w-full")&&open.offsetWidth>=dock.clientWidth-1,"stacked action width")
+  const clear=getComputedStyle(dock.firstElementChild).backgroundColor
+  const singleFrame=()=>{
+    for(let el=open.parentElement;el&&dock.contains(el);el=el.parentElement){
+      const style=getComputedStyle(el)
+      assert(style.contain==="none"&&style.overflow==="visible","dock focus clip "+el.className)
+    }
+    const style=getComputedStyle(dock)
+    return style.borderTopColor===clear&&style.backgroundColor===clear&&style.boxShadow==="none"
+  }
+  assert(singleFrame(),"stacked dock frame "+dock.style.cssText)
   hud.style.width="620px";resizeHud()
+  assert(singleFrame()&&!open.classList.contains("w-full"),"wide dock frame")
   assert(hud.offsetHeight<=52&&dock.offsetLeft>find.offsetLeft&&Math.abs(dock.getBoundingClientRect().top-find.getBoundingClientRect().top)<14,"wide HUD")
   hud.style.removeProperty("width");resizeHud()
   get("canvas").focus()
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
+  open.focus()
   drawer.remove();setOpened(false)
+  assert(document.activeElement===open,"expanded dock lost focus")
+  assert(getComputedStyle(dock.querySelector(".ap-ui-body")).contain!=="none","dock containment not restored")
   for(const locale of ["ja","en"]){
     setProjection(prev=>({...prev,locale}))
     assert(find.textContent.includes(locale==="ja"?"検索":"Find"),"HUD locale "+locale)
@@ -1018,7 +1042,7 @@ function checkProjection(){
     assert(room.textContent.includes(next.floor.rooms[0].name) && agent.textContent.includes(next.summariesById.lead.title),"HUD stale");
   }
 }
-async function checkFallback(){
+async function checkFallback(advanceFrame){
   const notice=()=>get('[data-space-avatar-fallback-notice="true"]');
   const bytes=getBundledVrmBinary("google");
   const large=Uint8Array.from(atob("${texturedAvatar(20).toString("base64")}"),c=>c.charCodeAt(0));
@@ -1056,7 +1080,9 @@ async function checkFallback(){
   assert(notice().innerText.includes("could not be loaded"),"lost load warning");
   const previous=renders;
   setAvatars(state("b",true));
-  await wait(()=>requests.includes(asset("b").sha256) && renders>previous,"missing replacement");
+  await wait(()=>requests.includes(asset("b").sha256),"missing replacement request");
+  advanceFrame();
+  assert(renders>previous,"missing replacement render");
   assert(notice()?.innerText.includes("GPU") && !notice().innerText.includes("could not be loaded"),"stale fallback reason");
   setAvatars(state("b"));
   assert(!notice(),"stale fallback after replacement");
@@ -1071,6 +1097,33 @@ function checkAssignments(){
  assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
 }
 async function run(){
+ if(visual==="mobile"){
+   dispose()
+   const [spaceOpen,setSpaceOpen]=createSignal(true)
+   render(()=><div class="ap-root flex flex-col">
+     <div class="ap-workspace">
+       <main class="ap-main" {...spaceMainProps(spaceOpen())}><Space2DFloor {...projection()}/></main>
+       <div class="ap-backdrop"/>
+       <aside id="ap-right" class="ap-inspector"/>
+     </div>
+     <nav class="ap-mobile-nav"/>
+   </div>,get("#root"))
+   const main=get(".ap-main"),right=get("#ap-right"),bar=get("[data-space-toolbar]")
+   assert(innerWidth===390&&getComputedStyle(main).isolation==="isolate","mobile isolation")
+   setSpaceOpen(false)
+   assert(getComputedStyle(main).isolation==="auto","non-Space isolation")
+   setSpaceOpen(true)
+   const rect=bar.getBoundingClientRect()
+   const hit=()=>document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)
+   assert(right.contains(hit()),"toolbar above inspector")
+   right.remove()
+   get(".ap-backdrop").remove()
+   assert(bar.contains(hit()),"toolbar hit point invalid")
+   get("[data-space-open-directory]").click()
+   const dialog=get("dialog[open]")
+   assert(dialog.matches(":modal"),"directory modal")
+   return
+ }
  if(visual.startsWith("floor-")||visual.startsWith("find-")){
  dispose()
  render(()=><Space2DFloor {...projection()}/>,get("#root"))
@@ -1116,11 +1169,18 @@ async function run(){
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
 assert(!document.body.textContent.includes("Worktree")&&get('[data-space-zone="worktree"]')?.textContent==="feat/search","worktree labels")
 if(visual==="hud"){
+ setJump({projectId:"p",threadId:"code"})
+ assert(get("[data-space-context-dock]").innerText.includes(" · feat/search"),"branch separator")
  const hud=get("[data-space-hud]")
  hud.style.width="420px"
  hud.style.minHeight="40%"
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
  const plates=[...document.querySelectorAll("[data-space-thread-id]")].filter(el=>el.style.visibility==="visible")
+ const canvasRect=canvas.getBoundingClientRect()
+ for(const plate of plates){
+   const plateRect=plate.getBoundingClientRect()
+   assert(plateRect.left>=canvasRect.left+7.5&&plateRect.right<=canvasRect.right-7.5&&plateRect.top>=canvasRect.top+7.5,"nameplate inset "+plate.dataset.spaceThreadId)
+ }
  assert(hud.offsetHeight>76&&plates.length&&plates.every(el=>el.getBoundingClientRect().bottom<=hud.getBoundingClientRect().top-7),"wrapped HUD overlap")
  return
 }
@@ -1333,13 +1393,26 @@ const [revision,bump]=createSignal(0);
 const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{...initial.floor.rooms[0],name:String(revision()),booths:[],shelved:[{threadId:"chat",slot:"openai",lod:"orb"}]}]});
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
-const [rosterSelection,selectRoster]=createSignal("chat")
+const [rosterSelection,selectRoster]=createSignal("lead")
 const [attention,setAttention]=createSignal([{threadId:"chat"}])
 const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:attention,nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+panel.style.height="200px"
+const spacer=document.createElement("div")
+spacer.style.height="600px"
+panel.append(spacer)
+panel.scrollTop=120
+assert(panel.scrollTop>0,"thread scroll setup")
+get("[data-space-back-to-roster]").click()
+await Promise.resolve()
+assert(panel.scrollTop===0&&document.activeElement.dataset.spaceRosterThread==="lead","top roster return")
+assert(panel.querySelector("[data-space-drawer-topbar]").style.borderBottom,"roster divider")
+spacer.remove()
+selectRoster("chat")
 get("[data-space-back-to-roster]").click()
 await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
 assert(shelf.open&&document.activeElement===chat,"roster return focus");
+assert(panel.scrollTop>0&&chat.getBoundingClientRect().bottom<=panel.getBoundingClientRect().bottom+1,"shelved agent visible")
 setAttention([])
 assert(rosterSelection()===null&&panel.querySelector("[data-space-drawer-topbar]")===null&&panel.style.scrollPaddingTop==="","empty roster top bar")
 setAttention([{threadId:"chat"}])
@@ -1387,8 +1460,26 @@ if(visual.includes("-")){
   checkYouWalk();
   if(location.hash==="#walk")return;
   checkCamera(canvas);
-  checkProjection();
-  await checkFallback();
+  const frame=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
+  // SwiftShader の実時間に依存せず、差し替え要求後に予約済みの描画だけを進める。
+  const restoreFrames=()=>{
+    window.requestAnimationFrame=frame;
+    window.cancelAnimationFrame=cancel;
+  };
+  const pending=new Map();
+  let id=0;
+  window.requestAnimationFrame=fn=>{pending.set(++id,fn);return id};
+  window.cancelAnimationFrame=key=>pending.delete(key);
+  try {
+    checkProjection();
+    await checkFallback(()=>{
+      restoreFrames();
+      const now=performance.now();
+      for(const fn of pending.values())fn(now);
+    });
+  } finally {
+    restoreFrames();
+  }
   if(location.hash==="#fallback")return;
   const previous=renders;
   setHost("b");
@@ -1548,6 +1639,13 @@ async function runChrome(executable: string, args: string[], url: string, screen
     if (!sessionId) throw new Error("Chrome のテストページに接続できません");
     await call("Runtime.enable");
     await call("Runtime.addBinding", { name: "spaceResult" });
+    if (new URL(url).hash === "#mobile")
+      await call("Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
     send("Page.navigate", { url });
     const done = await receive((m) => {
       if (m.result?.errorText) throw new Error(m.result.errorText);
@@ -1624,6 +1722,7 @@ it.skipIf(!chrome)(
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
     const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, `${url}#mobile`);
     await runChrome(chrome ?? "", args, `${url}#directory`);
     await runChrome(chrome ?? "", args, `${url}#spatial`);
     await runChrome(chrome ?? "", args, `${url}#hud`);

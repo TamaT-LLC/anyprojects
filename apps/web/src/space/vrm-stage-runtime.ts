@@ -1196,24 +1196,25 @@ export function createSpaceStage(
       let px = ((pixel.x + 1) * width) / 2,
         py = ((1 - pixel.y) * height) / 2;
       const { w, h } = size;
+      const padX = width > 2 * (w + 8) ? 8 : 0;
+      const padY = height - bottomInset > 2 * h + 16 ? 8 : 0;
+      const left = w + padX,
+        right = width - w - padX,
+        top = h + padY,
+        bottom = height - h - bottomInset;
       const overlaps = () =>
         occupied.some((b) => Math.abs(b.x - px) < w + b.w + 3 && Math.abs(b.y - py) < h + b.h + 3);
       if (important && Math.abs(pixel.x) < 1.15 && Math.abs(pixel.y) < 1.15) {
-        px = THREE.MathUtils.clamp(px, w, width - w);
-        py = THREE.MathUtils.clamp(py, h, height - h - bottomInset);
+        px = THREE.MathUtils.clamp(px, left, right);
+        py = THREE.MathUtils.clamp(py, top, bottom);
         const base = py;
         for (let i = 1; i <= 30 && overlaps(); i++) {
           const y = base + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (2 * h + 4);
-          if (y >= h && y <= height - h - bottomInset) py = y;
+          if (y >= top && y <= bottom) py = y;
         }
       }
       const hide =
-        camera.zoom < minZoom ||
-        px < w ||
-        py < h ||
-        px > width - w ||
-        py > height - h - bottomInset ||
-        overlaps();
+        camera.zoom < minZoom || px < left || py < top || px > right || py > bottom || overlaps();
       el.style.visibility = hide ? "hidden" : "visible";
       if (!hide) occupied.push({ x: px, y: py, w, h });
       el.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px) translate(-50%,-50%)`;

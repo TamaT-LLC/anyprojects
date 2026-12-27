@@ -543,21 +543,19 @@ export function Space3DStage(p: Space3DStageProps) {
               <Card
                 padding="sm"
                 data-space-context-dock="true"
+                disableBodyContainment={sameDrawer()}
                 class={sameDrawer() ? "min-w-0 flex-initial" : "min-w-0 flex-1"}
-                style={
-                  stackedHud()
-                    ? {
-                        order: -1,
-                        "flex-basis": "100%",
-                        "max-width": "100%",
-                        "--card-padding": sameDrawer() ? "0.3125rem" : undefined,
-                      }
-                    : {
-                        "max-width": "34rem",
-                        "flex-basis": sameDrawer() ? "auto" : "15rem",
-                        "--card-padding": sameDrawer() ? "0" : undefined,
-                      }
-                }
+                style={{
+                  order: stackedHud() ? -1 : undefined,
+                  "max-width": stackedHud() ? "100%" : "34rem",
+                  "flex-basis": stackedHud() ? "100%" : sameDrawer() ? "auto" : "15rem",
+                  "--card-padding": sameDrawer() ? "0" : undefined,
+                  background: sameDrawer() ? "transparent" : undefined,
+                  "border-color": sameDrawer() ? "transparent" : undefined,
+                  contain: sameDrawer() ? "none" : undefined,
+                  overflow: sameDrawer() ? "visible" : undefined,
+                  "box-shadow": sameDrawer() ? "none" : undefined,
+                }}
               >
                 <div class="flex min-w-0 items-center justify-between gap-2">
                   <Show when={!sameDrawer()}>
@@ -588,7 +586,7 @@ export function Space3DStage(p: Space3DStageProps) {
                                   <div class="flex items-center gap-1">
                                     <strong class="truncate">{summary().title}</strong>
                                     <Badge
-                                      class="shrink-0 whitespace-nowrap"
+                                      class="shrink-0 items-center gap-1 whitespace-nowrap"
                                       tone={agent().state.tone}
                                     >
                                       <Show keyed when={spaceIcon(agent().state)}>
@@ -606,8 +604,10 @@ export function Space3DStage(p: Space3DStageProps) {
                                       agent().review ? "review" : summary().role,
                                       p.locale,
                                     )}{" "}
-                                    · {formatSpaceSlotLabel(agent().slot, p.locale)}{" "}
-                                    {summary().worktreeBranch}
+                                    · {formatSpaceSlotLabel(agent().slot, p.locale)}
+                                    {summary().worktreeBranch
+                                      ? ` · ${summary().worktreeBranch}`
+                                      : ""}
                                     <Show when={summary().conflictCount > 0}>
                                       {" "}
                                       · {tr("Conflicts")} {summary().conflictCount}
@@ -643,7 +643,11 @@ export function Space3DStage(p: Space3DStageProps) {
                     </div>
                   </Show>
                   <Button
-                    class="shrink-0 whitespace-nowrap"
+                    class={
+                      stackedHud() && sameDrawer()
+                        ? "w-full justify-center whitespace-nowrap"
+                        : "shrink-0 whitespace-nowrap"
+                    }
                     size="sm"
                     data-space-dock-open="true"
                     onClick={inspect}

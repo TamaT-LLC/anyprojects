@@ -83,6 +83,7 @@ const touch = {
   "white-space": "normal",
   "flex-wrap": "wrap",
   height: "auto",
+  "padding-block": "0.375rem",
 } as const;
 function selectionStyle(selected: boolean) {
   return {
@@ -575,6 +576,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
       data-space-renderer="2d"
       class="m-0 border-0 grid min-w-0 items-start gap-4 p-3"
       style={{
+        outline: "none",
         "grid-template-columns":
           "repeat(auto-fill,minmax(min(100%,max(20rem,calc(25% - 0.75rem))),1fr))",
         "overflow-wrap": "anywhere",

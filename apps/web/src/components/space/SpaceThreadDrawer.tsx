@@ -116,7 +116,7 @@ export function SpaceThreadDrawer(props: {
           <strong>{t().title}</strong>
           <Show when={status(id)}>
             {(s) => (
-              <Badge tone={s().tone}>
+              <Badge class="items-center gap-1" tone={s().tone}>
                 <Show keyed when={spaceIcon(s())}>
                   {(icon) => <Icon name={icon} size={14} />}
                 </Show>
@@ -151,7 +151,7 @@ export function SpaceThreadDrawer(props: {
   const rosterButton = (id: string) => (
     <Button
       class="justify-start"
-      style={{ height: "auto", "white-space": "normal" }}
+      style={{ height: "auto", "padding-block": "0.375rem", "white-space": "normal" }}
       data-space-roster-thread={id}
       onClick={() => {
         const t = summary(id);
@@ -231,6 +231,10 @@ export function SpaceThreadDrawer(props: {
   createEffect(
     on([space.targetProjectId, space.selectedThreadId], () => {
       initialKey = undefined;
+      if (!space.selectedThreadId()) {
+        const scroll = drawerRoot?.closest?.<HTMLElement>("#ap-panel-content, .ap-scroll");
+        if (scroll) scroll.scrollTop = 0;
+      }
     }),
   );
   function backToRoster() {
@@ -245,7 +249,15 @@ export function SpaceThreadDrawer(props: {
       ).find((el) => el.dataset.spaceRosterThread === tid);
       const shelf = button?.closest("details");
       if (shelf) shelf.open = true;
-      (button ?? drawerRoot.closest<HTMLElement>("#ap-right"))?.focus();
+      (button ?? drawerRoot.closest<HTMLElement>("#ap-right"))?.focus({ preventScroll: true });
+      const scroll = drawerRoot.closest<HTMLElement>("#ap-panel-content, .ap-scroll");
+      if (!button || !scroll) return;
+      const bounds = scroll.getBoundingClientRect();
+      const bar = topBar();
+      const topEdge = pinned() && bar ? bar.getBoundingClientRect().bottom + 8 : bounds.top;
+      const rect = button.getBoundingClientRect();
+      if (rect.top < topEdge) scroll.scrollTop += rect.top - topEdge;
+      else if (rect.bottom > bounds.bottom) scroll.scrollTop += rect.bottom - bounds.bottom;
     });
   }
   const disabled = () => space.syncing() || (!!space.selectedThreadId() && !synced());
@@ -280,9 +292,7 @@ export function SpaceThreadDrawer(props: {
             "padding-top": padTop(),
             "padding-bottom": "0.5rem",
             background: "var(--bg-panel)",
-            "border-bottom": space.selectedThreadId()
-              ? "1px solid var(--border-subtle)"
-              : undefined,
+            "border-bottom": "1px solid var(--border-subtle)",
           }}
         >
           <Show when={space.selectedThreadId()}>
@@ -357,7 +367,11 @@ export function SpaceThreadDrawer(props: {
                           <Button
                             class="justify-start"
                             data-space-roster-thread={candidateId}
-                            style={{ height: "auto", "white-space": "normal" }}
+                            style={{
+                              height: "auto",
+                              "padding-block": "0.375rem",
+                              "white-space": "normal",
+                            }}
                             onClick={() => {
                               const t = summary(candidateId);
                               if (t && t.projectId === space.targetProjectId())

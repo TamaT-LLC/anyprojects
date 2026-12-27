@@ -83,6 +83,7 @@ import {
 } from "./components/shared-context-drafts.js";
 import { SpaceStage } from "./components/space/SpaceStage.js";
 import { SpaceThreadDrawer } from "./components/space/SpaceThreadDrawer.js";
+import { spaceMainProps } from "./components/space/space-view.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
 import { Tour } from "./components/Tour.js";
@@ -2595,7 +2596,7 @@ function Workspace(props: {
             <main
               class="ap-main"
               data-space-request-generation={space.open() ? space.latestReqGen() : undefined}
-              data-space-view={space.open() ? "true" : undefined}
+              {...spaceMainProps(space.open())}
               data-space-host={space.open() ? props.runtime.hostId() : undefined}
               data-space-target={space.open() ? space.targetProjectId() : undefined}
               data-space-selection={space.open() ? space.selectedThreadId() : undefined}
