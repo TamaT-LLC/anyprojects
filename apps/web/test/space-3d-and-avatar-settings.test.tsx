@@ -435,7 +435,7 @@ function snapshot(executionModel = "codex-dev") {
   }
   const threads = [
     worker("lead", { role: "coordinator", modelFamily: "google" }),
-    worker("code", { executionModel }),
+    worker("code", { executionModel, worktreeBranch: " feat/search " }),
     worker("review", { modelFamily: "anthropic", reviewOfThreadId: "code" }),
     worker("writer", { repoId: "folder", modelFamily: "xai" }),
     worker("queue", { repoId: "folder" }),
@@ -916,6 +916,11 @@ assert(dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth
 get("canvas").focus();tap("Enter")
 assert(latestReqGen===generation&&document.activeElement===panel,"direct booth subscription")
 panel.remove();setOpened(false);setProjection(prior);settle()
+get("[data-space-open-directory]").click()
+get('[data-space-directory-locate="ab"]').click();settle()
+assert(dock().includes("Compare"),"locate before walk")
+get("canvas").focus();tap("ArrowDown")
+assert(!dock().includes("Compare"),"stale arena proximity "+dock())
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
@@ -1080,6 +1085,16 @@ async function run(){
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
   assert(gl && !gl.getContextAttributes().antialias && gl.getError()===gl.NO_ERROR,"WebGL");
   assert(!/Approve|Deny/.test(document.body.innerText),"approval");
+assert(!document.body.textContent.includes("Worktree")&&get('[data-space-zone="worktree"]')?.textContent==="feat/search","worktree labels")
+if(visual==="hud"){
+ const hud=get("[data-space-hud]")
+ hud.style.width="420px"
+ hud.style.minHeight="40%"
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+ const plates=[...document.querySelectorAll("[data-space-thread-id]")].filter(el=>el.style.visibility==="visible")
+ assert(hud.offsetHeight>76&&plates.length&&plates.every(el=>el.getBoundingClientRect().bottom<=hud.getBoundingClientRect().top-7),"wrapped HUD overlap")
+ return
+}
 if(visual==="spatial"){
 const rect=canvas.getBoundingClientRect();
 const start=readView();
@@ -1553,6 +1568,7 @@ it.skipIf(!chrome)(
     const url = pathToFileURL(html).href;
     await runChrome(chrome ?? "", args, `${url}#directory`);
     await runChrome(chrome ?? "", args, `${url}#spatial`);
+    await runChrome(chrome ?? "", args, `${url}#hud`);
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);
     const screenshots =
@@ -1576,6 +1592,13 @@ it.skipIf(!chrome)(
         "drawer-ja",
       ]) {
         await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
+        if (name.startsWith("floor-") || name.startsWith("close-"))
+          await runChrome(
+            chrome ?? "",
+            args.map((arg) => (arg.startsWith("--window-size=") ? "--window-size=800,900" : arg)),
+            `${url}#${name}`,
+            join(screenshots, `${name}-800.png`),
+          );
       }
   },
   300_000,

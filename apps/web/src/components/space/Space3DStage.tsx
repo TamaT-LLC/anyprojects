@@ -327,7 +327,7 @@ export function Space3DStage(p: Space3DStageProps) {
         )}
         style={{ "touch-action": "none", cursor: "grab" }}
       />
-      <ById each={layout()?.desks}>
+      <ById each={layout()?.desks.filter((d) => d.kind !== "worktree" || d.label)}>
         {(id, d) => (
           <div
             ref={label(`desk:${id}`)}
@@ -488,6 +488,21 @@ export function Space3DStage(p: Space3DStageProps) {
         }
       >
         <div
+          data-space-hud="true"
+          ref={(hud) => {
+            createEffect(() => {
+              const current = stage();
+              if (!current) return;
+              const measure = () => {
+                const height = hud.offsetHeight;
+                current.setBottomInset(height ? Math.max(56, height + 8) : 76);
+              };
+              const observer = new ResizeObserver(measure);
+              observer.observe(hud);
+              measure();
+              onCleanup(() => observer.disconnect());
+            });
+          }}
           class="absolute flex flex-wrap items-center justify-between gap-2 p-2"
           style={{ inset: "auto 0 0" }}
         >

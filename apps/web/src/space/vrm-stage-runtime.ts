@@ -554,7 +554,7 @@ export function layoutSpaceOffice(p: StageInput, previousRows?: ReadonlyMap<stri
     group(zone("command", undefined, tr("Command Desk")), r.commandDesk.flatMap(pair));
     for (const d of r.worktreeDesks)
       group(
-        zone("worktree", d.index, p.summariesById[d.threadId]?.worktreeBranch || "Worktree"),
+        zone("worktree", d.index, p.summariesById[d.threadId]?.worktreeBranch?.trim() ?? ""),
         pair(d),
       );
     const studios = r.folderStudios.map((s) => {
@@ -1057,6 +1057,7 @@ export function createSpaceStage(
   let initialized = false;
   let manualCamera = false;
 
+  let bottomInset = 76;
   let labelsDirty = true;
   const moving = () => view.distanceToSquared(goal) > 0.000001;
   const loop = createSpaceLoop(
@@ -1196,11 +1197,11 @@ export function createSpaceStage(
         occupied.some((b) => Math.abs(b.x - px) < w + b.w + 3 && Math.abs(b.y - py) < h + b.h + 3);
       if (important && Math.abs(pixel.x) < 1.15 && Math.abs(pixel.y) < 1.15) {
         px = THREE.MathUtils.clamp(px, w, width - w);
-        py = THREE.MathUtils.clamp(py, h, height - h - 76);
+        py = THREE.MathUtils.clamp(py, h, height - h - bottomInset);
         const base = py;
         for (let i = 1; i <= 30 && overlaps(); i++) {
           const y = base + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (2 * h + 4);
-          if (y >= h && y <= height - h - 76) py = y;
+          if (y >= h && y <= height - h - bottomInset) py = y;
         }
       }
       const hide =
@@ -1208,7 +1209,7 @@ export function createSpaceStage(
         px < w ||
         py < h ||
         px > width - w ||
-        py > height - h - 76 ||
+        py > height - h - bottomInset ||
         overlaps();
       el.style.visibility = hide ? "hidden" : "visible";
       if (!hide) occupied.push({ x: px, y: py, w, h });
@@ -1851,6 +1852,12 @@ export function createSpaceStage(
     renderer.dispose();
   }
   return {
+    setBottomInset(px: number) {
+      if (bottomInset === px) return;
+      bottomInset = px;
+      labelsDirty = true;
+      loop.refresh();
+    },
     getView: (): StageView => ({
       youX: you.x,
       youZ: you.y,

@@ -28,6 +28,7 @@ interface LastView {
   drawerOpen: boolean;
   activeFilter: boolean;
   openShelves2d: string[];
+  closedShelves2d: string[];
   scrollTop2d: number;
   stageView?: { youX: number; youZ: number; goalX: number; goalY: number; zoom: number } | null;
 }
@@ -204,12 +205,19 @@ export function createSpaceController(
   });
   const [lastView, setLastView] = createSignal<LastView>();
   const selectedArenaId = () => selection()?.arenaId ?? null;
-  let view: Pick<LastView, "scrollTop2d" | "stageView" | "activeFilter" | "openShelves2d"> = {
+  let view: Pick<
+    LastView,
+    "scrollTop2d" | "stageView" | "activeFilter" | "openShelves2d" | "closedShelves2d"
+  > = {
     scrollTop2d: 0,
     activeFilter: false,
     openShelves2d: [],
+    closedShelves2d: [],
   };
   let restoring = false;
+  let readFloor:
+    | (() => Pick<LastView, "activeFilter" | "openShelves2d" | "closedShelves2d">)
+    | undefined;
   let readStageView: (() => NonNullable<LastView["stageView"]>) | undefined;
   function canReturn() {
     const v = lastView();
@@ -234,6 +242,7 @@ export function createSpaceController(
     const item = selection();
     if (!item) return;
     batch(() => {
+      if (readFloor) Object.assign(view, readFloor());
       view.stageView = readStageView?.() ?? null;
       close();
       navigate();
@@ -263,6 +272,7 @@ export function createSpaceController(
       view = {
         activeFilter: v.activeFilter,
         openShelves2d: v.openShelves2d,
+        closedShelves2d: v.closedShelves2d,
         scrollTop2d: v.scrollTop2d,
         stageView: v.stageView ?? null,
       };
@@ -325,7 +335,7 @@ export function createSpaceController(
         setRenderer(loadSpaceRenderer(hostId ?? ""));
         generation = 0;
         setOverviewGeneration(0);
-        view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
+        view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
         restoring = false;
         setMotion(loadSpaceMotion(hostId ?? ""));
       },
@@ -356,7 +366,7 @@ export function createSpaceController(
     arenaId: string | null = null,
   ) {
     setLastView(undefined);
-    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
+    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [], closedShelves2d: [] };
     restoring = false;
     selectionIndex = cursorIndex = 0;
     cursor = threadId;
@@ -485,9 +495,8 @@ export function createSpaceController(
     canReturn,
     leaveForDetail,
     returnToSpace,
-    saveFloor: (active: boolean, shelves: string[]) => {
-      view.activeFilter = active;
-      view.openShelves2d = shelves;
+    bindFloor: (read: typeof readFloor) => {
+      readFloor = read;
     },
     saveScroll: (top: number) => {
       view.scrollTop2d = top;

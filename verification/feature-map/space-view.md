@@ -10,7 +10,7 @@ Choose **Space** at the top of the sidebar (`#ap-left [data-space-nav]`). Its ba
 
 - **3D** is the desktop default. Switch with `[data-space-renderer-mode]` and check the active floor with `[data-space-renderer]`. Mobile Companion always uses **2D**. If WebGL fails, dismiss the notice or select **3D** to retry.
 - Use the 3D HUD to choose a room or agent, zoom or recenter. Arrow keys move YOU, Shift+Arrow pans, +/− zoom and Home recenters the camera.
-- Open **Avatars** (`[data-space-open-avatars]`) locally. Drop a VRM on one of five `[data-space-slot]` targets (Claude, Codex, Gemini, Grok, YOU). Model overrides (`[data-space-variant]`) take precedence. Remote hosts use bundled avatars.
+- Open **Avatars** (`[data-space-open-avatars]`) in local 3D mode. Drop a VRM on one of five `[data-space-slot]` targets (Claude, Codex, Gemini, Grok, YOU). Model overrides (`[data-space-variant]`) take precedence. Remote hosts use bundled avatars.
 - `main[data-space-view="true"] [data-space-floor]` shows a room per active project. Select its name to focus it. Check `data-space-room-slot` and `data-space-desk-slot` across attention changes and Worker archival.
 - Look for the Coordinator at the Command Desk, Workers at worktree desks and Compare candidates in the booth. In Folder Studio, `[data-space-folder-locked="true"]` marks a writer and `[data-space-waiting-sofa]` lists waiting agents.
 - Choose **Live** or **Eco** with `[data-space-motion-mode]`. The pressed button identifies the mode for this Host in this browser session. The 2D floor keeps completed badges visible in either mode.
@@ -55,3 +55,7 @@ Each 2D room shows Running and Attention counts. The default for `[data-space-2d
 Completed & Chats `[data-space-shelved]` groups idle and completed Chats. When desks, studios and booths exceed eight stations, completed Workers move to the shelf in order of oldest update, prioritizing those without conflicts. Review pairs, studio occupants, Compare candidates, agents needing attention, lock participants and selected existing desks stay in place. Vacancies leave shelved Workers on the shelf. Opening a shelved agent from the roster or directory adds no desk. Activity or attention restores their seat.
 
 The synchronized drawer groups Compare, changes and full thread actions in a row. Follow `[data-space-related-thread]` to visible review partners, lock holders and waiters, conflict peers and the Coordinator in the same room. A redacted holder shows only “In use by another writer”.
+
+In 2D, search and filters stay pinned above a solid floor. Each agent shows a bold task title with smaller engine and role labels. Empty Command Desks are omitted and empty rooms show Idle. Compare appears above the shelf. Returning from detail keeps closed shelves closed and opens a new shelf containing the selected agent.
+
+Both views omit desk labels for blank branch names. In 3D the desk remains clickable. When the bottom controls `[data-space-hud]` wrap, their measured height determines the space reserved below nameplates. The header shows Avatars only in 3D.

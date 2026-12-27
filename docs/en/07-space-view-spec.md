@@ -99,3 +99,7 @@ Each 2D room shows Running and Attention counts. The default for `[data-space-2d
 Completed & Chats `[data-space-shelved]` groups idle and completed Chats. When desks, studios and booths exceed eight stations, completed Workers move to the shelf in order of oldest update, prioritizing those without conflicts. Review pairs, studio occupants, Compare candidates, agents needing attention, lock participants and selected existing desks stay in place. Vacancies leave shelved Workers on the shelf. Opening a shelved agent from the roster or directory adds no desk. Activity or attention restores their seat.
 
 The synchronized drawer groups Compare, changes and full thread actions in a row. Follow `[data-space-related-thread]` to visible review partners, lock holders and waiters, conflict peers and the Coordinator in the same room. A redacted holder shows only “In use by another writer”.
+
+In 2D, search and filters stay pinned above a solid floor. Each agent shows a bold task title with smaller engine and role labels. Empty Command Desks are omitted and empty rooms show Idle. Compare appears above the shelf. Returning from detail keeps closed shelves closed and opens a new shelf containing the selected agent.
+
+Both views omit desk labels for blank branch names. In 3D the desk remains clickable. When the bottom controls `[data-space-hud]` wrap, their measured height determines the space reserved below nameplates. The header shows Avatars only in 3D.

@@ -770,7 +770,9 @@ it("3D が既定で Host 別に表示を保存し、WebGL 障害の通知を閉�
   const { space, by, setHost, root } = setup(undefined, "3d");
   space.enter();
   expect(space.effectiveRenderer()).toBe("3d");
+  expect(by("data-space-open-avatars")).toBeTruthy();
   click(by("data-space-renderer-mode", "2d"));
+  expect(collectNodes(root, (n) => !!n.props["data-space-open-avatars"])).toHaveLength(0);
   expect(space.effectiveRenderer()).toBe("2d");
   setHost("second");
   expect(space.effectiveRenderer()).toBe("3d");
@@ -980,7 +982,7 @@ it("2D の巡回とドロワーからの移動でフォーカスの所有者を�
 it("閉じたドロワーと2Dの絞り込み・棚・スクロールを復元する", () => {
   const { space, store } = setup();
   space.enter("A", "a");
-  space.saveFloor(true, ["A"]);
+  space.bindFloor(() => ({ activeFilter: true, openShelves2d: ["A"], closedShelves2d: ["B"] }));
   space.saveScroll(271);
   space.leaveForDetail(() => store.selectArena(null), null, false);
   const open = vi.fn();
@@ -989,6 +991,7 @@ it("閉じたドロワーと2Dの絞り込み・棚・スクロールを復元�
   expect(space.restoredView()).toMatchObject({
     activeFilter: true,
     openShelves2d: ["A"],
+    closedShelves2d: ["B"],
     scrollTop2d: 271,
   });
 });

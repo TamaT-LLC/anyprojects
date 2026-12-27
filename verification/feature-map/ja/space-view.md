@@ -10,7 +10,7 @@
 
 - デスクトップの既定は **3D**。`[data-space-renderer-mode]` で切り替え、`[data-space-renderer]` で現在の表示を確認する。Mobile Companion は **2D** 固定。WebGL が使えない場合は通知を閉じるか、**3D** で再試行する。
 - 3D の操作パネルから部屋や担当者を選び、拡大縮小や中央への移動ができる。矢印キーで YOU を移動、Shift＋矢印キーで視点移動、＋と－で拡大縮小、Home で中央に戻る。
-- ローカルで **アバター**（`[data-space-open-avatars]`）を開き、Claude、Codex、Gemini、Grok、YOU の5枠（`[data-space-slot]`）に VRM をドロップする。モデル別の指定（`[data-space-variant]`）が優先される。リモートでは同梱の素体を使う。
+- ローカルの3D表示で **アバター**（`[data-space-open-avatars]`）を開き、Claude、Codex、Gemini、Grok、YOU の5枠（`[data-space-slot]`）に VRM をドロップする。モデル別の指定（`[data-space-variant]`）が優先される。リモートでは同梱の素体を使う。
 - `main[data-space-view="true"] [data-space-floor]` にアクティブなプロジェクトごとの部屋が並ぶ。部屋の名前で移動する。要対応状態の変化や Worker のアーカイブの前後で `data-space-room-slot` と `data-space-desk-slot` を確認できる。
 - 指揮デスクには Coordinator、Worktree の机には Worker、Compare ブースには比較候補がいる。フォルダスタジオでは `[data-space-folder-locked="true"]` が書き込み中の状態を示し、`[data-space-waiting-sofa]` に待機中のエージェントが並ぶ。
 - `[data-space-motion-mode]` で **Live**か **Eco** を選ぶ。押されたボタンが現在のモードを示し、ブラウザのセッション内で Host ごとに保持する。2D フロアではどちらのモードでも完了表示を維持する。
@@ -55,3 +55,7 @@ Context Dock の `[data-space-dock-open]` または Enter で、現在の位置�
 待機・完了した Chat は「完了・チャット」`[data-space-shelved]` にまとめる。机・スタジオ・ブースが計 8 を超える場合、競合のない完了 Worker を優先し、更新の古い順に棚に移す。レビューの組、スタジオ、比較候補、要対応、ロック関係者、選択中の既存席を保つ。ほかの席が空いても棚の Worker は戻さない。部屋の一覧や検索で棚の担当者を開いても机は増えず、稼働や要対応で復席する。
 
 同期後のドロワーは Compare、変更、全画面の操作を横に並べる。`[data-space-related-thread]` から同じ部屋の可視のレビュー相手、ロック保持者と待機者、競合相手、Coordinator に移れる。非公開の保持者には「別の担当者が書き込み中」とだけ表示する。
+
+2D では単色の床に検索と絞り込みを固定し、担当者のタスク名を太字で、エンジンと役割を小さく表示する。空の Command Desk は省き、表示対象のない部屋には待機状態を示す。Compare は退避棚の上に置く。詳細から戻ると、閉じていた棚は閉じたままにし、選択中の担当者が新しい棚に移っていればその棚を開く。
+
+両表示ともブランチ名が空の机は札を省く。3D では机の当たり判定を維持し、下部の操作バー `[data-space-hud]` が折り返すと実測した高さに合わせて名札の表示範囲を調整する。ヘッダーのアバター設定は3Dでのみ表示する。

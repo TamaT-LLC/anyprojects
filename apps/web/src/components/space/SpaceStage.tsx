@@ -89,7 +89,7 @@ export function SpaceStage(props: {
   const shared: Space2DFloorProps = {
     onAttention: (step) => space.nextAttention(step),
     initialFloor: space.restoredView(),
-    saveFloor: space.saveFloor,
+    bindFloor: space.bindFloor,
     get readyArenas() {
       return space.readyArenas();
     },

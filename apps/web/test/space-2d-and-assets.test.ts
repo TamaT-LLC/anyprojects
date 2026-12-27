@@ -146,7 +146,7 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
     const threadSummaries = [
       worker("lead", { role: "coordinator" }),
       worker("extra", { pendingPermissionCount: 1 }),
-      worker("code"),
+      worker("code", { worktreeBranch: "  feat/search  " }),
       worker("review", { reviewOfThreadId: "code", modelFamily: "anthropic" }),
       worker("writer", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
       worker("queue", { repoId: "01MA6QQV0Q25HCZN2QV1E2YTGM" }),
@@ -187,6 +187,10 @@ it("複数の部屋、レビュー、ロック待機、Compare を日英で表�
           selectedThreadId: "code",
         }),
       );
+      expect(html).not.toContain("Worktree");
+      expect(html).toContain("feat/search");
+      expect(html.match(/data-space-zone="command-desk"/g)).toHaveLength(1);
+      expect(html).toMatch(/data-space-zone="command-desk".*?data-space-thread-id="lead"/s);
       for (const token of [
         'data-space-floor="true"',
         'data-space-renderer="2d"',
@@ -353,19 +357,22 @@ const chatFloor=props().floor;setProps({...props(),floor:{rooms:[],you:null}})
 if(buttons().length)throw Error("room not removed")
 const host=document.body.appendChild(document.createElement("div"))
 const [selection,select]=createSignal("chat")
-const mount=initialFloor=>render(()=><Space2DFloor {...props()} floor={savedFloor} selectedThreadId={selection()} initialFloor={initialFloor}/>,host)
+let readFloor;const mount=initialFloor=>render(()=><Space2DFloor bindFloor={read=>readFloor=read} {...props()} floor={savedFloor} selectedThreadId={selection()} initialFloor={initialFloor}/>,host)
 const savedFloor={...chatFloor,shelvedIds:new Set(["chat"])}
 const shelf=()=>host.querySelector("[data-space-shelved]")
 const leave=mount(null)
 if(!shelf().open)throw Error("selected shelf not open")
 shelf().open=false
-const memory={activeFilter:false,openShelves2d:shelf().open?["p"]:[]}
+const memory=readFloor()
 leave()
 const close=mount(memory)
 if(shelf().open)throw Error("restored closed shelf reopened")
 select("code");select("chat")
 if(!shelf().open)throw Error("selection did not reopen shelf")
 close()
+const fresh=mount({...memory,closedShelves2d:[]})
+if(!shelf().open)throw Error("new shelf did not open")
+fresh()
 document.body.textContent="focus preserved"
 })
 `;

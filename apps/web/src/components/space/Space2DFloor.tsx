@@ -54,10 +54,15 @@ function ById<T extends object>(props: {
   );
 }
 const threadKey = (a: Agent) => a.threadId;
+export interface FloorView {
+  activeFilter: boolean;
+  openShelves2d: string[];
+  closedShelves2d: string[];
+}
 export interface Space2DFloorProps {
   floor: Floor;
-  initialFloor?: { activeFilter: boolean; openShelves2d: string[] } | null;
-  saveFloor?: (active: boolean, shelves: string[]) => void;
+  initialFloor?: FloorView | null;
+  bindFloor?: (read: (() => FloorView) | undefined) => void;
   onAttention?: (step: 1 | -1) => void;
   summariesById: Readonly<Record<string, ProjectThreadSummary>>;
   readyArenas?: ReadonlySet<string>;
@@ -99,10 +104,19 @@ export function Space2DFloor(p: Space2DFloorProps) {
   const [directory, setDirectory] = createSignal(false);
   const [located, setLocated] = createSignal<string>();
   let root!: HTMLFieldSetElement;
-  const shelves = new Set(p.initialFloor?.openShelves2d);
+  const shelves = new Map<string, HTMLDetailsElement>();
+  const initial = p.initialFloor;
   let restoringShelves = !!p.initialFloor;
   onMount(() => {
     restoringShelves = false;
+    const bind = p.bindFloor;
+    bind?.(() => {
+      const openShelves2d: string[] = [],
+        closedShelves2d: string[] = [];
+      for (const [id, el] of shelves) (el.open ? openShelves2d : closedShelves2d).push(id);
+      return { activeFilter: active(), openShelves2d, closedShelves2d };
+    });
+    onCleanup(() => bind?.(undefined));
     if (typeof document === "undefined" || typeof window === "undefined") return;
     focusInitialFloor(root);
     function keydown(e: KeyboardEvent) {
@@ -191,6 +205,11 @@ export function Space2DFloor(p: Space2DFloorProps) {
         ...room().booths.flatMap((b) => b.candidates),
       ];
     });
+    const desks = createMemo(() =>
+      room()
+        .worktreeDesks.filter(showPair)
+        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0)),
+    );
     const shelf = createMemo(() => room().shelved.filter(visible));
     const counts = createMemo(() => {
       let running = 0,
@@ -219,7 +238,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
             );
             return (
               <Button
-                class="min-h-11 min-w-0 gap-2"
+                class="min-h-11 min-w-0 justify-start gap-2 text-left"
                 style={selectionStyle(p.selectedThreadId === a().threadId)}
                 data-space-thread-id={a().threadId}
                 data-space-model-family={slot()}
@@ -244,10 +263,10 @@ export function Space2DFloor(p: Space2DFloorProps) {
                     {(icon) => <Icon name={icon} size={15} />}
                   </Show>
                 </span>
-                <strong>{formatSpaceSlotLabel(slot(), p.locale)}</strong>
-                <span>
-                  {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)} ·{" "}
-                  {summary().title}
+                <strong class="min-w-0">{summary().title}</strong>
+                <span class="text-xs ap-ink-muted">
+                  {formatSpaceSlotLabel(slot(), p.locale)} ·{" "}
+                  {formatSpaceRoleLabel(review ? "review" : summary().role, p.locale)}
                 </span>
                 <Badge tone={state().tone}>
                   {formatSpaceSummaryStateLabel(summary(), state().state, p.locale)}
@@ -337,27 +356,41 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 </Button>
               </Show>
             </header>
-            <div data-space-zone="command-desk" class="grid min-w-0 gap-2">
-              <strong>{tr("Command Desk")}</strong>
-              <ById by={threadKey} each={room().commandDesk}>
-                {pair}
-              </ById>
-            </div>
-            <div data-space-zone="worktree-desks" class="grid min-w-0 gap-2">
-              <ById
-                by={threadKey}
-                each={room()
-                  .worktreeDesks.filter(showPair)
-                  .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))}
-              >
-                {(desk) => (
-                  <Card padding="sm" tone="inset" data-space-desk-slot={desk().index}>
-                    <small>{p.summariesById[desk().threadId]?.worktreeBranch || "Worktree"}</small>
-                    {pair(desk)}
-                  </Card>
-                )}
-              </ById>
-            </div>
+            <Show
+              when={
+                !room().commandDesk.length &&
+                !desks().length &&
+                !room().folderStudios.length &&
+                !room().booths.length &&
+                !shelf().length
+              }
+            >
+              <small class="ap-ink-muted">{tr("Idle")}</small>
+            </Show>
+            <Show when={room().commandDesk.length > 0}>
+              <div data-space-zone="command-desk" class="grid min-w-0 gap-2">
+                <strong>{tr("Command Desk")}</strong>
+                <ById by={threadKey} each={room().commandDesk}>
+                  {pair}
+                </ById>
+              </div>
+            </Show>
+            <Show when={desks().length}>
+              <div data-space-zone="worktree-desks" class="grid min-w-0 gap-2">
+                <ById by={threadKey} each={desks()}>
+                  {(desk) => (
+                    <div class="grid min-w-0 gap-1" data-space-desk-slot={desk().index}>
+                      <Show when={p.summariesById[desk().threadId]?.worktreeBranch?.trim()}>
+                        {(branch) => (
+                          <small class="truncate text-xs ap-ink-muted">{branch()}</small>
+                        )}
+                      </Show>
+                      {pair(desk)}
+                    </div>
+                  )}
+                </ById>
+              </div>
+            </Show>
             <ById by={(s) => s.repoId} each={room().folderStudios}>
               {(studio) => {
                 const waiting = (a: Agent) => studio().lock.waitingThreadIds?.includes(a.threadId);
@@ -427,16 +460,46 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 );
               }}
             </ById>
+            <ById by={(b) => b.id} each={room().booths}>
+              {(b) => (
+                <Card
+                  data-space-zone="compare-booth"
+                  data-space-arena-id={b().id}
+                  data-space-desk-slot={b().index}
+                  style={{
+                    background: "var(--accent-surface)",
+                    "border-color": "var(--accent-border)",
+                  }}
+                >
+                  <div class="grid min-w-0 gap-2">
+                    <Button
+                      data-space-booth-id={b().id}
+                      style={touch}
+                      onClick={() => p.onSelectBooth?.(id, b().id)}
+                    >
+                      Compare {(b().index ?? 0) + 1}{" "}
+                      <Show when={p.readyArenas?.has(b().id)}>
+                        <Badge tone="privileged">{tr("Ready for selection")}</Badge>
+                      </Show>
+                    </Button>
+                    <div class={row}>
+                      <ById by={threadKey} each={b().candidates}>
+                        {(a) => <div class="min-w-0 flex-1">{pill(a)}</div>}
+                      </ById>
+                    </div>
+                  </div>
+                </Card>
+              )}
+            </ById>
             <Show when={shelf().length}>
               <details
                 data-space-shelved="true"
-                onToggle={(e) => {
-                  if (e.currentTarget.open) shelves.add(room().projectId);
-                  else shelves.delete(room().projectId);
-                  p.saveFloor?.(active(), [...shelves]);
-                }}
                 ref={(el) => {
-                  if (shelves.has(room().projectId)) el.open = true;
+                  shelves.set(id, el);
+                  onCleanup(() => {
+                    shelves.delete(id);
+                  });
+                  if (restoringShelves && initial?.openShelves2d.includes(id)) el.open = true;
                   const target = createMemo(
                     () =>
                       [p.selectedThreadId, located(), p.floor.you?.threadId].find(
@@ -450,12 +513,14 @@ export function Space2DFloor(p: Space2DFloorProps) {
                       (value) => {
                         if (value) el.open = true;
                       },
-                      { defer: restoringShelves },
+                      { defer: restoringShelves && !!initial?.closedShelves2d.includes(id) },
                     ),
                   );
                 }}
               >
-                <summary>{t("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
+                <summary class="py-1 text-xs font-medium ap-ink-muted">
+                  {t("Completed & Chats ({p0})", { p0: shelf().length })}
+                </summary>
                 <div class={row}>
                   <ById by={threadKey} each={shelf()}>
                     {(a) => pill(a)}
@@ -463,35 +528,6 @@ export function Space2DFloor(p: Space2DFloorProps) {
                 </div>
               </details>
             </Show>
-            <ById by={(b) => b.id} each={room().booths}>
-              {(b) => (
-                <Card
-                  data-space-zone="compare-booth"
-                  data-space-arena-id={b().id}
-                  data-space-desk-slot={b().index}
-                  style={{
-                    background: "var(--accent-surface)",
-                    "border-color": "var(--accent-border)",
-                  }}
-                >
-                  <Button
-                    data-space-booth-id={b().id}
-                    style={touch}
-                    onClick={() => p.onSelectBooth?.(id, b().id)}
-                  >
-                    Compare {(b().index ?? 0) + 1}{" "}
-                    <Show when={p.readyArenas?.has(b().id)}>
-                      <Badge tone="privileged">{tr("Ready for selection")}</Badge>
-                    </Show>
-                  </Button>
-                  <div class={row}>
-                    <ById by={threadKey} each={b().candidates}>
-                      {(a) => <div class="min-w-0 flex-1">{pill(a)}</div>}
-                    </ById>
-                  </div>
-                </Card>
-              )}
-            </ById>
           </div>
         </Card>
       </section>
@@ -509,11 +545,17 @@ export function Space2DFloor(p: Space2DFloorProps) {
         "grid-template-columns":
           "repeat(auto-fill,minmax(min(100%,max(20rem,calc(25% - 0.75rem))),1fr))",
         "overflow-wrap": "anywhere",
-        background:
-          "repeating-linear-gradient(30deg,var(--bg-canvas) 0 23px,var(--border-subtle) 23px 24px)",
+        background: "var(--bg-well)",
       }}
     >
-      <div class={row} style={{ "grid-column": "1 / -1" }}>
+      <div
+        class={`${row} sticky top-0 z-10 py-1.5`}
+        style={{
+          "grid-column": "1 / -1",
+          background: "var(--bg-well)",
+          "border-bottom": "1px solid var(--border-subtle)",
+        }}
+      >
         <Button
           size="sm"
           aria-keyshortcuts="/"
@@ -532,7 +574,6 @@ export function Space2DFloor(p: Space2DFloorProps) {
               onClick={() => {
                 setLocated(undefined);
                 setActive(mode === "active");
-                p.saveFloor?.(active(), [...shelves]);
               }}
             >
               {mode === "all" ? tr("All") : tr("Active & Attention")}

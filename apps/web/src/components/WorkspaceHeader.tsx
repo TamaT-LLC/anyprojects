@@ -284,15 +284,17 @@ export function WorkspaceHeader(props: {
               )}
             </For>
           </fieldset>
-          <Button
-            size="sm"
-            style={{ "padding-inline": "0.25rem" }}
-            variant="ghost"
-            data-space-open-avatars="true"
-            onClick={() => props.space.setAvatarsOpen(true)}
-          >
-            {tr("Avatars")}
-          </Button>
+          <Show when={props.space.effectiveRenderer() === "3d"}>
+            <Button
+              size="sm"
+              style={{ "padding-inline": "0.25rem" }}
+              variant="ghost"
+              data-space-open-avatars="true"
+              onClick={() => props.space.setAvatarsOpen(true)}
+            >
+              {tr("Avatars")}
+            </Button>
+          </Show>
         </Show>
         <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Motion")}>
           <For each={["live", "eco"] as const}>
