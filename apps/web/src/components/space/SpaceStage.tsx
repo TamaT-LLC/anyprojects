@@ -149,7 +149,7 @@ export function SpaceStage(props: {
         e.preventDefault();
         space.nextAttention(e.shiftKey ? -1 : 1);
       }}
-      class="ap-scroll min-h-0 min-w-0 flex-1 overflow-auto"
+      class="ap-scroll m-0 border-0 p-0 min-h-0 min-w-0 flex-1 overflow-auto"
       data-space-motion={space.motion()}
       data-space-renderer={space.effectiveRenderer()}
     >

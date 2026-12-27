@@ -202,39 +202,42 @@ export function SpaceThreadDrawer(props: {
                 {tr("Syncing…")}
               </p>
             </Show>
-            <For each={booths()}>
-              {(b) => {
-                const generation = space.latestReqGen();
+            <For each={booths().map((b) => b.id)}>
+              {(boothId) => {
+                const booth = () => booths().find((b) => b.id === boothId);
                 const ready = () =>
                   roomReady() &&
-                  generation === space.latestReqGen() &&
-                  !!state.arenas[b.id] &&
-                  booths().includes(b);
+                  !!booth() &&
+                  !!state.arenas[boothId] &&
+                  state.arenas[boothId]?.projectId === space.targetProjectId();
+                const title = () => ready() && state.arenas[boothId]?.title?.trim();
                 return (
                   <Card padding="sm">
                     <div class="grid min-w-0 gap-2">
                       <strong>
-                        Compare {(b.index ?? 0) + 1} · {state.arenas[b.id]?.title}
+                        Compare {(booth()?.index ?? 0) + 1}
+                        <Show when={title()}>{(value) => <> · {value()}</>}</Show>
                       </strong>
-                      <For each={b.candidates}>
-                        {(candidate) => (
+                      <For each={booth()?.candidates.map((c) => c.threadId) ?? []}>
+                        {(candidateId) => (
                           <Button
-                            data-space-roster-thread={candidate.threadId}
+                            data-space-roster-thread={candidateId}
                             style={{ height: "auto", "white-space": "normal" }}
                             onClick={() => {
-                              const t = summary(candidate.threadId);
-                              if (t) space.select(t.projectId, t.id);
+                              const t = summary(candidateId);
+                              if (t && t.projectId === space.targetProjectId())
+                                space.select(t.projectId, t.id);
                             }}
                           >
-                            {heading(candidate.threadId)}
+                            {heading(candidateId)}
                           </Button>
                         )}
                       </For>
                       <Button
-                        data-space-open-compare={b.id}
+                        data-space-open-compare={boothId}
                         disabled={!ready()}
                         onClick={() => {
-                          if (ready()) props.onOpenCompare(b.id);
+                          if (ready()) props.onOpenCompare(boothId);
                         }}
                       >
                         {tr("Open Compare")}

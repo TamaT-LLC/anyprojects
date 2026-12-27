@@ -986,18 +986,34 @@ it("Compare の候補から比較画面へ移り、新世代で部屋に戻る",
     workerThreadIds: ["a"],
     title: "sample",
   };
-  send({ ...frame, state: { ...frame.state, arenas: { arena } } });
-  send({
-    t: "threadSummaries",
-    summaries: Object.values(frame.state.threadSummaries),
-    arenaSummaries: [{ ...arena, candidateThreadIds: ["a"] }],
-  });
+  const other = { ...arena, id: "other", workerThreadIds: [] };
+  send({ ...frame, state: { ...frame.state, arenas: { arena, other } } });
+  const refresh = (title: string) =>
+    send({
+      t: "threadSummaries",
+      summaries: Object.values(frame.state.threadSummaries).map((t) => ({ ...t, title })),
+      arenaSummaries: [
+        { ...arena, candidateThreadIds: ["a"] },
+        { ...other, candidateThreadIds: [] },
+      ],
+    });
+  refresh("before");
   space.enter();
   click(by("data-space-booth-id", "arena"));
-  expect(space.selectedArenaId()).toBe("arena");
-  expect(by("data-space-roster-thread", "a")).toBeDefined();
+  const button = by("data-space-open-compare", "arena");
+  const candidate = by("data-space-roster-thread", "a");
+  refresh("after");
+  expect(by("data-space-roster-thread", "a")).toBe(candidate);
+  expect(getText(candidate)).toContain("after");
+  for (const id of ["other", "arena"]) {
+    click(by("data-space-booth-id", id));
+    expect(space.selectedArenaId()).toBe(id);
+    expect(by("data-space-open-compare", "arena")).toBe(button);
+    expect(button.props.disabled).toBeFalsy();
+    expect(by("data-space-open-compare", "other").props.disabled).toBeFalsy();
+  }
   const gen = space.latestReqGen();
-  click(by("data-space-open-compare", "arena"));
+  click(button);
   expect(store.state.selectedArenaId).toBe("arena");
   click(by("data-focus-in-space"));
   expect(space.latestReqGen()).toBeGreaterThan(gen);
