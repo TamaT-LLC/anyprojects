@@ -30,6 +30,8 @@ Selecting a room or character keeps `<main data-space-view="true">` mounted and 
 
 Increment latestReqGen per request and unmount old cards. Disable decisions until loadedProjectId equals targetProjectId and activeSubGen equals latestReqGen. Recheck the card’s Host, Project, Thread and subscription generation immediately before execution. In A₁ → B₂ → A₃ discard late A₁ responses and stale clicks.
 
+As you scroll a thread, the drawer keeps navigation and the thread title pinned at the top and the quick reply bar at the bottom.
+If there is too little space for the decision buttons, both bars scroll with the thread.
 Quick reply `[data-space-reply-input]` shares the full thread draft and keeps focus and text during resynchronization. Enter sends, Shift+Enter inserts a line break and IME composition never sends. Use the full thread for attachments and slash commands outside Chat. Send, Stop `[data-space-reply-stop]` and Resume `[data-space-reply-resume]` require synchronization. Stop targets only the latest live turn shown. Resume applies only to idle Workers interrupted by a restart.
 
 Select a 2D or 3D Compare booth `[data-space-booth-id]` to inspect each candidate’s model, status and conflicts. Choose Open Compare `[data-space-open-compare]` after the room synchronizes. Only opening Compare here or the full thread from the drawer enables Back to Space `[data-focus-in-space]`. It restores the selection, drawer and either the 2D scroll position or the 3D YOU position, camera center and zoom with a fresh subscription generation. Changing Host or navigating elsewhere clears this memory.
@@ -88,9 +90,13 @@ Local avatar settings accept .vrm drops anywhere on a card. Enter a model ID dir
 
 ### Finding rooms and completed work
 
-Press `/` on the floor or choose Find room or agent… `[data-space-open-directory]`. Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. In 3D, Locate moves beside a Compare booth and is unavailable for shelved agents. Search prioritizes exact title matches, then prefixes and substrings. Use the arrow keys to select a result. Its ID survives live updates. Press Enter or click the row `[data-space-directory-open]` to open it. Shift+Enter locates it.
+Press `/` on the floor or select the search button `[data-space-open-directory]`.
+In 3D, the button reads “Find · /” and has the accessible name “Find room or agent…”. In 2D, it reads “Find room or agent… · /”.
+Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. In 3D, Locate moves beside a Compare booth and is unavailable for shelved agents. Search prioritizes exact title matches, then prefixes and substrings. Use the arrow keys to select a result. Its ID survives live updates. Press Enter or click the row `[data-space-directory-open]` to open it. Shift+Enter locates it.
 
-With multiple rooms, All rooms `[data-space-all-rooms]` or Shift+Home fits the 3D camera to all rooms without moving YOU. Home returns to the selected room. Rooms show Running and Attention counts or Idle when both are zero. Agent labels distinguish Interrupted, Blocked, Needs review and Error.
+With multiple rooms, All rooms `[data-space-all-rooms]` or Shift+Home fits the 3D camera to all rooms without moving YOU.
+When you move YOU past the viewport edge, the camera leaves the all-rooms view and follows YOU.
+Home returns to the selected room. Rooms show Running and Attention counts or Idle when both are zero. Agent labels distinguish Interrupted, Blocked, Needs review and Error.
 
 Use `[data-space-back-to-roster]` to return to the previous agent in the room roster. On first sync, the drawer shows the start of the decision zone `[data-space-decision-zone]` after the conversation, or the latest message when no decision is pending. Resync preserves the scroll position. Opening the next attention item keeps focus in the drawer. Returning from detail restores drawer visibility, the 2D filter and expanded shelves before the scroll position.
 

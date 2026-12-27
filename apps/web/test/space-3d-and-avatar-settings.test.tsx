@@ -674,12 +674,13 @@ const wait=async (ok,reason)=>{
 };
 const changes=[], calls=[];
 let selected="",fallback="",renders=0,deletes=0;
-let resizeCanvas;
+let resizeCanvas,resizeHud;
 const NativeObserver=window.ResizeObserver;
 window.ResizeObserver=class extends NativeObserver {
   constructor(callback){super(callback);this.notify=callback}
   observe(el,options){
     if(el.matches("[data-space-floor] canvas"))resizeCanvas=this.notify;
+    if(el.matches("[data-space-hud]"))resizeHud=this.notify;
     super.observe(el,options);
   }
 };
@@ -712,12 +713,9 @@ function checkCamera(canvas){
     assert(!next,"camera did not settle");
   };
   const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,shiftKey:key==="ArrowRight"}));
-  const position=()=>{
-    const label=get('[data-space-thread-id="lead"]').getBoundingClientRect();
-    const rect=canvas.getBoundingClientRect();
-    return [label.x+label.width/2-rect.x-rect.width/2,label.y+label.height/2-rect.y-rect.height/2];
-  };
-  const same=(a,b)=>a.every((v,i)=>Math.abs(v-b[i])<1);
+  // 札は文字幅や HUD との衝突で移動するため、カメラの中心と倍率を直接比較する。
+  const position=()=>{const {goalX,goalY,zoom}=readView();return [goalX,goalY,zoom]};
+  const same=(a,b)=>a.every((v,i)=>v===b[i]);
   try {
     key("Home");settle();
     const home=position();
@@ -747,8 +745,21 @@ function checkCamera(canvas){
       canvas.style.removeProperty("width");
       resizeCanvas();
       settle();
-      assert(same(home,position()),"resize after Home must fit the room");
+      assert(canvas.width===width&&same(home,position()),"resize after Home must fit the room");
     }
+    get("[data-space-all-rooms]").click();settle()
+    const center=readView()
+    canvas.focus()
+    canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}))
+    for(let i=0;i<160&&next&&readView().goalX===center.goalX;i++){
+      const fn=next;next=undefined;fn(now+=100)
+    }
+    canvas.dispatchEvent(new KeyboardEvent("keyup",{key:"ArrowRight",bubbles:true}))
+    settle()
+    const edge=readView()
+    assert(edge.goalX>center.goalX,"edge pan "+JSON.stringify(edge))
+    setProjection(structuredClone(projection()));settle()
+    assert(readView().goalX===edge.goalX&&readView().goalY===edge.goalY,"edge camera reset")
   } finally {
     window.requestAnimationFrame=frame;
   }
@@ -912,7 +923,7 @@ setProjection({...prior,selectedThreadId:null,selectedArenaId:"ab",floor:{...pri
 setOpened(true);settle()
 const generation=latestReqGen
 panel.replaceChildren();document.body.append(panel)
-assert(dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth arrival "+dock())
+assert(!dock().includes("Compare")&&dock().includes("Focus drawer"),"direct booth arrival "+dock())
 get("canvas").focus();tap("Enter")
 assert(latestReqGen===generation&&document.activeElement===panel,"direct booth subscription")
 panel.remove();setOpened(false);setProjection(prior);settle()
@@ -930,6 +941,8 @@ function checkProjection(){
   const oldGen=latestReqGen
   field.value=get('[data-space-directory-open="ab"] .font-medium').textContent
   field.dispatchEvent(new Event("input",{bubbles:true}))
+  const active=get('[data-space-directory-open][aria-selected="true"]')
+  assert(active.style.borderColor==="var(--accent-fg)"&&active.style.background==="var(--accent-surface)","directory highlight")
   field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,bubbles:true,cancelable:true}))
   assert(latestReqGen===oldGen&&get("[data-space-context-dock]").textContent.includes("Compare"),"booth locate")
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
@@ -941,11 +954,27 @@ function checkProjection(){
   setProjection({...original,selectedThreadId:null,selectedArenaId:"ab"})
   setOpened(true)
   const dock=get("[data-space-context-dock]")
-  assert(dock.innerText.includes("Focus drawer")&&dock.querySelectorAll("strong").length===1&&dock.querySelector("strong").textContent.includes("Compare"),"compact booth")
+  assert(dock.innerText.includes("Focus drawer")&&!dock.querySelector("strong"),"compact booth")
+  const hud=get("[data-space-hud]"),find=get("[data-space-open-directory]"),zoom=get("[data-space-all-rooms]")
+  hud.style.width="420px";resizeHud()
+  assert(hud.offsetHeight<=100&&dock.offsetTop<find.offsetTop&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<2,"stacked HUD")
+  hud.style.width="620px";resizeHud()
+  assert(hud.offsetHeight<=52&&dock.offsetLeft>find.offsetLeft&&Math.abs(dock.getBoundingClientRect().top-find.getBoundingClientRect().top)<14,"wide HUD")
+  hud.style.removeProperty("width");resizeHud()
   get("canvas").focus()
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
-  drawer.remove();setOpened(false);setProjection(original)
+  drawer.remove();setOpened(false)
+  for(const locale of ["ja","en"]){
+    setProjection(prev=>({...prev,locale}))
+    assert(find.textContent.includes(locale==="ja"?"検索":"Find"),"HUD locale "+locale)
+    for(const width of [580,616]){
+      hud.style.width=width+"px";resizeHud()
+      assert(dock.querySelector("strong")&&dock.offsetLeft>find.offsetLeft&&zoom.getBoundingClientRect().left>dock.getBoundingClientRect().left&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<14,"full HUD "+locale+" "+width+" "+[find.offsetWidth,dock.offsetWidth,zoom.parentElement.offsetWidth])
+    }
+  }
+  hud.style.removeProperty("width");resizeHud()
+  setProjection(original)
   const withFilters=structuredClone(projection());
   withFilters.readyArenas=new Set(["ab"]);
   withFilters.summariesById.code.conflictCount=1;
@@ -1242,17 +1271,39 @@ return;
       document.body.append(panel);
       const [ready,setReady]=createSignal(true),[draft,setDraft]=createSignal("");
 if(!visual){
- panel.id="ap-panel-content";panel.style.height="170px";panel.style.overflow="auto"
+ panel.id="ap-panel-content";panel.style.padding="14px";panel.style.height="420px";panel.style.overflow="auto"
  update("threadSummaries","lead","pendingInteractiveCount",0)
  update("permissions","req",{id:"req",threadId:"lead",turnId:"turn",status:"pending",toolKind:"execute",toolName:"shell",inputSummary:"echo command ".repeat(300),createdAt:Date.now()})
  update("items","msg","text",msg.text+" content".repeat(300))
 }
-const closeDrawer=render(()=><SpaceThreadDrawer getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state,circuitNowMs:Date.now,isCommandAllowed:()=>true}}/>,panel);
+let resolved=""
+const closeDrawer=render(()=><SpaceThreadDrawer onResolvePermission={id=>resolved=id} getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state,circuitNowMs:Date.now,isCommandAllowed:()=>true}}/>,panel);
 if(!visual){
  await Promise.resolve()
  const zone=get("[data-space-decision-zone]")
  assert(zone.childElementCount&&!get("[data-space-stop-reason]")&&panel.querySelectorAll("[data-space-open-full-thread]").length===1,"permission duplicate")
- assert(panel.scrollTop>0&&Math.abs(panel.scrollTop-(zone.offsetTop-panel.offsetTop-8))<=1,"decision alignment "+[panel.scrollTop,zone.offsetTop,panel.offsetTop])
+ const top=get("[data-space-drawer-topbar]"),replyBar=get("[data-space-reply-bar]")
+ const rect=el=>el.getBoundingClientRect()
+ assert(panel.scrollTop>0&&Math.abs(rect(zone).top-rect(top).bottom-8)<=1,"decision alignment "+[rect(zone).top,rect(top).bottom])
+ for(const pad of [14,10]){
+ panel.style.padding=pad+"px"
+ await wait(()=>replyBar.style.paddingBottom===pad+"px","padding sync")
+ assert(rect(top).top===rect(panel).top&&rect(replyBar).bottom===rect(panel).bottom,"sticky gap "+[rect(top).top-rect(panel).top,rect(panel).bottom-rect(replyBar).bottom])
+ assert(panel.style.scrollPaddingTop===top.offsetHeight+8+"px"&&panel.style.scrollPaddingBottom===replyBar.offsetHeight+8+"px","scroll padding")
+ }
+ panel.style.padding="14px";panel.style.height="170px"
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+ const approve=[...zone.querySelectorAll("button")].find(b=>["Approve","承認"].includes(b.textContent.trim()))
+ assert(approve,"missing approve "+[...zone.querySelectorAll("button")].map(b=>b.textContent))
+ approve.scrollIntoView({block:"center"})
+ const box=rect(approve),hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)
+ assert(approve.contains(hit),"covered approval "+[top.offsetHeight,replyBar.offsetHeight,panel.clientHeight,hit?.tagName])
+ hit.click()
+ assert(resolved==="req"&&!panel.style.scrollPaddingTop&&!panel.style.scrollPaddingBottom,"short drawer action")
+ panel.style.height="420px"
+ await wait(()=>panel.style.scrollPaddingTop===top.offsetHeight+8+"px"&&panel.style.scrollPaddingBottom===replyBar.offsetHeight+8+"px","restore sticky bars")
+ panel.scrollTop=zone.offsetTop-panel.offsetTop-top.offsetHeight-8
+ assert(rect(top).top===rect(panel).top&&rect(replyBar).bottom===rect(panel).bottom,"restore sticky edges")
  panel.scrollTop=54;panel.dispatchEvent(new Event("scroll"))
  setReady(false);setReady(true);await Promise.resolve()
  assert(panel.scrollTop===54,"reconnect scroll "+panel.scrollTop)
@@ -1272,6 +1323,7 @@ assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-r
 setReady(true);
 assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
 closeDrawer();
+assert(!panel.style.scrollPaddingTop&&!panel.style.scrollPaddingBottom,"scroll padding cleanup")
 update("threadSummaries","lead","pendingInteractiveCount",0)
 const closeLatest=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:2}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>2,activeSubGen:()=>2}} store={{state}}/>,panel)
 await Promise.resolve()
@@ -1282,11 +1334,15 @@ const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{..
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
 const [rosterSelection,selectRoster]=createSignal("chat")
-const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:()=>[{threadId:"chat"}],nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const [attention,setAttention]=createSignal([{threadId:"chat"}])
+const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:attention,nextAttention:()=>selectRoster("chat"),floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
 get("[data-space-back-to-roster]").click()
 await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
 assert(shelf.open&&document.activeElement===chat,"roster return focus");
+setAttention([])
+assert(rosterSelection()===null&&panel.querySelector("[data-space-drawer-topbar]")===null&&panel.style.scrollPaddingTop==="","empty roster top bar")
+setAttention([{threadId:"chat"}])
 shelf.open=true;chat.focus();
 update("threadSummaries","lead","title","changed");bump(1);
 assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");
@@ -1325,6 +1381,8 @@ if(visual.includes("-")){
     const button=narrow.querySelector("["+selector+"]");
     assert(button.offsetWidth>0&&button.getBoundingClientRect().right<=narrow.getBoundingClientRect().right+1,"narrow "+selector);
   }
+  const nav=narrow.querySelector("nav"),header=nav.closest("header")
+  assert(Math.abs(nav.getBoundingClientRect().right-header.getBoundingClientRect().right+parseFloat(getComputedStyle(header).paddingRight))<=1,"details alignment")
   closeHeader();narrow.remove();
   checkYouWalk();
   if(location.hash==="#walk")return;

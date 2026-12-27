@@ -3,7 +3,16 @@ import {
   pendingInteractiveSurfaces,
   type TimelineItem,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, For, on, onCleanup, Show, useContext } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  Show,
+  useContext,
+} from "solid-js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
 import { isLiveTurn } from "../../running-turn.js";
@@ -178,6 +187,45 @@ export function SpaceThreadDrawer(props: {
       : [];
   });
   let drawerRoot!: HTMLElement;
+  const hasNextAttention = createMemo(() =>
+    space.queue().some((q) => q.threadId !== space.selectedThreadId()),
+  );
+  const showTopBar = createMemo(() => Boolean(space.selectedThreadId()) || hasNextAttention());
+  const [topBar, setTopBar] = createSignal<HTMLDivElement>();
+  const [replyBar, setReplyBar] = createSignal<HTMLDivElement>();
+  const [pinned, setPinned] = createSignal(true);
+  const [padTop, setPadTop] = createSignal("0.875rem");
+  const [padBottom, setPadBottom] = createSignal("0.875rem");
+  createEffect(() => {
+    const top = topBar();
+    const reply = replyBar();
+    const scroll = drawerRoot.closest?.<HTMLElement>("#ap-panel-content, .ap-scroll");
+    if (!scroll) return;
+    const measure = () => {
+      const style = getComputedStyle(scroll);
+      setPadTop(style.paddingTop);
+      setPadBottom(style.paddingBottom);
+      const topHeight = top?.offsetHeight ?? 0;
+      const replyHeight = reply?.offsetHeight ?? 0;
+      // 44px の操作対象と上下 8px の余白を確保できない場合は本文と一緒に流す。
+      const fits = scroll.clientHeight - topHeight - replyHeight >= 44 + 2 * 8;
+      setPinned(fits);
+      if (fits && top) scroll.style.scrollPaddingTop = `${topHeight + 8}px`;
+      else scroll.style.removeProperty("scroll-padding-top");
+      if (fits && reply) scroll.style.scrollPaddingBottom = `${replyHeight + 8}px`;
+      else scroll.style.removeProperty("scroll-padding-bottom");
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroll);
+    if (top) observer.observe(top);
+    if (reply) observer.observe(reply);
+    measure();
+    onCleanup(() => {
+      observer.disconnect();
+      scroll.style.removeProperty("scroll-padding-top");
+      scroll.style.removeProperty("scroll-padding-bottom");
+    });
+  });
   let initialKey: string | undefined;
   let savedScroll = 0;
   createEffect(
@@ -217,33 +265,67 @@ export function SpaceThreadDrawer(props: {
       data-request-generation={space.latestReqGen()}
       data-active-generation={space.activeSubGen()}
     >
-      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <Show when={space.selectedThreadId()}>
-          <Button size="sm" variant="ghost" data-space-back-to-roster="true" onClick={backToRoster}>
-            ← {state.projects[space.targetProjectId() ?? ""]?.name ?? tr("Room roster")}
-          </Button>
-        </Show>
-        <Show when={space.queue().some((q) => q.threadId !== space.selectedThreadId())}>
-          <Button
-            size="sm"
-            data-space-drawer-next-attention="true"
-            aria-disabled={disabled()}
-            onClick={() => {
-              if (disabled()) return;
-              space.nextAttention(1, true);
-              queueMicrotask(() => {
-                if (!drawerRoot.isConnected) return;
-                const panel = drawerRoot.closest<HTMLElement>("#ap-right");
-                if ((panel ?? drawerRoot).contains(document.activeElement)) return;
-                const back = drawerRoot.querySelector<HTMLElement>("[data-space-back-to-roster]");
-                (back ?? panel ?? drawerRoot).focus({ preventScroll: true });
-              });
-            }}
-          >
-            {tr("Open next attention")}
-          </Button>
-        </Show>
-      </div>
+      <Show when={showTopBar()}>
+        <div
+          ref={(el) => {
+            setTopBar(el);
+            onCleanup(() => setTopBar(undefined));
+          }}
+          data-space-drawer-topbar="true"
+          classList={{ sticky: pinned() }}
+          class="z-10 flex flex-wrap items-center justify-between gap-2 mb-2"
+          style={{
+            top: `-${padTop()}`,
+            "margin-top": `-${padTop()}`,
+            "padding-top": padTop(),
+            "padding-bottom": "0.5rem",
+            background: "var(--bg-panel)",
+            "border-bottom": space.selectedThreadId()
+              ? "1px solid var(--border-subtle)"
+              : undefined,
+          }}
+        >
+          <Show when={space.selectedThreadId()}>
+            {(id) => (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  class="shrink-0"
+                  data-space-back-to-roster="true"
+                  onClick={backToRoster}
+                >
+                  ← {state.projects[space.targetProjectId() ?? ""]?.name ?? tr("Room roster")}
+                </Button>
+                <strong class="min-w-0 flex-1 truncate text-xs" style={{ "flex-basis": "5rem" }}>
+                  {summary(id())?.title ?? state.threads[id()]?.title}
+                </strong>
+              </>
+            )}
+          </Show>
+          <Show when={hasNextAttention()}>
+            <Button
+              size="sm"
+              class="shrink-0"
+              data-space-drawer-next-attention="true"
+              aria-disabled={disabled()}
+              onClick={() => {
+                if (disabled()) return;
+                space.nextAttention(1, true);
+                queueMicrotask(() => {
+                  if (!drawerRoot.isConnected) return;
+                  const panel = drawerRoot.closest<HTMLElement>("#ap-right");
+                  if ((panel ?? drawerRoot).contains(document.activeElement)) return;
+                  const back = drawerRoot.querySelector<HTMLElement>("[data-space-back-to-roster]");
+                  (back ?? panel ?? drawerRoot).focus({ preventScroll: true });
+                });
+              }}
+            >
+              {tr("Open next attention")}
+            </Button>
+          </Show>
+        </div>
+      </Show>
       <Show
         when={space.selectedThreadId()}
         fallback={
@@ -508,7 +590,12 @@ export function SpaceThreadDrawer(props: {
                 if (initialKey !== key) {
                   initialKey = key;
                   scroll.scrollTop = zone.childElementCount
-                    ? Math.max(0, zone.offsetTop - scroll.offsetTop - 8)
+                    ? Math.max(
+                        0,
+                        zone.offsetTop -
+                          scroll.offsetTop -
+                          (pinned() ? (topBar()?.offsetHeight ?? 0) + 8 : 0),
+                      )
                     : ids.length
                       ? scroll.scrollHeight
                       : 0;
@@ -768,9 +855,19 @@ export function SpaceThreadDrawer(props: {
             };
             return (
               <div
-                class="sticky bottom-0 -mb-3.5 mt-2 grid min-w-0 gap-2 pb-3.5 pt-2"
+                ref={(el) => {
+                  setReplyBar(el);
+                  onCleanup(() => setReplyBar(undefined));
+                }}
+                data-space-reply-bar="true"
+                classList={{ sticky: pinned() }}
+                class="z-10 mt-2 grid min-w-0 gap-2"
                 style={{
                   background: "var(--bg-panel)",
+                  bottom: `-${padBottom()}`,
+                  "margin-bottom": `-${padBottom()}`,
+                  "padding-bottom": padBottom(),
+                  "padding-top": "0.5rem",
                   "border-top": "1px solid var(--border-subtle)",
                 }}
               >

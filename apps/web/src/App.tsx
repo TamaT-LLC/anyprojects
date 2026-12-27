@@ -229,6 +229,7 @@ export function resolveMobileNavTab(input: {
   if (input.rightOpen) {
     if (
       input.rightTab === "tasks" ||
+      input.rightTab === "thread" ||
       input.rightTab === "diff" ||
       input.rightTab === "context" ||
       input.rightTab === "verify"

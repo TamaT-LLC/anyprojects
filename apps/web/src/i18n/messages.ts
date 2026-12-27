@@ -47,6 +47,7 @@ export const en = {
   "Active & Attention": "Active & Attention",
   "{p0} hidden": "{p0} hidden",
   "Completed & Chats ({p0})": "Completed & Chats ({p0})",
+  Find: "Find",
   "Find room or agent…": "Find room or agent…",
   "Quick reply (Enter to send, Shift+Enter for newline)":
     "Quick reply (Enter to send, Shift+Enter for newline)",
@@ -2652,6 +2653,7 @@ export const ja = {
   "Active & Attention": "稼働・要対応",
   "{p0} hidden": "{p0} 件を非表示",
   "Completed & Chats ({p0})": "完了・チャット ({p0})",
+  Find: "検索",
   "Find room or agent…": "部屋・担当者を検索…",
   "Quick reply (Enter to send, Shift+Enter for newline)":
     "クイック返信（Enter で送信、Shift+Enter で改行）",
