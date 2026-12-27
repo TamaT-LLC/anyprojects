@@ -4,7 +4,15 @@ import {
   type ProjectThreadSummary,
   type UiLocale,
 } from "@anyprojects/contracts";
-import { type Accessor, createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import {
+  type Accessor,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  type JSX,
+  Show,
+} from "solid-js";
 import { t } from "../../i18n/index.js";
 import { Icon } from "../Icon.js";
 import { Badge, Button, Card } from "../ui/index.js";
@@ -390,14 +398,17 @@ export function Space2DFloor(p: Space2DFloorProps) {
             <Show when={shelf().length}>
               <details
                 data-space-shelved="true"
-                open={
-                  shelf().some(
-                    (a) =>
-                      a.threadId === p.selectedThreadId ||
-                      a.threadId === located() ||
-                      a.threadId === p.floor.you?.threadId,
-                  ) || active()
-                }
+                ref={(el) => {
+                  const target = createMemo(
+                    () =>
+                      [p.selectedThreadId, located(), p.floor.you?.threadId].find(
+                        (id) => id && shelf().some((a) => a.threadId === id),
+                      ) ?? active(),
+                  );
+                  createEffect(() => {
+                    if (target()) el.open = true;
+                  });
+                }}
               >
                 <summary>{t("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
                 <div class={row}>

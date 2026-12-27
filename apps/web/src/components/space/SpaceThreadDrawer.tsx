@@ -281,9 +281,12 @@ export function SpaceThreadDrawer(props: {
             </For>
             <Show when={shelf().length}>
               <details
-                open={
-                  !roster().some((id) => summary(id)?.role !== "coordinator") ||
-                  shelf().includes(space.selectedThreadId() ?? "")
+                ref={(el) =>
+                  createEffect(
+                    on(space.targetProjectId, () => {
+                      el.open = !roster().some((id) => summary(id)?.role !== "coordinator");
+                    }),
+                  )
                 }
               >
                 <summary>{tr("Completed & Chats ({p0})", { p0: shelf().length })}</summary>

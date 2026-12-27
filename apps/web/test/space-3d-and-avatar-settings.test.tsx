@@ -1146,7 +1146,18 @@ setReady(false);
 assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-reply-send]").disabled,"reply lost on sync");
 setReady(true);
 assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
-closeDrawer();panel.remove();
+closeDrawer();
+const [revision,bump]=createSignal(0);
+const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{...initial.floor.rooms[0],name:String(revision()),booths:[],shelved:[{threadId:"chat",slot:"openai",lod:"orb"}]}]});
+update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
+update("threadSummaries","code",initial.summariesById.code);
+const disposeRoster=render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:rosterFloor,stamp:()=>undefined,selectedThreadId:()=>null,selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
+assert(!shelf.open,"unexpected expanded shelf");
+shelf.open=true;chat.focus();
+update("threadSummaries","lead","title","changed");bump(1);
+assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");
+disposeRoster();panel.remove();
 }
 }
 if(visual.includes("-")){

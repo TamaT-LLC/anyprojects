@@ -251,6 +251,7 @@ function snapshot(selectedThreadId: string | null, failed = false) {
     worker("writer", { repoId: "folder" }),
     worker("queue", { repoId: "folder" }),
     worker("candidate"),
+    worker("chat", { role: "chat", status: "idle" }),
   ];
   return {
     selectedThreadId,
@@ -283,7 +284,7 @@ const before=buttons()
 const code=document.querySelector('[data-space-thread-id="code"]')
 function check(){
 if(document.activeElement!==code)throw Error("focus lost")
-if(before.length!==5||buttons().length!==5||buttons().some((el,i)=>before[i]!==el))throw Error("node replaced")
+if(before.length!==6||buttons().length!==6||buttons().some((el,i)=>before[i]!==el))throw Error("node replaced")
 }
 if(code.dataset.spaceLod!=="orb")throw Error("initial LOD")
 code.focus()
@@ -293,6 +294,12 @@ if(code.dataset.spaceLod!=="full"||code.getAttribute("aria-pressed")!=="true")th
 setProps(${JSON.stringify(snapshot("code", true))})
 check()
 if(code.dataset.spaceState!=="error"||document.querySelector("section").ariaLabel!=="Updated")throw Error("state stale")
+const details=document.querySelector("[data-space-shelved]");
+details.open=true;
+const chat=details.querySelector("button");
+chat.focus();
+setProps(${JSON.stringify(snapshot("code"))});
+if(!details.open||document.activeElement!==chat)throw Error("shelf focus lost");
 const slash=()=>code.dispatchEvent(new KeyboardEvent("keydown",{key:"/",bubbles:true}))
 slash()
 document.querySelector('[data-space-directory-locate="queue"]').click()
@@ -405,4 +412,25 @@ it("混雑した部屋の棚は選択・退席で揺れず、要対応の Chat �
   const next = buildSpaceFloorViewModel({ ...selected, threadSummaries: [...threads, active] });
   expect(next.rooms[0]?.worktreeDesks.some((a) => a.threadId === "chat")).toBe(true);
   expect(buildSpaceAttentionQueue(next, { chat: active })[0]?.threadId).toBe("chat");
+});
+it("棚の完了 Worker 15 人は着席中の 9 人と YOU の VRM 枠を消費しない", () => {
+  const threads = Array.from({ length: 23 }, (_, i) =>
+    worker(String(i), { status: "completed", updatedAt: i }),
+  );
+  const floor = buildSpaceFloorViewModel({
+    projects: [{ id: "p", name: "P" }],
+    repositorySummaries: [],
+    arenaSummaries: [],
+    folderLocksByRepoId: {},
+    focusedProjectId: "p",
+    selectedThreadId: null,
+    threadSummaries: [...threads, worker("lead", { role: "coordinator", status: "idle" })],
+  });
+  const room = floor.rooms[0];
+  if (!room) throw Error("room");
+  expect(room.shelved).toHaveLength(15);
+  expect([...room.commandDesk, ...room.worktreeDesks].filter((a) => a.lod === "full")).toHaveLength(
+    9,
+  );
+  expect(floor.you?.lod).toBe("full");
 });

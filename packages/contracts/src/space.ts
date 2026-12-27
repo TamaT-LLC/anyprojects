@@ -142,22 +142,6 @@ export function buildSpaceFloorViewModel(input: {
     MAX_SPACE_FULL_AVATARS,
     Math.max(0, Math.floor(input.maxFullAvatars ?? MAX_SPACE_FULL_AVATARS)),
   );
-  const full = new Set(
-    [...threads]
-      .sort((a, b) => priority(a) - priority(b))
-      .slice(0, Math.max(0, budget - Number(!!you)))
-      .map((t) => t.id),
-  );
-  const avatar = (t: ProjectThreadSummary) => ({
-    threadId: t.id,
-    slot: resolveSpaceAvatarSlot(
-      t.preferredEngine,
-      t.executionModel,
-      t.modelFamily,
-      input.variants,
-    ),
-    lod: full.has(t.id) ? "full" : "orb",
-  });
   const shelvedIds = new Set<string>();
   const locked = new Set(
     Object.values(input.folderLocksByRepoId).flatMap((l) => [
@@ -165,7 +149,7 @@ export function buildSpaceFloorViewModel(input: {
       ...(l.waitingThreadIds ?? []),
     ]),
   );
-  const rooms = projects.map((p) => {
+  const plans = projects.map((p) => {
     const local = threads.filter((t) => t.projectId === p.id);
     const repos = input.repositorySummaries.filter((r) => r.projectId === p.id);
     const studios = repos.filter((r) => r.kind === "folder");
@@ -179,7 +163,7 @@ export function buildSpaceFloorViewModel(input: {
           const t = byId.get(id);
           if (!t || candidates.has(id)) return [];
           candidates.add(id);
-          return [avatar(t)];
+          return [t];
         }),
       }));
     const occupants = local.filter((t) => !candidates.has(t.id));
@@ -226,46 +210,72 @@ export function buildSpaceFloorViewModel(input: {
     );
     for (const t of completed.slice(0, Math.max(0, excess))) shelvedIds.add(t.id);
     const workers = standalone.filter((t) => !shelvedIds.has(t.id));
-    const shelved = standalone
-      .filter((t) => shelvedIds.has(t.id))
-      .map((t) => ({ ...avatar(t), lod: "orb" as const }));
-    const keys = [
-      ...studios.map((r) => `folder:${r.id}`),
-      ...workers.map((t) => `thread:${t.id}`),
-      ...booths.map((a) => `arena:${a.id}`),
-    ];
-    const indices = assignStableSpaceSlots(input.previousSlots?.desks[p.id] ?? {}, keys);
-    desks[p.id] = indices;
-    const seat = (t: ProjectThreadSummary) => ({
-      ...avatar(t),
-      reviewers: (reviewers.get(t.id) ?? []).map(avatar),
-    });
-    const index = slots[p.id] ?? 0;
-    return {
-      projectId: p.id,
-      name: p.name,
-      index,
-      x: index % 4,
-      y: Math.floor(index / 4),
-      shelved,
-      beacon: local.some(attention),
-      commandDesk: occupants.filter((t) => t.role === "coordinator").map(seat),
-      worktreeDesks: workers.map((t) => ({
-        ...seat(t),
-        repoId: t.repoId,
-        index: indices[`thread:${t.id}`],
-      })),
-      folderStudios: studios.map((r) => ({
-        repoId: r.id,
-        index: indices[`folder:${r.id}`],
-        lock: input.folderLocksByRepoId[r.id] ?? { held: false },
-        agents: occupants
-          .filter((t) => t.role !== "coordinator" && t.repoId === r.id && !paired(t))
-          .map(seat),
-      })),
-      booths: booths.map((b) => ({ ...b, index: indices[`arena:${b.id}`] })),
-    };
+    return { p, local, studios, booths, occupants, reviewers, paired, standalone, workers };
   });
+  const full = new Set(
+    threads
+      .filter((t) => !shelvedIds.has(t.id))
+      .sort((a, b) => priority(a) - priority(b))
+      .slice(0, Math.max(0, budget - Number(!!you)))
+      .map((t) => t.id),
+  );
+  const avatar = (t: ProjectThreadSummary) => ({
+    threadId: t.id,
+    slot: resolveSpaceAvatarSlot(
+      t.preferredEngine,
+      t.executionModel,
+      t.modelFamily,
+      input.variants,
+    ),
+    lod: full.has(t.id) ? "full" : "orb",
+  });
+  const rooms = plans.map(
+    ({ p, local, studios, booths, occupants, reviewers, paired, standalone, workers }) => {
+      const shelved = standalone
+        .filter((t) => shelvedIds.has(t.id))
+        .map((t) => ({ ...avatar(t), lod: "orb" as const }));
+      const keys = [
+        ...studios.map((r) => `folder:${r.id}`),
+        ...workers.map((t) => `thread:${t.id}`),
+        ...booths.map((a) => `arena:${a.id}`),
+      ];
+      const indices = assignStableSpaceSlots(input.previousSlots?.desks[p.id] ?? {}, keys);
+      desks[p.id] = indices;
+      const seat = (t: ProjectThreadSummary) => ({
+        ...avatar(t),
+        reviewers: (reviewers.get(t.id) ?? []).map(avatar),
+      });
+      const index = slots[p.id] ?? 0;
+      return {
+        projectId: p.id,
+        name: p.name,
+        index,
+        x: index % 4,
+        y: Math.floor(index / 4),
+        shelved,
+        beacon: local.some(attention),
+        commandDesk: occupants.filter((t) => t.role === "coordinator").map(seat),
+        worktreeDesks: workers.map((t) => ({
+          ...seat(t),
+          repoId: t.repoId,
+          index: indices[`thread:${t.id}`],
+        })),
+        folderStudios: studios.map((r) => ({
+          repoId: r.id,
+          index: indices[`folder:${r.id}`],
+          lock: input.folderLocksByRepoId[r.id] ?? { held: false },
+          agents: occupants
+            .filter((t) => t.role !== "coordinator" && t.repoId === r.id && !paired(t))
+            .map(seat),
+        })),
+        booths: booths.map((b) => ({
+          ...b,
+          candidates: b.candidates.map(avatar),
+          index: indices[`arena:${b.id}`],
+        })),
+      };
+    },
+  );
   return {
     rooms,
     shelvedIds: shelvedIds as ReadonlySet<string>,

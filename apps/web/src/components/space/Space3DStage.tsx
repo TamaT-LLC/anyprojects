@@ -21,9 +21,11 @@ import { Icon } from "../Icon.js";
 import { Badge, Button, Card, Notice } from "../ui/index.js";
 import { directoryShortcut, SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
 import {
+  deriveSpaceAgentState,
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
   formatSpaceStateLabel,
+  roomSeats,
   type SpaceTarget,
   spaceIcon,
   spaceText,
@@ -211,16 +213,30 @@ export function Space3DStage(p: Space3DStageProps) {
   });
   const near = () =>
     layout()?.people.find((a) => a.threadId && a.threadId === proximateTarget()?.threadId);
+  const locks = createMemo(() =>
+    Object.fromEntries(
+      p.floor.rooms.flatMap((r) => r.folderStudios.map((s) => [s.repoId, s.lock])),
+    ),
+  );
   const counts = createMemo(
     () =>
       new Map(
-        layout()?.rooms.map((r) => {
-          const states =
-            layout()
-              ?.people.filter((a) => a.projectId === r.id && a.threadId)
-              .map((a) => a.state.state) ?? [];
+        p.floor.rooms.map((r) => {
+          const states = roomSeats(r).flatMap(({ threadId }) => {
+            const t = p.summariesById[threadId];
+            return t
+              ? [
+                  deriveSpaceAgentState(
+                    t,
+                    locks(),
+                    p.nowMs ?? Date.now(),
+                    p.recentCompletedUntilByThreadId,
+                  ).state,
+                ]
+              : [];
+          });
           return [
-            r.id,
+            r.projectId,
             {
               running: states.filter((s) => s === "running").length,
               needs: states.filter((s) => s === "needs_human").length,

@@ -1384,7 +1384,14 @@ export function createSpaceStage(
       if (preserve) manualYou = manualCamera = true;
       else
         destination = visitor
-          ? { projectId: visitor.projectId, threadId: next.selectedThreadId }
+          ? {
+              projectId: visitor.projectId,
+              threadId: layout.people.some(
+                (a) => a.threadId === next.selectedThreadId && a.projectId === visitor.projectId,
+              )
+                ? next.selectedThreadId
+                : null,
+            }
           : null;
     }
     if (!visitor || selected || next.visible === false) clearArrows();
