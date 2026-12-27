@@ -1187,33 +1187,43 @@ export function RightInspector(props: RightInspectorProps) {
                 </Show>
               </Show>
               <Show when={props.activeProject && props.requestVerification}>
-                <details
-                  class="ap-batch"
-                  ref={verificationDetails}
-                  data-evidence-verification="true"
-                  open={requestedTab() === "verify"}
-                >
-                  <summary>{tr("Formal verification")}</summary>
-                  <LazyPanelBoundary label={tr("Loading verification…")}>
-                    <FormalVerificationPanel
-                      request={props.requestVerification}
-                      connected={props.isConnected}
-                      repositories={gitRepositories()}
-                      onDetected={props.onHarnessDetected}
-                      onStartOnboarding={props.onStartVerificationOnboarding}
-                      onboardingDisabledReason={props.verificationOnboardingDisabledReason}
-                      onOpenSettings={() => setActiveTab("settings")}
-                      workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
-                        if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId))
-                          return [];
-                        const thread = props.threads[tree.threadId] ?? props.reviewThread;
-                        return thread?.role === "worker" && thread.id === tree.threadId
-                          ? [{ ...tree, title: thread.title }]
-                          : [];
-                      })}
-                    />
-                  </LazyPanelBoundary>
-                </details>
+                {(request) => {
+                  const [expanded, setExpanded] = createSignal(false);
+                  return (
+                    <details
+                      class="ap-batch"
+                      ref={verificationDetails}
+                      data-evidence-verification="true"
+                      onToggle={(e) => {
+                        if (e.currentTarget.open) setExpanded(true);
+                      }}
+                      open={requestedTab() === "verify"}
+                    >
+                      <summary>{tr("Formal verification")}</summary>
+                      <Show when={expanded() || requestedTab() === "verify"}>
+                        <LazyPanelBoundary label={tr("Loading verification…")}>
+                          <FormalVerificationPanel
+                            request={request()}
+                            connected={props.isConnected}
+                            repositories={gitRepositories()}
+                            onDetected={props.onHarnessDetected}
+                            onStartOnboarding={props.onStartVerificationOnboarding}
+                            onboardingDisabledReason={props.verificationOnboardingDisabledReason}
+                            onOpenSettings={() => setActiveTab("settings")}
+                            workers={[props.worktree, props.reviewWorktree].flatMap((tree, i) => {
+                              if (!tree || (i === 1 && tree.threadId === props.worktree?.threadId))
+                                return [];
+                              const thread = props.threads[tree.threadId] ?? props.reviewThread;
+                              return thread?.role === "worker" && thread.id === tree.threadId
+                                ? [{ ...tree, title: thread.title }]
+                                : [];
+                            })}
+                          />
+                        </LazyPanelBoundary>
+                      </Show>
+                    </details>
+                  );
+                }}
               </Show>
             </Match>
 

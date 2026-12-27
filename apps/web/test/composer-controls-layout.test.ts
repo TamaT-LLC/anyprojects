@@ -113,6 +113,10 @@ function FixtureApp() {
  let action;
  const [priority,setPriority]=createSignal(1);
  window.setPriority=setPriority;
+ const [duplicate,setDuplicate]=createSignal(false);
+ window.setDuplicate=setDuplicate;
+ window.sent=[];
+
  const select=tab=>{setRightPanel(tab);setRightOpen(true)};
 
   const project = () => ({
@@ -143,7 +147,7 @@ function FixtureApp() {
               proposals: [],
               permissions: [],
               failovers: [],
-            }),blockingAttention:1,pendingPrivileged:priority()?[{operationId:"op",threadId:"other"}]:[],proposals:[{}]}}
+            }),blockingAttention:1,pendingPrivileged:priority()===1?[{operationId:"op",threadId:"other"}]:[],proposals:[{}],review:priority()===-1?[{title:"Unassigned",assignedThreadId:null}]:[]}}
             onOpenPanel={select}
             onOpenDiff={noop}
             onSelectArena={noop}
@@ -203,7 +207,8 @@ function FixtureApp() {
             ]}
             transfer={async () => ({ t: "attachment", ok: true })}
             uploadThreadId={baseThread.id}
-            onSendPrompt={() => true}
+            onSendPrompt={text=>{window.sent.push(text);return true}}
+            commandCatalog={{connected:duplicate(),load:async engine=>({[engine]:{commands:[{trigger:"/CoMpArE",kind:"command",source:"user",name:"Compare",description:"Engine comparison"}]}})}}
             onBtwRequested={noop}
             onForkThread={noop}
             onStartArena={noop}
@@ -745,6 +750,43 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           );
           await chrome.evaluate(
             `document.querySelector('dialog[open] [aria-label="Close dialog"]').click()`,
+          );
+        }
+        expect
+          .soft(
+            await chrome.evaluate(
+              'window.setPriority(-1);document.querySelector("[data-next-action-card] button").click();document.querySelector("#ap-right").dataset.panel',
+            ),
+          )
+          .toBe("tasks");
+        await chrome.evaluate(
+          'window.setPriority(0);window.setDuplicate(true);window.typeCompare=()=>{const field=document.querySelector(".ap-composer textarea");field.value="/compare";field.dispatchEvent(new Event("input",{bubbles:true}))};window.typeCompare()',
+        );
+        await chrome.waitFor(() => 'document.querySelector("[data-command-trigger]")!==null');
+        expect
+          .soft(
+            await chrome.evaluate(
+              `Array.from(document.querySelectorAll('[data-command-trigger="/compare" i]'), el=>el.dataset.commandTrigger)`,
+            ),
+          )
+          .toEqual(["/compare"]);
+        for (const submit of [
+          'document.querySelector(".ap-send").click()',
+          'document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
+        ]) {
+          await chrome.evaluate(
+            `window.typeCompare();${submit};new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`,
+          );
+          expect.soft(await chrome.evaluate("window.sent")).toEqual([]);
+          expect
+            .soft(
+              await chrome.evaluate(
+                'document.querySelector("dialog[open]")?.textContent.includes("Compare approaches")??false',
+              ),
+            )
+            .toBe(true);
+          await chrome.evaluate(
+            `document.querySelector('dialog[open] [aria-label="Close dialog"]')?.click();window.sent=[]`,
           );
         }
         for (const lang of ["ja", "en"] as const) {

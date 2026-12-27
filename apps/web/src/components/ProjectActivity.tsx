@@ -143,7 +143,7 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
       case "comparison":
         return props.onSelectArena(target.id);
       case "review":
-        return target.id ? props.onOpenDiff(target.id) : props.onOpenPanel("diff");
+        return target.id ? props.onOpenDiff(target.id) : props.onOpenPanel("tasks");
       case "context":
         return props.onOpenPanel("inspector");
     }

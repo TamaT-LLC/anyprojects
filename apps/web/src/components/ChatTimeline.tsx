@@ -2074,7 +2074,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
       category: "workspace",
       description: `${tr("Compare approaches…")} · /arena`,
     };
-    const catalog = allCommandOptions();
+    const catalog = isChat()
+      ? allCommandOptions()
+      : allCommandOptions().filter((opt) => opt.trigger.toLowerCase() !== compare.trigger);
     const alias = query.toLowerCase().replace(/^\//, "") === "arena";
     const available =
       isChat() || props.startingComparison
@@ -2105,15 +2107,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
     row?.scrollIntoView({ block: "nearest" });
   };
 
+  const confirmCompare = () => {
+    if (props.startingComparison) return;
+    const trigger = triggerQuery();
+    if (!commandSheet() && trigger) setDraft(draft().slice(trigger.end).trimStart());
+    else if (draft().trim().toLowerCase() === "/compare") setDraft("");
+    closeCommands();
+    setComparing(true);
+  };
   const selectCommandOption = (option: ComposerCommandOption) => {
-    if (option.id === "builtin-compare") {
-      if (props.startingComparison) return;
-      if (!commandSheet() && triggerQuery())
-        setDraft(draft().slice(triggerQuery()?.end).trimStart());
-      closeCommands();
-      setComparing(true);
-      return;
-    }
+    if (option.id === "builtin-compare") return confirmCompare();
     const nextDraft = applyComposerCommandToDraft(draft(), option);
     setRecentCommands((ids) => [option.id, ...ids.filter((id) => id !== option.id)].slice(0, 4));
     setDraft(nextDraft);
@@ -2688,6 +2691,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       setAwayFromBottom(false);
       return;
     }
+    if (text.toLowerCase() === "/compare") return confirmCompare();
     const { parsed, repoId } = draftRepository();
     if (attachments.items().length && parsed.kind !== "prompt") {
       setSlashError(tr("Send attachments in a regular message"));

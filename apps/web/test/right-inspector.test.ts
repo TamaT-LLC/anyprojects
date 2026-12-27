@@ -562,12 +562,10 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
       ];
       for (const [tab, moduleName, expectedStatus] of lazyTabCases) {
         harness.setActiveTab(tab);
-        expect(statusTexts()).toEqual(
-          tab === "diff" ? [expectedStatus, "Loading verification…"] : [expectedStatus],
-        );
+        expect(statusTexts()).toEqual([expectedStatus]);
         harness.resolveModule(moduleName);
         await flushMicrotasks();
-        expect(statusTexts()).toEqual(tab === "diff" ? ["Loading verification…"] : []);
+        expect(statusTexts()).toEqual([]);
         if (tab === "verify") {
           expect(getText(harness.root)).toContain("loaded:DiffViewer");
           expect(getText(harness.root)).toContain("loaded:FormalVerificationPanel");
