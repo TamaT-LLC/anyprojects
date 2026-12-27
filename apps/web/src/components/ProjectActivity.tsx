@@ -23,6 +23,7 @@ import {
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
 import { TASK_STATUS_META } from "./task-meta.js";
+import { Badge, Button, Card } from "./ui/index.js";
 
 export interface ResumeActions {
   interrupted: (id: string) => boolean;
@@ -108,6 +109,7 @@ const actionIcons = {
   comparison: GitCompare,
   review: FileSearch,
   context: BookOpen,
+  decision: Inbox,
 } as const;
 
 export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
@@ -135,44 +137,47 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
         });
         return;
       case "question":
-        props.onSelectThread(target.threadId);
-        queueMicrotask(() => {
-          if (typeof document === "undefined") return;
-          const dock = document.querySelector<HTMLElement>("[data-elicitation-dock]");
-          dock?.focus({ preventScroll: true });
-          dock?.scrollIntoView({ block: "nearest" });
-        });
-        return;
       case "input":
-        return props.onSelectThread(target.id);
+      case "decision":
+        return props.onOpenPanel("inspector");
       case "comparison":
         return props.onSelectArena(target.id);
       case "review":
         return target.id ? props.onOpenDiff(target.id) : props.onOpenPanel("tasks");
       case "context":
-        return props.onOpenPanel("context", true);
+        return props.onOpenPanel("inspector");
     }
   }
   return (
     <Show when={props.next}>
       {(action) => (
-        <button
-          type="button"
-          class="ap-approval"
-          data-priority={action().kind}
-          data-external={external()}
-          onClick={open}
+        <Card
+          padding="sm"
+          class="mb-2"
+          data-next-action-card="true"
+          tone={action().priority === "blocking" ? "privileged" : "inset"}
         >
-          {/* Recreate just the SVG when its glyph changes. Keep the focused button in place. */}
-          <Show when={external() ? ShieldAlert : actionIcons[action().kind]} keyed>
-            {(icon) => <Icon name={icon} size={16} />}
-          </Show>
-          <span class="min-w-0 flex-1 truncate text-left" title={action().label}>
-            {action().label}
-          </span>
-          <span class="shrink-0 font-semibold">{action().action}</span>
-          <Icon name={ArrowUpRight} size={14} />
-        </button>
+          <Button
+            variant="ghost"
+            class="w-full min-w-0"
+            data-priority={action().kind}
+            title={action().action}
+            data-external={external()}
+            onClick={open}
+          >
+            {/* Recreate just the SVG when its glyph changes. Keep the focused button in place. */}
+            <Show when={external() ? ShieldAlert : actionIcons[action().kind]} keyed>
+              {(icon) => <Icon name={icon} size={16} />}
+            </Show>
+            <span class="min-w-0 flex-1 truncate text-left" title={action().label}>
+              {action().label}
+            </span>
+            <Badge tone={action().priority === "blocking" ? "privileged" : "neutral"}>
+              {action().priority === "blocking" ? tr("Action needed") : tr("Suggestion")}
+            </Badge>
+            <Icon name={ArrowUpRight} size={14} />
+          </Button>
+        </Card>
       )}
     </Show>
   );

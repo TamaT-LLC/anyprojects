@@ -13,7 +13,7 @@ At `/` the chat is the main workspace. Both side panels stay mounted so their st
 | Project navigation | `aside#ap-left`, **Toggle projects**, **Close projects** | Unfiled chats, Coordinator, chats and Workers by project, comparisons, reminders, subscriptions, settings and connection status |
 | Space | `main[data-space-view="true"]`, `#ap-right #tab-thread` | All active projects and the selected agent’s conversation |
 | Workspace | `main[data-thread-id]`, **Project chat** or **Arena Split Comparison** | Project goal, conversation, progress, composer and comparison view |
-| Project details | `aside#ap-right:not([hidden])`, **Toggle project details**, **Close details** | Inbox, Tasks, Context, Changes and Verify. Settings has a separate tab group. |
+| Project details | `aside#ap-right:not([hidden])`, **Toggle project details**, **Close details** | Decisions and Evidence. Settings includes Tasks and Context. |
 | Chat organization | **New chat**, **Add to project**, **Move chat**, `[data-chat-item="true"]` | Create a draft, move a chat or remove it from a project |
 | Archive and trash | **Chat actions**, **Project actions**, **Archive**, **Trash** | Rename, archive, keep chats on deletion or restore within 30 days |
 | New project | `dialog[open]` named **New project** | Repository path, suggested name, optional engines and base branch |
@@ -33,7 +33,7 @@ All harness interactions and manual checks use **ARIA roles, accessible names, l
 - **Prompt composer**: `textbox` (`main textarea`) + `button` `"Send"` (and `"Stop Turn"` while a turn is active)
 - **Permission actions**: `button` `"Approve"` and `button` `"Deny"` inside the `Permission Approval Tray` section
 - **Agent Question / Form Elicitation controls**: `section[aria-label="Agent question"][data-elicitation-dock]` docked above composer (`button[data-elicitation-option]`, `button[data-elicitation-custom-toggle]`, `input[data-elicitation-input]`, `button[data-elicitation-action="accept" | "decline" | "cancel"]`), settled summary `[data-settled-elicitation]`, and Inbox Decision jump `button[data-elicitation-jump]` `"Answer in thread"`
-- **Project tabs** use `#ap-right [role="tablist"]` for **Inbox**, **Tasks**, **Context**, **Changes** and **Verify**. **Project settings** opens **General**, **Subscriptions** and **Remote access**. **Back to project details** returns to the previous project tab.
+- **Project tabs** use `#ap-right [role="tablist"]` for **Decisions** and **Evidence**. **Project settings** opens **Tasks**, **Context**, **General**, **Subscriptions** and **Remote access**. **Back to project details** returns to the previous project tab.
 - Review each privileged request in the Inbox under `[data-privileged-command-tray] [data-privileged-command-card]`. Check actions and the password field with `privilegedCommandControlsValid` and `exercisesPrivilegedCommand`.
 - **Task Board controls**: `section` `"Shared Task Board"`, `button` `"Kanban View"` / `"List View"`, `checkbox` `"Show Cancelled Tasks"`, `select` `"Task Status: <title>"`, `button` `"Open Thread"`
 - **Shared Context controls**: `section` `"Shared Context"`, `searchbox` **Search project context**, `button` **Suggested updates** → `section` `"Worker Proposals Queue"` (`button` `"Accept"` / `"Reject"`), `group` `"Context Document Selector"` (`Goal`, `Architecture`, `Decisions`, `Discoveries`), `textbox` `"Context Entry Title"` / `"Context Entry Body"`, `button` `"Append Entry"`
@@ -87,12 +87,12 @@ For manual checks, open `http://127.0.0.1:43199/?ws=ws://127.0.0.1:43199/ws`.
 
 - [Space floor and Thread drawer](./space-view.md)
 - [Workspace Chat & Streaming Timeline](./workspace-chat.md)
-- [Permission Approval Tray & Daemon Telemetry](./permission-tray.md)
+- [Permission Approval Tray & Daemon Telemetry](./inspector-and-permissions.md)
 - [Engine Switching & Thread Orchestration](./engine-switching.md)
 - [Diff Viewer, Worktree Conflicts & Pull Requests](./diff-and-pr.md)
 - [Shared Task Board](./task-board.md)
 - [Shared Context & Autonomous Loop Guard](./shared-context.md)
-- [`/btw` Slash Commands & Reminders](./btw-and-reminders.md)
+- [`/btw` Slash Commands & Reminders](./workspace-chat.md)
 - [Arena previews, summaries, decisions and failover](./arena-and-failover.md)
 - [Subscriptions, Untrusted Approval Gate, Remote Pairing & Daemon Drain](./subscriptions-and-remote.md)
 - [Mobile Companion (Android & iOS E2EE Shell)](./mobile-companion.md)
@@ -104,7 +104,7 @@ For manual checks, open `http://127.0.0.1:43199/?ws=ws://127.0.0.1:43199/ws`.
 
 ## Viewing formal verification
 
-Open Verify (`#tab-verify`) in project details or Work on mobile. The header shortcut appears after detection. You can also follow **Formal specs** from the evidence card in Changes. Select the repository or Worker, then TLA+, Lean 4, UI & Feature Map or Boundaries. Expand the viewer to zoom and inspect transitions. Close it with Escape. In English, check the tab, shortcut, panel and source selector with `[role="tab"][aria-label="Verify"]`, `button[aria-label="Verify"]`, `section[aria-label="Formal verification"]`, `select[aria-label="Verification source"]`. Check the expanded viewer, zoom and transition controls with `dialog[aria-label="Formal verification viewer"][open]`, `button[aria-label="Zoom in"]`, `select[aria-label="Inspect transitions"]`.
+Open [formal verification](./formal-verification.md) in Evidence (`#tab-diff`) or Work on mobile. Select the repository or Worker, then TLA+, Lean 4, UI & Feature Map or Boundaries. Expand the viewer to zoom and inspect transitions. Close it with Escape. In English, check the tab, shortcut, panel and source selector with `#tab-diff`, `[data-evidence-verification] summary`, `section[aria-label="Formal verification"]`, `select[aria-label="Verification source"]`. Check the expanded viewer, zoom and transition controls with `dialog[aria-label="Formal verification viewer"][open]`, `button[aria-label="Zoom in"]`, `select[aria-label="Inspect transitions"]`.
 
 Use `[data-verify-diagnose-all]` for a repository assessment or select an empty `[data-verify-layer]` and use `[data-verify-propose-layer]`. Check the Coordinator prompt and live counts. Look for `[data-verify-onboarding-disabled-reason]` when sending is unavailable. Return from a Worker with `[data-verify-switch-main]`. With no Git repository, follow `[data-verify-open-settings]` and return through `[data-settings-open-verify]`.
 
@@ -118,7 +118,7 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 | --- | --- | --- | --- | --- | --- |
 | Navigation | Projects | Toggle projects in the header | #ap-left | README.md | threePaneShellIntegrity |
 | Navigation | Workers | Expand a project to see its Workers | [data-worker-count] | workspace-chat.md | workerCountsMatchSidebar |
-| Navigation | Reminders | Find a deferred Worker in the sidebar | [data-reminder-thread] | btw-and-reminders.md | exercisesReminders |
+| Navigation | Reminders | Find a deferred Worker in the sidebar | [data-reminder-thread] | workspace-chat.md | exercisesReminders |
 | Navigation | Subscriptions | Choose Subscriptions in Settings | #ap-right[data-panel="subs"] | subscriptions-and-remote.md | exercisesSubscriptionsPanel |
 | Navigation | Remote access | Open Remote access in Settings | [data-remote-access-panel] | subscriptions-and-remote.md | exercisesRemotePairingAndDrain |
 | Workspace | Space | Choose Space in the sidebar or Focus in Space in a project | main[data-space-view="true"] | space-view.md | exercisesSpaceView |
@@ -128,11 +128,11 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 | Workspace | Choose model | Click the model name in the composer | dialog.ap-model-dialog | engine-switching.md | exercisesEngineOrThreadInteraction |
 | Workspace | Arena | Start a comparison and open it from project progress | main[data-arena-view] | arena-and-failover.md | exercisesArenaSplitView |
 | Workspace | Agent question | Wait for a question above the composer | [data-elicitation-dock] | elicitation.md | exercisesElicitationResolution |
-| Project details | Inbox | Open Inbox in project details | #ap-right[data-panel="inspector"] | permission-tray.md | exercisesDecisionQueueAndEvidenceCard |
+| Project details | Decisions | Open Decisions in project details | #ap-right[data-panel="inspector"] | inspector-and-permissions.md | exercisesDecisionQueueAndEvidenceCard |
 | Project details | Tasks | Open Tasks to view the board | [data-task-board-view] | task-board.md | exercisesTaskBoardTab |
 | Project details | Context | Open Context to read shared documents | #ap-right[data-panel="context"] | shared-context.md | exercisesSharedContextProposals |
-| Project details | Changes | Open Changes to review the diff | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
-| Project details | Verify | Request a layer assessment from Verify | #ap-right[data-panel="verify"] | README.md | exercisesVerificationOnboarding |
+| Project details | Evidence | Open Evidence to review the diff | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
+| Project details | Verify | Request a layer assessment from Verify | #ap-right [data-evidence-verification][open] | formal-verification.md | exercisesVerificationOnboarding |
 | Project details | Settings | Open Settings & status | #ap-right[data-panel="settings"] | README.md | - |
 
 ### UI transitions
@@ -152,14 +152,14 @@ Verify reads the two tables below. Use unique screen names and repeat them exact
 | Settings | Subscriptions | Subscriptions |
 | Settings | Remote access | Remote access |
 | Chat | Type a message | Composer |
-| Chat | Project details → Inbox | Inbox |
+| Chat | Project details → Decisions | Decisions |
 | Chat | Project details → Tasks | Tasks |
 | Chat | Project details → Context | Context |
-| Chat | Project details → Changes | Changes |
-| Chat | Project details → Verify | Verify |
+| Chat | Project details → Evidence | Evidence |
+| Chat | Evidence → Formal verification | Verify |
 | Composer | Select the model name | Choose model |
 | Composer | Compare → Start comparison | Arena |
-| Inbox | Open the comparison | Arena |
+| Decisions | Open the comparison | Arena |
 | Tasks | Compare versions | Arena |
 | Tasks | Conversation | Chat |
-| Changes | Evidence → Formal specs | Verify |
+| Evidence | Evidence → Formal specs | Verify |

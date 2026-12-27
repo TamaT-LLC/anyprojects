@@ -219,3 +219,7 @@ Resume a draft in the same conversation. Choose **Review submission**, check all
 ## User message attachments
 
 New chats and existing Chat, Coordinator and Worker threads accept images and files via picker, drop or paste in the composer. Mobile uses the picker. Each send allows 10 files totaling 50 MiB, up to 15 MiB per image and 20 MiB per general file. Once uploaded, attachments alone can be sent. Show general files and SVG as download chips. Exclude bulk cross-project instructions and side tasks created by slash commands.
+
+## When a decision is needed
+
+The workspace opens with the conversation and composer in focus. Attention counts blocking items first and shows the advisory count only when nothing is blocking. At most one next action appears immediately above the composer. The right pane starts closed and opens on demand with Decisions and Evidence.

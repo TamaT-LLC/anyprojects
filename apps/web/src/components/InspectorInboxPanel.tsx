@@ -202,7 +202,6 @@ function nodeStatusTone(status: ExecutionPlanNode["status"]): NonNullable<BadgeP
 export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
   const [decisionNotesById, setDecisionNotesById] = createSignal<Record<string, string>>({});
   const [recordToDocById, setRecordToDocById] = createSignal<Record<string, boolean>>({});
-  const [expandedPlanIds, setExpandedPlanIds] = createSignal<Record<string, boolean>>({});
   const authContext = (): RemoteAuthContext => props.authContext ?? LOCAL_AUTH_CONTEXT;
   const isSupervisor = () => isRemoteSupervisorContext(authContext());
   const allRunsList = createMemo(() => Object.values(props.verificationRuns ?? {}));
@@ -213,10 +212,6 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
   const allTrainsList = createMemo(() =>
     Object.values(props.integrationTrains ?? {}).sort((a, b) => b.updatedAt - a.updatedAt),
   );
-  const togglePlanExpanded = (planId: string): void => {
-    setExpandedPlanIds((prev) => ({ ...prev, [planId]: !prev[planId] }));
-  };
-
   const pendingDecisions = createMemo<readonly Decision[]>(() => {
     const fromActivity = props.activity.decisions;
     if (fromActivity && fromActivity.length > 0) {
@@ -333,277 +328,14 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
       </Show>
 
       {/* 4-Point Static Execution Plan Summary (Goal / Progress / Blockers / Next Decision) */}
-      <Show when={activePlans().length > 0}>
-        <section aria-label={tr("Execution Plans")} class="space-y-2">
-          <For each={activePlans()}>
-            {(plan) => {
-              let details: HTMLDivElement | undefined;
-              const nodes = () => props.executionPlanNodes?.[plan.id] ?? [];
-              const summary = () =>
-                deriveExecutionPlanFourPointSummary(plan, nodes(), pendingDecisions());
-              const isExpanded = () => expandedPlanIds()[plan.id] === true;
-              const planTrains = () => allTrainsList().filter((train) => train.planId === plan.id);
-              const linkedPrEntries = () =>
-                Object.entries(plan.linkedPrUrlsByRepoId ?? {}).filter(([, url]) =>
-                  isSafeExternalUrl(url),
-                );
-              const repoLabel = (repoId: string): string => {
-                const match = (props.repositories ?? []).find((r) => r.id === repoId);
-                if (!match) return repoId;
-                const parts = match.rootPath.split("/").filter(Boolean);
-                return parts[parts.length - 1] ?? repoId;
-              };
-              return (
-                <article
-                  data-execution-plan-card={plan.id}
-                  data-plan-summary={plan.id}
-                  data-plan-status={plan.status}
-                  class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2 text-xs"
-                >
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="min-w-0">
-                      <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
-                        {tr("Goal")}
-                      </span>
-                      <strong
-                        data-plan-goal={plan.id}
-                        class="block truncate text-xs font-semibold text-(--fg-default)"
-                      >
-                        {summary().goal}
-                      </strong>
-                    </div>
-                    <span
-                      data-plan-progress={plan.id}
-                      class="shrink-0 rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)"
-                    >
-                      {planProgress(summary())}
-                    </span>
-                  </div>
-
-                  <div
-                    data-plan-blockers={plan.id}
-                    class={`text-xs ${summary().isBlocked ? "text-(--danger-fg)" : "text-(--fg-muted)"}`}
-                  >
-                    <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
-                      {tr("Blockers:")}
-                    </span>
-                    <span>{planBlockers(summary())}</span>
-                  </div>
-
-                  <div
-                    data-plan-next-decision={summary().nextDecisionId ?? ""}
-                    class={`text-xs ${
-                      summary().nextDecisionQuestion
-                        ? "text-(--privileged-fg)"
-                        : "text-(--fg-muted)"
-                    }`}
-                  >
-                    <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
-                      {tr("Next Decision:")}
-                    </span>
-                    <span>{summary().nextDecisionQuestion ?? tr("None")}</span>
-                  </div>
-
-                  <Show when={planTrains().length > 0}>
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <For each={planTrains()}>
-                        {(train) => (
-                          <Badge
-                            data-integration-train-badge={train.id}
-                            data-train-status={train.status}
-                            tone={trainStatusTone(train.status)}
-                            class="font-mono text-xs"
-                          >
-                            {tr("Train {p0} {p1} {p2}", {
-                              p0: tr(train.status),
-                              p1: train.adoptable ? tr(" · adoptable") : "",
-                              p2:
-                                train.conflictingFiles.length > 0
-                                  ? tr(" · {p0} conflicts", { p0: train.conflictingFiles.length })
-                                  : "",
-                            })}
-                          </Badge>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-
-                  <Show when={planTrains().some((train) => train.conflictingFiles.length > 0)}>
-                    <div class="flex flex-wrap gap-1" data-train-conflicts={plan.id}>
-                      <For each={planTrains().flatMap((train) => train.conflictingFiles)}>
-                        {(filePath) => (
-                          <span class="rounded border border-(--danger-border) bg-(--danger-surface) px-1.5 py-0.5 font-mono text-xs text-(--danger-fg)">
-                            {filePath}
-                          </span>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-
-                  <div class="flex items-center justify-between gap-2 pt-0.5">
-                    <Button
-                      size="sm"
-                      type="button"
-                      data-inspect-plan={plan.id}
-                      aria-expanded={isExpanded()}
-                      onClick={(ev) => {
-                        togglePlanExpanded(plan.id);
-                        if (isExpanded()) revealInline(ev, details);
-                      }}
-                      class="rounded border border-(--border-strong) bg-(--bg-well) px-2 py-0.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--bg-raised)"
-                    >
-                      {tr("Inspect plan")}
-                    </Button>
-                    <Show when={linkedPrEntries().length > 0}>
-                      <span class="font-mono text-xs text-(--accent-fg)">
-                        {tr(
-                          linkedPrEntries().length === 1
-                            ? "{count} linked PR"
-                            : "{count} linked PRs",
-                          { count: linkedPrEntries().length },
-                        )}
-                      </span>
-                    </Show>
-                  </div>
-
-                  <Show when={isExpanded()}>
-                    <div
-                      ref={details}
-                      data-plan-details={plan.id}
-                      class="space-y-2 border-t border-(--border-subtle) pt-2"
-                    >
-                      <div class="space-y-1.5">
-                        <For each={nodes()}>
-                          {(node) => (
-                            <div
-                              data-plan-node={node.nodeId}
-                              class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 space-y-1"
-                            >
-                              <div class="flex items-center justify-between gap-2">
-                                <div class="min-w-0 flex items-center gap-1.5">
-                                  <span class="rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
-                                    {tr(node.stage)}
-                                  </span>
-                                  <span class="truncate font-medium text-(--fg-default)">
-                                    {node.title}
-                                  </span>
-                                </div>
-                                <Badge tone={nodeStatusTone(node.status)} class="font-mono text-xs">
-                                  {tr(node.status)}
-                                </Badge>
-                              </div>
-                              <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-(--fg-muted)">
-                                <span>{tr("repo: {p0}", { p0: repoLabel(node.repoId) })}</span>
-                                <Show when={node.dependsOn.length > 0}>
-                                  <span>{tr("deps: {p0}", { p0: node.dependsOn.join(", ") })}</span>
-                                </Show>
-                                <Show when={node.proofMode === "red_green"}>
-                                  <span class="text-(--accent-fg)">red→green</span>
-                                </Show>
-                                <Show when={node.assignedThreadId}>
-                                  {(tid) => (
-                                    <Button
-                                      size="sm"
-                                      type="button"
-                                      onClick={() => props.onSelectThread(tid())}
-                                      class="text-(--accent-fg) hover:underline"
-                                    >
-                                      {tr("thread:{p0}", { p0: tid().slice(-6) })}
-                                    </Button>
-                                  )}
-                                </Show>
-                              </div>
-                            </div>
-                          )}
-                        </For>
-                      </div>
-
-                      <Show when={linkedPrEntries().length > 0}>
-                        <div data-plan-linked-prs={plan.id} class="space-y-1">
-                          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
-                            {tr("Linked Pull Requests")}
-                          </span>
-                          <div class="flex flex-wrap gap-1.5">
-                            <For each={linkedPrEntries()}>
-                              {([repoId, prUrl]) => (
-                                <a
-                                  href={prUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  class="inline-flex items-center gap-1 rounded border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg) hover:bg-(--accent-surface)"
-                                >
-                                  <span>{repoLabel(repoId)}</span>
-                                  <Icon name={ArrowUpRight} size={11} />
-                                </a>
-                              )}
-                            </For>
-                          </div>
-                        </div>
-                      </Show>
-
-                      <Show when={planTrains().length > 0}>
-                        <div data-plan-integration-trains={plan.id} class="space-y-1">
-                          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
-                            {tr("Integration Trains")}
-                          </span>
-                          <For each={planTrains()}>
-                            {(train) => (
-                              <div class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 font-mono text-xs text-(--fg-default) space-y-1">
-                                <div class="flex items-center justify-between gap-2">
-                                  <span>
-                                    {tr("{p0} · {p1} members", {
-                                      p0: train.id,
-                                      p1: train.members.length,
-                                    })}
-                                  </span>
-                                  <Badge
-                                    tone={trainStatusTone(train.status)}
-                                    class="font-mono text-xs"
-                                  >
-                                    {tr(train.status)}
-                                  </Badge>
-                                </div>
-                                <Show when={train.combinedTreeHash}>
-                                  <div class="text-(--fg-muted)">
-                                    {tr("combined {combined} · base {base}", {
-                                      combined: shortEvidenceHash(train.combinedTreeHash),
-
-                                      base: shortEvidenceHash(train.baseSha),
-                                    })}
-                                  </div>
-                                </Show>
-                                <Show when={isSafeExternalUrl(train.prUrl)}>
-                                  <a
-                                    href={train.prUrl ?? undefined}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    class="inline-flex items-center gap-1 text-(--accent-fg) hover:underline"
-                                  >
-                                    {tr("Integrated PR")}
-                                    <Icon name={ArrowUpRight} size={11} />
-                                  </a>
-                                </Show>
-                                <Show when={train.conflictingFiles.length > 0}>
-                                  <div class="text-(--danger-fg)">
-                                    {tr("conflicts: {p0}", {
-                                      p0: train.conflictingFiles.join(", "),
-                                    })}
-                                  </div>
-                                </Show>
-                              </div>
-                            )}
-                          </For>
-                        </div>
-                      </Show>
-                    </div>
-                  </Show>
-                </article>
-              );
-            }}
-          </For>
-        </section>
-      </Show>
-
+      <ExecutionPlanCards
+        plans={activePlans()}
+        trains={allTrainsList()}
+        pending={pendingDecisions()}
+        executionPlanNodes={props.executionPlanNodes}
+        repositories={props.repositories}
+        onSelectThread={props.onSelectThread}
+      />
       <Show when={standaloneTrains().length > 0}>
         <section
           aria-label={tr("Integration Trains")}
@@ -1001,6 +733,8 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                                 if (typeof document === "undefined") return;
                                 const dock =
                                   document.querySelector<HTMLElement>("[data-elicitation-dock]");
+                                const disclosure = dock?.closest("details");
+                                if (disclosure) disclosure.open = true;
                                 dock?.focus({ preventScroll: true });
                                 dock?.scrollIntoView({ block: "nearest" });
                               });
@@ -1435,97 +1169,100 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
         }
       >
         {(worker) => (
-          <section
-            aria-label={tr("Remind Later")}
-            class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
-                {tr("Remind Later")}
-              </span>
-              <Show when={worker().remindAt !== null}>
-                <span class="rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)">
-                  {formatReminderTime(worker().remindAt)}
-                </span>
-              </Show>
-            </div>
-
-            <Show
-              when={worker().remindAt === null}
-              fallback={
-                <Button
-                  size="sm"
-                  type="button"
-                  aria-label={tr("Wake Worker Now")}
-                  disabled={!props.isConnected || !props.canScheduleReminder}
-                  onClick={() => props.onCancelReminder(worker().id)}
-                  class="w-full rounded-md border border-(--accent-border) bg-(--accent-surface) px-2.5 py-1.5 text-xs font-semibold text-(--accent-fg) hover:bg-(--accent-surface) disabled:opacity-50"
-                >
-                  {tr("Wake Now")}
-                </Button>
-              }
+          <details data-remind-disclosure="true" class="ap-batch">
+            <summary>{tr("Remind Later")}</summary>
+            <section
+              aria-label={tr("Remind Later")}
+              class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2"
             >
-              <div class="grid grid-cols-3 gap-1.5">
-                <Button
-                  size="sm"
-                  type="button"
-                  data-remind-preset="15m"
-                  aria-label={tr("Remind in +15m")}
-                  disabled={!props.isConnected || !props.canScheduleReminder}
-                  onClick={() =>
-                    props.onScheduleReminder(
-                      worker().id,
-                      computeReminderTimestamp("15m"),
-                      "Check worker progress in 15 minutes",
-                    )
-                  }
-                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
-                >
-                  {tr("+15m")}
-                </Button>
-                <Button
-                  size="sm"
-                  type="button"
-                  data-remind-preset="1h"
-                  aria-label={tr("Remind in +1h")}
-                  disabled={!props.isConnected || !props.canScheduleReminder}
-                  onClick={() =>
-                    props.onScheduleReminder(
-                      worker().id,
-                      computeReminderTimestamp("1h"),
-                      "Check worker progress in 1 hour",
-                    )
-                  }
-                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
-                >
-                  {tr("+1h")}
-                </Button>
-                <Button
-                  size="sm"
-                  type="button"
-                  data-remind-preset="tomorrow_9am"
-                  aria-label={tr("Remind Tomorrow 9:00")}
-                  disabled={!props.isConnected || !props.canScheduleReminder}
-                  onClick={() =>
-                    props.onScheduleReminder(
-                      worker().id,
-                      computeReminderTimestamp("tomorrow_9am"),
-                      "Resume worker tomorrow morning",
-                    )
-                  }
-                  class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
-                >
-                  {tr("Tomorrow 9:00")}
-                </Button>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
+                  {tr("Remind Later")}
+                </span>
+                <Show when={worker().remindAt !== null}>
+                  <span class="rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)">
+                    {formatReminderTime(worker().remindAt)}
+                  </span>
+                </Show>
               </div>
-            </Show>
-          </section>
+
+              <Show
+                when={worker().remindAt === null}
+                fallback={
+                  <Button
+                    size="sm"
+                    type="button"
+                    aria-label={tr("Wake Worker Now")}
+                    disabled={!props.isConnected || !props.canScheduleReminder}
+                    onClick={() => props.onCancelReminder(worker().id)}
+                    class="w-full rounded-md border border-(--accent-border) bg-(--accent-surface) px-2.5 py-1.5 text-xs font-semibold text-(--accent-fg) hover:bg-(--accent-surface) disabled:opacity-50"
+                  >
+                    {tr("Wake Now")}
+                  </Button>
+                }
+              >
+                <div class="grid grid-cols-3 gap-1.5">
+                  <Button
+                    size="sm"
+                    type="button"
+                    data-remind-preset="15m"
+                    aria-label={tr("Remind in +15m")}
+                    disabled={!props.isConnected || !props.canScheduleReminder}
+                    onClick={() =>
+                      props.onScheduleReminder(
+                        worker().id,
+                        computeReminderTimestamp("15m"),
+                        "Check worker progress in 15 minutes",
+                      )
+                    }
+                    class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
+                  >
+                    {tr("+15m")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    type="button"
+                    data-remind-preset="1h"
+                    aria-label={tr("Remind in +1h")}
+                    disabled={!props.isConnected || !props.canScheduleReminder}
+                    onClick={() =>
+                      props.onScheduleReminder(
+                        worker().id,
+                        computeReminderTimestamp("1h"),
+                        "Check worker progress in 1 hour",
+                      )
+                    }
+                    class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
+                  >
+                    {tr("+1h")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    type="button"
+                    data-remind-preset="tomorrow_9am"
+                    aria-label={tr("Remind Tomorrow 9:00")}
+                    disabled={!props.isConnected || !props.canScheduleReminder}
+                    onClick={() =>
+                      props.onScheduleReminder(
+                        worker().id,
+                        computeReminderTimestamp("tomorrow_9am"),
+                        "Resume worker tomorrow morning",
+                      )
+                    }
+                    class="rounded-md border border-(--border-strong) bg-(--bg-well) px-2 py-1 font-mono text-xs text-(--fg-default) hover:border-(--accent-border) hover:text-(--accent-fg) disabled:opacity-50"
+                  >
+                    {tr("Tomorrow 9:00")}
+                  </Button>
+                </div>
+              </Show>
+            </section>
+          </details>
         )}
       </Show>
 
       {/* Recent Resolved Permissions & Decisions */}
       <Show when={resolvedPermissions().length > 0 || resolvedDecisions().length > 0}>
-        <details class="ap-batch space-y-2">
+        <details data-recent-decisions-disclosure="true" class="ap-batch space-y-2">
           <summary>
             {tr("Recent Decisions ({p0})", {
               p0: resolvedPermissions().length + resolvedDecisions().length,
@@ -1599,4 +1336,299 @@ function planBlockers(summary: ReturnType<typeof deriveExecutionPlanFourPointSum
   if (summary.status === "completed") return tr("Completed");
   if (summary.status === "cancelled") return tr("Cancelled");
   return tr("Running autonomously (no blockers)");
+}
+
+function PlanSummary(props: {
+  plan: ExecutionPlan;
+  summary: ReturnType<typeof deriveExecutionPlanFourPointSummary>;
+}) {
+  const summary = () => props.summary;
+  return (
+    <>
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
+            {tr("Goal")}
+          </span>
+          <strong
+            data-plan-goal={props.plan.id}
+            class="block truncate text-xs font-semibold text-(--fg-default)"
+          >
+            {summary().goal}
+          </strong>
+        </div>
+        <span
+          data-plan-progress={props.plan.id}
+          class="shrink-0 rounded-full border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg)"
+        >
+          {planProgress(summary())}
+        </span>
+      </div>
+
+      <div
+        data-plan-blockers={props.plan.id}
+        class={`text-xs ${summary().isBlocked ? "text-(--danger-fg)" : "text-(--fg-muted)"}`}
+      >
+        <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
+          {tr("Blockers:")}
+        </span>
+        <span>{planBlockers(summary())}</span>
+      </div>
+
+      <div
+        data-plan-next-decision={summary().nextDecisionId ?? ""}
+        class={`text-xs ${
+          summary().nextDecisionQuestion ? "text-(--privileged-fg)" : "text-(--fg-muted)"
+        }`}
+      >
+        <span class="mr-1 text-xs font-semibold uppercase text-(--fg-muted)">
+          {tr("Next Decision:")}
+        </span>
+        <span>{summary().nextDecisionQuestion ?? tr("None")}</span>
+      </div>
+    </>
+  );
+}
+
+export function ExecutionPlanCards(
+  props: Pick<
+    InspectorInboxPanelProps,
+    "repositories" | "executionPlanNodes" | "onSelectThread"
+  > & {
+    plans: readonly ExecutionPlan[];
+    trains: readonly IntegrationTrain[];
+    pending: readonly Decision[];
+  },
+) {
+  const [expandedPlanIds, setExpandedPlanIds] = createSignal<Record<string, boolean>>({});
+  const togglePlanExpanded = (planId: string): void => {
+    setExpandedPlanIds((prev) => ({ ...prev, [planId]: !prev[planId] }));
+  };
+
+  return (
+    <Show when={props.plans.length > 0}>
+      <section aria-label={tr("Execution Plans")} class="space-y-2">
+        <For each={props.plans}>
+          {(plan) => {
+            let details: HTMLDivElement | undefined;
+            const nodes = () => props.executionPlanNodes?.[plan.id] ?? [];
+            const summary = () => deriveExecutionPlanFourPointSummary(plan, nodes(), props.pending);
+            const isExpanded = () => expandedPlanIds()[plan.id] === true;
+            const planTrains = () => props.trains.filter((train) => train.planId === plan.id);
+            const linkedPrEntries = () =>
+              Object.entries(plan.linkedPrUrlsByRepoId ?? {}).filter(([, url]) =>
+                isSafeExternalUrl(url),
+              );
+            const repoLabel = (repoId: string): string => {
+              const match = (props.repositories ?? []).find((r) => r.id === repoId);
+              if (!match) return repoId;
+              const parts = match.rootPath.split("/").filter(Boolean);
+              return parts[parts.length - 1] ?? repoId;
+            };
+            return (
+              <article
+                data-execution-plan-card={plan.id}
+                data-plan-summary={plan.id}
+                data-plan-status={plan.status}
+                class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2 text-xs"
+              >
+                <PlanSummary plan={plan} summary={summary()} />
+                <Show when={planTrains().length > 0}>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <For each={planTrains()}>
+                      {(train) => (
+                        <Badge
+                          data-integration-train-badge={train.id}
+                          data-train-status={train.status}
+                          tone={trainStatusTone(train.status)}
+                          class="font-mono text-xs"
+                        >
+                          {tr("Train {p0} {p1} {p2}", {
+                            p0: tr(train.status),
+                            p1: train.adoptable ? tr(" · adoptable") : "",
+                            p2:
+                              train.conflictingFiles.length > 0
+                                ? tr(" · {p0} conflicts", { p0: train.conflictingFiles.length })
+                                : "",
+                          })}
+                        </Badge>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                <Show when={planTrains().some((train) => train.conflictingFiles.length > 0)}>
+                  <div class="flex flex-wrap gap-1" data-train-conflicts={plan.id}>
+                    <For each={planTrains().flatMap((train) => train.conflictingFiles)}>
+                      {(filePath) => (
+                        <span class="rounded border border-(--danger-border) bg-(--danger-surface) px-1.5 py-0.5 font-mono text-xs text-(--danger-fg)">
+                          {filePath}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                <div class="flex items-center justify-between gap-2 pt-0.5">
+                  <Button
+                    size="sm"
+                    type="button"
+                    data-inspect-plan={plan.id}
+                    aria-expanded={isExpanded()}
+                    onClick={(ev) => {
+                      togglePlanExpanded(plan.id);
+                      if (isExpanded()) revealInline(ev, details);
+                    }}
+                    class="rounded border border-(--border-strong) bg-(--bg-well) px-2 py-0.5 text-xs font-medium text-(--fg-default) transition-colors hover:bg-(--bg-raised)"
+                  >
+                    {tr("Inspect plan")}
+                  </Button>
+                  <Show when={linkedPrEntries().length > 0}>
+                    <span class="font-mono text-xs text-(--accent-fg)">
+                      {tr(
+                        linkedPrEntries().length === 1 ? "{count} linked PR" : "{count} linked PRs",
+                        { count: linkedPrEntries().length },
+                      )}
+                    </span>
+                  </Show>
+                </div>
+
+                <Show when={isExpanded()}>
+                  <div
+                    ref={details}
+                    data-plan-details={plan.id}
+                    class="space-y-2 border-t border-(--border-subtle) pt-2"
+                  >
+                    <div class="space-y-1.5">
+                      <For each={nodes()}>
+                        {(node) => (
+                          <div
+                            data-plan-node={node.nodeId}
+                            class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 space-y-1"
+                          >
+                            <div class="flex items-center justify-between gap-2">
+                              <div class="min-w-0 flex items-center gap-1.5">
+                                <span class="rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
+                                  {tr(node.stage)}
+                                </span>
+                                <span class="truncate font-medium text-(--fg-default)">
+                                  {node.title}
+                                </span>
+                              </div>
+                              <Badge tone={nodeStatusTone(node.status)} class="font-mono text-xs">
+                                {tr(node.status)}
+                              </Badge>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-(--fg-muted)">
+                              <span>{tr("repo: {p0}", { p0: repoLabel(node.repoId) })}</span>
+                              <Show when={node.dependsOn.length > 0}>
+                                <span>{tr("deps: {p0}", { p0: node.dependsOn.join(", ") })}</span>
+                              </Show>
+                              <Show when={node.proofMode === "red_green"}>
+                                <span class="text-(--accent-fg)">red→green</span>
+                              </Show>
+                              <Show when={node.assignedThreadId}>
+                                {(tid) => (
+                                  <Button
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => props.onSelectThread(tid())}
+                                    class="text-(--accent-fg) hover:underline"
+                                  >
+                                    {tr("thread:{p0}", { p0: tid().slice(-6) })}
+                                  </Button>
+                                )}
+                              </Show>
+                            </div>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+
+                    <Show when={linkedPrEntries().length > 0}>
+                      <div data-plan-linked-prs={plan.id} class="space-y-1">
+                        <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
+                          {tr("Linked Pull Requests")}
+                        </span>
+                        <div class="flex flex-wrap gap-1.5">
+                          <For each={linkedPrEntries()}>
+                            {([repoId, prUrl]) => (
+                              <a
+                                href={prUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="inline-flex items-center gap-1 rounded border border-(--accent-border) bg-(--accent-surface) px-2 py-0.5 font-mono text-xs text-(--accent-fg) hover:bg-(--accent-surface)"
+                              >
+                                <span>{repoLabel(repoId)}</span>
+                                <Icon name={ArrowUpRight} size={11} />
+                              </a>
+                            )}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <Show when={planTrains().length > 0}>
+                      <div data-plan-integration-trains={plan.id} class="space-y-1">
+                        <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
+                          {tr("Integration Trains")}
+                        </span>
+                        <For each={planTrains()}>
+                          {(train) => (
+                            <div class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 font-mono text-xs text-(--fg-default) space-y-1">
+                              <div class="flex items-center justify-between gap-2">
+                                <span>
+                                  {tr("{p0} · {p1} members", {
+                                    p0: train.id,
+                                    p1: train.members.length,
+                                  })}
+                                </span>
+                                <Badge
+                                  tone={trainStatusTone(train.status)}
+                                  class="font-mono text-xs"
+                                >
+                                  {tr(train.status)}
+                                </Badge>
+                              </div>
+                              <Show when={train.combinedTreeHash}>
+                                <div class="text-(--fg-muted)">
+                                  {tr("combined {combined} · base {base}", {
+                                    combined: shortEvidenceHash(train.combinedTreeHash),
+
+                                    base: shortEvidenceHash(train.baseSha),
+                                  })}
+                                </div>
+                              </Show>
+                              <Show when={isSafeExternalUrl(train.prUrl)}>
+                                <a
+                                  href={train.prUrl ?? undefined}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  class="inline-flex items-center gap-1 text-(--accent-fg) hover:underline"
+                                >
+                                  {tr("Integrated PR")}
+                                  <Icon name={ArrowUpRight} size={11} />
+                                </a>
+                              </Show>
+                              <Show when={train.conflictingFiles.length > 0}>
+                                <div class="text-(--danger-fg)">
+                                  {tr("conflicts: {p0}", {
+                                    p0: train.conflictingFiles.join(", "),
+                                  })}
+                                </div>
+                              </Show>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
+              </article>
+            );
+          }}
+        </For>
+      </section>
+    </Show>
+  );
 }

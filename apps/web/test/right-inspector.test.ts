@@ -566,6 +566,14 @@ describe("RightInspector lazy Suspense fallbacks and visibility state retention"
         harness.resolveModule(moduleName);
         await flushMicrotasks();
         expect(statusTexts()).toEqual([]);
+        if (tab === "verify") {
+          expect(getText(harness.root)).toContain("loaded:DiffViewer");
+          expect(getText(harness.root)).toContain("loaded:FormalVerificationPanel");
+          expect(
+            collectNodes(harness.root, (n) => n.props["data-evidence-verification"] === "true")[0]
+              ?.props.open,
+          ).toBe(true);
+        }
       }
 
       // activeComparisons still returns empty when !visible while mounted

@@ -4,9 +4,9 @@
 
 ## 機能の詳細
 
-- プロジェクトの「変更」タブ（`#tab-diff`）から `section[aria-label="Diff and Pull Request"]` を開く。「変更の確認対象」はメインチャットと独立して選べる。Arena の候補には比較に戻るリンクがある。
+- プロジェクトの「証拠」タブ（`#tab-diff`）から `section[aria-label="Diff and Pull Request"]` を開く。「変更の確認対象」はメインチャットと独立して選べる。Arena の候補には比較に戻るリンクがある。
 - `diff-viewer-shiki-worker` は変更ファイル（`+add / -del`、状態バッジ `A`／`M`／`D`／`R`）と統一形式の差分を、高さ `20px` の等幅フォントの行 `.ap-diff-line` で表示する。最初に装飾のない等幅テキストで行高を固定してレイアウトのずれを防ぎ、`apps/web/src/workers/shiki-worker.ts` がメインスレッドの外で Shiki の JS 正規表現エンジンを使って構文を色分けする。
-- `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で「変更」を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
+- `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で「証拠」を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
 - `worktree-conflict-badges` は `LeftSidebar` に Worker の警告、受信トレイに競合の要約と `"View Diff"` ボタン、さらに `Worktree Conflict Warning` バナーを `DiffViewer` に表示する。表示条件は `conflictThreadIds` または `conflictDetails` があること。
 - `create-pull-request` のインラインフォームには `textbox` の `"PR Title"`、`textbox` の `"PR Body"`、`textbox` の `"Base Branch"`、`checkbox` の `"Draft PR"`、送信用の `button[data-create-pr-button]`（`"Create PR"`）がある。`CreatePullRequest` を送信し、安全な `https?://` の `"Open PR ↗"` リンクを持つ PR カードを `pr.created` の受信時に表示する。フォームの識別には `[data-pr-form]` を使う。
 - `pr-review-guide` は PR カードの `[data-open-guide]` から `requestReviewGuide` で保存済みの手順を取得する。リポジトリ、PR 番号、`headSha`、`baseSha`、`mergeBaseSha`、`baseRefName` を確認できる。生成はローカルまたはフルアクセスの端末でのみ実行できる。非対応の環境では対処方法と、取得できた場合はパス順の「変更ファイル一覧」`[data-changed-files]` を別枠で表示する。
@@ -14,7 +14,7 @@
 
 ## 利用者の操作手順
 
-1. 書き込み可能な Worker の実行中は「プロジェクトの進捗」で「変更」を選ぶ。完了後は「レビュー待ち」または「Tasks」で未マージの変更を確認する。ヘッダーの「変更」からも開ける。狭い画面では「プロジェクト詳細の切り替え」から「変更」を開く。
+1. 書き込み可能な Worker の実行中は「プロジェクトの進捗」で「変更」を選ぶ。完了後は「レビュー待ち」または「Tasks」で未マージの変更を確認する。クイック操作または右ペインの「証拠」からも開ける。
 2. 「変更の確認対象」を選ぶ。表示中の会話は変わらない。チャットまたはプロジェクトを切り替えると確認対象はリセットされる。
 3. 要約、次の作業、競合ファイルがあれば読み、変更一覧（`+add / -del`）からファイルを選んで色分けされた統一差分を確認する。`"Refresh Diff"` で最新チェックポイントの差分を再取得する。
 4. 「プルリクエストの準備」を開く。`"PR Title"` と任意の `"PR Body"`、`"Base Branch"`、`"Draft PR"` を設定し、`"Create PR"` で `CreatePullRequest` を送って PR リンクを表示する。
@@ -26,7 +26,7 @@
   - `verification/bombadil/harness-server.mjs` に接続し、`proj-harness-01` を選択しておく。
   - 初期データの `thread-worker-01` は Worktree `ap/verify-streaming-01` を持ち、`thread-coord-01` と `["src/auth.ts", "src/sync.ts"]` で競合している。
 - シナリオ1: Shiki で色分けした差分を確認する
-  1. ペインが閉じていれば `button[data-open-details]` で開く。`button[role="tab"][aria-label="Changes"]` を押し、選択中の確認対象が `[data-review-thread-id]` と一致することを確認する。
+  1. ペインが閉じていれば `button[data-open-details]` で開く。`#tab-diff` を押し、選択中の確認対象が `[data-review-thread-id]` と一致することを確認する。
   2. `harness-server.mjs` が `{ t: "requestDiff", threadId }` を受信し、`ws_diff_requests` を増やして複数ファイル（`src/auth.ts`、`docs/phase2-notes.md`）の固定の差分を返すことを確認する。
   3. `button[data-review-file]` を開き、「指定パスの変更」領域にフォーカスして矢印キーでスクロールする。Shiki の Web Worker が色を順次適用しても `.ap-diff-line` の高さは `20px` のままで、コンソールエラーも未捕捉例外も出ないことを確認する。
 - シナリオ2: プルリクエストを作成する
@@ -42,3 +42,7 @@
 - レイアウトの安定性: Shiki のトークン受信前後とも全行に `.ap-diff-line`（`line-height: 20px; min-height: 20px`）を使う。`highlightLinesWithShiki` は入力と出力の行数を必ず一致させる。
 - オフラインとテスト時の代替表示: Vitest の Node や jsdom などで `Worker` が使えない場合やエラー時は、`createShikiHighlightClient` が例外を投げず、装飾のない等幅表示に戻す。
 - 安全な PR リンク: `DiffViewer` はリンクを描画する前に全 `prUrl` を `/^https?:\/\//i` で検査し、`noJavascriptLinks` を満たす。`harness-server.mjs` のスタブは初期 PR に `${origin}/example/anyprojects/pull/42`、新規 PR に `${origin}/#pr-<N>` を使い、Bombadil のクリック先を同一オリジンに限定する。
+
+## 証拠の確認
+
+モバイルでは「作業」、デスクトップでは `#tab-diff` を開く。対象を変えてもメインの会話は変わらない。計画があれば `[data-execution-plan-card]` を展開し、`[data-evidence-card]` と差分を同じペインで確認する。

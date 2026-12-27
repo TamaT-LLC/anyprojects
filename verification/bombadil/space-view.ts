@@ -101,6 +101,10 @@ const activateSpace = registerCustomAction("activateSpace", async (doc, _win, se
     return;
   }
   const button = doc.querySelector<HTMLButtonElement>(selector);
+  button
+    ?.closest("details[data-space-view-menu]:not([open])")
+    ?.querySelector<HTMLElement>("summary")
+    ?.click();
   if (button && !button.closest("[hidden],[inert]")) button.click();
 });
 export const spaceStep = (selector: string) => actions(() => [activateSpace(selector)]);

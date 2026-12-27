@@ -109,3 +109,7 @@ The synchronized drawer groups Compare, changes and full thread actions in a row
 In 2D, search and filters stay pinned above a solid floor. Each agent shows a bold task title with smaller engine and role labels. Empty Command Desks are omitted and empty rooms show Idle. Compare appears above the shelf. Returning from detail keeps closed shelves closed and opens a new shelf containing the selected agent.
 
 Both views omit desk labels for blank branch names. In 3D the desk remains clickable. When the bottom controls `[data-space-hud]` wrap, their measured height determines the space reserved below nameplates. The header shows Avatars only in 3D.
+
+## View menu
+
+Open View in the Space header to switch between Live and Eco. Local clients also offer 3D and 2D, with Avatars available only in 3D. Selecting a thread adds a Thread tab to the right pane.

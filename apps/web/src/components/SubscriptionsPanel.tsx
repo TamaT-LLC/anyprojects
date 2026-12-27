@@ -10,7 +10,7 @@ import {
 } from "@anyprojects/contracts";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { tParts, t as tr } from "../i18n/index.js";
-import { revealInline } from "../motion.js";
+
 import { ConfirmAction } from "./ConfirmationDialog.js";
 import {
   type CreateSubscriptionInput,
@@ -373,8 +373,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
   const [draft, setDraft] = createSignal<SubscriptionDraft>(DEFAULT_SUBSCRIPTION_DRAFT);
   const [deleting, setDeleting] = createSignal<string>();
   const [showForm, setShowForm] = createSignal(false);
-  let recipeHeading: HTMLParagraphElement | undefined;
-  let subscriptionFrame: HTMLSpanElement | undefined;
+
   const [showError, setShowError] = createSignal(false);
 
   const draftResult = createMemo(() => buildSubscriptionConfigFromDraft(draft()));
@@ -434,272 +433,8 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
             {tr("{p0}/{p1} enabled", { p0: enabledCount(), p1: props.subscriptions.length })}
           </span>
         </div>
-        <Button
-          size="sm"
-          variant="primary"
-          type="button"
-          aria-label={tr("Toggle Create Subscription Form")}
-          aria-expanded={showForm()}
-          disabled={!canEdit()}
-          onClick={(ev) => {
-            if (!showForm()) selectSource(draft().source);
-            setShowForm(!showForm());
-            if (showForm()) {
-              if (props.subscriptions.length) revealInline(ev, recipeHeading);
-              revealInline(ev, subscriptionFrame);
-            }
-          }}
-        >
-          {showForm() ? tr("Cancel") : tr("+ Subscription")}
-        </Button>
       </div>
-
-      <p class="ap-help">
-        {tParts(
-          "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
-          { coordinator: <strong>Coordinator</strong> },
-        )}
-      </p>
-      <Show when={!props.canManage}>
-        <p class="px-2.5 py-1.5">
-          {tr("You can manage subscriptions from the host or a device with full access.")}
-        </p>
-      </Show>
-
-      <Show when={canEdit() && (showForm() || props.subscriptions.length === 0)}>
-        <div class="space-y-1.5">
-          <p ref={recipeHeading}>{tr("Starter recipes · Select one to review before creating")}</p>
-          <div class="flex flex-wrap gap-1.5">
-            <For each={STARTER_RECIPES}>
-              {(recipe) => (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
-                  type="button"
-                  data-cron-recipe={
-                    recipe.draft.source === "cron" ? recipe.draft.schedule : undefined
-                  }
-                  onClick={(ev) => {
-                    setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
-                    setShowError(false);
-                    if (!showForm()) {
-                      setShowForm(true);
-                      revealInline(ev, subscriptionFrame);
-                    }
-                  }}
-                >
-                  {recipe.label}
-                </Button>
-              )}
-            </For>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={showForm() && canEdit()}>
-        <form aria-label={tr("Create Subscription")} onSubmit={handleSubmit}>
-          <Card padding="sm">
-            <div class="relative isolate space-y-2">
-              <span aria-hidden="true" ref={subscriptionFrame} class="ap-form-frame" />
-              <div class="grid grid-cols-2 gap-2">
-                <FieldLabel class="space-y-0.5">
-                  <span>{tr("Source")}</span>
-                  <Select
-                    aria-label={tr("Subscription Source")}
-                    value={draft().source}
-                    onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
-                    class="w-full"
-                  >
-                    <For each={ALL_SUBSCRIPTION_SOURCES}>
-                      {(source) => (
-                        <option value={source}>{formatSubscriptionSourceLabel(source)}</option>
-                      )}
-                    </For>
-                  </Select>
-                </FieldLabel>
-                <FieldLabel class="space-y-0.5">
-                  <span>{tr("Name (optional)")}</span>
-                  <Input
-                    type="text"
-                    aria-label={tr("Subscription Name")}
-                    placeholder={tr("Auto-named")}
-                    value={draft().name}
-                    onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
-                    class="w-full"
-                  />
-                </FieldLabel>
-              </div>
-
-              <Show when={draftIsExternal()}>
-                <Notice tone="danger" class="flex items-start gap-1.5">
-                  <UntrustedBadge />
-                  <span>
-                    {tr(
-                      "Text from this source is authored outside this machine. Worker spawns and arena forks it triggers always wait for explicit human approval.",
-                    )}
-                  </span>
-                </Notice>
-              </Show>
-
-              <Show when={draft().source === "github_pr" || draft().source === "github_ci"}>
-                <Show when={repos().length > 1}>
-                  <div class="flex flex-wrap gap-1">
-                    <For each={repos()}>
-                      {(repo) => (
-                        <Button
-                          size="sm"
-                          variant={draft().repo === repo ? "primary" : "secondary"}
-                          class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
-                          type="button"
-                          aria-pressed={draft().repo === repo}
-                          onClick={() => patchDraft({ repo })}
-                        >
-                          {repo}
-                        </Button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-                <Input
-                  type="text"
-                  aria-label={tr("GitHub Repository")}
-                  placeholder="owner/name"
-                  value={draft().repo}
-                  onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
-                  class="w-full"
-                />
-                <p class="ap-help">
-                  {tr("Polls via local gh CLI every 60s · Only new events after creation trigger.")}
-                </p>
-              </Show>
-              <Switch>
-                <Match when={draft().source === "github_pr"}>
-                  <fieldset aria-label={tr("GitHub PR Events")} class="flex flex-wrap gap-2.5">
-                    <For each={GITHUB_PR_EVENT_OPTIONS}>
-                      {(option) => (
-                        <FieldLabel class="flex items-center gap-1 select-none">
-                          <Input
-                            type="checkbox"
-                            aria-label={tr("PR Event: {p0}", { p0: option.label })}
-                            checked={draft().prEvents.includes(option.value)}
-                            onChange={(ev) => togglePrEvent(option.value, ev.currentTarget.checked)}
-                          />
-                          {option.label}
-                        </FieldLabel>
-                      )}
-                    </For>
-                  </fieldset>
-                </Match>
-                <Match when={draft().source === "github_ci"}>
-                  <Input
-                    type="text"
-                    aria-label={tr("CI Branch")}
-                    placeholder={tr("Branch (optional, default branch)")}
-                    value={draft().branch}
-                    onInput={(ev) => patchDraft({ branch: ev.currentTarget.value })}
-                    class="w-full"
-                  />
-                </Match>
-                <Match when={draft().source === "slack"}>
-                  <p class="ap-help break-words">
-                    {tr(
-                      "For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the bottom of Slack channel details.",
-                    )}
-                  </p>
-                  <Input
-                    type="text"
-                    aria-label={tr("Slack Channel ID")}
-                    placeholder="C0123456789"
-                    value={draft().channelId}
-                    onInput={(ev) => patchDraft({ channelId: ev.currentTarget.value })}
-                    class="w-full"
-                  />
-                  <FieldLabel class="flex items-center gap-1.5 select-none">
-                    <Input
-                      type="checkbox"
-                      aria-label={tr("Slack Mentions Only")}
-                      checked={draft().mentionOnly}
-                      onChange={(ev) => patchDraft({ mentionOnly: ev.currentTarget.checked })}
-                    />
-                    {tr("Only messages that mention the bot")}
-                  </FieldLabel>
-                </Match>
-                <Match when={draft().source === "cron"}>
-                  <FieldLabel class="flex items-center gap-1.5">
-                    <Input
-                      type="checkbox"
-                      checked={draft().onlyWhenChanged ?? true}
-                      onChange={(ev) => patchDraft({ onlyWhenChanged: ev.currentTarget.checked })}
-                    />
-                    {tr("Only wake when project or repo state changed (0 tokens when idle)")}
-                  </FieldLabel>
-                  <div class="flex flex-wrap gap-1">
-                    <For each={presets}>
-                      {([label, schedule]) => (
-                        <Button
-                          size="sm"
-                          variant={draft().schedule === schedule ? "primary" : "secondary"}
-                          class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
-                          type="button"
-                          aria-pressed={draft().schedule === schedule}
-                          onClick={() => patchDraft({ schedule })}
-                        >
-                          {tr(label)}
-                        </Button>
-                      )}
-                    </For>
-                  </div>
-                  <Input
-                    type="text"
-                    aria-label={tr("Cron Schedule")}
-                    aria-invalid={!cronValid()}
-                    placeholder={tr("min hour day-of-month month day-of-week")}
-                    value={draft().schedule}
-                    onInput={(ev) => patchDraft({ schedule: ev.currentTarget.value })}
-                    class="w-full"
-                  />
-                  <Badge
-                    tone={cronValid() ? "success" : "danger"}
-                    data-cron-valid={cronValid() ? "true" : "false"}
-                  >
-                    {cronValid()
-                      ? describeCronSchedule(draft().schedule)
-                      : tr("Invalid: use 5 numeric fields")}
-                  </Badge>
-                  <Textarea
-                    rows={2}
-                    aria-label={tr("Cron Prompt")}
-                    placeholder={tr("Prompt delivered to the Coordinator when the schedule fires")}
-                    value={draft().prompt}
-                    onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })}
-                    class="w-full resize-y"
-                  />
-                </Match>
-              </Switch>
-
-              <Show when={submitError()}>
-                {(err) => (
-                  <Notice tone="caution" data-subscription-form-error="true">
-                    {err()}
-                  </Notice>
-                )}
-              </Show>
-
-              <Button
-                size="sm"
-                variant="primary"
-                type="submit"
-                disabled={!canEdit() || !draftResult().ok}
-                class="w-full"
-              >
-                {tr("Create Subscription")}
-              </Button>
-            </div>
-          </Card>
-        </form>
-      </Show>
-
+      <p class="ap-help">{tr("Ask the Coordinator in chat to propose a watch.")}</p>
       <Show
         when={props.subscriptions.length > 0}
         fallback={
@@ -837,6 +572,260 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           </For>
         </ul>
       </Show>
+      <details
+        data-manual-subscription-disclosure="true"
+        open={showForm()}
+        onToggle={(e) => {
+          setShowForm(e.currentTarget.open);
+          if (e.currentTarget.open) selectSource(draft().source);
+        }}
+      >
+        <summary class="cursor-pointer">{tr("Manual setup")}</summary>{" "}
+        <p class="ap-help">
+          {tParts(
+            "Wake this project’s {coordinator} automatically. Local Cron schedules are trusted by default. One-shot PR watches from the Coordinator are also trusted because they carry only counts and states. Both can start Workers automatically. Other GitHub PR, GitHub CI and Slack events are UNTRUSTED. The Coordinator can investigate them, but needs your approval before starting Workers.",
+            { coordinator: <strong>Coordinator</strong> },
+          )}
+        </p>
+        <Show when={!props.canManage}>
+          <p class="px-2.5 py-1.5">
+            {tr("You can manage subscriptions from the host or a device with full access.")}
+          </p>
+        </Show>
+        <Show when={canEdit()}>
+          <div class="space-y-1.5">
+            <p>{tr("Starter recipes · Select one to review before creating")}</p>
+            <div class="flex flex-wrap gap-1.5">
+              <For each={STARTER_RECIPES}>
+                {(recipe) => (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
+                    type="button"
+                    data-cron-recipe={
+                      recipe.draft.source === "cron" ? recipe.draft.schedule : undefined
+                    }
+                    onClick={() => {
+                      setDraft({ ...recipe.draft, repo: repos()[0] ?? "" });
+                      setShowError(false);
+                    }}
+                  >
+                    {recipe.label}
+                  </Button>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
+        <Show when={canEdit()}>
+          <form aria-label={tr("Create Subscription")} onSubmit={handleSubmit}>
+            <Card padding="sm">
+              <div class="relative isolate space-y-2">
+                <div class="grid grid-cols-2 gap-2">
+                  <FieldLabel class="space-y-0.5">
+                    <span>{tr("Source")}</span>
+                    <Select
+                      aria-label={tr("Subscription Source")}
+                      value={draft().source}
+                      onChange={(ev) => selectSource(ev.currentTarget.value as SubscriptionSource)}
+                      class="w-full"
+                    >
+                      <For each={ALL_SUBSCRIPTION_SOURCES}>
+                        {(source) => (
+                          <option value={source}>{formatSubscriptionSourceLabel(source)}</option>
+                        )}
+                      </For>
+                    </Select>
+                  </FieldLabel>
+                  <FieldLabel class="space-y-0.5">
+                    <span>{tr("Name (optional)")}</span>
+                    <Input
+                      type="text"
+                      aria-label={tr("Subscription Name")}
+                      placeholder={tr("Auto-named")}
+                      value={draft().name}
+                      onInput={(ev) => patchDraft({ name: ev.currentTarget.value })}
+                      class="w-full"
+                    />
+                  </FieldLabel>
+                </div>
+
+                <Show when={draftIsExternal()}>
+                  <Notice tone="danger" class="flex items-start gap-1.5">
+                    <UntrustedBadge />
+                    <span>
+                      {tr(
+                        "Text from this source is authored outside this machine. Worker spawns and arena forks it triggers always wait for explicit human approval.",
+                      )}
+                    </span>
+                  </Notice>
+                </Show>
+
+                <Show when={draft().source === "github_pr" || draft().source === "github_ci"}>
+                  <Show when={repos().length > 1}>
+                    <div class="flex flex-wrap gap-1">
+                      <For each={repos()}>
+                        {(repo) => (
+                          <Button
+                            size="sm"
+                            variant={draft().repo === repo ? "primary" : "secondary"}
+                            class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
+                            type="button"
+                            aria-pressed={draft().repo === repo}
+                            onClick={() => patchDraft({ repo })}
+                          >
+                            {repo}
+                          </Button>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Input
+                    type="text"
+                    aria-label={tr("GitHub Repository")}
+                    placeholder="owner/name"
+                    value={draft().repo}
+                    onInput={(ev) => patchDraft({ repo: ev.currentTarget.value })}
+                    class="w-full"
+                  />
+                  <p class="ap-help">
+                    {tr(
+                      "Polls via local gh CLI every 60s · Only new events after creation trigger.",
+                    )}
+                  </p>
+                </Show>
+                <Switch>
+                  <Match when={draft().source === "github_pr"}>
+                    <fieldset aria-label={tr("GitHub PR Events")} class="flex flex-wrap gap-2.5">
+                      <For each={GITHUB_PR_EVENT_OPTIONS}>
+                        {(option) => (
+                          <FieldLabel class="flex items-center gap-1 select-none">
+                            <Input
+                              type="checkbox"
+                              aria-label={tr("PR Event: {p0}", { p0: option.label })}
+                              checked={draft().prEvents.includes(option.value)}
+                              onChange={(ev) =>
+                                togglePrEvent(option.value, ev.currentTarget.checked)
+                              }
+                            />
+                            {option.label}
+                          </FieldLabel>
+                        )}
+                      </For>
+                    </fieldset>
+                  </Match>
+                  <Match when={draft().source === "github_ci"}>
+                    <Input
+                      type="text"
+                      aria-label={tr("CI Branch")}
+                      placeholder={tr("Branch (optional, default branch)")}
+                      value={draft().branch}
+                      onInput={(ev) => patchDraft({ branch: ev.currentTarget.value })}
+                      class="w-full"
+                    />
+                  </Match>
+                  <Match when={draft().source === "slack"}>
+                    <p class="ap-help break-words">
+                      {tr(
+                        "For Slack Socket Mode, start the AnyProjects daemon with ANYPROJECTS_SLACK_APP_TOKEN (xapp-…) and ANYPROJECTS_SLACK_BOT_TOKEN (xoxb-…). Find the Channel ID (C…) at the bottom of Slack channel details.",
+                      )}
+                    </p>
+                    <Input
+                      type="text"
+                      aria-label={tr("Slack Channel ID")}
+                      placeholder="C0123456789"
+                      value={draft().channelId}
+                      onInput={(ev) => patchDraft({ channelId: ev.currentTarget.value })}
+                      class="w-full"
+                    />
+                    <FieldLabel class="flex items-center gap-1.5 select-none">
+                      <Input
+                        type="checkbox"
+                        aria-label={tr("Slack Mentions Only")}
+                        checked={draft().mentionOnly}
+                        onChange={(ev) => patchDraft({ mentionOnly: ev.currentTarget.checked })}
+                      />
+                      {tr("Only messages that mention the bot")}
+                    </FieldLabel>
+                  </Match>
+                  <Match when={draft().source === "cron"}>
+                    <FieldLabel class="flex items-center gap-1.5">
+                      <Input
+                        type="checkbox"
+                        checked={draft().onlyWhenChanged ?? true}
+                        onChange={(ev) => patchDraft({ onlyWhenChanged: ev.currentTarget.checked })}
+                      />
+                      {tr("Only wake when project or repo state changed (0 tokens when idle)")}
+                    </FieldLabel>
+                    <div class="flex flex-wrap gap-1">
+                      <For each={presets}>
+                        {([label, schedule]) => (
+                          <Button
+                            size="sm"
+                            variant={draft().schedule === schedule ? "primary" : "secondary"}
+                            class="max-w-full h-auto py-1.5 whitespace-normal text-left wrap-anywhere"
+                            type="button"
+                            aria-pressed={draft().schedule === schedule}
+                            onClick={() => patchDraft({ schedule })}
+                          >
+                            {tr(label)}
+                          </Button>
+                        )}
+                      </For>
+                    </div>
+                    <Input
+                      type="text"
+                      aria-label={tr("Cron Schedule")}
+                      aria-invalid={!cronValid()}
+                      placeholder={tr("min hour day-of-month month day-of-week")}
+                      value={draft().schedule}
+                      onInput={(ev) => patchDraft({ schedule: ev.currentTarget.value })}
+                      class="w-full"
+                    />
+                    <Badge
+                      tone={cronValid() ? "success" : "danger"}
+                      data-cron-valid={cronValid() ? "true" : "false"}
+                    >
+                      {cronValid()
+                        ? describeCronSchedule(draft().schedule)
+                        : tr("Invalid: use 5 numeric fields")}
+                    </Badge>
+                    <Textarea
+                      rows={2}
+                      aria-label={tr("Cron Prompt")}
+                      placeholder={tr(
+                        "Prompt delivered to the Coordinator when the schedule fires",
+                      )}
+                      value={draft().prompt}
+                      onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })}
+                      class="w-full resize-y"
+                    />
+                  </Match>
+                </Switch>
+
+                <Show when={submitError()}>
+                  {(err) => (
+                    <Notice tone="caution" data-subscription-form-error="true">
+                      {err()}
+                    </Notice>
+                  )}
+                </Show>
+
+                <Button
+                  size="sm"
+                  variant="primary"
+                  type="submit"
+                  disabled={!canEdit() || !draftResult().ok}
+                  class="w-full"
+                >
+                  {tr("Create Subscription")}
+                </Button>
+              </div>
+            </Card>
+          </form>
+        </Show>
+      </details>
     </section>
   );
 }

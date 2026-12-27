@@ -13,7 +13,7 @@
 | プロジェクト一覧 | `aside#ap-left`、「プロジェクトの切り替え」、「プロジェクトを閉じる」 | 未所属のチャット、プロジェクトごとの Coordinator・チャット・Worker、比較、リマインダー、自動トリガー、設定、接続状態 |
 | Space | `main[data-space-view="true"]`、`#ap-right #tab-thread` | アクティブな全プロジェクトと選択したエージェントの会話 |
 | 作業領域 | `main[data-thread-id]`、「プロジェクトのチャット」または「Arena の分割比較」 | 目標、会話、進捗、入力欄、比較画面 |
-| プロジェクト詳細 | `aside#ap-right:not([hidden])`、「プロジェクト詳細の切り替え」、「詳細を閉じる」 | 受信トレイ、Tasks、Context、変更、検証。設定は別のタブ群を使う |
+| プロジェクト詳細 | `aside#ap-right:not([hidden])`、「プロジェクト詳細の切り替え」、「詳細を閉じる」 | 要対応と証拠。設定から Tasks と Context を開く |
 | チャットの整理 | 「新規チャット」、「プロジェクトに追加」、「チャットを移動」、`[data-chat-item="true"]` | 下書きの作成、移動、プロジェクトからの取り外し |
 | アーカイブとゴミ箱 | 「チャット操作」、「プロジェクト操作」、「アーカイブ」、「ゴミ箱」 | 名前変更、アーカイブ、削除時のチャット保持、30日以内の復元 |
 | 新規プロジェクト | 「新規プロジェクト」という名前の `dialog[open]` | リポジトリのパス、名前の候補、任意のエンジンとベースブランチ |
@@ -33,7 +33,7 @@
 - 入力欄: `textbox`（`main textarea`）と `button` の `"Send"`。実行中は `"Stop Turn"` も使える。
 - 承認操作: `button` の `"Approve"` と `button` の `"Deny"` が `Permission Approval Tray` 内にある。
 - エージェントの質問とフォーム: 入力欄の上の `section[aria-label="Agent question"][data-elicitation-dock]`（`button[data-elicitation-option]`、`button[data-elicitation-custom-toggle]`、`input[data-elicitation-input]`、`button[data-elicitation-action="accept" | "decline" | "cancel"]`）、回答結果 `[data-settled-elicitation]`、受信トレイの判断から移動する `button[data-elicitation-jump]`（`"Answer in thread"`）。
-- プロジェクトのタブ: `#ap-right [role="tablist"]` で「受信トレイ」、「Tasks」、「Context」、「変更」、「検証」を開く。「プロジェクト設定」で「一般」、「自動トリガー」、「リモート接続」を開く。「プロジェクト詳細に戻る」で直前のタブに戻る。
+- プロジェクトのタブ: `#ap-right [role="tablist"]` で「要対応」と「証拠」を開く。「プロジェクト設定」で「Tasks」、「Context」、「一般」、「自動トリガー」、「リモート接続」を開く。「プロジェクト詳細に戻る」で直前のタブに戻る。
 - 受信トレイの特権要求は `[data-privileged-command-tray] [data-privileged-command-card]` で個別に確認する。`privilegedCommandControlsValid` と `exercisesPrivilegedCommand` で操作と秘密欄を検査する。
 - Task Board の操作: `section` `"Shared Task Board"`、`button` `"Kanban View"`／`"List View"`、`checkbox` `"Show Cancelled Tasks"`、`select` `"Task Status: <title>"`、`button` `"Open Thread"`。
 - Shared Context の操作: `section` `"Shared Context"`、`searchbox`「プロジェクトの Context を検索」、`button`「更新の提案」→ `section` `"Worker Proposals Queue"`（`button` `"Accept"`／`"Reject"`）、`group` `"Context Document Selector"`（`Goal`、`Architecture`、`Decisions`、`Discoveries`）、`textbox` `"Context Entry Title"`／`"Context Entry Body"`、`button` `"Append Entry"`。
@@ -87,12 +87,12 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 
 - [Space のフロアとスレッドドロワー](./space-view.md)
 - [チャットとストリーミング履歴](./workspace-chat.md)
-- [承認トレイとデーモンの稼働情報](./permission-tray.md)
+- [承認トレイとデーモンの稼働情報](./inspector-and-permissions.md)
 - [エンジンの切り替えとスレッド管理](./engine-switching.md)
 - [差分ビューア、Worktree の競合とプルリクエスト](./diff-and-pr.md)
 - [Shared Task Board](./task-board.md)
 - [Shared Context と自律実行の制御](./shared-context.md)
-- [`/btw` などのスラッシュコマンドとリマインダー](./btw-and-reminders.md)
+- [`/btw` などのスラッシュコマンドとリマインダー](./workspace-chat.md)
 - [Arena のプレビュー、要約、採用判断とフェイルオーバー](./arena-and-failover.md)
 - [自動トリガー、外部要求の承認、リモートペアリングとデーモンのドレイン](./subscriptions-and-remote.md)
 - [モバイル連携（Android・iOS の E2EE シェル）](./mobile-companion.md)
@@ -104,7 +104,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 
 ## 形式検証の閲覧
 
-プロジェクト詳細（モバイルは作業）から検証（`#tab-verify`）を開く。検出後はヘッダーのショートカットも表示される。変更の検証結果カードから「形式仕様」でも開ける。リポジトリまたは Worker を選び、TLA+、Lean 4、UI と機能マップ、境界を切り替える。拡大画面で図の拡大や遷移の確認ができる。Escape で閉じる。英語表示時のタブ、ショートカット、パネル、対象選択欄のセレクタは `[role="tab"][aria-label="Verify"]`、`button[aria-label="Verify"]`、`section[aria-label="Formal verification"]`、`select[aria-label="Verification source"]`。拡大画面、ズーム、遷移選択のセレクタは `dialog[aria-label="Formal verification viewer"][open]`、`button[aria-label="Zoom in"]`、`select[aria-label="Inspect transitions"]`。
+証拠（`#tab-diff`）で[形式検証](./formal-verification.md)を開く。リポジトリまたは Worker を選び、TLA+、Lean 4、UI と機能マップ、境界を切り替える。拡大画面で図の拡大や遷移の確認ができる。Escape で閉じる。英語表示時のタブ、ショートカット、パネル、対象選択欄のセレクタは `#tab-diff`、`[data-evidence-verification] summary`、`section[aria-label="Formal verification"]`、`select[aria-label="Verification source"]`。拡大画面、ズーム、遷移選択のセレクタは `dialog[aria-label="Formal verification viewer"][open]`、`button[aria-label="Zoom in"]`、`select[aria-label="Inspect transitions"]`。
 
 全体診断は `[data-verify-diagnose-all]`、個別診断は 0 件の `[data-verify-layer]` を選び `[data-verify-propose-layer]` で依頼する。Coordinator に送った依頼文と層別件数を確認する。送信できない理由は `[data-verify-onboarding-disabled-reason]` に表示される。Worker 表示では `[data-verify-switch-main]` で戻る。Git 未接続なら `[data-verify-open-settings]` から設定を開き、`[data-settings-open-verify]` で戻る。
 
@@ -118,7 +118,7 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | --- | --- | --- | --- | --- | --- |
 | ナビゲーション | プロジェクト | ヘッダーからプロジェクト一覧を開く | #ap-left | README.md | threePaneShellIntegrity |
 | ナビゲーション | Worker | プロジェクトを展開して Worker を確認する | [data-worker-count] | workspace-chat.md | workerCountsMatchSidebar |
-| ナビゲーション | リマインダー | 延期した Worker をサイドバーから探す | [data-reminder-thread] | btw-and-reminders.md | exercisesReminders |
+| ナビゲーション | リマインダー | 延期した Worker をサイドバーから探す | [data-reminder-thread] | workspace-chat.md | exercisesReminders |
 | ナビゲーション | 自動トリガー | 設定から自動トリガーを開く | #ap-right[data-panel="subs"] | subscriptions-and-remote.md | exercisesSubscriptionsPanel |
 | ナビゲーション | リモート接続 | 設定からリモート接続を開く | [data-remote-access-panel] | subscriptions-and-remote.md | exercisesRemotePairingAndDrain |
 | 作業領域 | Space | サイドバーで Space、またはプロジェクトで「Space で表示」を選ぶ | main[data-space-view="true"] | space-view.md | exercisesSpaceView |
@@ -128,11 +128,11 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | 作業領域 | モデル選択 | 入力欄のモデル名を押す | dialog.ap-model-dialog | engine-switching.md | exercisesEngineOrThreadInteraction |
 | 作業領域 | Compare | 比較を開始し、進捗から開く | main[data-arena-view] | arena-and-failover.md | exercisesArenaSplitView |
 | 作業領域 | エージェントの質問 | 質問が届くと入力欄の上に表示される | [data-elicitation-dock] | elicitation.md | exercisesElicitationResolution |
-| プロジェクト詳細 | 受信トレイ | プロジェクト詳細から受信トレイを開く | #ap-right[data-panel="inspector"] | permission-tray.md | exercisesDecisionQueueAndEvidenceCard |
+| プロジェクト詳細 | 要対応 | プロジェクト詳細から要対応を開く | #ap-right[data-panel="inspector"] | inspector-and-permissions.md | exercisesDecisionQueueAndEvidenceCard |
 | プロジェクト詳細 | Tasks | Tasks で作業一覧を開く | [data-task-board-view] | task-board.md | exercisesTaskBoardTab |
 | プロジェクト詳細 | Context | Context で共有資料を開く | #ap-right[data-panel="context"] | shared-context.md | exercisesSharedContextProposals |
-| プロジェクト詳細 | 変更 | 変更で差分を確認する | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
-| プロジェクト詳細 | 検証 | 検証から導入する層の診断を依頼する | #ap-right[data-panel="verify"] | README.md | exercisesVerificationOnboarding |
+| プロジェクト詳細 | 証拠 | 証拠で差分を確認する | #ap-right[data-panel="diff"] | diff-and-pr.md | exercisesDiffAndPrTab |
+| プロジェクト詳細 | 検証 | 検証から導入する層の診断を依頼する | #ap-right [data-evidence-verification][open] | formal-verification.md | exercisesVerificationOnboarding |
 | プロジェクト詳細 | 設定 | 設定と状態を開く | #ap-right[data-panel="settings"] | README.md | - |
 
 ### 画面遷移
@@ -152,14 +152,14 @@ node verification/bombadil/harness-server.mjs --dist apps/web/dist --port 43199
 | 設定 | 自動トリガーを選択 | 自動トリガー |
 | 設定 | リモート接続を選択 | リモート接続 |
 | チャット | メッセージを入力 | 入力欄 |
-| チャット | 詳細から受信トレイを開く | 受信トレイ |
+| チャット | 詳細から要対応を開く | 要対応 |
 | チャット | 詳細から Tasks を開く | Tasks |
 | チャット | 詳細から Context を開く | Context |
-| チャット | 詳細から変更を開く | 変更 |
-| チャット | 詳細から検証を開く | 検証 |
+| チャット | 詳細から証拠を開く | 証拠 |
+| チャット | 証拠から検証を開く | 検証 |
 | 入力欄 | モデル名を選択 | モデル選択 |
 | 入力欄 | Compare で比較を開始 | Compare |
-| 受信トレイ | 比較を開く | Compare |
+| 要対応 | 比較を開く | Compare |
 | Tasks | 候補を比較 | Compare |
 | Tasks | 会話を開く | チャット |
-| 変更 | 検証結果から形式仕様を開く | 検証 |
+| 証拠 | 検証結果から形式仕様を開く | 検証 |

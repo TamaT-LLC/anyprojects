@@ -640,7 +640,7 @@ const fixture = `
 import {render} from "solid-js/web";
 import {createSignal} from "solid-js";
 import {SpaceAvatarSettingsDialog} from "./components/space/SpaceAvatarSettingsDialog";
-import {WorkspaceHeader} from "./components/WorkspaceHeader";
+import {WorkspaceHeader,createWorkspacePanels} from "./components/WorkspaceHeader";
 import {createStore} from "solid-js/store";
 import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
 import {setLocalePreference} from "./i18n/index";
@@ -1449,13 +1449,25 @@ if(visual.includes("-")){
   if(location.hash==="#stage")return;
   const narrow=document.createElement("main");
   narrow.style.width="420px";document.body.append(narrow);
-  const closeHeader=render(()=><WorkspaceHeader connected focusedProjectName="Studio" panels={{left:()=>true,right:()=>true}} space={{open:()=>true,queue:()=>[1],effectiveRenderer:()=>"3d",motion:()=>"eco"}}/>,narrow);
+  let panels;const closeHeader=render(()=>{panels=createWorkspacePanels();return <WorkspaceHeader connected focusedProjectName="Studio" panels={panels} space={{open:()=>true,queue:()=>[1],effectiveRenderer:()=>"3d",motion:()=>"eco"}}/>},narrow);
+  panels.open("right"); assert(panels.right(),"drawer starts open");
+  const view=narrow.querySelector("details[data-space-view-menu]");
+  assert(view&&!view.open,"View starts closed");
+  view.querySelector("summary[data-space-view-trigger]").click();
+  assert(view.open,"View opens");
   for(const selector of ["data-space-next-attention","data-space-open-avatars","data-space-renderer-mode","data-space-motion-mode","data-open-details","data-exit-space"]){
     const button=narrow.querySelector("["+selector+"]");
     assert(button.offsetWidth>0&&button.getBoundingClientRect().right<=narrow.getBoundingClientRect().right+1,"narrow "+selector);
   }
   const nav=narrow.querySelector("nav"),header=nav.closest("header")
   assert(Math.abs(nav.getBoundingClientRect().right-header.getBoundingClientRect().right+parseFloat(getComputedStyle(header).paddingRight))<=1,"details alignment")
+  const trigger=view.querySelector("summary");
+  assert(trigger.offsetHeight===narrow.querySelector("[data-space-next-attention]").offsetHeight,"aligned View");
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",cancelable:true}));
+  assert(!view.open&&panels.right()&&document.activeElement===trigger,"Escape closes only View");
+  trigger.click();
+  narrow.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));
+  assert(!view.open&&panels.right(),"outside dismisses View");
   closeHeader();narrow.remove();
   checkYouWalk();
   if(location.hash==="#walk")return;

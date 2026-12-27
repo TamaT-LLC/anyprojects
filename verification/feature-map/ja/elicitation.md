@@ -23,5 +23,5 @@
 | 表示箇所 | 安定したセレクタ・ARIA | 動作 |
 | --- | --- | --- |
 | 履歴の回答カード | `[data-settled-elicitation]`（`data-elicitation-status`、`data-elicitation-delivery-status`） | 対応する `ToolCallCard` またはターン境界の下に表示する。秘密の回答は `[REDACTED]`（`[data-redacted="true"]`）で隠す。`[data-elicitation-delivery-notice="true"]` を表示するのは `deliveryStatus` が `"failed"` または `"unconfirmed"` の場合に限る。 |
-| 別の会話への `NextAction` | `button.ap-approval[data-priority="question"]` | 同じプロジェクトの別の会話に未回答の質問があると入力欄の上に現れる。押すとその会話に移り、`[data-elicitation-dock]` にフォーカスする。 |
-| 受信トレイの判断カード | `article[data-decision-card][data-decision-kind="question"] button[data-elicitation-jump]` | 「会話で回答」で対象の `ElicitationPromptDock` に移る。「質問をスキップ」（`button[data-decision-option="decline"]`）は `ResolveElicitation(action: "decline")` に処理を委ねる。表示言語にかかわらず、`[data-decision-kind="question"] button[data-elicitation-jump]` を使って確認できる。 |
+| 別の会話への `NextAction` | `[data-next-action-card] button[data-priority="question"]` | 同じプロジェクトの別の会話に未回答の質問があると入力欄の上に現れる。押すと「要対応」（`#tab-inspector`）を開く。 |
+| 要対応の判断カード | `article[data-decision-card][data-decision-kind="question"] button[data-elicitation-jump]` | 「会話で回答」で対象の `ElicitationPromptDock` に移る。「質問をスキップ」（`button[data-decision-option="decline"]`）は `ResolveElicitation(action: "decline")` に処理を委ねる。表示言語にかかわらず、`[data-decision-kind="question"] button[data-elicitation-jump]` を使って確認できる。 |

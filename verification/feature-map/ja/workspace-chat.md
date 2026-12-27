@@ -5,7 +5,7 @@
 ## 機能の詳細
 
 - 初回起動時または「新規チャット」を選んだ後に `main [data-welcome="true"] textarea[aria-label="Message"]` へ入力できる。最初の送信で履歴が作成される。選択中の会話は `main[data-thread-id]` で識別する。
-- 「新規プロジェクト」は名前だけで作成できる。フォルダごとに「リポジトリを追加」と「このフォルダを追加」を使い、「メインに設定」で Git リポジトリまたはローカルフォルダを既定にする。Worker はローカルフォルダを直接編集し、変更タブにはパスとマニフェストの検証結果を表示する。例文は下書きに入る。目標を保存して「この目標を計画」で並行作業を依頼できる。
+- 「新規プロジェクト」は名前だけで作成できる。フォルダごとに「リポジトリを追加」と「このフォルダを追加」を使い、「メインに設定」で Git リポジトリまたはローカルフォルダを既定にする。Worker はローカルフォルダを直接編集し、証拠タブにはパスとマニフェストの検証結果を表示する。例文は下書きに入る。目標を保存して「この目標を計画」で並行作業を依頼できる。
 - 全メッセージに `data-message-id`、`data-message-role`、`data-message-status` が付く。同じターン内で連続して完了したツールは展開可能な1行にまとめる。失敗、実行中、キャンセルのツールは個別に残す。権限があれば実行中に「ターンの停止」を使える。中断した空のメッセージは表示しない。中断、失敗、空のまま完了したターンには `button[data-turn-resume-button]` または `button[data-turn-retry-button]` のある復旧用バナーをその場に表示する。完了した Worker は `button[data-archive-worker]` で個別に、`button[data-cleanup-completed-workers]` でまとめてアーカイブできる。再起動で中断した待機中のスレッドには `"Interrupted"` を表示し、`"Idle"` とは区別する。発言を特定する属性は `[data-message-id]`。
 - 「プロジェクトの進捗」には実行中、待機中、対応が必要な作業が表示される。該当項目がなくなれば進行中の Arena の比較ボタンだけが残る。作業を選ぶとその会話を開き、「変更」ならその場で確認できる。Arena は「Compare」から開く。チャット内に表示する進行中の比較は入力欄の上の操作を含めて最大2件。「Tasks ですべての比較を表示」で一覧全体を開ける。
 - 「受信トレイ」はプロジェクト内で人の判断を待つ件数を Coordinator の処理待ち件数とは独立して数える。メインの入力欄では一度に1つだけ操作を提案する。優先順位は承認、利用上限、入力、比較、作業のレビュー、更新の提案の順。
@@ -101,3 +101,44 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 ### 静かな背景確認
 
 連続した silent ターンは閉じた `details[data-silent-turn-group="true"]` にまとめる。1件なら要約があれば表示する。開くと入力・ツール・返答を確認できる。**これは知らせてほしかった**（`[data-flag-silent-turn]`）は各ターン1回。直近50件の背景ターンで2件の希望が集まると briefing への変更を提案する。新規 Cron では「プロジェクトかリポジトリに変更があるときだけ起動（変更なしなら 0 トークン）」を選べる。
+
+## 入力とクイック操作
+
+`[data-next-action-card]` は `.ap-composer` の直前に最大 1 件。権限表示を押して `select[data-permission-mode-select]` の適用範囲を確認する。⌘K / Ctrl+K と `[data-open-command-palette]` の両方から Shared Context、Task Board、Compare を開く。/compare と /arena の候補でも同じダイアログを確認する。
+
+## `/btw` などのスラッシュコマンドとリマインダー
+
+### 機能の詳細
+
+- `slash-command-composer` は入力欄のコマンドを純粋なパーサー（`apps/web/src/slash-commands.ts`）で判定する。対象は `/btw [--engine <id>] [--read-only] [--from <threadId>] <prompt>`、`/ask [--engine <id>] <question>`（読み取り専用の別名）、`/fork [--engine <id>] [title]`、`/arena <engine1,engine2,...> <prompt>`。入力欄の上に候補を表示する（`section[aria-label="Slash Command Hints"]`）。
+- `btw-timeline-chips` は Coordinator の履歴に、並行して進めた作業の完了を小さな `btwChip` ボタン（`button[data-btw-chip-id]`）で表示する。`/btw` マーク、`EngineBadge`、任意の `read-only` バッジ、リアルタイムの `ThreadStatusDot` と状態表示、件名を含む。Coordinator を起動したり待たせたりせず、1クリックで作成した Worker の会話に移れる。
+- `worker-remind-later` は Worker の会話で `section[aria-label="Remind Later"]` を `RightInspector` に表示する。プリセット（`+15m`、`+1h`、`Tomorrow 9:00`）を選ぶと `ScheduleReminder` を送信する。
+- `reminders-sidebar-section` は `reminded` の Worker を稼働中の一覧から専用の `section[aria-label="Reminders"]` に移す。`LeftSidebar` には予定時刻、任意のメモ、会話へのリンク、`"Wake"`（`CancelReminder`）ボタンが表示される。
+
+### 利用者の操作手順
+
+1. Coordinator の入力欄で「コマンド」を開いてスラッシュコマンド（`/btw`、`/ask`、`/fork`、`/arena`）を選ぶか、`/btw --engine codex --read-only Check token expiry` と入力して `Enter` を押す。
+2. Coordinator のターンが始まらず履歴に小さな `btwChip` カードが現れることを確認する。クリックして `/btw` の Worker の会話を開く。
+3. `LeftSidebar` で任意の Worker を選び、`RightInspector` の「受信トレイ」で `+15m`、`+1h`、`Tomorrow 9:00` のいずれかを `"Remind Later"` から選ぶ。
+4. Worker が `Workers` から `Reminders` に移ったことを `LeftSidebar` で確認し、`"Wake"` で直ちに稼働中の一覧へ戻す。
+
+### 検証環境での操作手順
+
+- 前提条件
+  - `verification/bombadil/harness-server.mjs` に接続し、`proj-harness-01` を選択しておく。
+  - 初期データの `thread-reminded-01`（`"Worker — Deferred Audit"`、`status: reminded`）が `section[aria-label="Reminders"]` にある。
+- シナリオ1: `/btw` と `/ask` を並行して依頼する
+  1. `/btw --engine codex --read-only Check Phase 4 chip rendering` を `main textarea` に入力し、`"Send"` を押す。
+  2. `harness-server.mjs` が `btw_spawned` を増やし、Coordinator のターンを作らずに `thread.upserted` と `btw.spawned` を配信することを確認する。Coordinator の履歴の `button[data-btw-chip-id]` には `data-btw-readonly="true"` が付く。
+- シナリオ2: リマインダーの解除と再設定
+  1. プロジェクト一覧が閉じていれば開く。`[data-reminder-thread="thread-reminded-01"]` を `section[aria-label="Reminders"]` 内で探し、`button[data-reminder-wake]` を押す。
+  2. `harness-server.mjs` が `reminders_cancelled` を増やし、`thread.upserted` を `status: "idle"` で配信すると、会話が稼働中の一覧に戻ることを確認する。
+  3. Worker の「受信トレイ」で `button[data-remind-preset="15m"]` を押し、`reminders_scheduled` が増えて Worker が `Reminders` に再表示されることを確認する。
+
+### 不変条件と注意点
+
+- Bombadil の検査項目: `exercisesBtwSlashCommand`、`exercisesReminders`、`threePaneShellIntegrity`、`noDuplicateMessageIds`、`noNaNOrUndefinedText`、`noConsoleErrors`、`noUncaughtExceptions`。
+- `/btw` では Coordinator を起動しない。`BtwRequested` は Coordinator のターンを開始せず、履歴に `user` の発言も挿入しない。追加するのは `btwChip` だけである。
+- 時刻の表示: `formatReminderTime` は `null` や `NaN` の場合に `"Scheduled"` を返し、`noNaNOrUndefinedText` の違反を防ぐ。
+- 構文エラーの表示: 不正なコマンドは入力欄の近くにヒント（`[data-slash-error="true"]`）を表示し、サーバーの `command.error` バナーは出さない。
+- Coordinator と Worker では、`/compare` を送信ボタンまたは Enter で確定すると Compare が開く。コマンドの後に入力した依頼文は Compare に引き継ぐ。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。

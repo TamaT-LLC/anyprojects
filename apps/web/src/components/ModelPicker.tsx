@@ -171,7 +171,7 @@ export function ModelPicker(props: PickerProps) {
   const threadId = createMemo(() => props.threadId);
   const scope = createMemo(() => props.scope);
   let trigger!: HTMLButtonElement;
-  let effortButton!: HTMLButtonElement;
+
   let search: HTMLInputElement | undefined;
   let request = 0;
   const current = createMemo(() => props.value, undefined, { equals: areModelChoicesEqual });
@@ -421,22 +421,6 @@ export function ModelPicker(props: PickerProps) {
         </Show>
         <Icon name={ChevronDown} size={14} />
       </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        ref={effortButton}
-        class="ap-effort-trigger"
-        aria-label={tr("Reasoning effort, {p0}", { p0: effortName(effort()) })}
-        title={tr("Reasoning effort · {p0}", { p0: effortName(effort()) })}
-        aria-haspopup="dialog"
-        aria-expanded={menu() === "effort"}
-        disabled={props.disabled || levels().length < 2}
-        onClick={() => open("effort")}
-      >
-        <Icon name={Gauge} size={15} />
-        <span class="truncate">{effort() ? effortName(effort()) : tr("Effort")}</span>
-        <Icon name={ChevronDown} size={14} />
-      </Button>
       <Show when={menu() === "model"}>
         <PickerDialog anchor={trigger} title={tr("Choose model")} close={close}>
           <Show
@@ -513,6 +497,21 @@ export function ModelPicker(props: PickerProps) {
                 onInput={(ev) => updateSearch(ev.currentTarget.value)}
                 onKeyDown={key}
               />
+              <Button
+                variant="ghost"
+                size="sm"
+                class="ap-effort-trigger"
+                aria-label={tr("Reasoning effort, {p0}", { p0: effortName(effort()) })}
+                title={tr("Reasoning effort · {p0}", { p0: effortName(effort()) })}
+                aria-haspopup="dialog"
+                aria-expanded={menu() === "effort"}
+                disabled={props.disabled || levels().length < 2}
+                onClick={() => open("effort")}
+              >
+                <Icon name={Gauge} size={15} />
+                <span class="truncate">{effort() ? effortName(effort()) : tr("Effort")}</span>
+                <Icon name={ChevronDown} size={14} />
+              </Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -691,7 +690,7 @@ export function ModelPicker(props: PickerProps) {
         </PickerDialog>
       </Show>
       <Show when={menu() === "effort"}>
-        <PickerDialog anchor={effortButton} title={tr("Reasoning effort")} close={close}>
+        <PickerDialog anchor={trigger} title={tr("Reasoning effort")} close={close}>
           <div class="ap-effort-list ap-scroll">
             <header>{tr("Reasoning effort")}</header>
             <For each={levels()}>

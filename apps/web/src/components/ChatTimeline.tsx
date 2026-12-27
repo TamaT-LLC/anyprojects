@@ -47,7 +47,6 @@ import {
   ScanSearch,
   Shield,
   ShieldAlert,
-  SlidersHorizontal,
   Square,
   SquareTerminal,
   Terminal,
@@ -136,7 +135,7 @@ import { PermissionCard } from "./PermissionCard.js";
 import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.js";
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { TourButton } from "./Tour.js";
-import { Badge, type BadgeProps, Button, Card, CodeWell, Notice } from "./ui/index.js";
+import { Badge, type BadgeProps, Button, Card, CodeWell, Dialog, Notice } from "./ui/index.js";
 
 const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
@@ -457,6 +456,7 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly registerAction?: (fn: ((action: "commands" | "compare") => void) | undefined) => void;
   readonly openSurface?: (id: string) => void;
   readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
   readonly attachmentState?: AttachmentState;
@@ -1755,7 +1755,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
     ),
   );
   const next = createMemo(() =>
-    !props.newChat && props.showApprovalNotice && props.thread
+    !props.newChat && props.showApprovalNotice !== false && props.thread
       ? nextProjectAction(props.activity, props.thread.id)
       : null,
   );
@@ -1959,59 +1959,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
   });
   const displayedSlashError = createMemo(() => slashError() ?? liveSlashValidationError());
 
-  const composerModeSummary = createMemo<{
-    readonly label: string;
-    readonly badgeTone: NonNullable<BadgeProps["tone"]>;
-  } | null>(() => {
-    const exact = exactSlashHint();
-    if (exact) {
-      if (liveSlashValidationError()) {
-        return {
-          label: tr("Invalid {p0} args", { p0: exact.command }),
-          badgeTone: "privileged",
-        };
-      }
-      switch (exact.command) {
-        case "/ask":
-          return {
-            get label() {
-              return tr("Read-only /ask");
-            },
-            badgeTone: "accent",
-          };
-        case "/btw":
-          return {
-            get label() {
-              return tr("Side Worker /btw");
-            },
-            badgeTone: "accent",
-          };
-        case "/fork":
-          return {
-            get label() {
-              return tr("Fork Worker /fork");
-            },
-            badgeTone: "accent",
-          };
-        case "/arena":
-          return {
-            get label() {
-              return tr("Parallel /arena");
-            },
-            badgeTone: "privileged",
-          };
-      }
-    }
-    const partial = partialSlashHint();
-    if (partial) {
-      return {
-        label: tr("Plain prompt (Tab → {p0})", { p0: partial.command }),
-        badgeTone: "neutral",
-      };
-    }
-    return null;
-  });
-
   const isTurnActive = () => isLiveTurn(props.activeTurn);
   const runningTool = createMemo(() => {
     if (!isTurnActive() || props.thread?.status !== "running") return;
@@ -2099,16 +2046,54 @@ export function ChatTimeline(props: ChatTimelineProps) {
     }),
   );
 
+  props.registerAction?.((action) => {
+    if (!canControlThread() || isComposerBlocked() || !props.isConnected) return;
+    if (action === "compare") {
+      if (!isChat() && !props.startingComparison) {
+        closeCommands();
+        setComparing(true);
+      }
+      return;
+    }
+    const mobile = window.matchMedia?.("(width < 640px)")?.matches;
+    setCommandSheet(!!mobile);
+    setShowCommands(true);
+    if (!mobile) composerTextarea?.focus();
+  });
+  onCleanup(() => props.registerAction?.(undefined));
   const filteredCommandOptions = createMemo(() => {
     const tq = triggerQuery();
     const query = tq ? tq.query : manualFilter();
     const prefix = tq ? tq.prefix : null;
-    const options = filterComposerCommandOptions(allCommandOptions(), query, prefix);
+    const compare: ComposerCommandOption = {
+      id: "builtin-compare",
+      name: "Compare",
+      trigger: "/compare",
+      template: "/compare",
+      source: "workspace",
+      category: "workspace",
+      description: `${tr("Compare approaches…")} · /arena`,
+    };
+    const catalog = isChat()
+      ? allCommandOptions()
+      : allCommandOptions().filter((opt) => opt.trigger.toLowerCase() !== compare.trigger);
+    const alias = query.toLowerCase().replace(/^\//, "") === "arena";
+    const available =
+      isChat() || props.startingComparison
+        ? catalog
+        : alias
+          ? catalog.map((opt) =>
+              opt.trigger === "/arena" ? { ...compare, trigger: "/arena" } : opt,
+            )
+          : [...catalog, compare];
+    const options = filterComposerCommandOptions(available, query, prefix);
     const filtered =
       category() === "all" ? options : options.filter((option) => option.category === category());
-    return commandSheet() && !query.trim()
-      ? prioritizeRecentCommands(filtered, recentCommands())
-      : filtered;
+    const ordered =
+      commandSheet() && !query.trim()
+        ? prioritizeRecentCommands(filtered, recentCommands())
+        : filtered;
+    return ordered;
   });
 
   createEffect(() => {
@@ -2122,7 +2107,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
     row?.scrollIntoView({ block: "nearest" });
   };
 
+  const comparePrefix = /^\s*\/compare(?:\s+|$)/i;
+  const confirmCompare = () => {
+    if (props.startingComparison) return;
+    if (attachments.items().length) {
+      setSlashError(tr("Send attachments in a regular message"));
+      return;
+    }
+    const trigger = triggerQuery();
+    if (!commandSheet() && trigger) setDraft(draft().slice(trigger.end).trimStart());
+    else setDraft(draft().replace(comparePrefix, ""));
+    closeCommands();
+    setComparing(true);
+  };
   const selectCommandOption = (option: ComposerCommandOption) => {
+    if (option.id === "builtin-compare") return confirmCompare();
     const nextDraft = applyComposerCommandToDraft(draft(), option);
     setRecentCommands((ids) => [option.id, ...ids.filter((id) => id !== option.id)].slice(0, 4));
     setDraft(nextDraft);
@@ -2697,6 +2696,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       setAwayFromBottom(false);
       return;
     }
+    if (comparePrefix.test(text)) return confirmCompare();
     const { parsed, repoId } = draftRepository();
     if (attachments.items().length && parsed.kind !== "prompt") {
       setSlashError(tr("Send attachments in a regular message"));
@@ -2792,7 +2792,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       const tq = triggerQuery();
       if (chosen) {
         const exactTyped = tq !== null && tq.token.toLowerCase() === chosen.trigger.toLowerCase();
-        if (!exactTyped) {
+        if (chosen.id === "builtin-compare" || !exactTyped) {
           ev.preventDefault();
           selectCommandOption(chosen);
           return true;
@@ -3421,7 +3421,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
       </div>
 
       <Show when={props.thread}>
-        <Show when={currentThreadPrivileged()}>
+        <Show
+          when={
+            next()?.kind !== "privileged" || next()?.id !== currentThreadPrivileged()?.operationId
+              ? currentThreadPrivileged()
+              : undefined
+          }
+        >
           {(command) => (
             <div class="ap-privileged-notice-wrap">
               <Button
@@ -3491,29 +3497,22 @@ export function ChatTimeline(props: ChatTimelineProps) {
               </Show>
             </div>
           </Show>
-          <NextAction
-            next={
-              next()?.kind === "privileged" &&
-              (!isMain() || next()?.id === currentThreadPrivileged()?.operationId)
-                ? null
-                : next()
-            }
-            onOpenPanel={props.onOpenPanel}
-            onSelectArena={props.onSelectArena}
-            onSelectThread={props.onSelectThread}
-            onOpenDiff={props.onOpenDiff}
-          />
           <Show when={pendingThreadElicitations().length > 0 && props.onResolveElicitation}>
             {(onResolve) => (
-              <ElicitationPromptDock
-                elicitations={pendingThreadElicitations()}
-                draftManager={elicitationDraftManager}
-                authContext={props.authContext}
-                isConnected={props.isConnected}
-                isSubmitting={props.isSubmittingElicitation}
-                nowMs={props.circuitNowMs}
-                onResolve={(input) => onResolve()(input)}
-              />
+              <details class="ap-batch mb-2" open={hasPendingSyncElicitation()}>
+                <summary>
+                  {tr("Questions")} · {pendingThreadElicitations().length}
+                </summary>
+                <ElicitationPromptDock
+                  elicitations={pendingThreadElicitations()}
+                  draftManager={elicitationDraftManager}
+                  authContext={props.authContext}
+                  isConnected={props.isConnected}
+                  isSubmitting={props.isSubmittingElicitation}
+                  nowMs={props.circuitNowMs}
+                  onResolve={(input) => onResolve()(input)}
+                />
+              </details>
             )}
           </Show>
           <Show when={canControlThread() && showCommands()}>
@@ -3750,6 +3749,13 @@ export function ChatTimeline(props: ChatTimelineProps) {
               />
             )}
           </Show>
+          <NextAction
+            next={next()}
+            onOpenPanel={props.onOpenPanel}
+            onSelectArena={props.onSelectArena}
+            onSelectThread={props.onSelectThread}
+            onOpenDiff={props.onOpenDiff}
+          />
           <div class="ap-composer" hidden={!canControlThread()}>
             <Show when={hostLabel()}>
               {(host) => (
@@ -3804,177 +3810,133 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <Show when={props.transfer}>
                 <attachments.Picker />
               </Show>
-              <button
-                type="button"
-                class="ap-settings-toggle"
-                aria-label={tr("Composer settings")}
-                title={
-                  props.thread && !props.thread.readOnly
-                    ? permissionTitle()
-                    : tr("Composer settings")
-                }
-                aria-expanded={settingsOpen()}
-                onClick={(event) => {
-                  setSettingsOpen(!settingsOpen());
-                  if (settingsOpen()) {
-                    event.currentTarget
-                      .closest(".ap-controls")
-                      ?.scrollIntoView({ block: "nearest" });
-                  }
-                }}
-              >
-                <Show
-                  when={props.thread && !props.thread.readOnly}
-                  fallback={<Icon name={SlidersHorizontal} size={18} />}
-                >
-                  <PermissionIcon />
-                </Show>
-              </button>
-              <button
-                type="button"
-                class="ap-icon ap-command-toggle"
-                aria-label={tr("Commands")}
-                title={tr("Commands & Skills")}
-                aria-expanded={showCommandPopover() || showCommands()}
-                disabled={!props.isConnected || isComposerBlocked()}
-                onClick={() => {
-                  const nextOpen = !showCommandPopover();
-                  const mobile = window.matchMedia?.("(width < 640px)")?.matches;
-                  if (nextOpen && mobile) {
-                    composerTextarea?.blur();
-                    setCommandSheet(true);
-                    setSettingsOpen(false);
-                  }
-                  setShowCommands(nextOpen);
-                  if (!nextOpen) {
-                    setManualFilter("");
-                  }
-                  if (!mobile) composerTextarea?.focus();
-                }}
-              >
-                <Icon name={Terminal} size={17} />
-                <span class="ap-command-label">{tr("Commands")}</span>
-              </button>
-              <Show when={!isChat() && canControlThread()}>
-                <button
-                  type="button"
-                  class="ap-icon ap-command-toggle ap-open-compare"
-                  aria-label={tr("Compare approaches")}
-                  title={tr("Compare approaches in Arena")}
-                  aria-haspopup="dialog"
-                  disabled={!props.isConnected || isComposerBlocked() || props.startingComparison}
-                  onClick={() => {
-                    setShowCommands(false);
-                    setComparing(true);
-                  }}
-                >
-                  <Icon name={GitCompare} size={16} />
-                  <span class="ap-command-label">
-                    {props.startingComparison ? tr("Starting…") : "Compare"}
-                  </span>
-                </button>
-              </Show>
-              <Show when={props.thread}>
-                {(t) => (
-                  <ModelPicker
-                    scope={t().id}
-                    threadId={props.newChat ? undefined : t().id}
-                    value={{
-                      engine: t().preferredEngine,
-                      model: t().preferredModel ?? null,
-                      effort: t().preferredEffort ?? null,
-                    }}
-                    history={props.modelHistory}
-                    engineUsage={props.engineUsage}
-                    engineCircuits={props.engineCircuits}
-                    usageNowMs={props.circuitNowMs}
-                    disabled={
-                      !props.isConnected ||
-                      !canControlThread() ||
-                      props.switchingModel ||
-                      !!props.startingChat
-                    }
-                    remembered={(engine) =>
-                      appliedConfigByKey()[buildEngineModelDraftKey(t().id, engine)]
-                    }
-                    draft={(engine) =>
-                      props.modelDraftsByKey?.[buildEngineModelDraftKey(t().id, engine)]?.model
-                    }
-                    onDraft={(engine, model) => {
-                      const key = buildEngineModelDraftKey(t().id, engine);
-                      props.onModelDraftChange?.(
-                        key,
-                        model === null
-                          ? null
-                          : { model, effort: appliedConfigByKey()[key]?.effort ?? "" },
-                      );
-                    }}
-                    onChoose={(next) => {
-                      props.onSwitchEngine(next);
-                      composerTextarea?.focus();
-                    }}
-                  />
-                )}
-              </Show>
-              <Show when={props.thread && !props.thread.readOnly}>
-                <div class="ap-permission-field">
-                  <label class="ap-permission-label" for={permissionFieldId}>
-                    {isMain() ? tr("Project permissions") : tr("Permissions")}
-                  </label>
-                  <div class="ap-permission-select">
-                    <PermissionIcon />
-                    <select
-                      class="ap-permission-mode"
-                      id={permissionFieldId}
-                      aria-label={tr("Tool execution permissions")}
-                      aria-describedby={permissionHelpId}
-                      data-permission-mode-select={isMain() ? "project" : "thread"}
-                      title={permissionTitle()}
-                      disabled={modeDisabled()}
-                      value={selectedPermission()}
-                      onChange={(ev) => {
-                        const next = ev.currentTarget.value;
-                        ev.currentTarget.value = selectedPermission();
-                        if (modeDisabled() || !props.thread || next === selectedPermission())
-                          return;
-                        if (isPermissionMode(next)) {
-                          if (isMain()) props.onUpdateProjectSettings?.({ permissionMode: next });
-                          else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
-                        } else if (next === "" && inherits())
-                          props.onUpdateThreadPermissionMode?.(props.thread.id, null);
+              <div class="flex min-w-0 items-center gap-1">
+                {" "}
+                <Show when={props.thread}>
+                  {(t) => (
+                    <ModelPicker
+                      scope={t().id}
+                      threadId={props.newChat ? undefined : t().id}
+                      value={{
+                        engine: t().preferredEngine,
+                        model: t().preferredModel ?? null,
+                        effort: t().preferredEffort ?? null,
                       }}
-                    >
-                      <Show when={inherits()}>
-                        <option value="">{tr("Use project default")}</option>
-                      </Show>
-                      <For each={ALL_PERMISSION_MODES}>
-                        {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
-                      </For>
-                    </select>
-                    <Icon name={ChevronDown} size={14} class="ap-permission-chevron" />
-                  </div>
-                  <p id={permissionHelpId} class="ap-permission-hint">
-                    <Show when={selectedPermission() === ""}>
-                      {permissionModeLabels[projectMode()]}.{" "}
-                    </Show>
-                    <Show when={isMain()}>
-                      {tr("For workers and chats. The Coordinator stays read-only.")}{" "}
-                    </Show>
-                    {permissionModeDescriptions[effectivePermission()]}
-                  </p>
-                </div>
-              </Show>
-              <Show when={composerModeSummary()}>
-                {(mode) => (
-                  <Badge
-                    data-composer-mode="true"
-                    tone={mode().badgeTone}
-                    class="ap-config min-w-0 max-w-full"
+                      history={props.modelHistory}
+                      engineUsage={props.engineUsage}
+                      engineCircuits={props.engineCircuits}
+                      usageNowMs={props.circuitNowMs}
+                      disabled={
+                        !props.isConnected ||
+                        !canControlThread() ||
+                        props.switchingModel ||
+                        !!props.startingChat
+                      }
+                      remembered={(engine) =>
+                        appliedConfigByKey()[buildEngineModelDraftKey(t().id, engine)]
+                      }
+                      draft={(engine) =>
+                        props.modelDraftsByKey?.[buildEngineModelDraftKey(t().id, engine)]?.model
+                      }
+                      onDraft={(engine, model) => {
+                        const key = buildEngineModelDraftKey(t().id, engine);
+                        props.onModelDraftChange?.(
+                          key,
+                          model === null
+                            ? null
+                            : { model, effort: appliedConfigByKey()[key]?.effort ?? "" },
+                        );
+                      }}
+                      onChoose={(next) => {
+                        props.onSwitchEngine(next);
+                        composerTextarea?.focus();
+                      }}
+                    />
+                  )}
+                </Show>
+                <Show when={props.thread && !props.thread.readOnly}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    class="min-w-0"
+                    aria-haspopup="dialog"
+                    data-permission-trigger="true"
+                    aria-expanded={settingsOpen()}
+                    title={permissionTitle()}
+                    onClick={() => setSettingsOpen(true)}
                   >
-                    <span class="truncate">{mode().label}</span>
-                  </Badge>
-                )}
-              </Show>
+                    <Badge
+                      tone={effectivePermission() === "auto_trusted" ? "privileged" : "neutral"}
+                    >
+                      <span class="whitespace-normal">
+                        {effectivePermission() === "auto_trusted"
+                          ? tr("Full Auto")
+                          : effectivePermission() === "auto_worktree"
+                            ? tr("Auto (Worktree)")
+                            : tr("Standard")}{" "}
+                        · {isMain() || selectedPermission() === "" ? tr("Project") : tr("Thread")}
+                      </span>
+                    </Badge>
+                  </Button>
+                  <Dialog
+                    open={settingsOpen()}
+                    title={tr("Permissions")}
+                    onClose={() => setSettingsOpen(false)}
+                  >
+                    <div class="p-3">
+                      <label class="ap-permission-label" for={permissionFieldId}>
+                        {isMain() ? tr("Project permissions") : tr("Permissions")}
+                      </label>
+                      <div class="ap-permission-select">
+                        <PermissionIcon />
+                        <select
+                          class="ap-permission-mode"
+                          id={permissionFieldId}
+                          aria-label={tr("Tool execution permissions")}
+                          aria-describedby={permissionHelpId}
+                          data-permission-mode-select={isMain() ? "project" : "thread"}
+                          title={permissionTitle()}
+                          disabled={modeDisabled()}
+                          value={selectedPermission()}
+                          onChange={(ev) => {
+                            const next = ev.currentTarget.value;
+                            ev.currentTarget.value = selectedPermission();
+                            if (modeDisabled() || !props.thread || next === selectedPermission())
+                              return;
+                            if (isPermissionMode(next)) {
+                              if (isMain())
+                                props.onUpdateProjectSettings?.({ permissionMode: next });
+                              else props.onUpdateThreadPermissionMode?.(props.thread.id, next);
+                            } else if (next === "" && inherits())
+                              props.onUpdateThreadPermissionMode?.(props.thread.id, null);
+                          }}
+                        >
+                          <Show when={inherits()}>
+                            <option value="">{tr("Use project default")}</option>
+                          </Show>
+                          <For each={ALL_PERMISSION_MODES}>
+                            {(mode) => <option value={mode}>{permissionModeLabels[mode]}</option>}
+                          </For>
+                        </select>
+                        <Icon name={ChevronDown} size={14} class="ap-permission-chevron" />
+                      </div>
+                      <p id={permissionHelpId} class="ap-permission-hint">
+                        <Show when={selectedPermission() === ""}>
+                          {permissionModeLabels[projectMode()]}.{" "}
+                        </Show>
+                        <Show when={isMain()}>
+                          {tr("For workers and chats. The Coordinator stays read-only.")}{" "}
+                        </Show>
+                        {permissionModeDescriptions[effectivePermission()]}
+                      </p>
+                      <Button onClick={() => setSettingsOpen(false)}>{tr("Close")}</Button>
+                    </div>
+                  </Dialog>
+                </Show>
+                <Show when={props.thread?.readOnly}>
+                  <Badge>{tr("Read-only")}</Badge>
+                </Show>
+              </div>
               <div class="ap-actions ml-auto flex shrink-0 items-center gap-2">
                 <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
                   {(turn) => (

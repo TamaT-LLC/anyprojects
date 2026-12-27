@@ -324,9 +324,9 @@ export function projectActivity(input: ActivityInput) {
     elicitations.length +
     failovers.length +
     waiting.length +
+    ready.length +
     blockingDecisionsCount;
-  const advisoryAttention =
-    proposals.length + ready.length + review.length + advisoryDecisionsCount;
+  const advisoryAttention = proposals.length + review.length + advisoryDecisionsCount;
   return {
     byId,
     threadSummaries: input.threadSummaries,
@@ -371,9 +371,10 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (privileged)
     return {
       kind: "privileged" as const,
+      priority: "blocking" as const,
       id: privileged.operationId,
       label: tr("Privileged command"),
-      action: tr("Open inbox"),
+      action: tr("Workspace decisions"),
     };
   let permCount = 0;
   let externalCount = 0;
@@ -392,6 +393,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (first)
     return {
       kind: "permission" as const,
+      priority: "blocking" as const,
       id: first.id,
       external: externalCount,
       label: tr(
@@ -426,6 +428,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
     const targetTitle = work.byId.get(chosenElicit.threadId)?.title;
     return {
       kind: "question" as const,
+      priority: "blocking" as const,
       id: chosenElicit.id,
       threadId: chosenElicit.threadId,
       external: externalElicitCount,
@@ -454,6 +457,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (surface)
     return {
       kind: "interactive" as const,
+      priority: "blocking" as const,
       id: surface.id,
       label: `${tr("Interactive Surfaces")} · ${surface.title}`,
       action: tr("Inbox"),
@@ -468,6 +472,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (limit)
     return {
       kind: "limit" as const,
+      priority: "blocking" as const,
       id: limit.id,
       label: tr("An engine reached its usage limit"),
       action: tr("Review options"),
@@ -477,22 +482,42 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (waiting)
     return {
       kind: "input" as const,
+      priority: "blocking" as const,
       id: waiting.id,
       label: `${waitingThreadLabel(waiting)} · ${waiting.title}`,
-      action: tr("Open chat"),
+      action: tr("Workspace decisions"),
     };
   const comparison = work.ready[0];
   if (comparison)
     return {
       kind: "comparison" as const,
+      priority: "blocking" as const,
       id: comparison.id,
       label: comparison.title,
       action: tr("Compare {p0} versions", { p0: comparison.workerThreadIds.length }),
+    };
+  const decisionPriority = (d: Decision) =>
+    classifyAttentionTier({
+      kind: "decision_requested",
+      decisionKind: d.kind,
+      decisionReason: d.reason ?? "",
+    }) === "briefing"
+      ? ("advisory" as const)
+      : ("blocking" as const);
+  const decision =
+    work.decisions?.find((d) => decisionPriority(d) === "blocking") ?? work.decisions?.[0];
+  if (decision)
+    return {
+      kind: "decision" as const,
+      priority: decisionPriority(decision),
+      label: tr("Workspace decisions"),
+      action: tr("Review"),
     };
   const task = work.review[0];
   if (task)
     return {
       kind: "review" as const,
+      priority: "advisory" as const,
       id:
         task.assignedThreadId && work.byId.has(task.assignedThreadId)
           ? task.assignedThreadId
@@ -503,6 +528,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (work.proposals.length)
     return {
       kind: "context" as const,
+      priority: "advisory" as const,
       label: tr(
         work.proposals.length === 1
           ? "{count} proposed update to project context"

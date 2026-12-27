@@ -20,6 +20,7 @@ const fixtureSource = `
 import "./styles.css";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import { ChatTimeline } from "./components/ChatTimeline";
 import { setLocalePreference } from "./i18n/index";
 import { projectActivity } from "./project-activity";
@@ -109,6 +110,15 @@ const modelHistory = {
 const noop = () => {};
 
 function FixtureApp() {
+ let action;
+ const [priority,setPriority]=createSignal(1);
+ window.setPriority=setPriority;
+ const [duplicate,setDuplicate]=createSignal(false);
+ window.setDuplicate=setDuplicate;
+ window.sent=[];
+
+ const select=tab=>{setRightPanel(tab);setRightOpen(true)};
+
   const project = () => ({
     ...baseProject,
     permissionMode: permissionMode(),
@@ -127,11 +137,9 @@ function FixtureApp() {
           </div>
         </aside>
         <main class="ap-main">
-          <div class="ap-header">
-            <h1 class="truncate font-semibold">AnyProjects</h1>
-          </div>
-          <ChatTimeline
-            activity={projectActivity({
+<WorkspaceHeader panels={{left:leftOpen,right:rightOpen,close:()=>setRightOpen(false)}} space={{open:()=>false,canReturn:()=>false}} projectName={baseProject.name} thread={thread()} connected={true} onOpenPanel={select} onComposerAction={a=>action(a)} attention={1} blockingAttention={priority()}/>
+ <ChatTimeline registerAction={fn=>action=fn}
+            activity={{...projectActivity({
               projectId: baseProject.id,
               threads: [thread()],
               tasks: [],
@@ -139,8 +147,8 @@ function FixtureApp() {
               proposals: [],
               permissions: [],
               failovers: [],
-            })}
-            onOpenPanel={noop}
+            }),blockingAttention:1,pendingPrivileged:priority()===1?[{operationId:"op",threadId:"other"}]:[],proposals:[{}],review:priority()===-1?[{title:"Unassigned",assignedThreadId:null}]:[]}}
+            onOpenPanel={select}
             onOpenDiff={noop}
             onSelectArena={noop}
             onSelectThread={noop}
@@ -152,7 +160,7 @@ function FixtureApp() {
             }}
             onUpdateThreadPermissionMode={noop}
             projectName={baseProject.name}
-            showApprovalNotice={false}
+            showApprovalNotice={true}
             startingComparison={false}
             onReconnect={noop}
             projectCount={1}
@@ -199,7 +207,8 @@ function FixtureApp() {
             ]}
             transfer={async () => ({ t: "attachment", ok: true })}
             uploadThreadId={baseThread.id}
-            onSendPrompt={() => true}
+            onSendPrompt={text=>{window.sent.push(text);return true}}
+            commandCatalog={{connected:duplicate(),load:async engine=>({[engine]:{commands:[{trigger:"/CoMpArE",kind:"command",source:"user",name:"Compare",description:"Engine comparison"}]}})}}
             onBtwRequested={noop}
             onForkThread={noop}
             onStartArena={noop}
@@ -508,7 +517,7 @@ class ChromeCdpSession {
 const measureScript = `(() => {
   const main = document.querySelector("main.ap-main");
   const controls = document.querySelector(".ap-controls");
-  const permField = controls.querySelector(".ap-permission-field");
+  const permField = controls.querySelector("[data-permission-trigger]");
   const permSelect = controls.querySelector(".ap-permission-select");
   const permMode = controls.querySelector(".ap-permission-mode");
   const compareBtn = controls.querySelector(".ap-open-compare");
@@ -531,7 +540,7 @@ const measureScript = `(() => {
     ["compare", compareBtn],
     ["model", modelTrigger],
     ["effort", effortBtn],
-    ["permission", permSelect],
+    ["permission", permField],
     ["config", configBadge],
     ["stop", stopBtn],
     ["send", controls.querySelector(".ap-send")],
@@ -553,9 +562,9 @@ const measureScript = `(() => {
     });
   }
 
-  const permSelectRect = permSelect.getBoundingClientRect();
+  const permSelectRect = permField.getBoundingClientRect();
   const permModeStyle = getComputedStyle(permMode);
-  const permModeRect = permMode.getBoundingClientRect();
+
   const permFieldRect = permField.getBoundingClientRect();
   const controlsRect = controls.getBoundingClientRect();
 
@@ -572,7 +581,7 @@ const measureScript = `(() => {
     permissionSelectHeight: Math.round(permSelectRect.height),
     permissionModeOpacity: permModeStyle.opacity,
     permissionModePosition: permModeStyle.position,
-    permissionModeHeight: Math.round(permModeRect.height),
+    permissionModeHeight: permMode.offsetHeight,
     permissionFieldWidth: Math.round(permFieldRect.width),
     permissionFieldVisible: isVisible(permField),
     compareVisible: isVisible(compareBtn),
@@ -587,17 +596,15 @@ const measureScript = `(() => {
 function assertSingleRowDesktop(metrics: LayoutMetrics, label: string) {
   expect(metrics.coarsePointer, `${label}: expected fine pointer`).toBe(false);
   expect(metrics.stopVisible, `${label}: stop button should be visible`).toBe(true);
-  expect(metrics.permissionSelectWidth, `${label}: permission select width`).toBe(36);
-  expect(metrics.permissionModeOpacity, `${label}: desktop permission select opacity`).toBe("0");
-  expect(metrics.permissionModePosition, `${label}: desktop permission select position`).toBe(
-    "absolute",
-  );
+  expect(metrics.permissionFieldVisible).toBe(true);
+  expect(metrics.compareVisible).toBe(false);
+  expect(metrics.effortVisible).toBe(false);
   expect(
     metrics.controlsScrollWidth,
     `${label}: horizontal overflow (${metrics.controlsScrollWidth} > ${metrics.controlsClientWidth}) items=${JSON.stringify(metrics.visibleRowItems.map((i) => ({ s: i.selector, w: Math.round(i.width), r: Math.round(i.right) })))}`,
   ).toBeLessThanOrEqual(metrics.controlsClientWidth);
   expect(metrics.visibleRowItems.length, `${label}: visible controls count`).toBeGreaterThanOrEqual(
-    8,
+    5,
   );
   const baseCenterY = metrics.visibleRowItems[0]?.centerY ?? 0;
   for (const item of metrics.visibleRowItems) {
@@ -676,6 +683,121 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
 
         const measure = () => chrome.evaluate<LayoutMetrics>(measureScript);
 
+        await chrome.evaluate('window.__composerFixture.setLocale("en")');
+        expect(await chrome.evaluate('document.querySelector("#ap-right").hidden')).toBe(true);
+        for (const [priority, tone] of [
+          [1, "privileged"],
+          [0, "inset"],
+        ] as const) {
+          expect(
+            await chrome.evaluate(
+              `window.setPriority(${priority});document.querySelector("[data-next-action-card]").dataset.tone`,
+            ),
+          ).toBe(tone);
+          expect(
+            await chrome.evaluate(
+              'document.querySelector("[data-next-action-card] button").click();document.querySelector("#ap-right").dataset.panel',
+            ),
+          ).toBe("inspector");
+        }
+        expect(
+          await chrome.evaluate(
+            `[ {ctrlKey:true,metaKey:true},{shiftKey:true,metaKey:true},{altKey:true,ctrlKey:true},/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{ctrlKey:true}:{metaKey:true}].every(mods=>window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",cancelable:true,...mods}))&&!document.querySelector("dialog[open]"))`,
+          ),
+        ).toBe(true);
+        for (const [label, tab] of [
+          ["Shared Context", "context"],
+          ["Task Board", "tasks"],
+          ["Subscriptions", "subs"],
+          ["Evidence", "diff"],
+        ]) {
+          const open =
+            tab === "context" || tab === "tasks"
+              ? 'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",...(/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{metaKey:true}:{ctrlKey:true})}))'
+              : 'document.querySelector("[data-open-command-palette]").click()';
+          expect(
+            await chrome.evaluate(
+              `${open};Array.from(document.querySelectorAll("dialog[open] button")).find(b=>b.textContent.includes("${label}")).click();document.querySelector("#ap-right").dataset.panel`,
+            ),
+          ).toBe(tab);
+        }
+        expect(
+          await chrome.evaluate('document.querySelector("[data-permission-trigger]").textContent'),
+        ).toContain("Project");
+        expect(
+          await chrome.evaluate(
+            'window.__composerFixture.setDraft("/");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
+          ),
+        ).not.toBe("/compare");
+        expect(
+          await chrome.evaluate(
+            'window.__composerFixture.setDraft("/arena");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
+          ),
+        ).toBe("/arena");
+        expect(
+          await chrome.evaluate(
+            'window.__composerFixture.setDraft("/compare");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
+          ),
+        ).toBe("/compare");
+        for (const openCompare of [
+          `document.querySelector('[data-command-trigger="/compare"]').click()`,
+          'document.querySelector("[data-open-command-palette]").click();Array.from(document.querySelectorAll("dialog[open] button")).find(b=>b.textContent.includes("Compare")).click()',
+        ]) {
+          await chrome.evaluate(openCompare);
+          await chrome.waitFor(
+            () =>
+              'document.querySelector("dialog[open]")?.textContent.includes("Compare approaches")',
+          );
+          await chrome.evaluate(
+            `document.querySelector('dialog[open] [aria-label="Close dialog"]').click()`,
+          );
+        }
+        expect
+          .soft(
+            await chrome.evaluate(
+              'window.setPriority(-1);document.querySelector("[data-next-action-card] button").click();document.querySelector("#ap-right").dataset.panel',
+            ),
+          )
+          .toBe("tasks");
+        await chrome.evaluate(
+          'window.setPriority(0);window.setDuplicate(true);window.typeCompare=(value="/compare")=>{const field=document.querySelector(".ap-composer textarea");field.value=value;field.dispatchEvent(new Event("input",{bubbles:true}))};window.typeCompare()',
+        );
+        await chrome.waitFor(() => 'document.querySelector("[data-command-trigger]")!==null');
+        expect
+          .soft(
+            await chrome.evaluate(
+              `Array.from(document.querySelectorAll('[data-command-trigger="/compare" i]'), el=>el.dataset.commandTrigger)`,
+            ),
+          )
+          .toEqual(["/compare"]);
+        for (const prompt of ["", "build a parser"]) {
+          for (const submit of [
+            'document.querySelector(".ap-send").click()',
+            'document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
+          ]) {
+            await chrome.evaluate(
+              `window.typeCompare(${JSON.stringify(`/compare ${prompt}`.trim())});${submit};new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`,
+            );
+            expect
+              .soft(
+                await chrome.evaluate(
+                  'document.querySelector("dialog[open] [name=comparison-prompt]")?.value ?? null',
+                ),
+              )
+              .toBe(prompt);
+            expect.soft(await chrome.evaluate("window.sent")).toEqual([]);
+            expect
+              .soft(
+                await chrome.evaluate(
+                  'document.querySelector("dialog[open]")?.textContent.includes("Compare approaches")??false',
+                ),
+              )
+              .toBe(true);
+            await chrome.evaluate(
+              `document.querySelector('dialog[open] [aria-label="Close dialog"]')?.click();window.sent=[]`,
+            );
+          }
+        }
         for (const lang of ["ja", "en"] as const) {
           await chrome.evaluate(`window.__composerFixture.setLocale(${JSON.stringify(lang)})`);
 
@@ -689,13 +811,13 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           expect(desktopWide.modelTriggerText).toContain("Gemini Carbon");
           await snap(`1280x800-${lang}-wide`);
 
-          // 1b. 1280x800 wide with /btw badge visible (.ap-config) + interactive permission select check
+          // 1b. 1280x800 wide with /btw + interactive permission select check
           await chrome.evaluate(`window.__composerFixture.setDraft("/btw wide check");`);
           await chrome.evaluate(
             "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
           );
           const desktopWideBtw = await measure();
-          expect(desktopWideBtw.configVisible).toBe(true);
+          expect(desktopWideBtw.configVisible).toBe(false);
           assertSingleRowDesktop(desktopWideBtw, `1280x800-${lang}-wide-btw`);
           const changedMode = await chrome.evaluate<string>(`(() => {
             const sel = document.querySelector(".ap-permission-mode");
@@ -708,30 +830,30 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           })()`);
           expect(changedMode).toBe("standard");
 
-          // 1c. Wide container (>= 800px) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          // 1c. Wide container (>= 800px) with max-length model name + /ar + xhigh + Stop + Send
           await chrome.evaluate(
             `window.__composerFixture.setPanels({ left: true, right: false }); window.__composerFixture.setModel("gemini-carbon-ultra-max-length"); window.__composerFixture.setEffort("xhigh"); window.__composerFixture.setDraft("/ar");`,
           );
           await chrome.setViewport(1280, 800, { mobile: false });
           const desktopMaxWide = await measure();
-          expect(desktopMaxWide.configVisible).toBe(true);
+          expect(desktopMaxWide.configVisible).toBe(false);
           assertSingleRowDesktop(desktopMaxWide, `1280x800-${lang}-max-model-ar`);
           await snap(`1280x800-${lang}-max-model-ar`);
 
-          // 1d. 820px main width (>= 800px lower edge) with max-length model name + /ar partial badge + xhigh + Stop + Send
+          // 1d. 820px main width (>= 800px lower edge) with max-length model name + /ar + xhigh + Stop + Send
           await chrome.evaluate(
             `window.__composerFixture.setPanels({ left: false, right: false });`,
           );
           await chrome.setViewport(820, 800, { mobile: false });
           const main820Max = await measure();
           expect(main820Max.mainWidth).toBeGreaterThanOrEqual(800);
-          expect(main820Max.configVisible).toBe(true);
+          expect(main820Max.configVisible).toBe(false);
           assertSingleRowDesktop(main820Max, `820x800-${lang}-max-model-ar`);
           await snap(`820x800-${lang}-max-model-ar`);
 
           await chrome.evaluate(`window.__composerFixture.setModel("gemini-carbon");`);
 
-          // 2. 1280x800 fine pointer: both sidebars open + /btw badge + Extra high effort
+          // 2. 1280x800 fine pointer: both sidebars open + /btw + Extra high effort
           await chrome.evaluate(
             `window.__composerFixture.setPanels({ left: true, right: true, panel: "context" }); window.__composerFixture.setDraft("/btw check toolbar"); window.__composerFixture.setEffort("xhigh");`,
           );
@@ -769,16 +891,11 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           assertSingleRowDesktop(midFine, `800x800-${lang}-fine`);
           await snap(`800x800-${lang}-fine`);
 
-          // 5. 800x800 coarse pointer (touch tablet): full-width 44px permission row
+          // 5. 800x800 coarse pointer (touch tablet): permission chip
           await chrome.setViewport(800, 800, { mobile: true });
           const midCoarse = await measure();
           expect(midCoarse.coarsePointer).toBe(true);
-          expect(midCoarse.permissionModeOpacity).toBe("1");
-          expect(midCoarse.permissionModePosition).toBe("relative");
-          expect(midCoarse.permissionModeHeight).toBeGreaterThanOrEqual(44);
-          expect(midCoarse.permissionFieldWidth).toBeGreaterThanOrEqual(
-            midCoarse.controlsClientWidth - 24,
-          );
+          expect(midCoarse.permissionFieldVisible).toBe(true);
           expect(midCoarse.controlsScrollWidth).toBeLessThanOrEqual(midCoarse.controlsClientWidth);
           await snap(`800x800-${lang}-coarse`);
 
@@ -786,7 +903,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           await chrome.setViewport(390, 844, { mobile: true });
           const mobileCollapsed = await measure();
           expect(mobileCollapsed.settingsOpen).toBe("false");
-          expect(mobileCollapsed.permissionFieldVisible).toBe(false);
+          expect(mobileCollapsed.permissionFieldVisible).toBe(true);
           expect(mobileCollapsed.compareVisible).toBe(false);
           expect(mobileCollapsed.effortVisible).toBe(false);
           expect(mobileCollapsed.controlsScrollWidth).toBeLessThanOrEqual(
@@ -795,27 +912,24 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           await snap(`390x844-${lang}-collapsed`);
 
           await chrome.evaluate(
-            `document.querySelector(".ap-settings-toggle")?.click(); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
+            `document.querySelector("[data-permission-trigger]")?.click(); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
           );
           const mobileExpanded = await measure();
           expect(mobileExpanded.settingsOpen).toBe("true");
           expect(mobileExpanded.permissionFieldVisible).toBe(true);
-          expect(mobileExpanded.compareVisible).toBe(true);
-          expect(mobileExpanded.effortVisible).toBe(true);
+          expect(mobileExpanded.compareVisible).toBe(false);
+          expect(mobileExpanded.effortVisible).toBe(false);
           expect(mobileExpanded.permissionModeOpacity).toBe("1");
           expect(mobileExpanded.permissionModePosition).toBe("relative");
           expect(mobileExpanded.permissionModeHeight).toBeGreaterThanOrEqual(44);
-          expect(mobileExpanded.permissionFieldWidth).toBeGreaterThanOrEqual(
-            mobileExpanded.controlsClientWidth - 16,
-          );
           expect(mobileExpanded.controlsScrollWidth).toBeLessThanOrEqual(
             mobileExpanded.controlsClientWidth,
           );
           await snap(`390x844-${lang}-expanded`);
 
-          // Reset mobile settings toggle for the next locale iteration
+          // Close the permission dialog for the next locale iteration
           await chrome.evaluate(
-            `document.querySelector(".ap-settings-toggle")?.click(); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
+            `document.querySelector("dialog[open]")?.dispatchEvent(new Event("cancel")); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
           );
         }
       } finally {

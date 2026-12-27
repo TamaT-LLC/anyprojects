@@ -438,8 +438,8 @@ describe("One next action per project", () => {
       const ready = projectActivity({ ...input, arenas: [group] });
       expect(ready).toMatchObject({
         attention: 1,
-        blockingAttention: 0,
-        advisoryAttention: 1,
+        blockingAttention: 1,
+        advisoryAttention: 0,
         inProgress: 0,
         review: [],
       });
@@ -524,7 +524,7 @@ it("renders only active progress and keeps completed edits accessible in NextAct
           space: { open: () => false, canReturn: () => false },
         }),
       );
-      expect(header).toContain(`data-tone="${blockingAttention ? "privileged" : "accent"}"`);
+      expect(header).toContain(`data-tone="${blockingAttention ? "privileged" : "neutral"}"`);
     }
     const { SilentTurnGroup, BackgroundTrigger } = await server.ssrLoadModule(
       "/src/components/ChatTimeline.tsx",

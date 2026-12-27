@@ -2,16 +2,12 @@ import type { SharedContextSection, Thread } from "@anyprojects/contracts";
 import {
   ArrowLeft,
   Blocks,
-  BookOpen,
+  Command,
   FolderInput,
   Gauge,
-  GitPullRequest,
   Inbox,
-  ListChecks,
   PanelLeft,
   PanelRight,
-  ShieldCheck,
-  SquarePen,
   Target,
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show, useContext } from "solid-js";
@@ -22,7 +18,7 @@ import type { SpaceController } from "../space/controller.js";
 import { chatMoveBlockedReason } from "./chat-move.js";
 import { Icon } from "./Icon.js";
 import type { RightPaneTab } from "./RightInspector.js";
-import { Badge, Button } from "./ui/index.js";
+import { Badge, Button, Card, Dialog } from "./ui/index.js";
 
 export function createWorkspacePanels() {
   const compact = window.matchMedia("(width < 1060px)");
@@ -80,6 +76,7 @@ export function createWorkspacePanels() {
   const handleEscape = (ev: KeyboardEvent) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
     if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
+    if (document.querySelector("details[data-space-view-menu][open]")) return;
     if (overlay() || right()) close();
   };
   compact.addEventListener("change", resize);
@@ -108,43 +105,51 @@ export function createWorkspacePanels() {
   };
 }
 
-const shortcuts = [
-  {
-    id: "tasks",
-    get label() {
-      return tr("Tasks");
-    },
-    icon: ListChecks,
-  },
-  {
-    id: "context",
-    get label() {
-      return tr("Context");
-    },
-    icon: BookOpen,
-  },
-  {
-    id: "verify",
-    get label() {
-      return tr("Verify");
-    },
-    icon: ShieldCheck,
-  },
-  {
-    id: "diff",
-    get label() {
-      return tr("Changes");
-    },
-    icon: GitPullRequest,
-  },
-] as const;
+type Action = { label: string; run: () => void };
+export function CommandPaletteDialog(props: { actions: Action[]; close: () => void }) {
+  const [query, setQuery] = createSignal("");
+  const matches = () =>
+    props.actions.filter((a) => a.label.toLowerCase().includes(query().trim().toLowerCase()));
+  const choose = (a: Action) => {
+    props.close();
+    a.run();
+  };
+  return (
+    <Dialog open title={tr("Quick actions")} onClose={props.close}>
+      <div class="flex flex-col gap-1 p-3">
+        <input
+          class="ap-input"
+          aria-label={tr("Search actions")}
+          placeholder={tr("Search actions")}
+          onInput={(e) => setQuery(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            const first = matches()[0];
+            if (first && e.key === "Enter" && !e.isComposing) {
+              e.preventDefault();
+              choose(first);
+            }
+          }}
+        />
+        <For each={matches()}>
+          {(a) => (
+            <Button variant="ghost" class="justify-start" onClick={() => choose(a)}>
+              {a.label}
+            </Button>
+          )}
+        </For>
+        <Button variant="ghost" onClick={props.close}>
+          {tr("Close")}
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
 
 export function WorkspaceHeader(props: {
   space: SpaceController;
   focusedProjectName: string | undefined;
   onFocusInSpace: () => void;
   onExitSpace: () => void;
-  hasFormalVerification?: boolean;
   canEdit: boolean;
   movingChat: boolean;
   onNewChat: () => void;
@@ -158,11 +163,10 @@ export function WorkspaceHeader(props: {
   arenaTitle: string | undefined;
   tab: RightPaneTab;
   attention: number;
+  advisoryAttention?: number;
+  onComposerAction?: ((action: "compare" | "commands") => void) | undefined;
   blockingAttention?: number;
   connected: boolean;
-  unsavedContext: boolean;
-  unsavedPr: boolean;
-  conflicts: boolean;
   onOpenPanel: (tab: RightPaneTab) => void;
   onSelectThread: (id: string) => void;
   usageSummary?: EngineUsageFooterSummary;
@@ -171,6 +175,72 @@ export function WorkspaceHeader(props: {
   const hostLabel = useContext(HostLabelContext);
   const focusLabel = () => (props.space.canReturn() ? tr("Back to Space") : tr("Focus in Space"));
   const inSpace = () => props.space.open();
+  const [palette, setPalette] = createSignal(false);
+  const count = () => props.blockingAttention || (props.advisoryAttention ?? props.attention);
+  let view: HTMLDetailsElement | undefined;
+  const dismissView = (e: PointerEvent) => {
+    if (view?.open && !e.composedPath().includes(view)) view.open = false;
+  };
+  const escapeView = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || !view?.open) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    view.open = false;
+    view.querySelector<HTMLElement>("summary")?.focus();
+  };
+  const shortcut = (e: KeyboardEvent) => {
+    if (
+      !e.altKey &&
+      !e.shiftKey &&
+      (/Mac|iPhone|iPad|iPod/.test(navigator.platform)
+        ? e.metaKey && !e.ctrlKey
+        : e.ctrlKey && !e.metaKey) &&
+      e.key.toLowerCase() === "k" &&
+      !e.isComposing &&
+      !e.defaultPrevented &&
+      !document.querySelector("dialog[open]")
+    ) {
+      e.preventDefault();
+      setPalette(true);
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("pointerdown", dismissView, true);
+    window.addEventListener("keydown", escapeView, true);
+    onCleanup(() => {
+      window.removeEventListener("pointerdown", dismissView, true);
+      window.removeEventListener("keydown", escapeView, true);
+    });
+    window.addEventListener("keydown", shortcut);
+    onCleanup(() => window.removeEventListener("keydown", shortcut));
+  }
+  const actions = () => {
+    const panel = (label: string, tab: RightPaneTab) => ({
+      label,
+      run: () => props.onOpenPanel(tab),
+    });
+    const items: Action[] = [panel(tr("Workspace decisions"), "inspector")];
+    if (props.projectName)
+      items.push(
+        panel(tr("Evidence (Changes & Verification)"), "diff"),
+        panel(tr("Shared Context"), "context"),
+        panel(tr("Task Board"), "tasks"),
+        panel(tr("Subscriptions"), "subs"),
+      );
+    items.push(panel(tr("Project Settings"), "settings"), panel(tr("Remote Access"), "remote"));
+    if (!inSpace() && props.onComposerAction && !props.arenaTitle && props.thread) {
+      if (!chat())
+        items.push({
+          label: tr("Compare approaches…"),
+          run: () => props.onComposerAction?.("compare"),
+        });
+      items.push({ label: tr("Commands"), run: () => props.onComposerAction?.("commands") });
+    }
+    if (props.projectName && !inSpace())
+      items.push({ label: tr("Open Space"), run: props.onFocusInSpace });
+    if (props.canEdit) items.push({ label: tr("New chat"), run: props.onNewChat });
+    return items;
+  };
   const worker = () => props.thread?.role === "worker" && !props.arenaTitle;
   const chat = () => props.thread?.role === "chat" && !props.arenaTitle;
   const label = () =>
@@ -181,7 +251,6 @@ export function WorkspaceHeader(props: {
   return (
     <header
       class="ap-header"
-      classList={{ "flex-wrap": inSpace() }}
       style={inSpace() ? { gap: "0.25rem" } : undefined}
       data-chat={!inSpace() && chat()}
     >
@@ -204,7 +273,14 @@ export function WorkspaceHeader(props: {
       >
         <Icon name={PanelLeft} size={17} />
       </button>
-      <Show when={!inSpace() && !props.panels.left() && props.onOpenUsage}>
+      <Show
+        when={
+          !inSpace() &&
+          !props.panels.left() &&
+          props.usageSummary?.hasAttention &&
+          props.onOpenUsage
+        }
+      >
         {(openUsage) => (
           <button
             type="button"
@@ -240,13 +316,12 @@ export function WorkspaceHeader(props: {
           onClick={props.onExitSpace}
         >
           <Icon name={ArrowLeft} size={16} />
-          {tr("Back")}
         </Button>
         <div
           class="flex min-w-0 flex-auto items-center gap-1"
           style={{ "flex-basis": "4rem", "margin-right": "auto" }}
         >
-          <h1 class="text-sm font-semibold">{tr("Space")}</h1>
+          <h1 class="truncate text-sm font-semibold">{tr("Space")}</h1>
           <Show when={props.focusedProjectName}>
             {(name) => (
               <Badge class="min-w-0 truncate" style={{ "max-width": "11rem" }}>
@@ -270,51 +345,80 @@ export function WorkspaceHeader(props: {
             {props.space.queue().length}
           </Badge>
         </Button>
-        <Show when={!props.space.isMobileCompanion}>
-          <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Floor view")}>
-            <For each={["3d", "2d"] as const}>
-              {(mode) => (
-                <Button
-                  size="sm"
-                  style={{ "padding-inline": "0.25rem" }}
-                  variant={props.space.effectiveRenderer() === mode ? "secondary" : "ghost"}
-                  data-space-renderer-mode={mode}
-                  aria-pressed={props.space.effectiveRenderer() === mode}
-                  onClick={() => props.space.changeRenderer(mode)}
+        <details ref={view} class="relative" data-space-view-menu="true">
+          <summary
+            class="ap-ui-button"
+            data-variant="ghost"
+            data-size="sm"
+            style={{ "padding-inline": "0.25rem" }}
+            data-space-view-trigger="true"
+          >
+            {tr("View")}
+          </summary>
+          <div class="absolute right-0 z-50 mt-2 w-40">
+            <Card>
+              <div class="flex flex-col gap-2">
+                <Show when={!props.space.isMobileCompanion}>
+                  <fieldset
+                    class="m-0 min-w-0 border-0 p-0 grid grid-cols-2 gap-1"
+                    aria-label={tr("Floor view")}
+                  >
+                    <For each={["3d", "2d"] as const}>
+                      {(mode) => (
+                        <Button
+                          size="sm"
+                          style={{ "padding-inline": "0.25rem" }}
+                          variant={props.space.effectiveRenderer() === mode ? "secondary" : "ghost"}
+                          data-space-renderer-mode={mode}
+                          aria-pressed={props.space.effectiveRenderer() === mode}
+                          onClick={() => props.space.changeRenderer(mode)}
+                        >
+                          {mode.toUpperCase()}
+                        </Button>
+                      )}
+                    </For>
+                  </fieldset>
+                </Show>
+                <fieldset
+                  class="m-0 min-w-0 border-0 p-0 grid grid-cols-2 gap-1"
+                  aria-label={tr("Motion")}
                 >
-                  {mode.toUpperCase()}
-                </Button>
-              )}
-            </For>
-          </fieldset>
-          <Show when={props.space.effectiveRenderer() === "3d"}>
-            <Button
-              size="sm"
-              style={{ "padding-inline": "0.25rem" }}
-              variant="ghost"
-              data-space-open-avatars="true"
-              onClick={() => props.space.setAvatarsOpen(true)}
-            >
-              {tr("Avatars")}
-            </Button>
-          </Show>
-        </Show>
-        <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Motion")}>
-          <For each={["live", "eco"] as const}>
-            {(mode) => (
-              <Button
-                size="sm"
-                style={{ "padding-inline": "0.25rem" }}
-                variant={props.space.motion() === mode ? "secondary" : "ghost"}
-                data-space-motion-mode={mode}
-                aria-pressed={props.space.motion() === mode}
-                onClick={() => props.space.changeMotion(mode)}
-              >
-                {mode === "live" ? tr("Live") : tr("Eco")}
-              </Button>
-            )}
-          </For>
-        </fieldset>
+                  <For each={["live", "eco"] as const}>
+                    {(mode) => (
+                      <Button
+                        size="sm"
+                        style={{ "padding-inline": "0.25rem" }}
+                        variant={props.space.motion() === mode ? "secondary" : "ghost"}
+                        data-space-motion-mode={mode}
+                        aria-pressed={props.space.motion() === mode}
+                        onClick={() => props.space.changeMotion(mode)}
+                      >
+                        {mode === "live" ? tr("Live") : tr("Eco")}
+                      </Button>
+                    )}
+                  </For>
+                </fieldset>{" "}
+                <Show
+                  when={!props.space.isMobileCompanion && props.space.effectiveRenderer() === "3d"}
+                >
+                  <Button
+                    size="sm"
+                    style={{ "padding-inline": "0.25rem" }}
+                    variant="ghost"
+                    data-space-open-avatars="true"
+                    class="w-full"
+                    onClick={() => {
+                      if (view) view.open = false;
+                      props.space.setAvatarsOpen(true);
+                    }}
+                  >
+                    {tr("Avatars")}
+                  </Button>
+                </Show>
+              </div>
+            </Card>
+          </div>
+        </details>
       </Show>
       <Show when={!inSpace()}>
         <Show when={(worker() || chat()) && props.coordinator}>
@@ -337,7 +441,15 @@ export function WorkspaceHeader(props: {
           <h1 class="truncate text-sm font-semibold" title={label()}>
             {label() ?? tr("Workspace")}
           </h1>
-          <Show when={!worker() && !chat() && !props.arenaTitle && props.projectName}>
+          <Show
+            when={
+              !worker() &&
+              !chat() &&
+              !props.arenaTitle &&
+              props.projectName &&
+              Boolean(props.projectGoal?.heading?.trim() || props.projectGoal?.body?.trim())
+            }
+          >
             <button
               type="button"
               class="ap-goal"
@@ -374,17 +486,6 @@ export function WorkspaceHeader(props: {
               </Show>
             </Button>
           </Show>
-          <Show when={props.canEdit && !props.panels.left()}>
-            <button
-              class="ap-icon"
-              type="button"
-              title={tr("New chat")}
-              aria-label={tr("New chat")}
-              onClick={() => props.onNewChat()}
-            >
-              <Icon name={SquarePen} size={17} />
-            </button>
-          </Show>
           <Show when={props.canEdit && chat() && props.onMoveChat}>
             <button
               type="button"
@@ -406,63 +507,41 @@ export function WorkspaceHeader(props: {
               <span>{props.projectName ? tr("Move") : tr("Add to project")}</span>
             </button>
           </Show>
-          <Show when={props.projectName}>
-            <For
-              each={shortcuts.filter((tool) =>
-                tool.id === "verify"
-                  ? props.hasFormalVerification
-                  : tool.id !== "diff" || (!props.arenaTitle && !chat()),
-              )}
-            >
-              {(tool) => (
-                <button
-                  type="button"
-                  aria-label={tool.label}
-                  title={tool.label}
-                  aria-pressed={selected(tool.id)}
-                  onClick={() => toggle(tool.id)}
-                  class="ap-shortcut"
-                >
-                  <Icon name={tool.icon} size={16} />
-                  <span>{tool.label}</span>
-                  <Show
-                    when={
-                      (tool.id === "context" && props.unsavedContext) ||
-                      (tool.id === "diff" && props.unsavedPr)
-                    }
-                  >
-                    <span class="ap-unsaved" title={tr("Unsaved draft")} />
-                  </Show>
-                  <Show when={tool.id === "diff" && props.conflicts}>
-                    <span
-                      class="ap-unsaved"
-                      style={{ background: "var(--danger-fg)" }}
-                      title={tr("Worktree conflicts")}
-                    />
-                  </Show>
-                </button>
-              )}
-            </For>
-          </Show>
           <button
             type="button"
             data-open-inbox="true"
             class="ap-inbox"
-            aria-label={tr("Inbox, {p0} pending", { p0: props.attention })}
+            aria-label={tr("Inbox, {p0} pending", { p0: count() })}
             aria-pressed={selected("inspector")}
-            title={tr("Inbox")}
+            title={tr("Attention")}
             onClick={() => toggle("inspector")}
           >
             <Icon name={Inbox} size={17} />
-            <span>{tr("Inbox")}</span>
-            <Show when={props.attention}>
+            <Show when={count()}>
+              <span>{tr("Attention")}</span>
+            </Show>
+            <Show when={count()}>
               <b>
-                <Badge tone={props.blockingAttention ? "privileged" : "accent"} aria-live="polite">
-                  {props.attention}
+                <Badge tone={props.blockingAttention ? "privileged" : "neutral"} aria-live="polite">
+                  {count()}
                 </Badge>
               </b>
             </Show>
           </button>
+        </Show>
+        <Button
+          data-open-command-palette="true"
+          variant="ghost"
+          size="icon"
+          aria-label={tr("Quick actions")}
+          title={`${tr("Quick actions")} · ⌘K / Ctrl+K`}
+          aria-keyshortcuts="Meta+k Control+k"
+          onClick={() => setPalette(true)}
+        >
+          <Icon name={Command} size={16} />
+        </Button>
+        <Show when={palette()}>
+          <CommandPaletteDialog actions={actions()} close={() => setPalette(false)} />
         </Show>
         <Show
           when={inSpace()}
@@ -496,7 +575,6 @@ export function WorkspaceHeader(props: {
             }
           >
             <Icon name={PanelRight} size={17} />
-            {tr("Details")}
           </Button>
         </Show>
       </nav>
