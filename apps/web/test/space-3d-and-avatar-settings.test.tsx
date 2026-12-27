@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -631,6 +631,11 @@ const chrome = [
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
 ].find((path) => path && existsSync(path));
+it("共通スタイルに Space 専用の属性セレクターを追加しない", async () => {
+  const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
+  expect(css.match(/\[data-space-[\w-]+/g)).toBeNull();
+});
+
 const fixture = `
 import {render} from "solid-js/web";
 import {createSignal} from "solid-js";
@@ -641,6 +646,7 @@ import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
 import {setLocalePreference} from "./i18n/index";
 import {Space3DStage} from "./components/space/Space3DStage";import {Space2DFloor} from "./components/space/Space2DFloor";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
+import {spaceMainProps} from "./components/space/space-view";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
 initial.floor.shelvedIds=new Set(initial.floor.rooms.flatMap(r=>r.shelved.map(a=>a.threadId)));
@@ -1036,7 +1042,7 @@ function checkProjection(){
     assert(room.textContent.includes(next.floor.rooms[0].name) && agent.textContent.includes(next.summariesById.lead.title),"HUD stale");
   }
 }
-async function checkFallback(){
+async function checkFallback(advanceFrame){
   const notice=()=>get('[data-space-avatar-fallback-notice="true"]');
   const bytes=getBundledVrmBinary("google");
   const large=Uint8Array.from(atob("${texturedAvatar(20).toString("base64")}"),c=>c.charCodeAt(0));
@@ -1074,7 +1080,9 @@ async function checkFallback(){
   assert(notice().innerText.includes("could not be loaded"),"lost load warning");
   const previous=renders;
   setAvatars(state("b",true));
-  await wait(()=>requests.includes(asset("b").sha256) && renders>previous,"missing replacement");
+  await wait(()=>requests.includes(asset("b").sha256),"missing replacement request");
+  advanceFrame();
+  assert(renders>previous,"missing replacement render");
   assert(notice()?.innerText.includes("GPU") && !notice().innerText.includes("could not be loaded"),"stale fallback reason");
   setAvatars(state("b"));
   assert(!notice(),"stale fallback after replacement");
@@ -1091,9 +1099,10 @@ function checkAssignments(){
 async function run(){
  if(visual==="mobile"){
    dispose()
+   const [spaceOpen,setSpaceOpen]=createSignal(true)
    render(()=><div class="ap-root flex flex-col">
      <div class="ap-workspace">
-       <main class="ap-main" data-space-view="true"><Space2DFloor {...projection()}/></main>
+       <main class="ap-main" {...spaceMainProps(spaceOpen())}><Space2DFloor {...projection()}/></main>
        <div class="ap-backdrop"/>
        <aside id="ap-right" class="ap-inspector"/>
      </div>
@@ -1101,9 +1110,9 @@ async function run(){
    </div>,get("#root"))
    const main=get(".ap-main"),right=get("#ap-right"),bar=get("[data-space-toolbar]")
    assert(innerWidth===390&&getComputedStyle(main).isolation==="isolate","mobile isolation")
-   main.removeAttribute("data-space-view")
+   setSpaceOpen(false)
    assert(getComputedStyle(main).isolation==="auto","non-Space isolation")
-   main.dataset.spaceView="true"
+   setSpaceOpen(true)
    const rect=bar.getBoundingClientRect()
    const hit=()=>document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)
    assert(right.contains(hit()),"toolbar above inspector")
@@ -1451,8 +1460,26 @@ if(visual.includes("-")){
   checkYouWalk();
   if(location.hash==="#walk")return;
   checkCamera(canvas);
-  checkProjection();
-  await checkFallback();
+  const frame=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
+  // SwiftShader の実時間に依存せず、差し替え要求後に予約済みの描画だけを進める。
+  const restoreFrames=()=>{
+    window.requestAnimationFrame=frame;
+    window.cancelAnimationFrame=cancel;
+  };
+  const pending=new Map();
+  let id=0;
+  window.requestAnimationFrame=fn=>{pending.set(++id,fn);return id};
+  window.cancelAnimationFrame=key=>pending.delete(key);
+  try {
+    checkProjection();
+    await checkFallback(()=>{
+      restoreFrames();
+      const now=performance.now();
+      for(const fn of pending.values())fn(now);
+    });
+  } finally {
+    restoreFrames();
+  }
   if(location.hash==="#fallback")return;
   const previous=renders;
   setHost("b");

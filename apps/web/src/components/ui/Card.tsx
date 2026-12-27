@@ -2,6 +2,7 @@ import { type JSX, Show, splitProps } from "solid-js";
 export interface CardProps extends JSX.HTMLAttributes<HTMLDivElement> {
   tone?: "default" | "inset" | "untrusted" | "privileged";
   padding?: "sm" | "md";
+  disableBodyContainment?: boolean;
   privileged?: boolean;
   untrusted?: boolean;
   provenanceLabel?: JSX.Element;
@@ -13,6 +14,7 @@ export function Card(props: CardProps) {
     "children",
     "tone",
     "padding",
+    "disableBodyContainment",
     "privileged",
     "untrusted",
     "provenanceLabel",
@@ -33,7 +35,9 @@ export function Card(props: CardProps) {
       <Show when={p.provenanceLabel}>
         {(label) => <header class="ap-ui-provenance">{label()}</header>}
       </Show>
-      <div class="ap-ui-body">{p.children}</div>
+      <div class="ap-ui-body" style={{ contain: p.disableBodyContainment ? "none" : undefined }}>
+        {p.children}
+      </div>
     </div>
   );
 }
