@@ -139,6 +139,26 @@ export function SpaceThreadDrawer(props: {
     !space.syncing() &&
     space.activeSubGen() === space.latestReqGen() &&
     state.loadedProjectId === space.targetProjectId();
+  const rosterButton = (id: string) => (
+    <Button
+      class="justify-start"
+      style={{ height: "auto", "white-space": "normal" }}
+      data-space-roster-thread={id}
+      onClick={() => {
+        const t = summary(id);
+        if (t) space.select(t.projectId, id);
+      }}
+    >
+      {heading(id)}
+    </Button>
+  );
+  const shelf = createMemo(
+    () =>
+      space
+        .floor()
+        .rooms.find((r) => r.projectId === space.targetProjectId())
+        ?.shelved.map((a) => a.threadId) ?? [],
+  );
   const roster = createMemo(() => {
     const room = space.floor().rooms.find((r) => r.projectId === space.targetProjectId());
     const rank = (id: string) =>
@@ -150,7 +170,9 @@ export function SpaceThreadDrawer(props: {
           .map((a) => a.threadId)
           .filter(
             (id) =>
-              summary(id) && !booths().some((b) => b.candidates.some((c) => c.threadId === id)),
+              !space.floor().shelvedIds.has(id) &&
+              summary(id) &&
+              !booths().some((b) => b.candidates.some((c) => c.threadId === id)),
           )
           .sort((a, b) => rank(a) - rank(b))
       : [];
@@ -250,25 +272,29 @@ export function SpaceThreadDrawer(props: {
             <For
               each={roster()}
               fallback={
-                <Show when={!booths().length}>
+                <Show when={!booths().length && !shelf().length}>
                   <p>{tr("Select an agent in Space to view its thread.")}</p>
                 </Show>
               }
             >
-              {(id) => (
-                <Button
-                  class="justify-start"
-                  style={{ height: "auto", "white-space": "normal" }}
-                  data-space-roster-thread={id}
-                  onClick={() => {
-                    const t = summary(id);
-                    if (t) space.select(t.projectId, id);
-                  }}
-                >
-                  {heading(id)}
-                </Button>
-              )}
+              {rosterButton}
             </For>
+            <Show when={shelf().length}>
+              <details
+                ref={(el) =>
+                  createEffect(
+                    on(space.targetProjectId, () => {
+                      el.open = !roster().some((id) => summary(id)?.role !== "coordinator");
+                    }),
+                  )
+                }
+              >
+                <summary>{tr("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
+                <div class="grid gap-1">
+                  <For each={shelf()}>{rosterButton}</For>
+                </div>
+              </details>
+            </Show>
           </div>
         }
       >
@@ -294,6 +320,54 @@ export function SpaceThreadDrawer(props: {
             });
             const current = () => mounted && space.canAct(item);
             const thread = () => state.threads[tid];
+            const related = createMemo(() => {
+              const links = new Map<string, { id: string; label: string; danger: boolean }>();
+              let hidden = false;
+              const add = (
+                key:
+                  | "Reviews: {p0}"
+                  | "Reviewer: {p0}"
+                  | "Lock holder: {p0}"
+                  | "Waiting: {p0}"
+                  | "Conflict: {p0}"
+                  | "Coordinator: {p0}",
+                id?: string | null,
+              ) => {
+                if (!id || id === tid) return;
+                const peer = summary(id);
+                if (
+                  peer?.projectId !== pid ||
+                  peer.status === "archived" ||
+                  (peer.library && peer.library.status !== "active")
+                )
+                  return;
+                links.set(`${key}:${id}`, {
+                  id,
+                  label: tr(key, { p0: peer.title }),
+                  danger: key === "Conflict: {p0}",
+                });
+              };
+              const self = summary(tid);
+              const loaded = thread();
+              const target =
+                loaded && "reviewOfThreadId" in loaded ? loaded.reviewOfThreadId : null;
+              add("Reviews: {p0}", typeof target === "string" ? target : self?.reviewOfThreadId);
+              const peers = Object.values(state.threadSummaries).filter((t) => t.projectId === pid);
+              for (const t of peers) if (t.reviewOfThreadId === tid) add("Reviewer: {p0}", t.id);
+              // sharedWrite の参加者はスレッドの明示的な書き込み先に含まれない。
+              for (const lock of Object.values(state.spaceFolderLocksByRepoId)) {
+                if (lock.waitingThreadIds?.includes(tid)) {
+                  if (lock.ownerThreadId) add("Lock holder: {p0}", lock.ownerThreadId);
+                  else if (lock.held) hidden = true;
+                }
+                if (lock.ownerThreadId === tid)
+                  for (const id of lock.waitingThreadIds ?? []) add("Waiting: {p0}", id);
+              }
+              for (const id of thread()?.conflictThreadIds ?? []) add("Conflict: {p0}", id);
+              if (thread()?.role === "worker")
+                for (const t of peers) if (t.role === "coordinator") add("Coordinator: {p0}", t.id);
+              return { links, hidden };
+            });
             const entries = createMemo(() =>
               (state.timeline[tid] ?? []).flatMap((id) => {
                 const entry = state.items[id];
@@ -381,44 +455,81 @@ export function SpaceThreadDrawer(props: {
                     {state.worktrees[tid]?.branchName ?? summary(tid)?.worktreeBranch}{" "}
                     {state.arenas[thread()?.arenaGroupId ?? ""]?.title}
                   </small>
-                  <Show keyed when={thread()?.arenaGroupId}>
-                    {(id) => (
-                      <Show when={state.arenas[id]?.projectId === pid}>
-                        <Button
-                          size="sm"
-                          data-space-open-compare={id}
-                          onClick={() => {
-                            if (
-                              current() &&
-                              thread()?.arenaGroupId === id &&
-                              state.arenas[id]?.projectId === pid
-                            )
-                              props.onOpenCompare(id);
-                          }}
-                        >
-                          {tr("Open Compare")}
-                        </Button>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <Show keyed when={thread()?.arenaGroupId}>
+                      {(id) => (
+                        <Show when={state.arenas[id]?.projectId === pid}>
+                          <Button
+                            size="sm"
+                            data-space-open-compare={id}
+                            onClick={() => {
+                              if (
+                                current() &&
+                                thread()?.arenaGroupId === id &&
+                                state.arenas[id]?.projectId === pid
+                              )
+                                props.onOpenCompare(id);
+                            }}
+                          >
+                            {tr("Open Compare")}
+                          </Button>
+                        </Show>
+                      )}
+                    </Show>
+                    <Show when={state.worktrees[tid] || thread()?.repoId}>
+                      <Button
+                        size="sm"
+                        data-space-open-changes="true"
+                        onClick={() => current() && props.onOpenDiff(tid)}
+                      >
+                        {tr("View changes")}
+                      </Button>
+                    </Show>
+                    <Show when={!reason()}>
+                      <Button
+                        size="sm"
+                        data-space-open-full-thread="true"
+                        onClick={() => {
+                          if (current()) props.onOpenFull();
+                        }}
+                      >
+                        {tr("Open full thread")}
+                      </Button>
+                    </Show>
+                  </div>
+                  <Show when={related().hidden || related().links.size}>
+                    <div
+                      class="flex flex-wrap items-center gap-1.5"
+                      data-space-related-agents="true"
+                    >
+                      <For each={[...related().links.keys()]}>
+                        {(key) => (
+                          <Show when={related().links.get(key)}>
+                            {(link) => (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                class="min-w-0"
+                                data-space-related-thread={link().id}
+                                onClick={() => {
+                                  if (current()) space.select(pid, link().id);
+                                }}
+                              >
+                                <span
+                                  class="truncate"
+                                  style={{ color: link().danger ? "var(--danger-fg)" : undefined }}
+                                >
+                                  {link().label}
+                                </span>
+                              </Button>
+                            )}
+                          </Show>
+                        )}
+                      </For>
+                      <Show when={related().hidden}>
+                        <Badge tone="privileged">{tr("In use by another writer")}</Badge>
                       </Show>
-                    )}
-                  </Show>
-                  <Show when={state.worktrees[tid] || thread()?.repoId}>
-                    <Button
-                      size="sm"
-                      data-space-open-changes="true"
-                      onClick={() => current() && props.onOpenDiff(tid)}
-                    >
-                      {tr("View changes")}
-                    </Button>
-                  </Show>
-                  <Show when={!reason()}>
-                    <Button
-                      data-space-open-full-thread="true"
-                      onClick={() => {
-                        if (current()) props.onOpenFull();
-                      }}
-                    >
-                      {tr("Open full thread")}
-                    </Button>
+                    </div>
                   </Show>
                 </header>
                 <For
@@ -507,8 +618,8 @@ export function SpaceThreadDrawer(props: {
                     >
                       {text()}{" "}
                       <Button
-                        data-space-open-full-thread="true"
                         size="sm"
+                        data-space-open-full-thread="true"
                         onClick={() => current() && props.onOpenFull()}
                       >
                         {tr("Open full thread")}

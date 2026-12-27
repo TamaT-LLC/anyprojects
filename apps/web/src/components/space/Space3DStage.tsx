@@ -18,16 +18,18 @@ import type {
   StageView,
 } from "../../space/vrm-stage-runtime.js";
 import { Icon } from "../Icon.js";
-import { Badge, Button, Card, Notice, Select } from "../ui/index.js";
+import { Badge, Button, Card, Notice } from "../ui/index.js";
+import { directoryShortcut, SpaceDirectoryDialog } from "./SpaceDirectoryDialog.js";
 import {
+  deriveSpaceAgentState,
   formatSpaceRoleLabel,
   formatSpaceSlotLabel,
   formatSpaceStateLabel,
+  roomSeats,
   type SpaceTarget,
   spaceIcon,
   spaceText,
 } from "./space-meta.js";
-
 export interface Space3DStageProps extends StageInput {
   bindStageView?: (read: (() => StageView) | undefined) => void;
   takeStageView?: () => StageView | null | undefined;
@@ -135,16 +137,28 @@ export function Space3DStage(p: Space3DStageProps) {
     });
   };
   const [readyStage, setReadyStage] = createSignal<ReturnType<Runtime["createSpaceStage"]>>();
-  const jumpRequest = createMemo(() => p.jumpTarget?.());
+  const [jumpRequest, requestJump] = createSignal<SpaceTarget>();
+  // 再投影で同じ巡回先が再通知されても Directory の移動を上書きしない。
+  const attentionTarget = createMemo(() => p.jumpTarget?.());
+  createEffect(() => {
+    requestJump(attentionTarget());
+  });
   createEffect(() => {
     const target = jumpRequest();
     const current = readyStage();
     if (target && current) {
+      requestJump(undefined);
       origin = "jump";
       untrack(() => current.jump(target));
       canvas.focus({ preventScroll: true });
     }
   });
+  const onSelectBooth = (pid: string, aid: string) =>
+    batch(() => {
+      origin = "pointer";
+      p.onSelectBooth?.(pid, aid);
+      bumpSelection((n) => n + 1);
+    });
   const onSelectRoom = (id: string) =>
     batch(() => {
       origin = "pointer";
@@ -171,12 +185,7 @@ export function Space3DStage(p: Space3DStageProps) {
       if (!module) return;
       const input: StageInput = {
         ...p,
-        onSelectBooth: (pid, aid) =>
-          batch(() => {
-            origin = "pointer";
-            p.onSelectBooth?.(pid, aid);
-            bumpSelection((n) => n + 1);
-          }),
+        onSelectBooth,
         onSelectRoom,
         onSelectAgent,
         selectionOrigin: previous?.input.selectionToken === selectionToken() ? "pointer" : origin,
@@ -211,16 +220,30 @@ export function Space3DStage(p: Space3DStageProps) {
   });
   const near = () =>
     layout()?.people.find((a) => a.threadId && a.threadId === proximateTarget()?.threadId);
+  const locks = createMemo(() =>
+    Object.fromEntries(
+      p.floor.rooms.flatMap((r) => r.folderStudios.map((s) => [s.repoId, s.lock])),
+    ),
+  );
   const counts = createMemo(
     () =>
       new Map(
-        layout()?.rooms.map((r) => {
-          const states =
-            layout()
-              ?.people.filter((a) => a.projectId === r.id && a.threadId)
-              .map((a) => a.state.state) ?? [];
+        p.floor.rooms.map((r) => {
+          const states = roomSeats(r).flatMap(({ threadId }) => {
+            const t = p.summariesById[threadId];
+            return t
+              ? [
+                  deriveSpaceAgentState(
+                    t,
+                    locks(),
+                    p.nowMs ?? Date.now(),
+                    p.recentCompletedUntilByThreadId,
+                  ).state,
+                ]
+              : [];
+          });
           return [
-            r.id,
+            r.projectId,
             {
               running: states.filter((s) => s === "running").length,
               needs: states.filter((s) => s === "needs_human").length,
@@ -246,6 +269,7 @@ export function Space3DStage(p: Space3DStageProps) {
         ),
       ),
   );
+  const [directory, setDirectory] = createSignal(false);
   const select = (id: string) => {
     const a = layout()?.people.find((person) => person.id === id);
     if (a?.threadId) onSelectAgent(a.projectId, a.threadId);
@@ -259,6 +283,12 @@ export function Space3DStage(p: Space3DStageProps) {
     >
       <canvas
         ref={canvas}
+        onKeyDown={(e) => {
+          if (directoryShortcut(e)) {
+            e.preventDefault();
+            setDirectory(true);
+          }
+        }}
         tabIndex={0}
         class="absolute inset-0 h-full w-full"
         aria-label={tr(
@@ -293,7 +323,7 @@ export function Space3DStage(p: Space3DStageProps) {
                   class="pointer-events-auto"
                   size="sm"
                   data-space-booth-id={b().id}
-                  onClick={() => snapshot()?.input.onSelectBooth?.(b().projectId, b().id)}
+                  onClick={() => onSelectBooth(b().projectId, b().id)}
                 >
                   {d().label} · {d().ready ? tr("Ready for selection") : tr("Running")}
                 </Button>
@@ -428,34 +458,27 @@ export function Space3DStage(p: Space3DStageProps) {
           class="absolute flex flex-wrap items-center justify-between gap-2 p-2"
           style={{ inset: "auto 0 0" }}
         >
-          <Select
-            aria-label={tr("Go to room or agent")}
-            style={{ width: "13rem", "max-width": "100%" }}
-            value=""
-            onChange={(e) => {
-              const value = e.currentTarget.value;
-              e.currentTarget.value = "";
-              if (value.startsWith("r:")) onSelectRoom(value.slice(2));
-              else if (value) select(value.slice(2));
-            }}
-          >
-            <option value="">{tr("Room or agent…")}</option>
-            <ById each={layout()?.rooms}>
-              {(roomId, r) => (
-                <optgroup label={r().name}>
-                  <option value={`r:${roomId}`}>{r().name}</option>
-                  <ById each={layout()?.people.filter((a) => a.threadId && a.projectId === roomId)}>
-                    {(id, a) => (
-                      <option value={`a:${id}`}>
-                        {formatSpaceSlotLabel(a().slot, p.locale)} · {p.summariesById[id]?.title} ·{" "}
-                        {formatSpaceStateLabel(a().state.state, p.locale)}
-                      </option>
-                    )}
-                  </ById>
-                </optgroup>
-              )}
-            </ById>
-          </Select>
+          <Button size="sm" data-space-open-directory="true" onClick={() => setDirectory(true)}>
+            {tr("Find room or agent…")}
+          </Button>
+          <Show when={directory()}>
+            <SpaceDirectoryDialog
+              {...p}
+              onSelectRoom={onSelectRoom}
+              onSelectAgent={onSelectAgent}
+              onSelectBooth={onSelectBooth}
+              close={() => setDirectory(false)}
+              locate={(target) => {
+                requestJump({
+                  projectId: target.projectId,
+                  threadId:
+                    target.threadId && !p.floor.shelvedIds.has(target.threadId)
+                      ? target.threadId
+                      : null,
+                });
+              }}
+            />
+          </Show>
           <Show when={proximateTarget()}>
             {(target) => (
               <Card

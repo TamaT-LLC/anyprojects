@@ -643,6 +643,7 @@ import {Space3DStage} from "./components/space/Space3DStage";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
+initial.floor.shelvedIds=new Set(initial.floor.rooms.flatMap(r=>r.shelved.map(a=>a.threadId)));
 const visual=location.hash.slice(1),ja=visual.endsWith("-ja");
 let readView,restore,latestReqGen=0;let pairTarget=null;const [jump,setJump]=createSignal(visual==="startup"?{projectId:"p",threadId:"ask"}:undefined);
 const [opened,setOpened]=createSignal(false);
@@ -691,7 +692,7 @@ for (const key of ["drawElements","deleteBuffer"]) {
   }
 }
 const dispose=render(()=><>
-  <Space3DStage takeStageView={()=>{const value=restore;restore=null;return value}} bindStageView={read=>readView=read} onSelectBooth={(p,id)=>{latestReqGen++;selected=id}} jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
+  <Space3DStage takeStageView={()=>{const value=restore;restore=null;return value}} bindStageView={read=>readView=read} onSelectBooth={(p,id)=>{latestReqGen++;selected=id;if(visual==="directory")setOpened(true)}} jumpTarget={jump} drawerOpen={opened} onAttention={step=>setJump({projectId:"p",threadId:pairTarget??(step===1?"ask":"lead")})} {...projection()} hostId={host()} avatarTarget={target} avatarState={avatars()} onWebGlFallback={r=>fallback=r}
     onSelectRoom={id=>{latestReqGen++;selected=id}} onSelectAgent={(p,t)=>{latestReqGen++;selected=t;if(pairTarget)setProjection(prev=>({...prev,selectedThreadId:t,floor:{...prev.floor,you:{...prev.floor.you,threadId:t}}}))}}/>
   <SpaceAvatarSettingsDialog modelSuggestions={["codex-dev","gemini-pro"]} locale={initial.locale} open={open()} onClose={()=>setOpen(false)}
     authContext={{mode:local()?"local":"remote"}} avatarTarget={target}
@@ -785,9 +786,9 @@ function checkYouWalk(){
     setProjection(updated);
     settle();
     assert(String(up)===String(pos()),"background snap "+JSON.stringify([up,pos(),readView()]));
-    get("[data-space-floor] select").focus();
+    get("[data-space-open-directory]").focus();
     tap("ArrowDown");
-    assert(String(up)===String(pos()),"select moved YOU");
+    assert(String(up)===String(pos()),"directory moved YOU");
     room.focus();
     const dialog=document.createElement("dialog");
     document.body.append(dialog);
@@ -888,11 +889,32 @@ lead.click();settle();setJump(undefined);pairTarget=null;
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
-  assert(get('option[value="a:code"]').textContent.includes("Codex"),"HUD family");
+  const generation=latestReqGen;
+  const withFilters=structuredClone(projection());
+  withFilters.readyArenas=new Set(["ab"]);
+  withFilters.summariesById.code.conflictCount=1;
+  setProjection(withFilters);
+  get("[data-space-open-directory]").click();
+  const search=get("dialog[open] [data-space-directory-search]");
+  assert(search&&get("dialog[open]").textContent.includes("Codex"),"directory family");
+  for(const f of ["attention","ready","conflicts","waiting","all"]){
+    const chip=get('[data-space-directory-filter="'+f+'"]');
+    chip.click();
+    assert(chip.getAttribute("aria-pressed")==="true","filter "+f);
+    const result={attention:"ask",ready:"ab",conflicts:"code",waiting:"queue",all:"lead"}[f];
+    assert(get('[data-space-directory-open="'+result+'"]'),"missing "+f);
+    if(f!=="all")assert(!get('[data-space-directory-open="lead"]'),"unexpected lead "+f);
+  }
+  search.value="CoDeX";search.dispatchEvent(new Event("input",{bubbles:true}));
+  get('[data-space-directory-locate="code"]').click();
+  assert(!get("dialog[open]")&&latestReqGen===generation,"Locate subscribed");
+  get("[data-space-open-directory]").click();
+  get('[data-space-directory-open="lead"]').click();
+  assert(latestReqGen===generation+1&&selected==="lead","Open missed subscription");
   assert(!get("[data-space-floor]").outerHTML.includes("a26a47fc-b82d-47a2-b83a-d7d65a127994"),"HUD asset ID");
   const room=get('[data-space-project-id="p"]'),agent=get('[data-space-thread-id="lead"]');
   const studio=get('[data-space-zone="studio"]'),lock=get("[data-space-folder-locked]");
-  const select=get("[data-space-floor] select"),option=get('option[value="a:lead"]');
+  const select=get("[data-space-open-directory]");
   const nodes=()=>Array.from(document.querySelectorAll("[data-space-floor] :is(button, select, optgroup, option, [data-space-zone])"));
   const before=nodes();
   for(const focused of [agent,room,select]){
@@ -908,7 +930,7 @@ function checkProjection(){
     assert(before.length===after.length && before.every((el,i)=>el===after[i]),"HUD node replaced");
     assert(document.activeElement===focused,"HUD lost focus");
     assert(studio.contains(lock) && lock.dataset.spaceFolderLocked===String(studioState.held),"desk label stale");
-    assert(room.textContent.includes(next.floor.rooms[0].name) && option.textContent.includes(next.summariesById.lead.title),"HUD stale");
+    assert(room.textContent.includes(next.floor.rooms[0].name) && agent.textContent.includes(next.summariesById.lead.title),"HUD stale");
   }
 }
 async function checkFallback(){
@@ -964,6 +986,25 @@ function checkAssignments(){
  assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
 }
 async function run(){
+  // 同じタスク内で操作して動的 import の解決より先にクリックする。
+  if(visual==="directory"){
+    assert(!readView,"runtime already loaded");
+    get("[data-space-open-directory]").click();
+    get('[data-space-directory-open="ab"]').click();
+    const boothOpened=opened()&&selected==="ab"&&latestReqGen===1;
+    const generation=latestReqGen;
+    get("[data-space-open-directory]").click();
+    get('[data-space-directory-locate="ask"]').click();
+    assert(!readView&&!get("dialog[open]"),"startup directory");
+    await wait(()=>renders>=24||fallback,"startup render");
+    const located=get("[data-space-context-dock]")?.innerText.includes("ask");
+    assert(boothOpened&&located,"startup booth="+boothOpened+" locate="+located);
+    assert(latestReqGen===generation&&selected==="ab"&&opened(),"Locate changed subscription or drawer");
+    get("[data-space-open-directory]").focus();
+    setProjection(structuredClone(projection()));
+    assert(document.activeElement===get("[data-space-open-directory]")&&latestReqGen===1,"startup replay");
+    return;
+  }
   await wait(()=>renders>=24 || fallback,"VRM render");
   assert(!fallback,"fallback "+fallback);
   if(visual.startsWith("dialog")){
@@ -973,9 +1014,9 @@ async function run(){
  if(visual==="startup"){
     assert(!selected&&get("[data-space-context-dock]")?.innerText.includes("ask"),"pending jump lost");
     assert(document.activeElement===get("canvas"),"pending jump focus");
-    get("[data-space-floor] select").focus();
+    get("[data-space-open-directory]").focus();
     setProjection(structuredClone(projection()));
-    assert(document.activeElement===get("[data-space-floor] select"),"jump replayed");
+    assert(document.activeElement===get("[data-space-open-directory]"),"jump replayed");
     return;
   }
   const canvas=get("canvas"),gl=canvas.getContext("webgl2");
@@ -1097,6 +1138,20 @@ moved.floor.rooms[0].commandDesk=[];
 setProjection(moved);settle();
 assert(get('[data-space-thread-id="lead"]')&&!get("[data-space-context-dock]").innerText.includes("lead"),"stale arrival");
 enter();assert(selected==="p","moved agent "+selected);
+const shelved=structuredClone(moved);
+const shelfRoom=shelved.floor.rooms[0];
+for(const id of ["done1","done2"]){
+  shelved.summariesById[id]={...initial.summariesById.code,id,title:id,status:"completed"};
+  shelfRoom.shelved.push({threadId:id,slot:"openai",lod:"orb"});
+  shelved.floor.shelvedIds.add(id);
+}
+shelved.selectedThreadId="done1";
+shelved.floor.you.threadId="done1";
+setProjection(shelved);settle();
+const roomDock=get("[data-space-context-dock]")?.innerText;
+assert(roomDock?.includes(shelfRoom.name)&&roomDock.includes("Open room · Enter"),"shelved selection missed room "+roomDock);
+assert(roomDock.includes("Completed 2"),"shelved completions missing "+roomDock);
+selected="";enter();assert(selected==="p","shelved Enter opened "+selected);
 }finally{window.requestAnimationFrame=frame}
 return;
 }
@@ -1124,7 +1179,18 @@ setReady(false);
 assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-reply-send]").disabled,"reply lost on sync");
 setReady(true);
 assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
-closeDrawer();panel.remove();
+closeDrawer();
+const [revision,bump]=createSignal(0);
+const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{...initial.floor.rooms[0],name:String(revision()),booths:[],shelved:[{threadId:"chat",slot:"openai",lod:"orb"}]}]});
+update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
+update("threadSummaries","code",initial.summariesById.code);
+const disposeRoster=render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:rosterFloor,stamp:()=>undefined,selectedThreadId:()=>null,selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
+assert(!shelf.open,"unexpected expanded shelf");
+shelf.open=true;chat.focus();
+update("threadSummaries","lead","title","changed");bump(1);
+assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");
+disposeRoster();panel.remove();
 }
 }
 if(visual.includes("-")){
@@ -1395,6 +1461,7 @@ it.skipIf(!chrome)(
       `--user-data-dir=${join(tmp, "profile")}`,
     ];
     const url = pathToFileURL(html).href;
+    await runChrome(chrome ?? "", args, `${url}#directory`);
     await runChrome(chrome ?? "", args, `${url}#spatial`);
     await runChrome(chrome ?? "", args, url);
     await runChrome(chrome ?? "", args, `${url}#startup`);

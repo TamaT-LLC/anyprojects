@@ -41,3 +41,13 @@ Use `[data-space-dock-open]` or Enter to open the nearby agent or room while ret
 
 - Check the left and back doorways, reviewer bands, studio lock bar, Compare candidate monitors and green ready header. Moving YOU shifts the proximity ring independently of the outer selection ring and overhead status markers.
 - Drop a file on any `[data-space-slot]` or use its upload button. The model ID field `input[list]` accepts suggestions and free text. Match each `[data-space-asset]` usage or unused badge against the deletion confirmation.
+
+### Finding rooms and completed work
+
+Press `/` on the floor or choose Find room or agent… `[data-space-open-directory]`. Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. Shelved agents and booths take you to their room in 3D. Open `[data-space-directory-open]` or Enter opens the drawer. Enter in the search field uses the first result.
+
+Each 2D room shows Running and Attention counts. The default for `[data-space-2d-filter]` is All. Active & Attention retains the Command Desk, selection, YOU, attention items, lock waiters, agents celebrating completion and Compare booths. N and Shift+N focus attention items.
+
+Completed & Chats `[data-space-shelved]` groups idle and completed Chats. When desks, studios and booths exceed eight stations, completed Workers move to the shelf in order of oldest update, prioritizing those without conflicts. Review pairs, studio occupants, Compare candidates, agents needing attention, lock participants and selected existing desks stay in place. Vacancies leave shelved Workers on the shelf. Opening a shelved agent from the roster or directory adds no desk. Activity or attention restores their seat.
+
+The synchronized drawer groups Compare, changes and full thread actions in a row. Follow `[data-space-related-thread]` to visible review partners, lock holders and waiters, conflict peers and the Coordinator in the same room. A redacted holder shows only “In use by another writer”.

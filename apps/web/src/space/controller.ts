@@ -172,7 +172,9 @@ export function createSpaceController(
         folderLocksByRepoId: state.spaceFolderLocksByRepoId,
         focusedProjectId: targetProjectId(),
         selectedThreadId: selectedThreadId(),
-        ...(previous?.hostId === hostId ? { previousSlots: previous.floor.slots } : {}),
+        ...(previous?.hostId === hostId
+          ? { previousSlots: previous.floor.slots, previousShelvedIds: previous.floor.shelvedIds }
+          : {}),
       });
       return { hostId, floor };
     },
