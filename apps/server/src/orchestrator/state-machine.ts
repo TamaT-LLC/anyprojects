@@ -7001,6 +7001,81 @@ export function backgroundDelay(
   }
   return delay;
 }
+function lastFeedbackChoice(state: OrchestratorState, projectId: string) {
+  return Object.values(state.decisions)
+    .filter(
+      (d) =>
+        d.projectId === projectId &&
+        d.kind === "question" &&
+        d.sourceRefId === "background-feedback" &&
+        d.status === "resolved",
+    )
+    .sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0) || b.id.localeCompare(a.id))[0];
+}
+function recordBackgroundProgress(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+  turn: Turn,
+  projectId: string,
+  status: "completed" | "failed" | "interrupted",
+  checkpointChanged = false,
+) {
+  if (!turn.backgroundSources?.length) return false;
+  const observed =
+    status === "completed" &&
+    turn.declaredDisposition != null &&
+    !Object.values(state.turns).some(
+      (t) =>
+        t.backgroundParentId === turn.id &&
+        (t.status === "failed" || state.threads[t.threadId]?.status === "blocked"),
+    );
+  const madeProgress =
+    observed ||
+    checkpointChanged ||
+    events.some(
+      (e) => e.eventType === "DecisionUpserted" && !state.decisions[e.payload.decision.id],
+    ) ||
+    turn.progressBaseline !== progressSnapshot(state, projectId);
+  if (!madeProgress)
+    for (const id of new Set(turn.backgroundSources?.map((s) => s.subscriptionId))) {
+      const subscription = state.subscriptions[id];
+      if (!subscription?.enabled || subscription.projectId !== projectId) continue;
+      const previous = Object.values(state.turns)
+        .filter(
+          (t) =>
+            t.madeProgress !== undefined &&
+            state.threads[t.threadId]?.projectId === projectId &&
+            t.backgroundSources?.some((s) => s.subscriptionId === id),
+        )
+        .sort((a, b) => b.startedAt - a.startedAt)[0];
+      if (previous?.madeProgress !== false) continue;
+      const lastError = "2回連続で進捗がなかったため停止しました";
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: null,
+        aggregateKind: "subscription",
+        aggregateId: id,
+        eventType: "SubscriptionUpdated",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          subscription: { ...subscription, enabled: false, lastError, updatedAt: ctx.now },
+        },
+      });
+      backgroundQuestion(
+        state,
+        ctx,
+        events,
+        projectId,
+        `background-pause:${id}`,
+        `${subscription.name} — ${lastError}`,
+      );
+    }
+  return madeProgress;
+}
 function backgroundQuestion(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -7026,7 +7101,17 @@ function backgroundQuestion(
       question,
       reason: question,
       trustLevel: "trusted",
-      options: [{ id: "dismiss", label: "OK", riskLevel: "low", action: "dismiss" }],
+      options:
+        sourceRefId === "background-feedback"
+          ? [
+              {
+                id: "prefer_briefing",
+                label: "Switch silent checks to briefing",
+                riskLevel: "low",
+              },
+              { id: "keep_silent", label: "Keep silent mode", riskLevel: "low", action: "dismiss" },
+            ]
+          : [{ id: "dismiss", label: "OK", riskLevel: "low", action: "dismiss" }],
       recommendedOptionId: null,
       blockedThreadIds: [],
       blockedNodeIds: [],
@@ -7083,7 +7168,7 @@ function finalizeTurnAttention(initial: OrchestratorState, result: DecisionResul
     const hasAdvisoryProposal =
       pending.length > 0 ||
       !!state.sharedContextByProject[pid]?.proposals.some((p) => p.status === "pending");
-    const disposition = computeFinalTurnDisposition(turn.declaredDisposition ?? null, {
+    const minimum = computeFinalTurnDisposition(turn.declaredDisposition ?? null, {
       ...turn,
       terminalStatus:
         event.eventType === "TurnCompleted"
@@ -7097,11 +7182,14 @@ function finalizeTurnAttention(initial: OrchestratorState, result: DecisionResul
       hasPendingInterrupt,
       hasAdvisoryProposal,
     });
+    const promoted =
+      minimum === "silent" && lastFeedbackChoice(state, pid)?.chosenOptionId === "prefer_briefing";
     const attention = {
-      disposition,
+      disposition: promoted ? "briefing" : minimum,
       dispositionHeadline: turn.dispositionHeadline ?? null,
-      dispositionReason:
-        disposition === null
+      dispositionReason: promoted
+        ? "prefer_briefing"
+        : minimum === null
           ? null
           : hasPendingInterrupt
             ? "pending_interrupt"
@@ -9847,6 +9935,19 @@ function decideCommand(
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "idle";
+      const progress =
+        turn.backgroundSources && reason !== "interrupted_by_user_message"
+          ? {
+              madeProgress: recordBackgroundProgress(
+                state,
+                ctx,
+                events,
+                turn,
+                command.projectId,
+                "interrupted",
+              ),
+            }
+          : {};
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -9858,6 +9959,7 @@ function decideCommand(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
+          ...progress,
           turnId: turn.id,
           threadId: turn.threadId,
           reason,
@@ -10011,10 +10113,14 @@ function decideCommand(
                 dispositionHeadline: command.headline ?? null,
                 dispositionReason: command.reasonCode ?? null,
               }
-            : { feedbackRecorded: true },
+            : {
+                feedbackRecorded: true,
+                feedbackAfterDecisionId: lastFeedbackChoice(state, projectId)?.id ?? null,
+              },
         },
       });
       if (!declaring) {
+        const after = lastFeedbackChoice(state, projectId)?.id;
         const recent = Object.values(state.turns)
           .filter(
             (t) => t.triggerKind !== "user" && state.threads[t.threadId]?.projectId === projectId,
@@ -10023,7 +10129,9 @@ function decideCommand(
           .slice(0, 50);
         if (
           recent.some((t) => t.id === turnId) &&
-          recent.filter((t) => t.feedbackRecorded).length === 1
+          recent.filter(
+            (t) => t.feedbackRecorded && (t.feedbackAfterDecisionId ?? undefined) === after,
+          ).length === 1
         )
           backgroundQuestion(
             state,
@@ -10057,50 +10165,16 @@ function decideCommand(
         (thread?.role === "worker" && thread.status === "blocked")
       )
         escalateDeliveredBlocks(state, ctx, events, thread, turn.id);
-      const madeProgress =
-        !!turn.backgroundSources &&
-        (events.some(
-          (e) => e.eventType === "DecisionUpserted" && !state.decisions[e.payload.decision.id],
-        ) ||
-          turn.progressBaseline !== progressSnapshot(state, command.projectId) ||
-          (command.checkpointChanged ??
-            (!!command.endCheckpointRef && command.endCheckpointRef !== turn.startCheckpointRef)));
-      if (!madeProgress)
-        for (const id of new Set(turn.backgroundSources?.map((s) => s.subscriptionId))) {
-          const subscription = state.subscriptions[id];
-          if (!subscription?.enabled || subscription.projectId !== command.projectId) continue;
-          const previous = Object.values(state.turns)
-            .filter(
-              (t) =>
-                t.status === "completed" &&
-                t.backgroundSources?.some((s) => s.subscriptionId === id),
-            )
-            .sort((a, b) => b.startedAt - a.startedAt)[0];
-          if (previous?.madeProgress !== false) continue;
-          const lastError = "2回連続で進捗がなかったため停止しました";
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: null,
-            aggregateKind: "subscription",
-            aggregateId: id,
-            eventType: "SubscriptionUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              subscription: { ...subscription, enabled: false, lastError, updatedAt: ctx.now },
-            },
-          });
-          backgroundQuestion(
-            state,
-            ctx,
-            events,
-            command.projectId,
-            `background-pause:${id}`,
-            `${subscription.name} — ${lastError}`,
-          );
-        }
+      const madeProgress = recordBackgroundProgress(
+        state,
+        ctx,
+        events,
+        turn,
+        command.projectId,
+        "completed",
+        command.checkpointChanged ??
+          (!!command.endCheckpointRef && command.endCheckpointRef !== turn.startCheckpointRef),
+      );
       const resolvedRepoId = turnRepositoryId(state, command);
       events.push({
         eventId: ctx.nextId(),
@@ -10430,6 +10504,19 @@ function decideCommand(
       const currentThreadStatus = state.threads[turn.threadId]?.status;
       const nextThreadStatus: ThreadStatus =
         currentThreadStatus === "archived" ? "archived" : "failed";
+      const progress = turn.backgroundSources
+        ? {
+            madeProgress: recordBackgroundProgress(
+              state,
+              ctx,
+              events,
+              turn,
+              command.projectId,
+              "failed",
+              !!command.endCheckpointRef && command.endCheckpointRef !== turn.startCheckpointRef,
+            ),
+          }
+        : {};
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -10441,6 +10528,7 @@ function decideCommand(
         commandId: ctx.commandId,
         createdAt: ctx.now,
         payload: {
+          ...progress,
           turnId: turn.id,
           threadId: turn.threadId,
           errorKind: command.errorKind,
@@ -14464,7 +14552,9 @@ function decideCommand(
       if (!isDuplicate) {
         const refId = buildSubscriptionInboxRefId(
           existing.id,
-          trigger.causeKey ?? trigger.dedupeKey,
+          getGithubPrOneShotWatch(existing.config)
+            ? trigger.dedupeKey
+            : (trigger.causeKey ?? trigger.dedupeKey),
         );
         const supersededItemIds = findCoalescableInboxIds(
           state,
@@ -14480,8 +14570,8 @@ function decideCommand(
           threadId: coordinator.id,
           kind: "subscription",
           subscriptionId: existing.id,
-          causeKey: trigger.causeKey ?? existing.id,
-          ...(trigger.causeKey ? { receivedAt: ctx.now } : {}),
+          causeKey: trigger.causeKey ?? `cron:${existing.id}`,
+          receivedAt: ctx.now,
           failure:
             trigger.source === "github_ci" || trigger.causeKey?.startsWith("failure:") === true,
           refId,

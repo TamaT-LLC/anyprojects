@@ -16,6 +16,7 @@ import {
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
+import { uncachedTurnTokens } from "../src/runtime/session-manager.js";
 
 const tempDirs: string[] = [];
 
@@ -1112,7 +1113,12 @@ describe("Phase 5 subscriptions state machine + SQLite persistence", () => {
   });
 });
 
-async function backgroundTurn(ctx: TestCtx, turnId: string, subscriptionId?: string) {
+async function backgroundTurn(
+  ctx: TestCtx,
+  turnId: string,
+  subscriptionId?: string,
+  mode: "silent" | "briefing" | "failed" | "interrupted" | "preempted" | "undeclared" = "silent",
+) {
   const target = { projectId: "p1", threadId: "coord-p1", turnId };
   await ctx.queue.enqueue({
     source: "runtime",
@@ -1123,7 +1129,7 @@ async function backgroundTurn(ctx: TestCtx, turnId: string, subscriptionId?: str
       text: "Check",
       triggerKind: subscriptionId ? "subscription" : "inbox",
       ...(subscriptionId
-        ? { backgroundSources: [{ subscriptionId, causeKey: subscriptionId }] }
+        ? { backgroundSources: [{ subscriptionId, causeKey: `cron:${subscriptionId}` }] }
         : {}),
     },
   });
@@ -1131,12 +1137,25 @@ async function backgroundTurn(ctx: TestCtx, turnId: string, subscriptionId?: str
     source: "runtime",
     command: { type: "DispatchTurn", ...target, engineSessionId: null },
   });
-  await ctx.queue.enqueue({
-    source: "external",
-    command: { type: "DeclareTurnDisposition", ...target, outcome: "silent", headline: "Checked" },
-  });
+  if (mode === "silent" || mode === "briefing")
+    await ctx.queue.enqueue({
+      source: "external",
+      command: { type: "DeclareTurnDisposition", ...target, outcome: mode, headline: "Checked" },
+    });
   expect(ctx.queue.getState().turns[turnId]?.status).toBe("dispatched");
-  await ctx.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...target } });
+  await ctx.queue.enqueue({
+    source: "runtime",
+    command:
+      mode === "interrupted" || mode === "preempted"
+        ? {
+            type: "CancelTurn",
+            ...target,
+            reason: mode === "preempted" ? "interrupted_by_user_message" : "cancelled",
+          }
+        : mode === "failed"
+          ? { type: "FailTurn", ...target, errorKind: "error", errorDetail: "failed" }
+          : { type: "CompleteTurn", ...target },
+  });
   return target;
 }
 it("静かな確認の報告は再起動を越えて一度だけ提案し、未解決の質問は interrupt にする", async () => {
@@ -1162,27 +1181,38 @@ it("静かな確認の報告は再起動を越えて一度だけ提案し、未�
   expect(reopened.queue.getState().turns.third?.disposition).toBe("interrupt");
   reopened.db.close();
 });
-it("同じ原因の冷却期間と進捗なし2回での停止を永続化する", async () => {
-  const ctx = await createCtx();
-  await ctx.queue.enqueue({
-    source: "external",
-    command: {
-      type: "CreateSubscription",
-      projectId: "p1",
-      name: "scheduled",
-      subscriptionId: "sub",
-      config: { source: "cron", schedule: "0 * * * *", prompt: "check" },
-      enabled: true,
-    },
-  });
-  await backgroundTurn(ctx, "a", "sub");
-  await expect(backgroundTurn(ctx, "too-soon", "sub")).rejects.toThrow(/budget/);
-  ctx.advanceClock(600000);
-  await backgroundTurn(ctx, "b", "sub");
-  expect(ctx.queue.getState().subscriptions.sub?.enabled).toBe(false);
-  expect(Object.values(ctx.queue.getState().decisions)).toHaveLength(1);
-  ctx.db.close();
-});
+it.each(["failed", "undeclared", "interrupted"] as const)(
+  "観測を許可し進捗なし %s が2回続くと停止する",
+  async (mode) => {
+    const ctx = await createCtx();
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId: "p1",
+        name: "scheduled",
+        subscriptionId: "sub",
+        config: { source: "cron", schedule: "0 * * * *", prompt: "check" },
+        enabled: true,
+      },
+    });
+    for (const id of ["1", "2", "3", "4"]) {
+      await backgroundTurn(ctx, id, "sub", id === "4" ? "briefing" : "silent");
+      ctx.advanceClock(3600000);
+    }
+    expect(ctx.queue.getState().subscriptions.sub?.enabled).toBe(true);
+    await backgroundTurn(ctx, "interruption", "sub", "preempted");
+    expect(ctx.queue.getState().turns.interruption?.madeProgress).toBeUndefined();
+    ctx.advanceClock(3600000);
+    await backgroundTurn(ctx, "a", "sub", mode);
+    await expect(backgroundTurn(ctx, "too-soon", "sub")).rejects.toThrow(/budget/);
+    ctx.advanceClock(600000);
+    await backgroundTurn(ctx, "b", "sub", mode);
+    expect(ctx.queue.getState().subscriptions.sub?.enabled).toBe(false);
+    expect(Object.values(ctx.queue.getState().decisions)).toHaveLength(1);
+    ctx.db.close();
+  },
+);
 it("時間・日次・トークンの予算に人間の依頼による inbox を含めない", async () => {
   const ctx = await createCtx();
   const now = 86400000;
@@ -1268,5 +1298,129 @@ it.each([90000, 120000])("同じ原因の保留を集約し %i ms 待つ", async
     scheduler.close();
     vi.useRealTimers();
     ctx.db.close();
+  }
+});
+
+it("入力キャッシュの読み書きを予算から除外する", () => {
+  const row = { totalTokens: 81000, inputTokens: 80900, outputTokens: 100, cachedTokens: 80000 };
+  expect(uncachedTurnTokens([row, { ...row, inputTokens: 0 }])).toBe(1100);
+});
+it.each(["prefer_briefing", "keep_silent"])(
+  "通知の希望 %s を再起動後にも反映する",
+  async (optionId) => {
+    const ctx = await createCtx();
+    for (const id of ["a", "b"]) {
+      const target = await backgroundTurn(ctx, id);
+      await ctx.queue.enqueueClientCommand(`flag${id}`, {
+        type: "RecordBackgroundTurnFeedback",
+        ...target,
+      });
+    }
+    const decision = Object.values(ctx.queue.getState().decisions)[0];
+    if (!decision) throw Error("missing decision");
+    await ctx.queue.enqueueClientCommand("choice", {
+      type: "ResolveDecision",
+      projectId: "p1",
+      decisionId: decision.id,
+      optionId,
+    });
+    ctx.db.close();
+    const restored = { ...ctx, ...reopenQueue(ctx.dbPath) };
+    const next = await backgroundTurn(restored, "next");
+    expect(restored.queue.getState().turns.next?.disposition).toBe(
+      optionId === "prefer_briefing" ? "briefing" : "silent",
+    );
+    if (optionId === "keep_silent") {
+      await restored.queue.enqueueClientCommand("more", {
+        type: "RecordBackgroundTurnFeedback",
+        ...next,
+      });
+      expect(Object.values(restored.queue.getState().decisions)).toHaveLength(1);
+      const target = await backgroundTurn(restored, "last");
+      await restored.queue.enqueueClientCommand("last-flag", {
+        type: "RecordBackgroundTurnFeedback",
+        ...target,
+      });
+      expect(Object.values(restored.queue.getState().decisions)).toHaveLength(2);
+    }
+    restored.db.close();
+  },
+);
+it("再起動後の Cron 冷却待ち中でも単発 PR 監視は直ちに通常の inbox を起動する", async () => {
+  const ctx = await createCtx();
+  const projectId = "p1",
+    threadId = "coord-p1";
+  for (const subscriptionId of ["cron", "pr"])
+    await ctx.queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: subscriptionId,
+        enabled: true,
+        config:
+          subscriptionId === "cron"
+            ? { source: "cron", schedule: "0 * * * *", prompt: "check" }
+            : {
+                source: "github_pr",
+                repo: "acme/app",
+                events: [],
+                oneShot: { prNumber: 7, expiresAt: 7200000 },
+              },
+      },
+    });
+  await backgroundTurn(ctx, "prior", "cron");
+  const fire = (queue: CommandQueue, id: string) =>
+    queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId,
+        coordinatorThreadId: threadId,
+        inboxItemId: id,
+        cursorStateJson: null,
+        trigger: {
+          subscriptionId: id,
+          source: id === "cron" ? "cron" : "github_pr",
+          dedupeKey: id,
+          summary: "check",
+          body: "check",
+          trustLevel: "trusted",
+          ...(id === "pr" ? { causeKey: "failure:pr" } : {}),
+        },
+      },
+    });
+  await fire(ctx.queue, "cron");
+  ctx.db.close();
+  const { db, queue } = reopenQueue(ctx.dbPath, 10000);
+  vi.useFakeTimers();
+  vi.setSystemTime(10000);
+  const scheduler = new InboxScheduler({
+    mainDb: db,
+    commandQueue: queue,
+    debounceMs: 5,
+    commentCoalesceMs: 90000,
+    failureCoalesceMs: 120000,
+  });
+  try {
+    expect(queue.getState().inboxItems.cron).toMatchObject({
+      receivedAt: 10000,
+      causeKey: "cron:cron",
+    });
+    scheduler.resumeSubscriptionWindows();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queue.getActiveTurnForThread(threadId)).toBeFalsy();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await fire(queue, "pr");
+    await vi.advanceTimersByTimeAsync(10);
+    const turn = queue.getActiveTurnForThread(threadId);
+    expect(turn?.triggerKind).toBe("inbox");
+    expect(turn?.backgroundSources).toBeUndefined();
+    expect(queue.getState().inboxItems.cron?.status).toBe("pending");
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+    db.close();
   }
 });

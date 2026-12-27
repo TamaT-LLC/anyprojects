@@ -5,6 +5,7 @@ import type {
 } from "@anyprojects/contracts";
 import {
   DEFAULT_MAX_AUTONOMOUS_TURNS,
+  getGithubPrOneShotWatch,
   isAutonomousTurnLimitEnabled,
   isHidden,
 } from "@anyprojects/contracts";
@@ -91,6 +92,7 @@ export class InboxScheduler {
   private canDispatchAutonomousTurn: (() => boolean) | undefined;
   private readonly nextId: () => string;
 
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly questionBatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
@@ -351,6 +353,8 @@ export class InboxScheduler {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
     for (const timer of this.questionBatchTimers.values()) {
       clearTimeout(timer);
     }
@@ -453,7 +457,12 @@ export class InboxScheduler {
     }
   }
 
+  private clearRetry(threadId: string) {
+    clearTimeout(this.retryTimers.get(threadId));
+    this.retryTimers.delete(threadId);
+  }
   private clearDebounceTimer(threadId: string): void {
+    this.clearRetry(threadId);
     const existing = this.debounceTimers.get(threadId);
     if (existing !== undefined) {
       clearTimeout(existing);
@@ -683,14 +692,20 @@ export class InboxScheduler {
 
       const candidates = selectAutonomousBatch(this.getPendingInboxItems(threadId));
       const now = Date.now();
-      const immediate = candidates.some((i) => i.kind !== "subscription" && i.wakes);
+      this.clearRetry(threadId);
+      const recurring = (i: CoordinatorInboxItem) => {
+        if (i.kind !== "subscription") return false;
+        const sub = i.subscriptionId ? state.subscriptions[i.subscriptionId] : undefined;
+        return !sub || getGithubPrOneShotWatch(sub.config) === null;
+      };
+      const immediate = candidates.some((i) => !recurring(i) && i.wakes);
       let retry = Infinity;
       const pending = candidates.filter((item) => {
-        if (item.kind !== "subscription") return true;
+        if (!recurring(item)) return true;
         if (immediate) return false;
         const delay = Math.max(
           backgroundDelay(state, projectId, item.causeKey ?? item.refId, now),
-          item.receivedAt === undefined
+          item.receivedAt === undefined || item.causeKey?.startsWith("cron:")
             ? 0
             : item.receivedAt + (item.failure ? this.failureMs : this.commentMs) - now,
         );
@@ -703,19 +718,17 @@ export class InboxScheduler {
       if (!pending.some((i) => i.wakes) && Number.isFinite(retry)) {
         this.clearDebounceTimer(threadId);
         const timer = setTimeout(() => {
-          this.debounceTimers.delete(threadId);
+          this.retryTimers.delete(threadId);
           void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
         }, retry);
         timer.unref();
-        this.debounceTimers.set(threadId, timer);
+        this.retryTimers.set(threadId, timer);
         return null;
       }
-      const backgroundSources = pending
-        .filter((i) => i.kind === "subscription")
-        .map((i) => ({
-          subscriptionId: i.subscriptionId ?? i.refId,
-          causeKey: i.causeKey ?? i.refId,
-        }));
+      const backgroundSources = pending.filter(recurring).map((i) => ({
+        subscriptionId: i.subscriptionId ?? i.refId,
+        causeKey: i.causeKey ?? i.refId,
+      }));
       const triggerKind = backgroundSources.length ? "subscription" : "inbox";
       if (!pending.length) {
         return null;

@@ -523,6 +523,7 @@ export interface TurnAttention {
   readonly dispositionReason?: string | null;
   readonly dispositionHeadline?: string | null;
   readonly feedbackRecorded?: boolean;
+  readonly feedbackAfterDecisionId?: string | null;
   readonly backgroundSources?: readonly { subscriptionId: string; causeKey: string }[];
   readonly progressBaseline?: string;
   readonly madeProgress?: boolean;

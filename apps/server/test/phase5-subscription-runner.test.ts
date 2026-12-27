@@ -1592,7 +1592,7 @@ it("変更なしの24時間は毎時スロットだけを更新する", async ()
   await h.runner.tick(NOW + 25 * 3600000);
   expect(h.triggers).toHaveLength(2);
 });
-it("自分のコメントと既に更新された head のコメントを除外する", async () => {
+it("自分のコメントだけを除外し別コミットへのレビューも配信する", async () => {
   const h = createHarness(
     [record("pr", { source: "github_pr", repo: REPO, events: ["review_comment"] })],
     { viewerLogin: "me" },
@@ -1603,11 +1603,37 @@ it("自分のコメントと既に更新された head のコメントを除外�
     { ...reviewComment(3, 2, NEWER), user: { login: "ME" } },
   ];
   await h.runner.tick(NOW);
-  expect(h.triggers.map((t) => t.trigger.headOid)).toEqual(["new"]);
+  expect(h.triggers.map((t) => t.trigger.headOid)).toEqual([undefined, undefined]);
   h.gh.fixtures.reviewComments.push({
     ...reviewComment(4, 2, "2026-12-04T00:00:00Z"),
     commit_id: "old",
   });
   await h.runner.tick(NOW + 120000);
-  expect(h.triggers).toHaveLength(1);
+  expect(h.triggers).toHaveLength(3);
+});
+it("本人のPR作成とCI失敗を残し同一ブランチの古い失敗だけを捨てる", async () => {
+  const h = createHarness(
+    [
+      record("pr", { source: "github_pr", repo: REPO, events: ["opened"] }),
+      record("ci", { source: "github_ci", repo: REPO, branch: "main" }),
+    ],
+    { viewerLogin: "octocat" },
+  );
+  h.gh.fixtures.prList = [pr(7, NEW)];
+  const run = (databaseId: number, headSha: string, createdAt: string) => ({
+    databaseId,
+    headSha,
+    createdAt,
+    updatedAt: createdAt,
+    headBranch: "main",
+    conclusion: "failure",
+    actor: { login: "octocat" },
+  });
+  h.gh.fixtures.runList = [run(1, "old", NEW), run(2, "new", NEWER)];
+  await h.runner.tick(NOW);
+  expect(h.triggers.map((t) => t.trigger.dedupeKey).sort()).toEqual([
+    `github_ci:${REPO}:run:2`,
+    `github_pr:${REPO}#7:opened`,
+  ]);
+  expect(h.gh.calls.some((c) => c[0] === "api")).toBe(false);
 });

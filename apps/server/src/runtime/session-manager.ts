@@ -9417,11 +9417,7 @@ export class SessionManager {
           const models = new Set(
             event.turnUsage.map((row) => resolvedModel(row.model)).filter(Boolean),
           );
-          turnCtx.reportedTokens = event.turnUsage.reduce(
-            (sum, row) =>
-              sum + (row.totalTokens ?? (row.inputTokens ?? 0) + (row.outputTokens ?? 0)),
-            0,
-          );
+          turnCtx.reportedTokens = uncachedTurnTokens(event.turnUsage);
           turnCtx.usageModel = models.size === 1 ? ([...models][0] ?? null) : null;
           const session = this.sessions.get(threadId);
           const engine =
@@ -11560,4 +11556,14 @@ export function buildContextHygieneHint(
     )
     ? `[Context Hygiene Hint] Shared Context has ${hygiene.count} active decisions (${hygiene.chars} chars; architecture sections: ${sharedContext.architectureSections}). When convenient after answering the user, consider calling read_shared_context and curate_shared_context to distill durable invariants into architecture and retire shipped task specs.`
     : null;
+}
+
+export function uncachedTurnTokens(
+  rows: readonly { inputTokens: number; cachedTokens: number; outputTokens: number }[],
+) {
+  return rows.reduce(
+    (sum, row) =>
+      sum + Math.max(0, (row.inputTokens ?? 0) - (row.cachedTokens ?? 0)) + (row.outputTokens ?? 0),
+    0,
+  );
 }

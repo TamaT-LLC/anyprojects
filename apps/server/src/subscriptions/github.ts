@@ -290,7 +290,6 @@ async function commentEvents(
         prNumber,
         authorLogin: author,
         causeKey: `pr:${repo}#${prNumber}`,
-        ...(typeof row.commit_id === "string" ? { headOid: row.commit_id } : {}),
         createdAtMs,
         dedupeKey: `github_pr:${repo}:${kind}:${id}`,
         summary: `${label} on ${repo}#${prNumber} by ${author}${path ? ` (${path})` : ""}`,
