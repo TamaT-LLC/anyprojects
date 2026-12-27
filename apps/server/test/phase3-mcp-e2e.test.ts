@@ -451,6 +451,9 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     });
     expect(sub.isError).toBe(false);
     expect(Object.values(q.getState().subscriptions)).toHaveLength(0);
+    expect(
+      q.getState().decisions[String(sub.payload["decisionId"])]?.recommendedOptionId,
+    ).toBeNull();
     await approve(sub.payload["decisionId"]);
     expect(Object.values(q.getState().subscriptions)[0]?.config).toMatchObject({
       onlyWhenChanged: true,

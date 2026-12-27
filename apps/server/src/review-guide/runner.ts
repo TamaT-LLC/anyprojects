@@ -41,7 +41,7 @@ export interface RunnerOptions {
 export interface GuideJob {
   attemptId: string;
   triage?: { readonly onUsage: (tokens: number) => void };
-  repoPath: string;
+  repoPath?: string;
   prompt: string;
   model?: string;
   signal: AbortSignal;
@@ -60,10 +60,13 @@ export async function runGuide(options: RunnerOptions, job: GuideJob): Promise<s
     cliVersion !== VERIFIED.cli
   )
     throw new GuideFailure("engine_version_unverified");
-  const root = await realpath(job.repoPath);
   const temp = await realpath(tmpdir());
-  if (temp === root || temp.startsWith(root + sep) || root === sep)
-    throw new GuideFailure("engine_unavailable");
+  if (!job.triage) {
+    if (!job.repoPath) throw new GuideFailure("engine_unavailable");
+    const root = await realpath(job.repoPath);
+    if (temp === root || temp.startsWith(root + sep) || root === sep)
+      throw new GuideFailure("engine_unavailable");
+  }
   job.signal.throwIfAborted();
   const cwd = await mkdtemp(join(temp, "anyprojects-guide-"));
   const threadId = job.triage ? `triage:${job.attemptId}` : `review-guide:${job.attemptId}`;

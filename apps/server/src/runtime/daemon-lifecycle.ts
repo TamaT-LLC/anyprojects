@@ -372,7 +372,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
       }
       case "ReminderTriggered": {
         const thread = state.threads[event.payload.threadId];
-        if (thread?.role === "coordinator") return;
+        if (event.payload.scheduledBy === "coordinator") return;
         this.options.notifications.publish({
           kind: "reminder_triggered",
           projectId: event.projectId,

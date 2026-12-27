@@ -638,6 +638,7 @@ export function normalizeClientCommand(
     case "ScheduleReminder": {
       return {
         type: "ScheduleReminder",
+        scheduledBy: "user",
         projectId: payload.projectId,
         threadId: payload.threadId,
         remindAt: payload.remindAt,

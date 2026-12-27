@@ -40,7 +40,7 @@ export const THREAD_COLUMNS_SQL = `
   routing_json TEXT,
   used_families_json TEXT,
   remind_at INTEGER,
-  remind_note TEXT,
+  remind_note TEXT,scheduled_by TEXT,
   finish_summary TEXT,
   finish_next_steps TEXT,
   latest_checkpoint_summary TEXT,
@@ -1003,7 +1003,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('routing_outcomes')
                   WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count')) +
-                 (SELECT COUNT(*) FROM pragma_table_info('coordinator_inbox') WHERE name='trigger_json') + (SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name='attention_json') + (SELECT COUNT(*) FROM pragma_table_info('turns')
+                 (SELECT COUNT(*) FROM pragma_table_info('threads') WHERE name='scheduled_by') + (SELECT COUNT(*) FROM pragma_table_info('coordinator_inbox') WHERE name='trigger_json') + (SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name='attention_json') + (SELECT COUNT(*) FROM pragma_table_info('turns')
                   WHERE name IN ('execution_engine', 'execution_model', 'execution_effort')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (

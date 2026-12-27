@@ -322,6 +322,7 @@ export interface ProjectRepository {
 }
 
 export interface Thread {
+  readonly scheduledBy?: "user" | "coordinator";
   readonly additionalWriteRepoIds?: readonly string[];
   readonly permissionMode?: PermissionMode | null;
   readonly library?: LibraryState;
@@ -836,6 +837,7 @@ export type InboxItemKind =
 export type InboxItemStatus = "pending" | "delivered" | "superseded";
 
 export interface CoordinatorInboxItem {
+  readonly scheduledBy?: "user" | "coordinator";
   readonly subscriptionId?: string;
   readonly causeKey?: string;
   readonly receivedAt?: number;

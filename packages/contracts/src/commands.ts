@@ -775,6 +775,7 @@ export interface DiscardArenaCommand {
 }
 
 export interface ScheduleReminderCommand {
+  readonly scheduledBy?: "user" | "coordinator";
   readonly type: "ScheduleReminder";
   readonly projectId: string;
   readonly threadId: string;
@@ -1305,6 +1306,7 @@ export type Command =
     }
   | {
       readonly type: "FinishTriage";
+      readonly unavailable?: boolean;
       readonly projectId: string;
       readonly turnId: string;
       readonly output: string;

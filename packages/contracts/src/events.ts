@@ -597,6 +597,7 @@ export type ArenaDiscardedEvent = DomainEventBase<
 export type ReminderScheduledEvent = DomainEventBase<
   "ReminderScheduled",
   {
+    readonly scheduledBy?: "user" | "coordinator";
     readonly threadId: string;
     readonly remindAt: number;
     readonly note: string | null;
@@ -613,6 +614,7 @@ export type ReminderCancelledEvent = DomainEventBase<
 export type ReminderTriggeredEvent = DomainEventBase<
   "ReminderTriggered",
   {
+    readonly scheduledBy?: "user" | "coordinator";
     readonly threadId: string;
     readonly triggeredAt: number;
     readonly note?: string | null;

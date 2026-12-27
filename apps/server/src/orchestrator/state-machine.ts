@@ -1581,11 +1581,9 @@ function buildSubscriptionInboxSummary(
   const bodyText = collapse(body);
   const label = trustLevel === "untrusted" ? "UNTRUSTED external data" : "body";
   const bodyPart = bodyText.length > 0 ? ` [${label}: ${bodyText}]` : "";
-  const template =
-    trustLevel === "untrusted" && subscription.config.promptTemplate
-      ? ` [${collapse(subscription.config.promptTemplate)}]`
-      : "";
-  return `${head}${urlPart}${template}${bodyPart}`;
+  if (trustLevel === "untrusted" && subscription.config.promptTemplate)
+    return `${head.slice(0, 150)}${bodyPart.slice(0, 1200)}${urlPart.slice(0, 120)} [${collapse(subscription.config.promptTemplate).slice(0, 260)}]`;
+  return `${head}${urlPart}${bodyPart}`;
 }
 
 function requireSubscription(
@@ -4161,6 +4159,7 @@ function applyEventsToState(
           ...existing,
           status: existing.role === "coordinator" ? existing.status : "reminded",
           remindAt: event.payload.remindAt,
+          scheduledBy: event.payload.scheduledBy ?? "user",
           remindNote: event.payload.note,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
@@ -4181,6 +4180,7 @@ function applyEventsToState(
           ...existing,
           status: nextStatus,
           remindAt: null,
+          scheduledBy: "user",
           remindNote: null,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
@@ -4200,6 +4200,7 @@ function applyEventsToState(
           ...existing,
           status: nextStatus,
           remindAt: null,
+          scheduledBy: "user",
           remindNote: null,
           revision: existing.revision + 1,
           updatedAt: event.createdAt,
@@ -7146,7 +7147,9 @@ function backgroundQuestion(
 export function parseTriageVerdict(output: string) {
   if (output.length <= 1024)
     try {
-      const v: unknown = JSON.parse(output);
+      const trimmed = output.trim();
+      const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n\s*```$/i.exec(trimmed);
+      const v: unknown = JSON.parse(fenced?.[1] ?? trimmed);
       if (
         v &&
         typeof v === "object" &&
@@ -7181,6 +7184,7 @@ function finishTriage(
   output: string,
   interrupted: boolean,
   tokens?: number,
+  unavailable = false,
 ) {
   const threadId = `triage:${projectId}`,
     turn = state.turns[turnId];
@@ -7228,7 +7232,9 @@ function finishTriage(
         ).events,
       );
   } else {
-    const { verdict, headline } = parseTriageVerdict(output);
+    const { verdict, headline } = unavailable
+      ? { verdict: "briefing", headline: "External notification · triage unavailable" }
+      : parseTriageVerdict(output);
     const advisory = verdict === "briefing";
     if (verdict !== "ignore") {
       const sources = items.map((item) => {
@@ -7252,38 +7258,55 @@ function finishTriage(
           excerpt: (item.summary ?? "").slice(0, 480).replace(/[\p{Cc}\p{Cf}]/gu, " "),
         };
       });
-      const d = buildEscalateQuestionDecision({
-        state,
-        ctx,
-        projectId,
-        decisionId: ctx.nextId(),
-        sourceRefId: turnId,
-        question: "Review external notifications",
-        reason: advisory ? "untrusted_briefing" : "untrusted_triage",
-        trustLevel: "untrusted",
-        options: [
-          { id: "act", label: "Hand off to Coordinator", riskLevel: "high" },
-          { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
-        ],
-        recommendedOptionId: null,
-        blockedThreadIds: [],
-        blockedNodeIds: [],
-      });
-      emitUpsertDecisionEvent(
-        ctx,
-        {
-          ...d,
-          riskLevel: advisory ? "low" : "high",
-          evidence: {
-            sources,
-            summary: [
-              headline,
-              ...sources.map((s) => `${s.sourceKind} ${s.refId} ${s.excerpt}`),
-            ].join("\n"),
+      const groups = unavailable
+        ? Array.from(new Set(sources.map((s) => s.subscriptionId)), (id) =>
+            sources.filter((s) => s.subscriptionId === id),
+          )
+        : [sources];
+      for (const group of groups) {
+        const sourceRefId = unavailable ? `triage-unavailable:${group[0]?.subscriptionId}` : turnId;
+        const prior = unavailable
+          ? Object.values(state.decisions).find(
+              (d) =>
+                d.projectId === projectId &&
+                d.status === "pending" &&
+                d.sourceRefId === sourceRefId &&
+                d.reason === "untrusted_briefing",
+            )
+          : undefined;
+        const d = buildEscalateQuestionDecision({
+          state,
+          ctx,
+          projectId,
+          decisionId: prior?.id ?? ctx.nextId(),
+          sourceRefId,
+          question: "Review external notifications",
+          reason: advisory ? "untrusted_briefing" : "untrusted_triage",
+          trustLevel: "untrusted",
+          options: [
+            { id: "act", label: "Hand off to Coordinator", riskLevel: "high" },
+            { id: "dismiss", label: "Dismiss", riskLevel: "low", action: "dismiss" },
+          ],
+          recommendedOptionId: null,
+          blockedThreadIds: [],
+          blockedNodeIds: [],
+        });
+        emitUpsertDecisionEvent(
+          ctx,
+          {
+            ...d,
+            riskLevel: unavailable ? "medium" : advisory ? "low" : "high",
+            evidence: {
+              sources: group,
+              summary: [
+                headline,
+                ...group.map((s) => `${s.sourceKind} ${s.refId} ${s.excerpt}`),
+              ].join("\n"),
+            },
           },
-        },
-        events,
-      );
+          events,
+        );
+      }
     }
     events.push(
       {
@@ -7823,6 +7846,7 @@ function decideLibraryChange(
             if (
               thread &&
               thread.role === "chat" &&
+              !thread.id.startsWith("triage:") &&
               !(thread.library && isTrashExpired(thread.library, ctx.now))
             ) {
               chatsToKeep.push(thread);
@@ -12424,6 +12448,7 @@ function decideCommand(
         coord?.role !== "coordinator" ||
         coord.projectId !== projectId ||
         !itemIds.length ||
+        itemIds.length > 8 ||
         new Set(itemIds).size !== itemIds.length ||
         (state.threads[id] !== undefined &&
           (state.threads[id]?.projectId !== projectId ||
@@ -12532,6 +12557,7 @@ function decideCommand(
         command.output,
         false,
         command.reportedTokens,
+        command.unavailable,
       );
     case "DeliverInboxBatch": {
       const thread = state.threads[command.threadId];
@@ -13755,6 +13781,7 @@ function decideCommand(
         payload: {
           threadId: thread.id,
           remindAt: command.remindAt,
+          scheduledBy: command.scheduledBy ?? "user",
           note: command.note ?? null,
         },
       });
@@ -13848,6 +13875,7 @@ function decideCommand(
           threadId: thread.id,
           triggeredAt,
           note: thread.remindNote ?? null,
+          scheduledBy: thread.scheduledBy ?? "user",
         },
       });
       if (thread.status === "reminded") {
@@ -13865,6 +13893,7 @@ function decideCommand(
           projectId: command.projectId,
           threadId: coord.id,
           kind: "reminder",
+          scheduledBy: thread.scheduledBy ?? "user",
           refId: thread.id,
           refRev: thread.revision + 1,
           wakes: true,
@@ -21050,6 +21079,7 @@ function decideCommand(
           state,
           {
             type: "ScheduleReminder",
+            scheduledBy: "coordinator",
             projectId,
             threadId: target,
             remindAt,
@@ -21205,12 +21235,7 @@ function decideCommand(
                 }
               : { type: "UpdateSubscription", projectId, subscriptionId, name, config };
         }
-        if (
-          config.source === "cron" &&
-          config.trustLevel !== "untrusted" &&
-          (action === "disable" || (action === "create" && a["promptTemplate"] === undefined))
-        )
-          recommendedOptionId = "approve";
+        if (action === "disable" || action === "delete") recommendedOptionId = "approve";
         preview = JSON.stringify({ action, subscription: old?.name, ...change });
       }
       decideCommand(state, change, ctx);

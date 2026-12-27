@@ -555,6 +555,7 @@ interface RawThreadRow extends LibraryRow {
   used_families_json?: string | null;
   remind_at: number | null;
   remind_note?: string | null;
+  scheduled_by?: string | null;
   finish_summary: string | null;
   finish_next_steps: string | null;
   latest_checkpoint_summary: string | null;
@@ -1055,6 +1056,11 @@ function mapThread(row: RawThreadRow): Thread {
     ...(routing !== null ? { routing } : {}),
     ...(usedFamilies !== null ? { usedFamilies } : {}),
     remindAt: row.remind_at,
+    ...(row.scheduled_by === "coordinator"
+      ? { scheduledBy: "coordinator" as const }
+      : row.scheduled_by === "user"
+        ? { scheduledBy: "user" as const }
+        : {}),
     ...(row.remind_note !== undefined ? { remindNote: row.remind_note } : {}),
     finishSummary: row.finish_summary,
     finishNextSteps: row.finish_next_steps,
@@ -1571,7 +1577,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 95 &&
+      ) === 96 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1628,6 +1634,7 @@ export class MainDb {
           ["read_only", "INTEGER NOT NULL DEFAULT 0"],
           ["requires_detached_worktree", "INTEGER NOT NULL DEFAULT 0"],
           ["remind_note", "TEXT"],
+          ["scheduled_by", "TEXT"],
           ["routing_json", "TEXT"],
           ["used_families_json", "TEXT"],
           ["repair_attempts_since_user", "INTEGER NOT NULL DEFAULT 0"],
@@ -2777,7 +2784,7 @@ export class MainDb {
       const { library } = libraryFields(row);
       const projectId = row.project_id ?? CHAT_SCOPE;
       if (
-        row.id === `triage:${projectId}` ||
+        row.id.startsWith("triage:") ||
         !library ||
         hiddenProjects.has(projectId) ||
         isTrashExpired(library, now)

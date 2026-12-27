@@ -172,7 +172,7 @@ export function wirePhase5GatewayAndLifecycle(deps: Phase5GatewayWiring): () => 
       if (status.phase === "running") {
         deps.inboxScheduler.resumePendingInboxes();
         deps.sessionManager?.resumeQueuedWorkers();
-      }
+      } else deps.inboxScheduler.cancelTriage();
       deps.subscriptionRunner.refresh();
     }
   });
