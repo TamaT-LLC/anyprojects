@@ -639,7 +639,7 @@ import {WorkspaceHeader} from "./components/WorkspaceHeader";
 import {createStore} from "solid-js/store";
 import {SpaceThreadDrawer} from "./components/space/SpaceThreadDrawer";
 import {setLocalePreference} from "./i18n/index";
-import {Space3DStage} from "./components/space/Space3DStage";
+import {Space3DStage} from "./components/space/Space3DStage";import {Space2DFloor} from "./components/space/Space2DFloor";
 import {getBundledVrmBinary} from "./space/bundled-vrm-assets";
 import "./styles.css";
 const initial=${JSON.stringify(snapshot())};
@@ -721,6 +721,17 @@ function checkCamera(canvas){
   try {
     key("Home");settle();
     const home=position();
+    const original=readView(),generation=latestReqGen
+    get("[data-space-all-rooms]").click();settle()
+    const all=readView()
+    assert(all.zoom<original.zoom&&all.youX===original.youX&&all.youZ===original.youZ&&generation===latestReqGen,"overview moved YOU")
+    canvas.style.width="35%";resizeCanvas();settle()
+    assert(readView().zoom<all.zoom,"overview resize")
+    canvas.style.removeProperty("width");resizeCanvas();settle()
+    key("Home");settle()
+    canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"Home",shiftKey:true,bubbles:true}));settle()
+    assert(readView().zoom===all.zoom&&latestReqGen===generation,"Shift+Home")
+    key("Home");settle()
     for(const command of ["ArrowRight","+"]){
       key(command);
       settle();
@@ -861,6 +872,7 @@ function checkYouWalk(){
     const walked=pos(),before=pos(lead);
     tap("Enter");
     assert(String(walked)===String(pos())&&String(before)===String(pos(lead))&&selected==="lead","inspect moved YOU or camera");
+    get("[data-space-open-directory]").focus()
     send("keydown","n");
     const dock=()=>get("[data-space-context-dock]")?.innerText;
     assert(dock()?.includes("ask")&&selected==="lead","jump changed selection");
@@ -871,13 +883,17 @@ function checkYouWalk(){
     const atDesk=pos(),camera=pos(lead);
     tap("Enter");
     assert(selected==="ask"&&String(atDesk)===String(pos())&&String(camera)===String(pos(lead)),"jump inspect");
-    send("keydown","N",{shiftKey:true});
+    get("canvas").blur();send("keydown","N",{shiftKey:true});
     settle();
     assert(dock()?.includes("lead")&&selected==="ask","previous");
     setOpened(true);
     const panel=document.createElement("aside");
     panel.id="ap-right";panel.tabIndex=-1;panel.innerHTML="<button>Approve</button>";document.body.append(panel);
-    tap("Enter");assert(document.activeElement===panel,"decision focus");panel.remove();setOpened(false);
+    assert(dock().includes("Focus drawer"),"expanded dock")
+tap("Enter");assert(document.activeElement===panel,"decision focus");
+panel.insertAdjacentHTML("beforeend","<textarea data-space-reply-input></textarea>")
+get("canvas").focus();tap("Enter");assert(document.activeElement===panel.lastChild,"reply focus")
+panel.remove();setOpened(false);
     for(const id of ["code","one"]){
 pairTarget=id;
 get('[data-space-thread-id="'+id+'"]').click();settle();
@@ -889,6 +905,16 @@ lead.click();settle();setJump(undefined);pairTarget=null;
   }finally{window.requestAnimationFrame=frame;window.cancelAnimationFrame=cancel}
 }
 function checkProjection(){
+  get("[data-space-open-directory]").focus()
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"/"}))
+  const field=get("[data-space-directory-search]")
+  const oldGen=latestReqGen
+  field.value=get('[data-space-directory-open="ab"] span span').textContent
+  field.dispatchEvent(new Event("input",{bubbles:true}))
+  field.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",shiftKey:true,bubbles:true,cancelable:true}))
+  assert(latestReqGen===oldGen&&get("[data-space-context-dock]").textContent.includes("Compare"),"booth locate")
+  get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
+  assert(selected==="ab"&&latestReqGen===oldGen+1,"booth Enter")
   const generation=latestReqGen;
   const withFilters=structuredClone(projection());
   withFilters.readyArenas=new Set(["ab"]);
@@ -986,6 +1012,13 @@ function checkAssignments(){
  assert(get("[data-space-variant] button").innerText===(ja?"解除":"Unassign"),"unassign");
 }
 async function run(){
+ if(visual.startsWith("floor-")||visual.startsWith("find-")){
+ dispose()
+ render(()=><Space2DFloor {...projection()}/>,get("#root"))
+ if(visual.startsWith("find-"))get("[data-space-open-directory]").click()
+ await new Promise(resolve=>requestAnimationFrame(resolve))
+ return
+ }
   // 同じタスク内で操作して動的 import の解決より先にクリックする。
   if(visual==="directory"){
     assert(!readView,"runtime already loaded");
@@ -1150,7 +1183,10 @@ shelved.floor.you.threadId="done1";
 setProjection(shelved);settle();
 const roomDock=get("[data-space-context-dock]")?.innerText;
 assert(roomDock?.includes(shelfRoom.name)&&roomDock.includes("Open room · Enter"),"shelved selection missed room "+roomDock);
-assert(roomDock.includes("Completed 2"),"shelved completions missing "+roomDock);
+assert(!/Completed|NaN|undefined/.test(roomDock)&&/Running|Attention|Idle/.test(roomDock),"room counts "+roomDock);
+get("[data-space-open-directory]").click()
+assert(get('[data-space-directory-open="done1"]')&&!get('[data-space-directory-locate="done1"]'),"shelf locate")
+get("dialog[open]").close();get("canvas").focus();
 selected="";enter();assert(selected==="p","shelved Enter opened "+selected);
 }finally{window.requestAnimationFrame=frame}
 return;
@@ -1160,12 +1196,28 @@ return;
       const msg={id:"msg",kind:"message",role:"assistant",threadId:"lead",turnId:"turn",status:"complete",text:ja?"### 検証結果\\n**12 件**のテストが通りました。\\n- 検索結果を確認\\n- 配色を確認":"### Verification results\\n**12 tests** passed.\\n- Check search results\\n- Review contrast"};
       const tools=Array.from({length:16},(_,i)=>({kind:"toolCall",id:"tool"+i,threadId:"lead",status:"completed",toolName:"test"}));
       const items=[msg,{...msg,id:"note",role:"thought"},...tools];
-      const [state,update]=createStore({latestTurnIdByThread:{},turns:{},threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}});
+      const [state,update]=createStore({projects:{p:{name:initial.floor.rooms[0].name}},latestTurnIdByThread:{},turns:{},threadSummaries:{lead:t},spaceFolderLocksByRepoId:{},threads:{lead:t},repositories:{},arenas:{},worktrees:{},timeline:{lead:items.map(i=>i.id)},items:Object.fromEntries(items.map(i=>[i.id,i])),elicitations:{},permissions:{},privilegedCommands:{}});
       const panel=document.createElement("aside");panel.id="ap-right";panel.className="p-4";panel.style.cssText="width:380px;background:var(--bg-panel)";
-      if(visual){document.body.style.display="flex";get("#root").style.flex="1"}
+      if(visual){setOpened(true);document.body.style.display="flex";get("#root").style.flex="1"}
       document.body.append(panel);
       const [ready,setReady]=createSignal(true),[draft,setDraft]=createSignal("");
-const closeDrawer=render(()=><SpaceThreadDrawer getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+if(!visual){
+ panel.id="ap-panel-content";panel.style.height="170px";panel.style.overflow="auto"
+ update("threadSummaries","lead","pendingInteractiveCount",0)
+ update("permissions","req",{id:"req",threadId:"lead",turnId:"turn",status:"pending",toolKind:"execute",toolName:"shell",inputSummary:"echo command ".repeat(300),createdAt:Date.now()})
+ update("items","msg","text",msg.text+" content".repeat(300))
+}
+const closeDrawer=render(()=><SpaceThreadDrawer getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state,circuitNowMs:Date.now,isCommandAllowed:()=>true}}/>,panel);
+if(!visual){
+ await Promise.resolve()
+ const zone=get("[data-space-decision-zone]")
+ assert(zone.childElementCount&&!get("[data-space-stop-reason]")&&panel.querySelectorAll("[data-space-open-full-thread]").length===1,"permission duplicate")
+ assert(panel.scrollTop>0&&Math.abs(panel.scrollTop-(zone.offsetTop-panel.offsetTop-8))<=1,"decision alignment "+[panel.scrollTop,zone.offsetTop,panel.offsetTop])
+ panel.scrollTop=54;panel.dispatchEvent(new Event("scroll"))
+ setReady(false);setReady(true);await Promise.resolve()
+ assert(panel.scrollTop===54,"reconnect scroll "+panel.scrollTop)
+ update("permissions","req",undefined);update("threadSummaries","lead","pendingInteractiveCount",1)
+}
       assert(get("[data-space-stop-reason]")&&get("[data-space-timeline] .ap-md-heading")&&panel.querySelectorAll("details").length>=2,"drawer groups");
     if(!visual){
 const reply=get("[data-space-reply-input]");
@@ -1180,13 +1232,21 @@ assert(document.activeElement===reply&&reply.value==="draft"&&get("[data-space-r
 setReady(true);
 assert(document.activeElement===reply&&reply.value==="draft"&&!get("[data-space-reply-send]").disabled,"reply lost after sync");
 closeDrawer();
+update("threadSummaries","lead","pendingInteractiveCount",0)
+const closeLatest=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>({itemThreadId:"lead",itemProjectId:"p",itemGen:2}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>2,activeSubGen:()=>2}} store={{state}}/>,panel)
+await Promise.resolve()
+assert(panel.scrollTop>0&&panel.scrollHeight-panel.scrollTop-panel.clientHeight<=1,"latest message scroll")
+closeLatest()
 const [revision,bump]=createSignal(0);
 const rosterFloor=()=>({...initial.floor,shelvedIds:new Set(["chat"]),rooms:[{...initial.floor.rooms[0],name:String(revision()),booths:[],shelved:[{threadId:"chat",slot:"openai",lod:"orb"}]}]});
 update("threadSummaries","chat",{...t,id:"chat",role:"chat",status:"idle"});
 update("threadSummaries","code",initial.summariesById.code);
-const disposeRoster=render(()=><SpaceThreadDrawer space={{queue:()=>[],floor:rosterFloor,stamp:()=>undefined,selectedThreadId:()=>null,selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+const [rosterSelection,selectRoster]=createSignal("chat")
+const disposeRoster=render(()=><SpaceThreadDrawer getDraft={()=>""} hasAttachments={()=>false} canSendPrompt={()=>false} space={{queue:()=>[],floor:rosterFloor,stamp:()=>undefined,selectedThreadId:rosterSelection,select:(_,tid)=>selectRoster(tid),selectedArenaId:()=>null,syncing:()=>false,targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state}}/>,panel);
+get("[data-space-back-to-roster]").click()
+await Promise.resolve()
 const shelf=panel.querySelector("details"),chat=panel.querySelector('[data-space-roster-thread="chat"]');
-assert(!shelf.open,"unexpected expanded shelf");
+assert(shelf.open&&document.activeElement===chat,"roster return focus");
 shelf.open=true;chat.focus();
 update("threadSummaries","lead","title","changed");bump(1);
 assert(shelf.open&&document.activeElement===chat,"roster shelf focus lost");
@@ -1472,6 +1532,10 @@ it.skipIf(!chrome)(
     if (screenshots) await mkdir(screenshots, { recursive: true });
     if (screenshots)
       for (const name of [
+        "floor-en",
+        "floor-ja",
+        "find-en",
+        "find-ja",
         "dialog-en",
         "dialog-ja",
         "close-en",
@@ -1484,5 +1548,5 @@ it.skipIf(!chrome)(
         await runChrome(chrome ?? "", args, `${url}#${name}`, join(screenshots, `${name}.png`));
       }
   },
-  240_000,
+  300_000,
 );

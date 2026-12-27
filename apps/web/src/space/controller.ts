@@ -26,6 +26,8 @@ interface LastView {
   threadId: string | null;
   arenaId: string | null;
   drawerOpen: boolean;
+  activeFilter: boolean;
+  openShelves2d: string[];
   scrollTop2d: number;
   stageView?: { youX: number; youZ: number; goalX: number; goalY: number; zoom: number } | null;
 }
@@ -184,7 +186,12 @@ export function createSpaceController(
   const readyArenas = createMemo(
     () => new Set(state.spaceArenaSummaries.filter((a) => a.status === "ready").map((a) => a.id)),
   );
-  const [jump, setJump] = createSignal<{ threadId: string; projectId: string }>();
+  const [jump, setJump] = createSignal<{
+    threadId: string | null;
+    projectId: string;
+    arenaId?: string | null;
+    focusFloor: boolean;
+  }>();
   let cursor: string | null = null;
   let cursorIndex = 0;
   let selectionIndex = 0;
@@ -197,7 +204,11 @@ export function createSpaceController(
   });
   const [lastView, setLastView] = createSignal<LastView>();
   const selectedArenaId = () => selection()?.arenaId ?? null;
-  let view: Pick<LastView, "scrollTop2d" | "stageView"> = { scrollTop2d: 0 };
+  let view: Pick<LastView, "scrollTop2d" | "stageView" | "activeFilter" | "openShelves2d"> = {
+    scrollTop2d: 0,
+    activeFilter: false,
+    openShelves2d: [],
+  };
   let restoring = false;
   let readStageView: (() => NonNullable<LastView["stageView"]>) | undefined;
   function canReturn() {
@@ -219,7 +230,7 @@ export function createSpaceController(
   createEffect(() => {
     if (lastView() && !canReturn()) setLastView(undefined);
   });
-  function leaveForDetail(navigate: () => void, arenaId: string | null = null) {
+  function leaveForDetail(navigate: () => void, arenaId: string | null = null, drawerOpen = true) {
     const item = selection();
     if (!item) return;
     batch(() => {
@@ -233,7 +244,7 @@ export function createSpaceController(
         projectId: item.projectId,
         threadId: item.threadId,
         arenaId,
-        drawerOpen: true,
+        drawerOpen,
       });
     });
   }
@@ -249,7 +260,12 @@ export function createSpaceController(
       const arena = room?.booths.find((b) => b.id === v.arenaId);
       enter(room?.projectId, tid, arena?.id);
       if (!room) setOverviewGeneration(++generation);
-      view = { scrollTop2d: v.scrollTop2d, stageView: v.stageView ?? null };
+      view = {
+        activeFilter: v.activeFilter,
+        openShelves2d: v.openShelves2d,
+        scrollTop2d: v.scrollTop2d,
+        stageView: v.stageView ?? null,
+      };
       restoring = true;
       if (room && v.drawerOpen) openDrawer();
     });
@@ -266,7 +282,7 @@ export function createSpaceController(
     cursorIndex = position(cursor);
     batch(() => {
       if (openThread) select(target.projectId, target.threadId);
-      setJump({ ...target });
+      setJump({ ...target, focusFloor: !openThread });
     });
   }
   const attention = createMemo(() => floor().rooms.filter((room) => room.beacon).length);
@@ -309,7 +325,7 @@ export function createSpaceController(
         setRenderer(loadSpaceRenderer(hostId ?? ""));
         generation = 0;
         setOverviewGeneration(0);
-        view = { scrollTop2d: 0 };
+        view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
         restoring = false;
         setMotion(loadSpaceMotion(hostId ?? ""));
       },
@@ -340,7 +356,7 @@ export function createSpaceController(
     arenaId: string | null = null,
   ) {
     setLastView(undefined);
-    view = { scrollTop2d: 0 };
+    view = { scrollTop2d: 0, activeFilter: false, openShelves2d: [] };
     restoring = false;
     selectionIndex = cursorIndex = 0;
     cursor = threadId;
@@ -469,6 +485,10 @@ export function createSpaceController(
     canReturn,
     leaveForDetail,
     returnToSpace,
+    saveFloor: (active: boolean, shelves: string[]) => {
+      view.activeFilter = active;
+      view.openShelves2d = shelves;
+    },
     saveScroll: (top: number) => {
       view.scrollTop2d = top;
     },

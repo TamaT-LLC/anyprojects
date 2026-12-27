@@ -19,6 +19,7 @@ import { expect, it, onTestFinished } from "vitest";
 import {
   buildSpaceAttentionQueue,
   deriveSpaceAgentState,
+  formatSpaceSummaryStateLabel,
 } from "../src/components/space/space-meta.js";
 import { getBundledVrmaBinary, getBundledVrmBinary } from "../src/space/bundled-vrm-assets.js";
 
@@ -272,13 +273,25 @@ function snapshot(selectedThreadId: string | null, failed = false) {
     }),
   };
 }
+it("エラー表示は中断・ブロック・要確認を区別する", () => {
+  for (const [status, en, ja] of [
+    ["idle", "Interrupted", "中断"],
+    ["blocked", "Blocked", "ブロック中"],
+    ["needs_input", "Needs review", "要確認"],
+    ["failed", "Error", "エラー"],
+  ] as const) {
+    const t = worker("w", { status, interruptedByRestart: status === "idle" });
+    expect(formatSpaceSummaryStateLabel(t, "error", "en")).toBe(en);
+    expect(formatSpaceSummaryStateLabel(t, "error", "ja")).toBe(ja);
+  }
+});
 const fixture = `
 import {render} from "solid-js/web"
 import {createSignal} from "solid-js"
 import {Space2DFloor} from "./components/space/Space2DFloor"
 const [props,setProps]=createSignal(${JSON.stringify(snapshot("review"))})
-let opened;
-render(()=><Space2DFloor {...props()} onSelectAgent={(_,id)=>{opened=id;setProps(${JSON.stringify(snapshot("code"))})}}/>,document.getElementById("root"))
+let opened;const steps=[];
+render(()=><Space2DFloor onAttention={step=>steps.push(step)} {...props()} floor={{...props().floor,shelvedIds:new Set(["chat"])}} onSelectAgent={(_,id)=>{opened=id;setProps(${JSON.stringify(snapshot("code"))})}}/>,document.getElementById("root"))
 const buttons=()=>Array.from(document.querySelectorAll("[data-space-thread-id]"))
 const before=buttons()
 const code=document.querySelector('[data-space-thread-id="code"]')
@@ -300,9 +313,25 @@ const chat=details.querySelector("button");
 chat.focus();
 setProps(${JSON.stringify(snapshot("code"))});
 if(!details.open||document.activeElement!==chat)throw Error("shelf focus lost");
+const key=(el,key,options={})=>el.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,cancelable:true,...options}))
+chat.blur();key(document.body,"n");code.focus();key(code,"N",{shiftKey:true});key(code,"n",{isComposing:true});key(code,"n",{repeat:true})
+if(steps.join()!=="1,-1")throw Error("attention routing")
 const slash=()=>code.dispatchEvent(new KeyboardEvent("keydown",{key:"/",bubbles:true}))
 slash()
-document.querySelector('[data-space-directory-locate="queue"]').click()
+const input=document.querySelector("[data-space-directory-search]")
+key(input,"n");key(document.body,"n")
+if(steps.length!==2||!document.querySelector('[data-space-directory-locate="chat"]'))throw Error("dialog routing")
+const chosen=()=>document.getElementById(input.getAttribute("aria-activedescendant"))?.dataset.spaceDirectoryOpen
+key(input,"ArrowUp")
+if(chosen()!=="p")throw Error("clamp up")
+key(input,"ArrowDown");key(input,"ArrowDown")
+const active=chosen()
+setProps({...props(),floor:{...props().floor,rooms:props().floor.rooms.map(r=>({...r,booths:[]}))}})
+if(!active||active==="arena"||chosen()!==active)throw Error("stable")
+for(let i=0;i<10;i++)key(input,"ArrowDown")
+if(chosen()!=="chat")throw Error("clamp down")
+input.value="queue";input.dispatchEvent(new Event("input",{bubbles:true}))
+key(input,"Enter",{shiftKey:true})
 queueMicrotask(()=>{
 if(document.activeElement?.dataset.spaceThreadId!=="queue"||opened!=="code")throw Error("2D Locate")
 slash()

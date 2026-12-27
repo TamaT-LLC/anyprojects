@@ -19,6 +19,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { Space2DFloorProps } from "../components/space/Space2DFloor.js";
 import {
   deriveSpaceAgentState,
+  excludedForShortcuts,
   resolveSpaceBaseAvatarSlot,
   resolveSpaceProximity,
   type SpaceTarget,
@@ -56,7 +57,7 @@ export interface StageInput extends Space2DFloorProps {
   selectionOrigin?: "pointer" | "proximity" | "jump";
   onProximity?: (target: SpaceTarget | null) => void;
   onInspect?: () => void;
-  onAttention?: (step: 1 | -1) => void;
+  onOpenDirectory?: () => void;
   motionMode: "live" | "eco";
   visible?: boolean;
   avatarState?: SpaceAvatarState | null;
@@ -1070,17 +1071,30 @@ export function createSpaceStage(
     draw,
   );
 
+  let overviewAll = false;
+  function focusAll() {
+    fitRooms(true);
+  }
   function focus() {
+    fitRooms(false);
+  }
+  function fitRooms(all: boolean) {
+    overviewAll = all;
+    preserve = false;
     manualCamera = false;
     keepSelectionVisible = false;
     const selected = office.rooms.find((r) => r.id === input?.focusedProjectId);
-    const rooms = selected ? [selected] : office.rooms;
+    const rooms = !all && selected ? [selected] : office.rooms;
     const bounds = new THREE.Box2();
     for (const room of rooms) bounds.expandByPoint(new THREE.Vector2(room.x, room.z));
     const center = bounds.getCenter(new THREE.Vector2());
     const size = bounds.getSize(new THREE.Vector2());
     const span = size.x + size.y + ROOM_WIDTH + ROOM_DEPTH;
-    goal.set(center.x, center.y, Math.min(width / (span * 0.76), height / (span * 0.44 + 3.5)));
+    goal.set(
+      center.x,
+      center.y,
+      Math.max(0.15, Math.min(width / (span * 0.76), height / (span * 0.44 + 3.5))),
+    );
     if (!initialized) view.copy(goal);
     initialized = true;
     loop.refresh();
@@ -1104,12 +1118,17 @@ export function createSpaceStage(
         )
       : undefined;
     if (!room || (target.threadId && !person)) return;
-    const center = person ?? room;
+    overviewAll = keepSelectionVisible = preserve = false;
+    const booth = target.arenaId
+      ? office.desks.find((d) => d.projectId === target.projectId && d.arenaId === target.arenaId)
+      : undefined;
+    const center = booth ?? person ?? room;
     clearArrows();
     manualYou = manualCamera = true;
-    destination = target;
-    publishProximity(target);
-    if (person) walk(person.x, person.z + 1.9 * person.scale);
+    destination = target.arenaId && !booth ? { projectId: room.id, threadId: null } : target;
+    publishProximity(destination);
+    if (booth) walk(booth.x + 2.13 * booth.scale, booth.z + 0.65 * booth.scale);
+    else if (person) walk(person.x, person.z + 1.9 * person.scale);
     else walk(room.x + 2.1, room.z + 1.4);
     goal.set(center.x, center.z, Math.max(view.z, Math.min(width / 12, height / 10)));
     loop.refresh();
@@ -1129,6 +1148,7 @@ export function createSpaceStage(
     camera.bottom = -height / 2;
     labelsDirty = true;
     if (!input) return;
+    if (overviewAll) return focusAll();
     // パネル開閉で表示領域が変わっても、手動操作後は中心と倍率を維持する。
     if (keepSelectionVisible && !manualYou) revealSelection();
     if (preserve) {
@@ -1275,13 +1295,17 @@ export function createSpaceStage(
     camera.updateMatrixWorld();
     advanceYou(ms);
     if (labelsDirty) {
-      if (!walking && !destination?.threadId) destination = null;
+      if (!walking && !destination?.threadId && !destination?.arenaId) destination = null;
       const next =
         destination ??
         (walking
           ? proximate
           : resolveSpaceProximity(proximate, { x: you.x, z: you.y }, office.people, office.rooms));
-      if (next?.projectId !== proximate?.projectId || next?.threadId !== proximate?.threadId)
+      if (
+        next?.projectId !== proximate?.projectId ||
+        next?.threadId !== proximate?.threadId ||
+        next?.arenaId !== proximate?.arenaId
+      )
         publishProximity(next);
     }
     const live = input?.motionMode === "live";
@@ -1355,10 +1379,14 @@ export function createSpaceStage(
     if (signal.aborted) return;
     // 明示した担当者は歩行開始まで固定する。退席済みの対象は解除する。
     if (
-      destination?.threadId &&
-      !layout.people.some(
-        (a) => a.threadId === destination?.threadId && a.projectId === destination?.projectId,
-      )
+      (destination?.arenaId &&
+        !layout.desks.some(
+          (d) => d.arenaId === destination?.arenaId && d.projectId === destination?.projectId,
+        )) ||
+      (destination?.threadId &&
+        !layout.people.some(
+          (a) => a.threadId === destination?.threadId && a.projectId === destination?.projectId,
+        ))
     )
       destination = null;
     const explicitSelect = input !== undefined && input.selectionToken !== next.selectionToken;
@@ -1453,7 +1481,8 @@ export function createSpaceStage(
     sizes.clear();
     labelsDirty = true;
     furniture = meshes.update(layout, next.selectedThreadId, proximate?.threadId);
-    if (selected && pointer) {
+    if (overviewAll) focusAll();
+    else if (selected && pointer) {
       revealSelection();
       if (keepSelectionVisible) manualCamera = true;
       loop.refresh();
@@ -1462,16 +1491,16 @@ export function createSpaceStage(
   }
 
   function scaleGoal(factor: number) {
-    keepSelectionVisible = preserve = false;
+    overviewAll = keepSelectionVisible = preserve = false;
     manualCamera = true;
-    goal.z = THREE.MathUtils.clamp(goal.z * factor, 1, 220);
+    goal.z = THREE.MathUtils.clamp(goal.z * factor, 0.15, 220);
   }
   function zoom(factor: number) {
     scaleGoal(factor);
     loop.refresh();
   }
   function manualPan(dx: number, dy: number) {
-    keepSelectionVisible = preserve = false;
+    overviewAll = keepSelectionVisible = preserve = false;
     pan(dx, dy);
   }
   function pan(dx: number, dy: number) {
@@ -1668,15 +1697,9 @@ export function createSpaceStage(
     },
     { passive: false, signal },
   );
-  function excluded(target: EventTarget | null) {
-    const el = target instanceof Element ? target : document.activeElement;
-    return (
-      canvas.closest("[inert], [hidden]") ||
-      document.querySelector("dialog[open]") ||
-      el?.closest(
-        'input, textarea, select, [data-space-open-directory], [contenteditable="true"], [contenteditable=""], #ap-right, [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"], [role="radiogroup"], [role="slider"], [role="tree"]',
-      ) ||
-      (el?.closest("#ap-left") && !el.closest("[data-space-nav]"))
+  function directoryFocused(target: EventTarget | null) {
+    return [target, document.activeElement].some(
+      (el) => el instanceof Element && el.closest("[data-space-open-directory]"),
     );
   }
   const modifier = (key: string) => key === "Meta" || key === "Control" || key === "Alt";
@@ -1688,7 +1711,8 @@ export function createSpaceStage(
   window.addEventListener(
     "focusin",
     (e) => {
-      if (hasKeys() && excluded(e.target)) stopKeys();
+      if (hasKeys() && (excludedForShortcuts(canvas, e.target) || directoryFocused(e.target)))
+        stopKeys();
     },
     { signal },
   );
@@ -1714,22 +1738,27 @@ export function createSpaceStage(
       if (
         !input ||
         input.visible === false ||
-        document.hidden ||
-        !office.rooms.length ||
         e.defaultPrevented ||
         e.isComposing ||
-        excluded(e.target)
+        e.keyCode === 229 ||
+        excludedForShortcuts(canvas, e.target)
       )
         return;
-      if (document.activeElement === canvas && (e.key === "Enter" || e.key.toLowerCase() === "n")) {
+      if (e.key === "/" || e.key.toLowerCase() === "n") {
+        if (e.repeat) return;
         e.preventDefault();
-        if (!e.repeat) {
-          if (e.key === "Enter") input.onInspect?.();
-          else input.onAttention?.(e.shiftKey ? -1 : 1);
-        }
+        if (e.key === "/") input.onOpenDirectory?.();
+        else input.onAttention?.(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (!office.rooms.length) return;
+      if (document.activeElement === canvas && e.key === "Enter") {
+        e.preventDefault();
+        if (!e.repeat) input.onInspect?.();
         return;
       }
       const arrow = arrows.get(e.key);
+      if (arrow && directoryFocused(e.target)) return;
       if (arrow && e.shiftKey) clearArrows();
       if (arrow && !e.shiftKey) {
         if (
@@ -1766,7 +1795,8 @@ export function createSpaceStage(
             zoom(0.8);
             break;
           case "Home":
-            focus();
+            if (e.shiftKey && office.rooms.length > 1) focusAll();
+            else focus();
             break;
           default:
             return;
@@ -1827,7 +1857,7 @@ export function createSpaceStage(
       proximate = null;
       input?.onProximity?.(null);
       manualYou = manualCamera = true;
-      keepSelectionVisible = preserve = false;
+      overviewAll = keepSelectionVisible = preserve = false;
       you.set(v.youX, v.youZ);
       view.copy(goal.set(v.goalX, v.goalY, v.zoom));
       labelsDirty = true;
@@ -1837,6 +1867,7 @@ export function createSpaceStage(
     jump,
     zoom,
     focus,
+    focusAll,
     dispose,
     stats: () => ({ ...meshes.stats(), ...renderer.info.memory }),
   };

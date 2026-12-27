@@ -25,7 +25,7 @@ import { Badge, Button, Card, CodeWell, Notice, Textarea } from "../ui/index.js"
 import {
   deriveSpaceAgentState,
   formatSpaceRoleLabel,
-  formatSpaceStateLabel,
+  formatSpaceSummaryStateLabel,
   roomSeats,
   spaceIcon,
 } from "./space-meta.js";
@@ -35,7 +35,7 @@ function PreviewItem(props: { item: TimelineItem }) {
   if (item.kind === "message" && item.role === "thought")
     return (
       <details data-space-message={item.id}>
-        <summary>{tr("Thought")}</summary>
+        <summary class="py-1 text-xs font-medium ap-ink-muted">{tr("Thought")}</summary>
         <p class="whitespace-pre-wrap wrap-anywhere">{item.text}</p>
       </details>
     );
@@ -111,7 +111,7 @@ export function SpaceThreadDrawer(props: {
                 <Show keyed when={spaceIcon(s())}>
                   {(icon) => <Icon name={icon} size={14} />}
                 </Show>
-                {formatSpaceStateLabel(s().state, locale())}
+                {formatSpaceSummaryStateLabel(t(), s().state, locale())}
               </Badge>
             )}
           </Show>
@@ -177,24 +177,37 @@ export function SpaceThreadDrawer(props: {
           .sort((a, b) => rank(a) - rank(b))
       : [];
   });
+  let drawerRoot!: HTMLElement;
+  let initialKey: string | undefined;
+  let savedScroll = 0;
   createEffect(
-    on(space.selectedThreadId, () => {
-      if (typeof document !== "undefined") {
-        const panel = document.getElementById?.("ap-right");
-        if (panel) {
-          panel.scrollTop = 0;
-          const content = panel.querySelector(".ap-scroll");
-          if (content) content.scrollTop = 0;
-        }
-      }
+    on([space.targetProjectId, space.selectedThreadId], () => {
+      initialKey = undefined;
     }),
   );
+  function backToRoster() {
+    const pid = space.targetProjectId(),
+      tid = space.selectedThreadId();
+    if (!pid || !tid) return;
+    space.select(pid, null);
+    queueMicrotask(() => {
+      if (!drawerRoot?.querySelectorAll) return;
+      const button = Array.from(
+        drawerRoot.querySelectorAll<HTMLElement>("[data-space-roster-thread]"),
+      ).find((el) => el.dataset.spaceRosterThread === tid);
+      const shelf = button?.closest("details");
+      if (shelf) shelf.open = true;
+      (button ?? drawerRoot.closest<HTMLElement>("#ap-right"))?.focus();
+    });
+  }
+  const disabled = () => space.syncing() || (!!space.selectedThreadId() && !synced());
   const synced = createMemo(() => {
     const item = space.stamp();
     return item && space.canAct(item) ? item : undefined;
   });
   return (
     <section
+      ref={drawerRoot}
       data-space-thread-drawer="true"
       data-target-project={space.targetProjectId()}
       data-selected-thread={space.selectedThreadId()}
@@ -203,17 +216,25 @@ export function SpaceThreadDrawer(props: {
       data-request-generation={space.latestReqGen()}
       data-active-generation={space.activeSubGen()}
     >
-      <Show when={space.queue().length}>
-        <Button
-          class="mb-2"
-          size="sm"
-          data-space-drawer-next-attention="true"
-          disabled={space.syncing() || (!!space.selectedThreadId() && !synced())}
-          onClick={() => space.nextAttention(1, true)}
-        >
-          {tr("Open next attention")}
-        </Button>
-      </Show>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <Show when={space.selectedThreadId()}>
+          <Button size="sm" variant="ghost" data-space-back-to-roster="true" onClick={backToRoster}>
+            ← {state.projects[space.targetProjectId() ?? ""]?.name ?? tr("Room roster")}
+          </Button>
+        </Show>
+        <Show when={space.queue().some((q) => q.threadId !== space.selectedThreadId())}>
+          <Button
+            size="sm"
+            data-space-drawer-next-attention="true"
+            aria-disabled={disabled()}
+            onClick={() => {
+              if (!disabled()) space.nextAttention(1, true);
+            }}
+          >
+            {tr("Open next attention")}
+          </Button>
+        </Show>
+      </div>
       <Show
         when={space.selectedThreadId()}
         fallback={
@@ -243,6 +264,7 @@ export function SpaceThreadDrawer(props: {
                       <For each={booth()?.candidates.map((c) => c.threadId) ?? []}>
                         {(candidateId) => (
                           <Button
+                            class="justify-start"
                             data-space-roster-thread={candidateId}
                             style={{ height: "auto", "white-space": "normal" }}
                             onClick={() => {
@@ -289,7 +311,9 @@ export function SpaceThreadDrawer(props: {
                   )
                 }
               >
-                <summary>{tr("Completed & Chats ({p0})", { p0: shelf().length })}</summary>
+                <summary class="py-1 text-xs font-medium ap-ink-muted">
+                  {tr("Completed & Chats ({p0})", { p0: shelf().length })}
+                </summary>
                 <div class="grid gap-1">
                   <For each={shelf()}>{rosterButton}</For>
                 </div>
@@ -391,10 +415,21 @@ export function SpaceThreadDrawer(props: {
               const pending = new Set(pendingInteractiveSurfaces(entries()));
               return entries().findLast((e) => e.kind === "interactive" && pending.has(e));
             });
+            const permissions = createMemo(() =>
+              Object.values(state.permissions).filter(
+                (p) => p.threadId === tid && p.status === "pending",
+              ),
+            );
+            const commands = createMemo(() =>
+              Object.values(state.privilegedCommands).filter(
+                (c) => c.projectId === pid && c.threadId === tid && !isPrivilegedTerminal(c),
+              ),
+            );
+            const interactivePending = () => (summary(tid)?.pendingInteractiveCount ?? 0) > 0;
             const reason = () => {
               const s = status(tid)?.state;
               const interactive = surface();
-              if ((summary(tid)?.pendingInteractiveCount ?? 0) > 0)
+              if (interactivePending())
                 return (
                   tr("An interactive surface needs input.") +
                   " " +
@@ -403,15 +438,18 @@ export function SpaceThreadDrawer(props: {
                       ?.title ??
                     "")
                 );
+              if (permissions().length || commands().length || questions().length) return null;
               if (s === "waiting_lock")
                 return tr("Waiting for another writer to release this folder.");
-              if (s === "error" || (thread()?.status === "needs_input" && !questions().length))
+              if (s === "error" || thread()?.status === "needs_input")
                 return (
                   state.turns[state.latestTurnIdByThread[tid] ?? ""]?.errorDetail ||
                   thread()?.finishNextSteps ||
                   thread()?.finishSummary ||
                   thread()?.latestCheckpointSummary ||
-                  formatSpaceStateLabel(s === "error" ? "error" : "needs_human", locale())
+                  (summary(tid)?.interruptedByRestart && thread()?.status === "idle"
+                    ? tr("Interrupted by daemon restart.")
+                    : null)
                 );
               return null;
             };
@@ -433,6 +471,45 @@ export function SpaceThreadDrawer(props: {
                 .filter((e) => e.threadId === tid && e.status === "pending")
                 .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
             );
+            let zone!: HTMLDivElement;
+            let follow = false;
+            let firstRender = true;
+            const key = `${pid}:${tid}`;
+            createEffect(() => {
+              const scroll = drawerRoot?.closest?.<HTMLElement>("#ap-panel-content, .ap-scroll");
+              if (!scroll) return;
+              const track = () => {
+                savedScroll = scroll.scrollTop;
+                follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+              };
+              scroll.addEventListener("scroll", track);
+              onCleanup(() => scroll.removeEventListener("scroll", track));
+            });
+            createEffect(() => {
+              const ids = visible(),
+                last = ids.at(-1);
+              const tail = last ? state.items[last] : undefined;
+              // 同じメッセージへの追記も追従対象にする。
+              if (tail?.kind === "message") void tail.text;
+              else if (tail?.kind === "toolCall") void tail.status;
+              queueMicrotask(() => {
+                if (!mounted || !zone) return;
+                const scroll = drawerRoot.closest?.<HTMLElement>("#ap-panel-content, .ap-scroll");
+                if (!scroll) return;
+                if (initialKey !== key) {
+                  initialKey = key;
+                  scroll.scrollTop = zone.childElementCount
+                    ? Math.max(0, zone.offsetTop - scroll.offsetTop - 8)
+                    : ids.length
+                      ? scroll.scrollHeight
+                      : 0;
+                } else if (firstRender) scroll.scrollTop = savedScroll;
+                else if (follow && !zone.childElementCount) scroll.scrollTop = scroll.scrollHeight;
+                firstRender = false;
+                savedScroll = scroll.scrollTop;
+                follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+              });
+            });
             return (
               <div
                 class="grid min-w-0 gap-3"
@@ -485,7 +562,7 @@ export function SpaceThreadDrawer(props: {
                         {tr("View changes")}
                       </Button>
                     </Show>
-                    <Show when={!reason()}>
+                    <Show when={!interactivePending()}>
                       <Button
                         size="sm"
                         data-space-open-full-thread="true"
@@ -531,102 +608,7 @@ export function SpaceThreadDrawer(props: {
                       </Show>
                     </div>
                   </Show>
-                </header>
-                <For
-                  each={Object.values(state.permissions).filter(
-                    (p) => p.threadId === tid && p.status === "pending",
-                  )}
-                >
-                  {(permission) => {
-                    const valid = () =>
-                      current() &&
-                      state.permissions[permission.id] === permission &&
-                      permission.status === "pending" &&
-                      permission.threadId === tid;
-                    return (
-                      <PermissionCard
-                        permission={permission}
-                        thread={thread()}
-                        project={state.projects[pid]}
-                        authContext={state.authContext}
-                        nowMs={store.circuitNowMs()}
-                        worktreePath={state.worktrees[tid]?.worktreePath}
-                        subscriptionName={
-                          permission.subscriptionId
-                            ? state.subscriptions[permission.subscriptionId]?.name
-                            : undefined
-                        }
-                        repositories={Object.values(state.repositories)}
-                        canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
-                        canUpdateThreadPermissionMode={store.isCommandAllowed(
-                          "UpdateThreadPermissionMode",
-                        )}
-                        onResolvePermission={(id, decision) => {
-                          if (valid()) props.onResolvePermission(id, decision);
-                        }}
-                        onApproveAndEnableAutoWorktree={(id, threadId) => {
-                          if (valid() && threadId === tid)
-                            props.onApproveAndEnableAutoWorktree(id, threadId);
-                        }}
-                        onGrantFolder={(id, repoId) => {
-                          if (valid()) props.onGrantFolder(id, repoId, valid);
-                        }}
-                        onApproveAndEnableAutoTrusted={(id, threadId) => {
-                          if (valid() && threadId === tid)
-                            props.onApproveAndEnableAutoTrusted(id, threadId);
-                        }}
-                      />
-                    );
-                  }}
-                </For>
-                <div data-privileged-command-tray="true" class="grid gap-2 empty:hidden">
-                  <For
-                    each={Object.values(state.privilegedCommands).filter(
-                      (c) => c.projectId === pid && c.threadId === tid && !isPrivilegedTerminal(c),
-                    )}
-                  >
-                    {(command) => (
-                      <PrivilegedCommandCard
-                        command={command}
-                        client={privileged}
-                        threadTitle={thread()?.title ?? ""}
-                        now={store.circuitNowMs()}
-                      />
-                    )}
-                  </For>
-                </div>
-                <Show when={questions().length}>
-                  <ElicitationPromptDock
-                    elicitations={questions()}
-                    draftManager={props.drafts}
-                    authContext={state.authContext}
-                    isConnected={current() && store.isCommandAllowed("ResolveElicitation")}
-                    isSubmitting={props.submitting}
-                    nowMs={store.circuitNowMs()}
-                    onResolve={(input) => {
-                      if (current() && questions()[0]?.id === input.elicitationId)
-                        props.onResolveElicitation(input);
-                    }}
-                  />
-                </Show>
-                <Show when={reason()}>
-                  {(text) => (
-                    <Notice
-                      data-space-stop-reason="true"
-                      class="wrap-anywhere"
-                      tone={status(tid)?.state === "error" ? "danger" : "privileged"}
-                    >
-                      {text()}{" "}
-                      <Button
-                        size="sm"
-                        data-space-open-full-thread="true"
-                        onClick={() => current() && props.onOpenFull()}
-                      >
-                        {tr("Open full thread")}
-                      </Button>
-                    </Notice>
-                  )}
-                </Show>
+                </header>{" "}
                 <div class="grid min-w-0 gap-2" data-space-timeline={tid}>
                   <For each={visible()}>
                     {(id) => (
@@ -640,7 +622,7 @@ export function SpaceThreadDrawer(props: {
                       >
                         {(group) => (
                           <details>
-                            <summary>
+                            <summary class="py-1 text-xs font-medium ap-ink-muted">
                               {tr("{p0} completed tool calls", { p0: group().length })}
                             </summary>
                             <For each={group()}>{(entry) => <PreviewItem item={entry} />}</For>
@@ -649,6 +631,99 @@ export function SpaceThreadDrawer(props: {
                       </Show>
                     )}
                   </For>
+                </div>
+                <div ref={zone} data-space-decision-zone="true" class="grid gap-2 empty:hidden">
+                  <For each={permissions()}>
+                    {(permission) => {
+                      const valid = () =>
+                        current() &&
+                        state.permissions[permission.id] === permission &&
+                        permission.status === "pending" &&
+                        permission.threadId === tid;
+                      return (
+                        <PermissionCard
+                          permission={permission}
+                          thread={thread()}
+                          project={state.projects[pid]}
+                          authContext={state.authContext}
+                          nowMs={store.circuitNowMs()}
+                          worktreePath={state.worktrees[tid]?.worktreePath}
+                          subscriptionName={
+                            permission.subscriptionId
+                              ? state.subscriptions[permission.subscriptionId]?.name
+                              : undefined
+                          }
+                          repositories={Object.values(state.repositories)}
+                          canResolvePermissions={store.isCommandAllowed("ResolvePermission")}
+                          canUpdateThreadPermissionMode={store.isCommandAllowed(
+                            "UpdateThreadPermissionMode",
+                          )}
+                          onResolvePermission={(id, decision) => {
+                            if (valid()) props.onResolvePermission(id, decision);
+                          }}
+                          onApproveAndEnableAutoWorktree={(id, threadId) => {
+                            if (valid() && threadId === tid)
+                              props.onApproveAndEnableAutoWorktree(id, threadId);
+                          }}
+                          onGrantFolder={(id, repoId) => {
+                            if (valid()) props.onGrantFolder(id, repoId, valid);
+                          }}
+                          onApproveAndEnableAutoTrusted={(id, threadId) => {
+                            if (valid() && threadId === tid)
+                              props.onApproveAndEnableAutoTrusted(id, threadId);
+                          }}
+                        />
+                      );
+                    }}
+                  </For>
+                  <Show when={commands().length}>
+                    <div data-privileged-command-tray="true" class="grid gap-2 empty:hidden">
+                      <For each={commands()}>
+                        {(command) => (
+                          <PrivilegedCommandCard
+                            command={command}
+                            client={privileged}
+                            threadTitle={thread()?.title ?? ""}
+                            now={store.circuitNowMs()}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={questions().length}>
+                    <ElicitationPromptDock
+                      elicitations={questions()}
+                      draftManager={props.drafts}
+                      authContext={state.authContext}
+                      isConnected={current() && store.isCommandAllowed("ResolveElicitation")}
+                      isSubmitting={props.submitting}
+                      nowMs={store.circuitNowMs()}
+                      onResolve={(input) => {
+                        if (current() && questions()[0]?.id === input.elicitationId)
+                          props.onResolveElicitation(input);
+                      }}
+                    />
+                  </Show>
+                  <Show when={reason()}>
+                    {(text) => (
+                      <Notice
+                        data-space-stop-reason="true"
+                        class="wrap-anywhere"
+                        tone={status(tid)?.state === "error" ? "danger" : "privileged"}
+                      >
+                        {text()}{" "}
+                        <Show when={interactivePending()}>
+                          <Button
+                            size="sm"
+                            data-space-open-full-thread="true"
+                            onClick={() => current() && props.onOpenFull()}
+                          >
+                            {tr("Open full thread")}
+                          </Button>
+                        </Show>
+                      </Notice>
+                    )}
+                  </Show>
                 </div>
               </div>
             );
@@ -684,13 +759,16 @@ export function SpaceThreadDrawer(props: {
             };
             return (
               <div
-                class="sticky bottom-0 mt-2 grid min-w-0 gap-2 py-2"
-                style={{ background: "var(--bg-panel)" }}
+                class="sticky bottom-0 -mb-3.5 mt-2 grid min-w-0 gap-2 pb-3.5 pt-2"
+                style={{
+                  background: "var(--bg-panel)",
+                  "border-top": "1px solid var(--border-subtle)",
+                }}
               >
                 <Textarea
                   data-space-reply-input="true"
                   aria-label={tr("Quick reply")}
-                  placeholder={tr("Quick reply")}
+                  placeholder={tr("Quick reply (Enter to send, Shift+Enter for newline)")}
                   rows={2}
                   class="min-w-0 w-full"
                   style={{ "max-height": "7.5rem" }}

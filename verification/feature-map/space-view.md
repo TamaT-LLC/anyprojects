@@ -33,9 +33,9 @@ Click empty floor, a corridor or a vacant desk to move only YOU in up to 1.5 sec
 
 ## YOU and the Context Dock
 
-Walk with the arrow keys. Focus either floor and press N or Shift+N to cycle forward or backward. Human input comes first in order of privilege, approval, then questions, interactive surfaces and non-Worker input requests. Review follows with Worker input requests, then blocked, failed or restart-interrupted threads. Continue from the previous position when an item resolves. Restart interruptions light the beacon and receive avatar priority. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
+Walk with the arrow keys. On entry or after using a nameplate or the header, press N or Shift+N to cycle forward or backward. Human input comes first in order of privilege, approval, then questions, interactive surfaces and non-Worker input requests. Review follows with Worker input requests, then blocked, failed or restart-interrupted threads. Continue from the previous position when an item resolves. Restart interruptions light the beacon and receive avatar priority. In 2D it focuses the target label. Movement leaves the subscription and `data-space-request-generation` unchanged.
 
-Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
+Use `[data-space-dock-open]` or Enter to open the nearby agent or room while retaining position and zoom. Choose an agent from the room with `[data-space-roster-thread]`. Pressing Enter again for the same target focuses the reply field or, if unavailable, the drawer container. Open next attention also switches subscriptions. Decisions never advance automatically. Once synchronized, the drawer shows stop reasons, Markdown replies, collapsed thoughts and groups of completed tool calls. Use `[data-space-open-changes]` to inspect changes.
 
 ## Check 3D and avatars
 
@@ -44,7 +44,11 @@ Use `[data-space-dock-open]` or Enter to open the nearby agent or room while ret
 
 ### Finding rooms and completed work
 
-Press `/` on the floor or choose Find room or agent… `[data-space-open-directory]`. Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. Shelved agents and booths take you to their room in 3D. Open `[data-space-directory-open]` or Enter opens the drawer. Enter in the search field uses the first result.
+Press `/` on the floor or choose Find room or agent… `[data-space-open-directory]`. Search the current Host’s rooms, agents and Compare booths by name, branch, role, model or state. Use `[data-space-directory-filter]` for Attention, Compare Ready, Conflicts or Waiting Lock. Locate `[data-space-directory-locate]` keeps the subscription generation and focuses the result in 2D or moves YOU and the camera in 3D. In 3D, Locate moves beside a Compare booth and is unavailable for shelved agents. Search prioritizes exact title matches, then prefixes and substrings. Use the arrow keys to select a result. Its ID survives live updates. Press Enter or click the row `[data-space-directory-open]` to open it. Shift+Enter locates it.
+
+With multiple rooms, All rooms `[data-space-all-rooms]` or Shift+Home fits the 3D camera to all rooms without moving YOU. Home returns to the selected room. Rooms show Running and Attention counts or Idle when both are zero. Agent labels distinguish Interrupted, Blocked, Needs review and Error.
+
+Use `[data-space-back-to-roster]` to return to the previous agent in the room roster. On first sync, the drawer shows the start of the decision zone `[data-space-decision-zone]` after the conversation, or the latest message when no decision is pending. Resync preserves the scroll position. Opening the next attention item keeps focus in the drawer. Returning from detail restores drawer visibility, the 2D filter and expanded shelves before the scroll position.
 
 Each 2D room shows Running and Attention counts. The default for `[data-space-2d-filter]` is All. Active & Attention retains the Command Desk, selection, YOU, attention items, lock waiters, agents celebrating completion and Compare booths. N and Shift+N focus attention items.
 

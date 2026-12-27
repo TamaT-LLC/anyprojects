@@ -257,11 +257,15 @@ export function WorkspaceHeader(props: {
         <Button
           size="sm"
           style={{ "padding-inline": "0.25rem" }}
+          aria-keyshortcuts="N Shift+N"
           data-space-next-attention="true"
           disabled={!props.space.queue().length}
           onClick={() => props.space.nextAttention()}
         >
-          {tr("Attention")} {props.space.queue().length}
+          {tr("Attention")}{" "}
+          <Badge tone={props.space.queue().length ? "privileged" : "neutral"}>
+            {props.space.queue().length}
+          </Badge>
         </Button>
         <Show when={!props.space.isMobileCompanion}>
           <fieldset class="m-0 border-0 p-0 flex items-center gap-1" aria-label={tr("Floor view")}>

@@ -135,7 +135,44 @@ export function cycleAttention(
   return queue[(next + queue.length) % queue.length];
 }
 type Point = { x: number; z: number };
-export type SpaceTarget = { projectId: string; threadId: string | null };
+export type SpaceTarget = { projectId: string; threadId: string | null; arenaId?: string | null };
+export type SpaceJump = SpaceTarget & { focusFloor?: boolean };
+export function excludedForShortcuts(root: HTMLElement, target: EventTarget | null) {
+  return (
+    document.hidden ||
+    root.closest("[inert],[hidden]") ||
+    document.querySelector("dialog[open]") ||
+    [target, document.activeElement].some(
+      (el) =>
+        el instanceof Element &&
+        (el.closest(
+          'input, textarea, select, [contenteditable="true"], [contenteditable=""], #ap-right, [role="listbox"], [role="menu"], [role="menubar"], [role="tablist"], [role="tab"], [role="radiogroup"], [role="slider"], [role="tree"]',
+        ) ||
+          (el.closest("#ap-left") && !el.closest("[data-space-nav]"))),
+    )
+  );
+}
+export function focusInitialFloor(el: HTMLElement) {
+  if (
+    typeof document !== "undefined" &&
+    document.body &&
+    document.activeElement === document.body &&
+    !document.querySelector("dialog[open]")
+  )
+    el.focus({ preventScroll: true });
+}
+export function formatSpaceSummaryStateLabel(
+  summary: ProjectThreadSummary | undefined,
+  state: keyof typeof labels,
+  locale: UiLocale,
+) {
+  if (state !== "error") return formatSpaceStateLabel(state, locale);
+  if (summary?.status === "idle" && summary.interruptedByRestart)
+    return spaceText(locale, "Interrupted");
+  if (summary?.status === "blocked") return spaceText(locale, "Space blocked");
+  if (summary?.status === "needs_input") return spaceText(locale, "Needs review");
+  return spaceText(locale, "Error");
+}
 export function resolveSpaceProximity(
   prev: SpaceTarget | null,
   you: Point,
