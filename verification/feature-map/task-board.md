@@ -13,7 +13,7 @@ English | [日本語](./ja/task-board.md)
 
 ## How to get to it (user POV)
 
-1. Open **Tasks** in the header or **Tasks** in project details. A fresh session starts in list view. **Request a task** returns to Main chat and preserves existing drafts.
+1. Choose **Task Board** in Quick actions or **Tasks** under Project settings. A fresh session starts in list view. **Request a task** returns to Main chat and preserves existing drafts.
 2. Toggle between `"Kanban"` and `"List"` views, or check `"Show Cancelled Tasks"` to inspect cancelled items.
 3. Inspect each task card's engine badge, latest checkpoint summary, conflict badge, and PR link.
 4. Click **Conversation** to jump directly to the assigned Worker thread, or change the status dropdown (`Queued` / `In Progress` / `Review` / `Merged` / `Cancelled`) to transition the task.
@@ -24,7 +24,7 @@ English | [日本語](./ja/task-board.md)
   - Connected to `verification/bombadil/harness-server.mjs` with active project `proj-harness-01`.
   - Seed fixture includes `task-seed-01` (`"Verify Streaming & Checkpoint Diff"`, `status: in_progress`, assigned to `thread-worker-01` with checkpoint summary and conflict details) and `task-seed-02` (`"Audit Coordinator Read-Only Guard"`, `status: queued`).
 - **Scenario 1 — Transition task status & toggle views**:
-  1. Open project details if hidden, then click `button[role="tab"][aria-label="Tasks"]`. The tab ID is `#tab-tasks`.
+  1. Open project details and select **Project settings**, then click `button[role="tab"][aria-label="Tasks"]`. The tab ID is `#tab-tasks`.
   2. Verify `section[aria-label="Shared Task Board"]` renders seeded `article[data-task-id]` cards. Check the current view and first fixture using `[data-task-board-view]`, `article[data-task-id="task-seed-01"]`.
   3. Change `select[aria-label^="Task Status:"]` to `"review"` or `"merged"`.
   4. Confirm `harness-server.mjs` increments `task_status_updates`, broadcasts `task.upserted`, and the card's `data-task-status` updates without errors.

@@ -805,10 +805,17 @@
 }
 .ap-permission-select {
   position: relative;
+  width: 100%;
+  min-width: 0;
 }
 .ap-permission-mode {
   width: 100%;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--fg-default) 16.5%, transparent);
+  position: relative;
+  display: block;
+  appearance: none;
+  min-height: 44px;
+  padding-inline: 43px 32px;
   border-radius: 6px;
   background: var(--bg-canvas);
   color: var(--fg-default);
@@ -825,27 +832,10 @@
   gap: 6px;
   color: var(--muted);
 }
-.ap-permission-select {
-  display: block;
-  width: 100%;
-  min-width: 0;
-}
-.ap-permission-select:hover:not(:has(:disabled)) {
-  background: transparent;
-}
 .ap-permission-select .ap-permission-icon {
   position: absolute;
   top: 7px;
   left: 7px;
-}
-.ap-permission-mode {
-  position: relative;
-  opacity: 1;
-  display: block;
-  appearance: none;
-  min-height: 44px;
-  padding-inline: 43px 32px;
-  border-color: color-mix(in srgb, var(--fg-default) 16.5%, transparent);
 }
 .ap-permission-chevron {
   display: block;

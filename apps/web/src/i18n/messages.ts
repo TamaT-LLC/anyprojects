@@ -1,5 +1,7 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  "Action needed": "Action needed",
+  Suggestion: "Suggestion",
   View: "View",
   "Quick actions": "Quick actions",
   "Search actions": "Search actions",
@@ -2624,6 +2626,8 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  "Action needed": "要確認",
+  Suggestion: "提案",
   View: "表示",
   "Quick actions": "クイック操作",
   "Search actions": "操作を検索",

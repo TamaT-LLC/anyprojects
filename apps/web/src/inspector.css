@@ -66,18 +66,6 @@
   outline-offset: 1px;
 }
 
-.ap-approval:not(
-  [data-priority="permission"],
-  [data-priority="limit"],
-  [data-priority="privileged"]
-) {
-  background: var(--accent-surface);
-  border-color: var(--accent-border);
-  color: var(--accent-fg);
-}
-.ap-panel-tabs:not([data-settings="true"]) {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-}
 .ap-permission {
   padding: 13px;
   color: var(--fg-default);

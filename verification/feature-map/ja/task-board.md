@@ -13,7 +13,7 @@
 
 ## 利用者の操作手順
 
-1. ヘッダーの「Tasks」またはプロジェクト詳細の「Tasks」を開く。新しいセッションでは一覧から始まる。「作業を依頼」で下書きを残したままメインチャットに戻れる。
+1. クイック操作の「Task Board」またはプロジェクト設定の「Tasks」を開く。新しいセッションでは一覧から始まる。「作業を依頼」で下書きを残したままメインチャットに戻れる。
 2. `"Kanban"` と `"List"` を切り替える。キャンセル済みの項目を確認する場合は `"Show Cancelled Tasks"` にチェックを入れる。
 3. 各カードのエンジンバッジ、最新チェックポイントの要約、競合バッジ、PR リンクを確認する。
 4. 「会話」から担当 Worker の会話に直接移動するか、状態の選択欄（`Queued`／`In Progress`／`Review`／`Merged`／`Cancelled`）で作業の状態を変更する。
@@ -24,7 +24,7 @@
   - `verification/bombadil/harness-server.mjs` に接続し、`proj-harness-01` を選択しておく。
   - 初期データには `task-seed-01`（`"Verify Streaming & Checkpoint Diff"`、`status: in_progress`、担当は `thread-worker-01`、チェックポイントの要約と競合の詳細あり）と `task-seed-02`（`"Audit Coordinator Read-Only Guard"`、`status: queued`）がある。
 - シナリオ1: 状態変更と表示の切り替え
-  1. プロジェクト詳細が閉じていれば開き、`button[role="tab"][aria-label="Tasks"]` を押す。タブの識別子は `#tab-tasks`。
+  1. プロジェクト詳細で「プロジェクト設定」を開き、`button[role="tab"][aria-label="Tasks"]` を押す。タブの識別子は `#tab-tasks`。
   2. `section[aria-label="Shared Task Board"]` に初期データの `article[data-task-id]` カードが表示されることを確認する。現在の表示と最初の作業を確認するときは `[data-task-board-view]`、`article[data-task-id="task-seed-01"]` を使う。
   3. `select[aria-label^="Task Status:"]` を `"review"` または `"merged"` に変更する。
   4. `harness-server.mjs` が `task_status_updates` を増やして `task.upserted` を配信し、カードの `data-task-status` がエラーなく更新されることを確認する。

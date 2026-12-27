@@ -502,8 +502,10 @@ function Workspace(props: {
   let composerAction: ((action: "compare" | "commands") => void) | undefined;
   const panels = createWorkspacePanels();
   const [reviewProposals, setReviewProposals] = createSignal(false);
+  const [verificationRequestId, setVerificationRequestId] = createSignal(0);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
     setReviewProposals(proposals);
+    if (tab === "verify") setVerificationRequestId((id) => id + 1);
     setRightTab(tab);
     panels.open("right");
   };
@@ -3072,6 +3074,7 @@ function Workspace(props: {
               isCreatingPr={isCreatingPr()}
               reviewProposals={reviewProposals()}
               onToggleProposals={() => openPanel("context", !reviewProposals())}
+              verificationRequestId={verificationRequestId()}
               activeTab={rightTab()}
               onActiveTabChange={openPanel}
               selectedContextDoc={selectedContextDoc()}
@@ -3215,7 +3218,7 @@ function Workspace(props: {
 
           <MobileBottomNav
             activeTab={activeMobileNavTab()}
-            attentionCount={activity().attention}
+            attentionCount={activity().blockingAttention || activity().advisoryAttention}
             showHostsTab={mobileBridge !== null}
             workDisabled={store.state.projectId === CHAT_SCOPE}
             onSelectTab={handleSelectMobileTab}

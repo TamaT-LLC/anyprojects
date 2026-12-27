@@ -143,7 +143,7 @@ function FixtureApp() {
               proposals: [],
               permissions: [],
               failovers: [],
-            }),blockingAttention:priority(),proposals:[{}]}}
+            }),blockingAttention:1,pendingPrivileged:priority()?[{operationId:"op",threadId:"other"}]:[],proposals:[{}]}}
             onOpenPanel={select}
             onOpenDiff={noop}
             onSelectArena={noop}
@@ -695,6 +695,11 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             ),
           ).toBe("inspector");
         }
+        expect(
+          await chrome.evaluate(
+            `[ {ctrlKey:true,metaKey:true},{shiftKey:true,metaKey:true},{altKey:true,ctrlKey:true},/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{ctrlKey:true}:{metaKey:true}].every(mods=>window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",cancelable:true,...mods}))&&!document.querySelector("dialog[open]"))`,
+          ),
+        ).toBe(true);
         for (const [label, tab] of [
           ["Shared Context", "context"],
           ["Task Board", "tasks"],
@@ -702,11 +707,9 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           ["Evidence", "diff"],
         ]) {
           const open =
-            tab === "context"
-              ? 'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",ctrlKey:true}))'
-              : tab === "tasks"
-                ? 'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",metaKey:true}))'
-                : 'document.querySelector("[data-open-command-palette]").click()';
+            tab === "context" || tab === "tasks"
+              ? 'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",...(/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{metaKey:true}:{ctrlKey:true})}))'
+              : 'document.querySelector("[data-open-command-palette]").click()';
           expect(
             await chrome.evaluate(
               `${open};Array.from(document.querySelectorAll("dialog[open] button")).find(b=>b.textContent.includes("${label}")).click();document.querySelector("#ap-right").dataset.panel`,
@@ -718,7 +721,17 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         ).toContain("Project");
         expect(
           await chrome.evaluate(
+            'window.__composerFixture.setDraft("/");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
+          ),
+        ).not.toBe("/compare");
+        expect(
+          await chrome.evaluate(
             'window.__composerFixture.setDraft("/arena");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
+          ),
+        ).toBe("/arena");
+        expect(
+          await chrome.evaluate(
+            'window.__composerFixture.setDraft("/compare");document.querySelector("[data-command-trigger]").dataset.commandTrigger',
           ),
         ).toBe("/compare");
         for (const openCompare of [

@@ -112,9 +112,7 @@ const actionIcons = {
   decision: Inbox,
 } as const;
 
-export function NextAction(
-  props: Omit<ProjectActions, "activity"> & { next: ProjectAction; blocking?: boolean },
-) {
+export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
   const external = () => {
     const action = props.next;
     return (action?.kind === "permission" || action?.kind === "question") && action.external > 0;
@@ -157,12 +155,13 @@ export function NextAction(
           padding="sm"
           class="mb-2"
           data-next-action-card="true"
-          tone={props.blocking ? "privileged" : "inset"}
+          tone={action().priority === "blocking" ? "privileged" : "inset"}
         >
           <Button
             variant="ghost"
             class="w-full min-w-0"
             data-priority={action().kind}
+            title={action().action}
             data-external={external()}
             onClick={open}
           >
@@ -173,7 +172,9 @@ export function NextAction(
             <span class="min-w-0 flex-1 truncate text-left" title={action().label}>
               {action().label}
             </span>
-            <Badge tone={props.blocking ? "privileged" : "neutral"}>{action().action}</Badge>
+            <Badge tone={action().priority === "blocking" ? "privileged" : "neutral"}>
+              {action().priority === "blocking" ? tr("Action needed") : tr("Suggestion")}
+            </Badge>
             <Icon name={ArrowUpRight} size={14} />
           </Button>
         </Card>

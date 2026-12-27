@@ -76,6 +76,7 @@ export function createWorkspacePanels() {
   const handleEscape = (ev: KeyboardEvent) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
     if (ev.target instanceof Element && ev.target.closest("dialog[open]")) return;
+    if (document.querySelector("details[data-space-view-menu][open]")) return;
     if (overlay() || right()) close();
   };
   compact.addEventListener("change", resize);
@@ -176,9 +177,24 @@ export function WorkspaceHeader(props: {
   const inSpace = () => props.space.open();
   const [palette, setPalette] = createSignal(false);
   const count = () => props.blockingAttention || (props.advisoryAttention ?? props.attention);
+  let view: HTMLDetailsElement | undefined;
+  const dismissView = (e: PointerEvent) => {
+    if (view?.open && !e.composedPath().includes(view)) view.open = false;
+  };
+  const escapeView = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || !view?.open) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    view.open = false;
+    view.querySelector<HTMLElement>("summary")?.focus();
+  };
   const shortcut = (e: KeyboardEvent) => {
     if (
-      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      (/Mac|iPhone|iPad|iPod/.test(navigator.platform)
+        ? e.metaKey && !e.ctrlKey
+        : e.ctrlKey && !e.metaKey) &&
       e.key.toLowerCase() === "k" &&
       !e.isComposing &&
       !e.defaultPrevented &&
@@ -189,6 +205,12 @@ export function WorkspaceHeader(props: {
     }
   };
   if (typeof window !== "undefined") {
+    window.addEventListener("pointerdown", dismissView, true);
+    window.addEventListener("keydown", escapeView, true);
+    onCleanup(() => {
+      window.removeEventListener("pointerdown", dismissView, true);
+      window.removeEventListener("keydown", escapeView, true);
+    });
     window.addEventListener("keydown", shortcut);
     onCleanup(() => window.removeEventListener("keydown", shortcut));
   }
@@ -323,20 +345,22 @@ export function WorkspaceHeader(props: {
             {props.space.queue().length}
           </Badge>
         </Button>
-        <details class="relative" data-space-view-menu="true">
+        <details ref={view} class="relative" data-space-view-menu="true">
           <summary
-            class="ap-small cursor-pointer"
-            style={{ "min-height": "2.75rem" }}
+            class="ap-ui-button"
+            data-variant="ghost"
+            data-size="sm"
+            style={{ "padding-inline": "0.25rem" }}
             data-space-view-trigger="true"
           >
             {tr("View")}
           </summary>
-          <div class="absolute right-0 z-50 mt-2">
+          <div class="absolute right-0 z-50 mt-2 w-40">
             <Card>
               <div class="flex flex-col gap-2">
                 <Show when={!props.space.isMobileCompanion}>
                   <fieldset
-                    class="m-0 border-0 p-0 flex items-center gap-1"
+                    class="m-0 min-w-0 border-0 p-0 grid grid-cols-2 gap-1"
                     aria-label={tr("Floor view")}
                   >
                     <For each={["3d", "2d"] as const}>
@@ -354,20 +378,9 @@ export function WorkspaceHeader(props: {
                       )}
                     </For>
                   </fieldset>
-                  <Show when={props.space.effectiveRenderer() === "3d"}>
-                    <Button
-                      size="sm"
-                      style={{ "padding-inline": "0.25rem" }}
-                      variant="ghost"
-                      data-space-open-avatars="true"
-                      onClick={() => props.space.setAvatarsOpen(true)}
-                    >
-                      {tr("Avatars")}
-                    </Button>
-                  </Show>
                 </Show>
                 <fieldset
-                  class="m-0 border-0 p-0 flex items-center gap-1"
+                  class="m-0 min-w-0 border-0 p-0 grid grid-cols-2 gap-1"
                   aria-label={tr("Motion")}
                 >
                   <For each={["live", "eco"] as const}>
@@ -384,7 +397,24 @@ export function WorkspaceHeader(props: {
                       </Button>
                     )}
                   </For>
-                </fieldset>
+                </fieldset>{" "}
+                <Show
+                  when={!props.space.isMobileCompanion && props.space.effectiveRenderer() === "3d"}
+                >
+                  <Button
+                    size="sm"
+                    style={{ "padding-inline": "0.25rem" }}
+                    variant="ghost"
+                    data-space-open-avatars="true"
+                    class="w-full"
+                    onClick={() => {
+                      if (view) view.open = false;
+                      props.space.setAvatarsOpen(true);
+                    }}
+                  >
+                    {tr("Avatars")}
+                  </Button>
+                </Show>
               </div>
             </Card>
           </div>

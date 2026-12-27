@@ -322,6 +322,7 @@ export interface RightInspectorProps {
   readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
   readonly onReconnectWorkspace?: (() => void) | undefined;
   readonly isCreatingPr: boolean;
+  readonly verificationRequestId?: number;
   readonly activeTab?: RightPaneTab | undefined;
   readonly onActiveTabChange?: ((tab: RightPaneTab) => void) | undefined;
   readonly selectedContextDoc?: SharedContextDocName | undefined;
@@ -489,6 +490,7 @@ export function RightInspector(props: RightInspectorProps) {
   const requestedTab = () => props.activeTab ?? localActiveTab();
   const activeTab = () => (requestedTab() === "verify" ? "diff" : requestedTab());
   createEffect(() => {
+    void props.verificationRequestId;
     if (props.visible && requestedTab() === "verify")
       queueMicrotask(() => {
         if (verificationDetails?.isConnected && requestedTab() === "verify") {
@@ -499,6 +501,10 @@ export function RightInspector(props: RightInspectorProps) {
   });
   let keyboardTab: RightPaneTab | undefined;
   const setActiveTab = (tab: RightPaneTab, keyboard = false) => {
+    if (tab === "verify" && verificationDetails?.isConnected) {
+      verificationDetails.open = true;
+      verificationDetails.scrollIntoView?.({ block: "nearest" });
+    }
     keyboardTab = keyboard && tab !== activeTab() ? tab : undefined;
     if (props.onActiveTabChange) {
       props.onActiveTabChange(tab);
@@ -862,8 +868,13 @@ export function RightInspector(props: RightInspectorProps) {
               onClick={(event) => setActiveTab(tab.id, event?.detail === 0)}
             >
               {tab.label}
-              <Show when={tab.id === "inspector" && props.activity.attention}>
-                <span>{props.activity.attention}</span>
+              <Show
+                when={
+                  tab.id === "inspector" &&
+                  (props.activity.blockingAttention || props.activity.advisoryAttention)
+                }
+              >
+                <span>{props.activity.blockingAttention || props.activity.advisoryAttention}</span>
               </Show>
               <Show when={tab.id === "context" && props.hasUnsavedContextDraft}>
                 <span class="ap-unsaved" title={tr("Unsaved Shared Context draft")} />
@@ -1016,16 +1027,18 @@ export function RightInspector(props: RightInspectorProps) {
                   </For>
                 </Select>
               </FieldLabel>
-              <Show when={latestPlan()} keyed>
+              <Show when={latestPlan()}>
                 {(plan) => (
-                  <ExecutionPlanCards
-                    plans={[plan]}
-                    trains={Object.values(props.integrationTrains ?? {})}
-                    pending={props.activity.decisions ?? []}
-                    executionPlanNodes={props.executionPlanNodes}
-                    repositories={props.repositories}
-                    onSelectThread={props.onSelectThread}
-                  />
+                  <LazyPanelBoundary label={tr("Loading changes…")}>
+                    <ExecutionPlanCards
+                      plans={[plan()]}
+                      trains={Object.values(props.integrationTrains ?? {})}
+                      pending={props.activity.decisions ?? []}
+                      executionPlanNodes={props.executionPlanNodes}
+                      repositories={props.repositories}
+                      onSelectThread={props.onSelectThread}
+                    />
+                  </LazyPanelBoundary>
                 )}
               </Show>
               <Show

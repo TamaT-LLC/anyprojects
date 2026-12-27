@@ -575,7 +575,10 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
       <details
         data-manual-subscription-disclosure="true"
         open={showForm()}
-        onToggle={(e) => setShowForm(e.currentTarget.open)}
+        onToggle={(e) => {
+          setShowForm(e.currentTarget.open);
+          if (e.currentTarget.open) selectSource(draft().source);
+        }}
       >
         <summary class="cursor-pointer">{tr("Manual setup")}</summary>{" "}
         <p class="ap-help">

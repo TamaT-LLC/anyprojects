@@ -2065,20 +2065,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
     const tq = triggerQuery();
     const query = tq ? tq.query : manualFilter();
     const prefix = tq ? tq.prefix : null;
-    const options = filterComposerCommandOptions(allCommandOptions(), query, prefix);
-    const filtered =
-      category() === "all" ? options : options.filter((option) => option.category === category());
-    const ordered =
-      commandSheet() && !query.trim()
-        ? prioritizeRecentCommands(filtered, recentCommands())
-        : filtered;
-    if (
-      isChat() ||
-      prefix === "$" ||
-      !["all", "workspace"].includes(category()) ||
-      !["compare", "arena"].some((name) => name.startsWith(query.toLowerCase().replace(/^\//, "")))
-    )
-      return ordered;
     const compare: ComposerCommandOption = {
       id: "builtin-compare",
       name: "Compare",
@@ -2088,7 +2074,24 @@ export function ChatTimeline(props: ChatTimelineProps) {
       category: "workspace",
       description: `${tr("Compare approaches…")} · /arena`,
     };
-    return [compare, ...ordered];
+    const catalog = allCommandOptions();
+    const alias = query.toLowerCase().replace(/^\//, "") === "arena";
+    const available =
+      isChat() || props.startingComparison
+        ? catalog
+        : alias
+          ? catalog.map((opt) =>
+              opt.trigger === "/arena" ? { ...compare, trigger: "/arena" } : opt,
+            )
+          : [...catalog, compare];
+    const options = filterComposerCommandOptions(available, query, prefix);
+    const filtered =
+      category() === "all" ? options : options.filter((option) => option.category === category());
+    const ordered =
+      commandSheet() && !query.trim()
+        ? prioritizeRecentCommands(filtered, recentCommands())
+        : filtered;
+    return ordered;
   });
 
   createEffect(() => {
@@ -2104,6 +2107,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
   const selectCommandOption = (option: ComposerCommandOption) => {
     if (option.id === "builtin-compare") {
+      if (props.startingComparison) return;
       if (!commandSheet() && triggerQuery())
         setDraft(draft().slice(triggerQuery()?.end).trimStart());
       closeCommands();
@@ -3738,7 +3742,6 @@ export function ChatTimeline(props: ChatTimelineProps) {
           </Show>
           <NextAction
             next={next()}
-            blocking={props.activity.blockingAttention > 0}
             onOpenPanel={props.onOpenPanel}
             onSelectArena={props.onSelectArena}
             onSelectThread={props.onSelectThread}
@@ -3862,7 +3865,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                           : effectivePermission() === "auto_worktree"
                             ? tr("Auto (Worktree)")
                             : tr("Standard")}{" "}
-                        · {isMain() || selectedPermission() === "" ? "Project" : "Thread"}
+                        · {isMain() || selectedPermission() === "" ? tr("Project") : tr("Thread")}
                       </span>
                     </Badge>
                   </Button>

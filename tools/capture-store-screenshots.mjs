@@ -144,6 +144,7 @@ async function capture(send, url, lang, [device, width, height, scale, count]) {
   await click("[data-mobile-tab=inbox]");
   await wait("!!document.querySelector('[data-decision-card=run]')");
   await screenshot(join(temp, device + "2.png"));
+  await click('#ap-right button:is([aria-label="Project settings"],[aria-label="プロジェクト設定"])');
   await click("#tab-tasks");
 
   async function panel(id, selector) {
