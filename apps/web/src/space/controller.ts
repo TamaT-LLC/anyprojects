@@ -20,6 +20,7 @@ import type { WorkspaceWsClient } from "../ws-client.js";
 import type { SpaceAvatarState } from "./vrm-stage-runtime.js";
 
 interface LastView {
+  selectionVersion: number;
   hostId: string;
   projectId: string;
   threadId: string | null;
@@ -207,7 +208,9 @@ export function createSpaceController(
       state.selectedArenaId === v.arenaId &&
       (!v.threadId ||
         state.selectedThreadId === v.threadId ||
-        !isActiveThread(state.threadSummaries[v.threadId], v.projectId))
+        // 自動選択による部屋への復帰は、次の明示的な選択まで許可する。
+        (v.selectionVersion === store.getSelectionVersion() &&
+          !isActiveThread(state.threadSummaries[v.threadId], v.projectId)))
     );
   }
   createEffect(() => {
@@ -217,16 +220,17 @@ export function createSpaceController(
     const item = selection();
     if (!item) return;
     batch(() => {
+      close();
+      navigate();
       setLastView({
         ...view,
+        selectionVersion: store.getSelectionVersion(),
         hostId: item.hostId,
         projectId: item.projectId,
         threadId: item.threadId,
         arenaId,
         drawerOpen: true,
       });
-      close();
-      navigate();
     });
   }
   function returnToSpace(openDrawer: () => void) {

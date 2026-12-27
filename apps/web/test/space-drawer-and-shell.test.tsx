@@ -1020,3 +1020,53 @@ it("Compare の候補から比較画面へ移り、新世代で部屋に戻る",
   expect(space.selectedArenaId()).toBe("arena");
   expect(by("data-space-room-roster")).toBeDefined();
 });
+
+it("WebKit の変換確定 Enter は下書きを残し、次の Enter だけ送信する", () => {
+  const { space, agent, by, calls } = setup();
+  space.enter();
+  agent("a");
+  const input = by("data-space-reply-input");
+  (input.props.onInput as (e: unknown) => void)({ currentTarget: { value: "確定" } });
+  const enter = (keyCode: number) =>
+    (input.props.onKeyDown as (e: unknown) => void)({
+      key: "Enter",
+      keyCode,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+  enter(229);
+  expect(calls).toEqual([]);
+  expect(input.props.value).toBe("確定");
+  enter(13);
+  expect(calls).toEqual([["send", "A", "a", "確定"]]);
+  expect(input.props.value).toBe("");
+});
+it.each([true, false])(
+  "全画面の元スレッド消失後、部屋への復帰は別スレッドの明示選択まで（明示選択 %s）",
+  (manual) => {
+    const { space, agent, by, send, store } = setup();
+    space.enter();
+    agent("a");
+    click(by("data-space-open-full-thread"));
+    const frame = snapshot("A");
+    const lead = { ...frame.state.threads.a, id: "lead" };
+    const worker = { ...lead, id: "worker", role: "worker" };
+    send({
+      ...frame,
+      state: { ...frame.state, threads: { lead, worker }, threadSummaries: { lead, worker } },
+    });
+    expect(store.state.selectedThreadId).toBe("lead");
+    expect(space.canReturn()).toBe(true);
+    if (manual) {
+      store.selectThread("worker");
+      expect(space.canReturn()).toBe(false);
+      store.selectThread("lead");
+      expect(space.canReturn()).toBe(false);
+    } else {
+      click(by("data-focus-in-space"));
+      expect(space.targetProjectId()).toBe("A");
+      expect(space.selectedThreadId()).toBeNull();
+      expect(by("data-space-room-roster")).toBeDefined();
+    }
+  },
+);

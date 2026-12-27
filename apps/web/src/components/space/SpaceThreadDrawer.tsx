@@ -566,7 +566,7 @@ export function SpaceThreadDrawer(props: {
                   value={draft()}
                   onInput={(e) => props.setDraft(tid, e.currentTarget.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
                       e.preventDefault();
                       if (!e.repeat) send();
                     }
