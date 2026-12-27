@@ -2107,11 +2107,16 @@ export function ChatTimeline(props: ChatTimelineProps) {
     row?.scrollIntoView({ block: "nearest" });
   };
 
+  const comparePrefix = /^\s*\/compare(?:\s+|$)/i;
   const confirmCompare = () => {
     if (props.startingComparison) return;
+    if (attachments.items().length) {
+      setSlashError(tr("Send attachments in a regular message"));
+      return;
+    }
     const trigger = triggerQuery();
     if (!commandSheet() && trigger) setDraft(draft().slice(trigger.end).trimStart());
-    else if (draft().trim().toLowerCase() === "/compare") setDraft("");
+    else setDraft(draft().replace(comparePrefix, ""));
     closeCommands();
     setComparing(true);
   };
@@ -2691,7 +2696,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       setAwayFromBottom(false);
       return;
     }
-    if (text.toLowerCase() === "/compare") return confirmCompare();
+    if (comparePrefix.test(text)) return confirmCompare();
     const { parsed, repoId } = draftRepository();
     if (attachments.items().length && parsed.kind !== "prompt") {
       setSlashError(tr("Send attachments in a regular message"));

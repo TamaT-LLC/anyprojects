@@ -760,7 +760,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           )
           .toBe("tasks");
         await chrome.evaluate(
-          'window.setPriority(0);window.setDuplicate(true);window.typeCompare=()=>{const field=document.querySelector(".ap-composer textarea");field.value="/compare";field.dispatchEvent(new Event("input",{bubbles:true}))};window.typeCompare()',
+          'window.setPriority(0);window.setDuplicate(true);window.typeCompare=(value="/compare")=>{const field=document.querySelector(".ap-composer textarea");field.value=value;field.dispatchEvent(new Event("input",{bubbles:true}))};window.typeCompare()',
         );
         await chrome.waitFor(() => 'document.querySelector("[data-command-trigger]")!==null');
         expect
@@ -770,24 +770,33 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             ),
           )
           .toEqual(["/compare"]);
-        for (const submit of [
-          'document.querySelector(".ap-send").click()',
-          'document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
-        ]) {
-          await chrome.evaluate(
-            `window.typeCompare();${submit};new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`,
-          );
-          expect.soft(await chrome.evaluate("window.sent")).toEqual([]);
-          expect
-            .soft(
-              await chrome.evaluate(
-                'document.querySelector("dialog[open]")?.textContent.includes("Compare approaches")??false',
-              ),
-            )
-            .toBe(true);
-          await chrome.evaluate(
-            `document.querySelector('dialog[open] [aria-label="Close dialog"]')?.click();window.sent=[]`,
-          );
+        for (const prompt of ["", "build a parser"]) {
+          for (const submit of [
+            'document.querySelector(".ap-send").click()',
+            'document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
+          ]) {
+            await chrome.evaluate(
+              `window.typeCompare(${JSON.stringify(`/compare ${prompt}`.trim())});${submit};new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`,
+            );
+            expect
+              .soft(
+                await chrome.evaluate(
+                  'document.querySelector("dialog[open] [name=comparison-prompt]")?.value ?? null',
+                ),
+              )
+              .toBe(prompt);
+            expect.soft(await chrome.evaluate("window.sent")).toEqual([]);
+            expect
+              .soft(
+                await chrome.evaluate(
+                  'document.querySelector("dialog[open]")?.textContent.includes("Compare approaches")??false',
+                ),
+              )
+              .toBe(true);
+            await chrome.evaluate(
+              `document.querySelector('dialog[open] [aria-label="Close dialog"]')?.click();window.sent=[]`,
+            );
+          }
         }
         for (const lang of ["ja", "en"] as const) {
           await chrome.evaluate(`window.__composerFixture.setLocale(${JSON.stringify(lang)})`);

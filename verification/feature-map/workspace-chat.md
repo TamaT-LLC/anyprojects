@@ -141,4 +141,4 @@ Check for at most one `[data-next-action-card]` immediately before `.ap-composer
 - **No Coordinator wake on `/btw`**: `BtwRequested` never dispatches a Coordinator turn or inserts a `user` message into the Coordinator timeline; only `btwChip` is appended.
 - **Safe reminder timestamp formatting**: `formatReminderTime` guards against `null` and `NaN`, returning `"Scheduled"` so `noNaNOrUndefinedText` never trips.
 - **Inline slash syntax errors**: Malformed slash commands show a local inline hint (`[data-slash-error="true"]`) near the composer without emitting a server `command.error` banner.
-- In Coordinator and Worker threads, confirming `/compare` alone with Send or Enter opens Compare. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board.
+- In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board.

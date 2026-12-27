@@ -141,4 +141,4 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 - `/btw` では Coordinator を起動しない。`BtwRequested` は Coordinator のターンを開始せず、履歴に `user` の発言も挿入しない。追加するのは `btwChip` だけである。
 - 時刻の表示: `formatReminderTime` は `null` や `NaN` の場合に `"Scheduled"` を返し、`noNaNOrUndefinedText` の違反を防ぐ。
 - 構文エラーの表示: 不正なコマンドは入力欄の近くにヒント（`[data-slash-error="true"]`）を表示し、サーバーの `command.error` バナーは出さない。
-- Coordinator と Worker では、単独の `/compare` を送信ボタンまたは Enter で確定すると Compare が開く。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。
+- Coordinator と Worker では、`/compare` を送信ボタンまたは Enter で確定すると Compare が開く。コマンドの後に入力した依頼文は Compare に引き継ぐ。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。
