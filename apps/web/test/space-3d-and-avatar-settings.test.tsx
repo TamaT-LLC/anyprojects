@@ -713,12 +713,9 @@ function checkCamera(canvas){
     assert(!next,"camera did not settle");
   };
   const key=key=>canvas.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true,shiftKey:key==="ArrowRight"}));
-  const position=()=>{
-    const label=get('[data-space-thread-id="lead"]').getBoundingClientRect();
-    const rect=canvas.getBoundingClientRect();
-    return [label.x+label.width/2-rect.x-rect.width/2,label.y+label.height/2-rect.y-rect.height/2];
-  };
-  const same=(a,b)=>a.every((v,i)=>Math.abs(v-b[i])<1);
+  // 札は文字幅や HUD との衝突で移動するため、カメラの中心と倍率を直接比較する。
+  const position=()=>{const {goalX,goalY,zoom}=readView();return [goalX,goalY,zoom]};
+  const same=(a,b)=>a.every((v,i)=>v===b[i]);
   try {
     key("Home");settle();
     const home=position();
@@ -748,7 +745,7 @@ function checkCamera(canvas){
       canvas.style.removeProperty("width");
       resizeCanvas();
       settle();
-      assert(same(home,position()),"resize after Home must fit the room");
+      assert(canvas.width===width&&same(home,position()),"resize after Home must fit the room");
     }
     get("[data-space-all-rooms]").click();settle()
     const center=readView()
@@ -1279,7 +1276,8 @@ if(!visual){
  update("permissions","req",{id:"req",threadId:"lead",turnId:"turn",status:"pending",toolKind:"execute",toolName:"shell",inputSummary:"echo command ".repeat(300),createdAt:Date.now()})
  update("items","msg","text",msg.text+" content".repeat(300))
 }
-const closeDrawer=render(()=><SpaceThreadDrawer getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state,circuitNowMs:Date.now,isCommandAllowed:()=>true}}/>,panel);
+let resolved=""
+const closeDrawer=render(()=><SpaceThreadDrawer onResolvePermission={id=>resolved=id} getDraft={draft} setDraft={(_,v)=>setDraft(v)} hasAttachments={()=>false} canSendPrompt={()=>true} space={{queue:()=>[],floor:()=>initial.floor,stamp:()=>ready()&&({itemThreadId:"lead",itemProjectId:"p",itemGen:1}),canAct:()=>true,selectedThreadId:()=>"lead",targetProjectId:()=>"p",latestReqGen:()=>1,activeSubGen:()=>1}} store={{state,circuitNowMs:Date.now,isCommandAllowed:()=>true}}/>,panel);
 if(!visual){
  await Promise.resolve()
  const zone=get("[data-space-decision-zone]")
@@ -1293,6 +1291,19 @@ if(!visual){
  assert(rect(top).top===rect(panel).top&&rect(replyBar).bottom===rect(panel).bottom,"sticky gap "+[rect(top).top-rect(panel).top,rect(panel).bottom-rect(replyBar).bottom])
  assert(panel.style.scrollPaddingTop===top.offsetHeight+8+"px"&&panel.style.scrollPaddingBottom===replyBar.offsetHeight+8+"px","scroll padding")
  }
+ panel.style.padding="14px";panel.style.height="170px"
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+ const approve=[...zone.querySelectorAll("button")].find(b=>["Approve","承認"].includes(b.textContent.trim()))
+ assert(approve,"missing approve "+[...zone.querySelectorAll("button")].map(b=>b.textContent))
+ approve.scrollIntoView({block:"center"})
+ const box=rect(approve),hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)
+ assert(approve.contains(hit),"covered approval "+[top.offsetHeight,replyBar.offsetHeight,panel.clientHeight,hit?.tagName])
+ hit.click()
+ assert(resolved==="req"&&!panel.style.scrollPaddingTop&&!panel.style.scrollPaddingBottom,"short drawer action")
+ panel.style.height="420px"
+ await wait(()=>panel.style.scrollPaddingTop===top.offsetHeight+8+"px"&&panel.style.scrollPaddingBottom===replyBar.offsetHeight+8+"px","restore sticky bars")
+ panel.scrollTop=zone.offsetTop-panel.offsetTop-top.offsetHeight-8
+ assert(rect(top).top===rect(panel).top&&rect(replyBar).bottom===rect(panel).bottom,"restore sticky edges")
  panel.scrollTop=54;panel.dispatchEvent(new Event("scroll"))
  setReady(false);setReady(true);await Promise.resolve()
  assert(panel.scrollTop===54,"reconnect scroll "+panel.scrollTop)

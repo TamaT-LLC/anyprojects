@@ -193,6 +193,7 @@ export function SpaceThreadDrawer(props: {
   const showTopBar = createMemo(() => Boolean(space.selectedThreadId()) || hasNextAttention());
   const [topBar, setTopBar] = createSignal<HTMLDivElement>();
   const [replyBar, setReplyBar] = createSignal<HTMLDivElement>();
+  const [pinned, setPinned] = createSignal(true);
   const [padTop, setPadTop] = createSignal("0.875rem");
   const [padBottom, setPadBottom] = createSignal("0.875rem");
   createEffect(() => {
@@ -204,9 +205,15 @@ export function SpaceThreadDrawer(props: {
       const style = getComputedStyle(scroll);
       setPadTop(style.paddingTop);
       setPadBottom(style.paddingBottom);
-      if (top) scroll.style.scrollPaddingTop = `${top.offsetHeight + 8}px`;
+      const topHeight = top?.offsetHeight ?? 0;
+      const replyHeight = reply?.offsetHeight ?? 0;
+      // 44px の操作対象と上下 8px の余白を確保できない場合は本文と一緒に流す。
+      const fits = scroll.clientHeight - topHeight - replyHeight >= 44 + 2 * 8;
+      setPinned(fits);
+      if (fits && top) scroll.style.scrollPaddingTop = `${topHeight + 8}px`;
       else scroll.style.removeProperty("scroll-padding-top");
-      scroll.style.scrollPaddingBottom = `${(reply?.offsetHeight ?? 0) + 8}px`;
+      if (fits && reply) scroll.style.scrollPaddingBottom = `${replyHeight + 8}px`;
+      else scroll.style.removeProperty("scroll-padding-bottom");
     };
     const observer = new ResizeObserver(measure);
     observer.observe(scroll);
@@ -265,7 +272,8 @@ export function SpaceThreadDrawer(props: {
             onCleanup(() => setTopBar(undefined));
           }}
           data-space-drawer-topbar="true"
-          class="sticky z-10 flex flex-wrap items-center justify-between gap-2 mb-2"
+          classList={{ sticky: pinned() }}
+          class="z-10 flex flex-wrap items-center justify-between gap-2 mb-2"
           style={{
             top: `-${padTop()}`,
             "margin-top": `-${padTop()}`,
@@ -584,7 +592,9 @@ export function SpaceThreadDrawer(props: {
                   scroll.scrollTop = zone.childElementCount
                     ? Math.max(
                         0,
-                        zone.offsetTop - scroll.offsetTop - (topBar()?.offsetHeight ?? 0) - 8,
+                        zone.offsetTop -
+                          scroll.offsetTop -
+                          (pinned() ? (topBar()?.offsetHeight ?? 0) + 8 : 0),
                       )
                     : ids.length
                       ? scroll.scrollHeight
@@ -850,7 +860,8 @@ export function SpaceThreadDrawer(props: {
                   onCleanup(() => setReplyBar(undefined));
                 }}
                 data-space-reply-bar="true"
-                class="sticky z-10 mt-2 grid min-w-0 gap-2"
+                classList={{ sticky: pinned() }}
+                class="z-10 mt-2 grid min-w-0 gap-2"
                 style={{
                   background: "var(--bg-panel)",
                   bottom: `-${padBottom()}`,
