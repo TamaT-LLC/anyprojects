@@ -388,7 +388,7 @@ describe("MCP tool catalog", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(27);
+    expect(coordTools).toHaveLength(30);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -415,6 +415,9 @@ describe("MCP tool catalog", () => {
       "run_integration_train",
       "get_routing_config",
       "propose_routing_update",
+      "propose_goal",
+      "propose_subscription",
+      "schedule_followup",
       "resolve_turn",
       "watch_github_pr",
     ]);
@@ -438,10 +441,11 @@ describe("MCP tool catalog", () => {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema.additionalProperties).toBe(false);
       for (const prop of Object.values(tool.inputSchema.properties)) {
-        expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
+        if (prop.type === "object") expect(tool.name).toBe("propose_subscription");
+        else expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
         if (prop.type === "array") {
           expect(prop.items?.type).toBe(
-            ["curate_shared_context", "propose_routing_update"].includes(tool.name)
+            ["curate_shared_context", "propose_routing_update", "propose_goal"].includes(tool.name)
               ? "object"
               : "string",
           );
@@ -496,6 +500,9 @@ describe("MCP tool catalog", () => {
     for (const name of [
       "get_routing_config",
       "propose_routing_update",
+      "propose_goal",
+      "propose_subscription",
+      "schedule_followup",
       "resolve_turn",
       "watch_github_pr",
     ]) {

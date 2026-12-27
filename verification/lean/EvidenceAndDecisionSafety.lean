@@ -149,6 +149,7 @@ inductive TrustLevel where
 /-- Orchestrator state relevant to bounded self-healing decisions. -/
 structure RepairState where
   autoRepairEnabled : Bool
+  inFlightGoalActive : Bool
   maxRepairAttempts : Nat
   repairAttemptsSinceUser : Nat
   latestCheckpointRef : String
@@ -171,8 +172,16 @@ structure RepairTriggerResult where
   deriving DecidableEq, Repr
 
 /-- Remaining autonomous repair budget before human intervention is required. -/
+def effectiveMaxRepairAttempts (s : RepairState) : Nat :=
+  if s.autoRepairEnabled then s.maxRepairAttempts else if s.inFlightGoalActive then 1 else 0
+
+theorem implicit_repair_bound (s : RepairState) (h : s.autoRepairEnabled = false) :
+    (s.inFlightGoalActive = true → effectiveMaxRepairAttempts s = 1) ∧
+    (s.inFlightGoalActive = false → effectiveMaxRepairAttempts s = 0) := by
+  simp [effectiveMaxRepairAttempts, h]
+
 def repairFuel (s : RepairState) : Nat :=
-  s.maxRepairAttempts - s.repairAttemptsSinceUser
+  effectiveMaxRepairAttempts s - s.repairAttemptsSinceUser
 
 /-- Checks whether a new failure digest differs from the previous failed run's digest. -/
 def digestDiffersFromLast (lastDigest newDigest : Option String) : Bool :=
@@ -182,8 +191,8 @@ def digestDiffersFromLast (lastDigest newDigest : Option String) : Bool :=
 
 /-- All 6 immediate-stop guards plus latest-checkpoint & active-turn race isolation (§3.1–§3.2). -/
 def canScheduleRepair (s : RepairState) (r : RepairTriggerResult) : Bool :=
-  s.autoRepairEnabled &&
-  decide (s.repairAttemptsSinceUser < s.maxRepairAttempts) &&
+  (s.autoRepairEnabled || s.inFlightGoalActive) &&
+  decide (s.repairAttemptsSinceUser < effectiveMaxRepairAttempts s) &&
   decide (r.checkpointRef = s.latestCheckpointRef) &&
   !s.hasActiveTurn &&
   (r.status == .failed) &&
@@ -231,7 +240,7 @@ theorem repair_fuel_strictly_decreasing_and_race_free
     (r.failureKind ≠ some .commandExit → stepRepair s r = none) ∧
     (∀ d : String,
       s.lastFailedLogDigest = some d → r.logDigest = some d → stepRepair s r = none) ∧
-    (s.maxRepairAttempts ≤ s.repairAttemptsSinceUser → stepRepair s r = none) := by
+    (effectiveMaxRepairAttempts s ≤ s.repairAttemptsSinceUser → stepRepair s r = none) := by
   refine ⟨?stepOk, ?staleCp, ?activeTurn, ?surface, ?lockedTests, ?untrusted,
           ?interrupted, ?circuitOpen, ?baseAdv, ?failureKind, ?sameDigest, ?exhausted⟩
   · intro hStep
@@ -247,6 +256,8 @@ theorem repair_fuel_strictly_decreasing_and_race_free
       rcases hCan with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hLt⟩, hCp⟩, hIdle⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
       refine ⟨hCp, hIdle, ?_⟩
       unfold repairFuel
+      generalize h : effectiveMaxRepairAttempts s = n at hLt
+      unfold effectiveMaxRepairAttempts at h ⊢
       dsimp only
       omega
   · intro hNe
@@ -272,8 +283,8 @@ theorem repair_fuel_strictly_decreasing_and_race_free
   · intro d hPrev hCurr
     simp [stepRepair, canScheduleRepair, digestDiffersFromLast, hPrev, hCurr]
   · intro hGe
-    have hNotLt : ¬ (s.repairAttemptsSinceUser < s.maxRepairAttempts) := Nat.not_lt_of_ge hGe
-    have hDec : decide (s.repairAttemptsSinceUser < s.maxRepairAttempts) = false :=
+    have hNotLt : ¬ (s.repairAttemptsSinceUser < effectiveMaxRepairAttempts s) := Nat.not_lt_of_ge hGe
+    have hDec : decide (s.repairAttemptsSinceUser < effectiveMaxRepairAttempts s) = false :=
       decide_eq_false hNotLt
     simp [stepRepair, canScheduleRepair, hDec]
 
@@ -310,6 +321,7 @@ structure DecisionResolutionContext where
   hasCustomNote : Bool
   hasExtraCommands : Bool
   recordsToSharedContext : Bool
+  requiresOwner : Bool
   deriving DecidableEq, Repr
 
 /--
@@ -326,6 +338,7 @@ def authorizeDecisionResolution (scope : RemoteScope)
   | .supervisor =>
     if ctx.hasCustomNote || ctx.hasExtraCommands || ctx.recordsToSharedContext then
       false
+    else if ctx.requiresOwner then false
     else if ctx.serverDerivedSandboxMode == some .humanApprovedUnsandboxed then
       false
     else
@@ -337,6 +350,10 @@ def authorizeDecisionResolution (scope : RemoteScope)
       | .repairExhausted => false
       | .failover => false
       | .contextProposal => false
+
+theorem supervisor_cannot_approve_owner_proposal (ctx : DecisionResolutionContext)
+    (h : ctx.requiresOwner = true) : authorizeDecisionResolution .supervisor ctx = false := by
+  simp [authorizeDecisionResolution, h]
 
 /--
 Invariant 3 (`supervisor_cannot_escalate_via_decision`):
@@ -710,6 +727,10 @@ theorem evidenceAndDecisionSafety_invariants
     (repairResult : RepairTriggerResult)
     (decisionCtx : DecisionResolutionContext)
     (planNodes : List PlanNode) :
+    (repairState.autoRepairEnabled = false →
+      (repairState.inFlightGoalActive = true → effectiveMaxRepairAttempts repairState = 1) ∧
+      (repairState.inFlightGoalActive = false → effectiveMaxRepairAttempts repairState = 0)) ∧
+    (decisionCtx.requiresOwner = true → authorizeDecisionResolution .supervisor decisionCtx = false) ∧
     (canAdopt run adoptCtx = true →
       run.status = .passed ∧
       run.requestedScope = .fullAdoptable ∧
@@ -746,7 +767,7 @@ theorem evidenceAndDecisionSafety_invariants
         repairState.lastFailedLogDigest = some d →
         repairResult.logDigest = some d →
         stepRepair repairState repairResult = none) ∧
-      (repairState.maxRepairAttempts ≤ repairState.repairAttemptsSinceUser →
+      (effectiveMaxRepairAttempts repairState ≤ repairState.repairAttemptsSinceUser →
         stepRepair repairState repairResult = none)) ∧
     ((decisionCtx.serverDerivedSandboxMode = some .humanApprovedUnsandboxed →
         authorizeDecisionResolution .supervisor decisionCtx = false) ∧
@@ -770,7 +791,7 @@ theorem evidenceAndDecisionSafety_invariants
       (∀ first rest, planNodes = first :: rest → ∀ n ∈ planNodes, n.repoId = first.repoId) ∧
       (∀ n ∈ planNodes, ∃ d, resolveDepth planNodes maxPlanDepth n.id = some d ∧ 1 ≤ d ∧ d ≤ maxPlanDepth) ∧
       (∀ x : Nat, ¬ DependsPlus planNodes x x)) := by
-  refine ⟨?adoptGate, ?repairLoop, ?supervisorScope, ?staticPlan⟩
+  refine ⟨implicit_repair_bound repairState, supervisor_cannot_approve_owner_proposal decisionCtx, ?adoptGate, ?repairLoop, ?supervisorScope, ?staticPlan⟩
   · intro hCan
     exact adopt_requires_full_scope_and_live_tree_match run adoptCtx hCan
   · exact repair_fuel_strictly_decreasing_and_race_free repairState nextRepair repairResult

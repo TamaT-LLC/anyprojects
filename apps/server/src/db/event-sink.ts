@@ -650,7 +650,7 @@ export class EventSink {
     );
     this.stmtUpdateThreadReminderScheduled = w.prepare(
       `UPDATE threads
-       SET status = 'reminded', remind_at = ?, remind_note = ?,
+       SET status = CASE WHEN role='coordinator' THEN status ELSE 'reminded' END, remind_at = ?, remind_note = ?,
            revision = revision + 1, updated_at = ?
        WHERE id = ?
        RETURNING *`,
@@ -1589,6 +1589,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
       case "ThreadCreated": {
         this.insertThreadRow(event.payload.thread);
+        if (event.payload.thread.id === `triage:${event.projectId}`) {
+          this.db.writer
+            .prepare(
+              "UPDATE threads SET library_status='archived',library_changed_at=?,library_version=1 WHERE id=?",
+            )
+            .run(event.createdAt, event.payload.thread.id);
+          break;
+        }
         ops.push({ op: "thread.upserted", thread: event.payload.thread });
         break;
       }
@@ -1691,7 +1699,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             }),
             turn.id,
           );
-        ops.push({ op: "turn.upserted", turn });
+        if (turn.threadId !== `triage:${event.projectId}`) ops.push({ op: "turn.upserted", turn });
         if (turn.triggerKind === "user") {
           const resetRow = this.stmtResetThreadRepairAttempts.get(event.createdAt, turn.threadId) as
             | Record<string, unknown>
@@ -1720,7 +1728,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           event.payload.turnId,
         ) as Record<string, unknown> | undefined;
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1731,7 +1739,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           | Record<string, unknown>
           | undefined;
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1748,7 +1756,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           | Record<string, unknown>
           | undefined;
         const turn = this.mapTurnRow(row);
-        if (turn) ops.push({ op: "turn.upserted", turn });
+        if (turn && turn.threadId !== `triage:${event.projectId}`)
+          ops.push({ op: "turn.upserted", turn });
         break;
       }
       case "TurnCompleted": {
@@ -1775,7 +1784,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1807,7 +1816,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;
@@ -1830,7 +1839,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           ops.push({ op: "thread.upserted", thread: clearedThread });
         }
         const updated = this.mapTurnRow(updatedRow);
-        if (updated) {
+        if (updated && updated.threadId !== `triage:${event.projectId}`) {
           ops.push({ op: "turn.upserted", turn: updated });
         }
         break;

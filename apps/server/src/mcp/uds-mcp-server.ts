@@ -992,6 +992,29 @@ export class UdsMcpServer {
 
           this.onToolActivity?.(grant.threadId);
           switch (toolName) {
+            case "propose_goal":
+            case "propose_subscription":
+            case "schedule_followup": {
+              try {
+                const payload = await this.executeTool(grant, toolName, rawArgs);
+                return {
+                  id: req.id,
+                  result: makeToolResult(
+                    this.attachCoordinatorNotifications(grant, payload),
+                    false,
+                  ),
+                };
+              } catch (e) {
+                if (!(e instanceof OrchestratorError)) throw e;
+                return {
+                  id: req.id,
+                  error: {
+                    code: e.code === "FORBIDDEN" ? JSONRPC_FORBIDDEN : JSONRPC_INVALID_PARAMS,
+                    message: e.message,
+                  },
+                };
+              }
+            }
             case "request_privileged_command":
             case "get_privileged_command_result":
               return {
@@ -1221,7 +1244,7 @@ export class UdsMcpServer {
     if (items.length === 0) {
       return [];
     }
-    return items.map(buildInboxPointer);
+    return items.filter((i) => i.trustLevel === "trusted").map(buildInboxPointer);
   }
 
   private async dispatchToolCall(
@@ -1328,6 +1351,26 @@ export class UdsMcpServer {
         return this.handleGetRoutingConfig(grant);
       case "propose_routing_update":
         return this.handleProposeRoutingUpdate(grant, args);
+      case "propose_goal":
+      case "propose_subscription":
+      case "schedule_followup": {
+        this.requireCoordinatorCaller(grant, toolName);
+        if (this.resolveEffectiveTrustLevel(grant) !== "trusted")
+          throw new OrchestratorError("FORBIDDEN", "Trusted Coordinator required");
+        const decisionId = this.nextId();
+        await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "CoordinatorRequest",
+            tool: toolName,
+            projectId: grant.projectId,
+            threadId: grant.threadId,
+            args,
+            decisionId,
+          },
+        });
+        return toolName === "schedule_followup" ? { ok: true } : { decisionId, status: "pending" };
+      }
       case "resolve_turn": {
         this.requireCoordinatorCaller(grant, "resolve_turn");
         const turn = this.commandQueue.getActiveTurnForThread(grant.threadId);

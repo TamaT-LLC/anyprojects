@@ -271,6 +271,7 @@ export function classifyAttentionTier(
     case "decision_requested":
       if (
         event.decisionKind === "context_proposal" ||
+        event.decisionReason === "untrusted_briefing" ||
         event.decisionReason === "routing_recommendation"
       )
         return "briefing";

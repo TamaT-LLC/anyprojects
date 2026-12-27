@@ -14,6 +14,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EventSink, JournalDb, MainDb, migratePhase7Schema } from "../src/db/index.js";
 import {
   buildRepairExhaustedDecision,
+  effectiveMaxRepairAttempts,
+  evaluateRepairHaltReason,
   hasInflightVerificationForThread,
   resolveThreadTrustLevel,
 } from "../src/orchestrator/evidence.js";
@@ -710,7 +712,7 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
     }
   });
 
-  it("AC-703: enforces all 6 self-healing stop guards, superseded race guard, steer_worker non-reset & block, and human-only reset", () => {
+  it.each([false, true])("AC-703: 自動修復の停止条件と上限 (goal %s)", (implicit) => {
     const dir = makeTempDir("p7-repair-");
     const db = new MainDb(join(dir, "main.db"));
     const sink = new EventSink(db);
@@ -721,10 +723,55 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         sink,
         nextId,
         withVerificationSpec: true,
-        autoRepairEnabled: true,
+        autoRepairEnabled: !implicit,
         maxRepairAttempts: 2,
       });
+      if (implicit)
+        state = commitDecide(
+          db,
+          sink,
+          state,
+          {
+            type: "UpdateGoalDocument",
+            projectId: "proj-1",
+            sections: [{ sectionId: "s", heading: "Goal", body: "Ship" }],
+          },
+          "goal",
+          1900,
+          nextId,
+        ).nextState;
 
+      if (implicit) {
+        const project = state.projects["proj-1"],
+          thread = state.threads["w-1"];
+        if (!project || !thread) throw Error();
+        expect(effectiveMaxRepairAttempts({}, project, thread)).toBe(0);
+        expect(effectiveMaxRepairAttempts(state, project, thread)).toBe(1);
+        const plan = {
+          id: "plan",
+          projectId: project.id,
+          coordinatorThreadId: "coord",
+          title: "Plan",
+          goal: "Ship",
+          template: "custom" as const,
+          permissionEnvelope: {
+            allowedRepoIds: [],
+            allowWorktreeMutations: false,
+            allowedVerificationSpecHashes: {},
+            extraAllowedCommands: [],
+          },
+          revision: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        for (const status of ["running", "completed", "blocked"] as const)
+          expect(
+            effectiveMaxRepairAttempts({ executionPlans: { plan: { ...plan, status } } }, project, {
+              ...thread,
+              planId: "plan",
+            }),
+          ).toBe(status === "running" ? 1 : 0);
+      }
       const runTurnAndComplete = (turnId: string, msgId: string, cpRef: string, now: number) => {
         state = commitDecide(
           db,
@@ -840,6 +887,33 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         2_050,
         nextId,
       );
+      if (implicit) {
+        const project = state.projects["proj-1"],
+          thread = state.threads["w-1"],
+          run = fail1.nextState.verificationRuns[run1];
+        if (!project || !thread || !run) throw Error();
+        const base = {
+          state,
+          project,
+          thread,
+          run,
+          engineCanDispatch: true,
+          hasAvailabilityError: false,
+          trustLevel: "trusted" as const,
+        };
+        expect(evaluateRepairHaltReason({ ...base, trustLevel: "untrusted" })).toBe(
+          "untrusted_thread",
+        );
+        expect(
+          evaluateRepairHaltReason({
+            ...base,
+            run: { ...run, testDelta: { ...run.testDelta, verificationSurfaceTouched: true } },
+          }),
+        ).toBe("verification_surface_touched");
+        expect(
+          evaluateRepairHaltReason({ ...base, state: { ...state, sharedContextByProject: {} } }),
+        ).toBe("auto_repair_disabled");
+      }
       state = fail1.nextState;
       expect(Object.keys(state.inboxItems)).toHaveLength(inboxCountBefore);
       expect(state.threads["w-1"]?.repairAttemptsSinceUser).toBe(1);
@@ -910,6 +984,15 @@ describe("Phase 7 DB Migration, Pure Orchestrator, Recovery & Prompt Composer", 
         nextId,
       );
       state = failRepeat.nextState;
+      if (implicit) {
+        expect(
+          Object.values(state.decisions).some(
+            (d) => d.kind === "repair_exhausted" && d.reason === "max_repair_attempts_reached",
+          ),
+        ).toBe(true);
+        expect(failRepeat.events.some((e) => e.eventType === "RepairTurnScheduled")).toBe(false);
+        return;
+      }
       expect(
         failRepeat.events.some(
           (e) => e.eventType === "RepairLoopHalted" && e.payload.reason === "repeated_log_digest",

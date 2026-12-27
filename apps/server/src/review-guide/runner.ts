@@ -40,6 +40,7 @@ export interface RunnerOptions {
 }
 export interface GuideJob {
   attemptId: string;
+  triage?: { readonly onUsage: (tokens: number) => void };
   repoPath: string;
   prompt: string;
   model?: string;
@@ -65,11 +66,12 @@ export async function runGuide(options: RunnerOptions, job: GuideJob): Promise<s
     throw new GuideFailure("engine_unavailable");
   job.signal.throwIfAborted();
   const cwd = await mkdtemp(join(temp, "anyprojects-guide-"));
-  const threadId = `review-guide:${job.attemptId}`;
+  const threadId = job.triage ? `triage:${job.attemptId}` : `review-guide:${job.attemptId}`;
   let child: ShimmedProcess | undefined;
   let attempted = false;
   let output = "";
   const env = guideEnv(options.env, bundled.path, options.scope);
+  if (job.triage) env.ANYPROJECTS_READ_ONLY = "1";
   const client = new AcpSessionClient({
     engine: "claude",
     cwd,
@@ -103,7 +105,20 @@ export async function runGuide(options: RunnerOptions, job: GuideJob): Promise<s
       queueMicrotask(stop);
     },
     onEvent: (event) => {
-      if (event.type === "TextDelta") output += event.text;
+      if (job.triage && event.type === "PermissionRequested")
+        client.resolvePermission(event.requestId, { decision: "denied" });
+      if (job.triage && event.type === "TurnEnded" && event.turnUsage)
+        job.triage.onUsage(
+          event.turnUsage.reduce(
+            (n, r) =>
+              n +
+              (r.uncachedInputTokens ?? Math.max(0, r.inputTokens - r.cachedTokens)) +
+              r.outputTokens,
+            0,
+          ),
+        );
+      if (event.type === "TextDelta")
+        output = job.triage ? (output + event.text).slice(0, 1025) : output + event.text;
     },
   });
   function stop() {

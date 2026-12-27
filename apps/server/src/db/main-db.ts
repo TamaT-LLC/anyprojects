@@ -2776,7 +2776,13 @@ export class MainDb {
     ).all() as Pick<RawThreadRow, "id" | "project_id" | "title" | "role" | keyof LibraryRow>[]) {
       const { library } = libraryFields(row);
       const projectId = row.project_id ?? CHAT_SCOPE;
-      if (!library || hiddenProjects.has(projectId) || isTrashExpired(library, now)) continue;
+      if (
+        row.id === `triage:${projectId}` ||
+        !library ||
+        hiddenProjects.has(projectId) ||
+        isTrashExpired(library, now)
+      )
+        continue;
       libraryItems.push({
         target: { kind: row.role === "worker" ? "worker" : "chat", threadId: row.id },
         projectId,
@@ -5960,7 +5966,11 @@ export class MainDb {
         const fastId = migratedProjects?.has(row.project_id)
           ? null
           : (singleCoordFastId ?? singleCoordByProject?.get(row.project_id) ?? null);
-        if (fastId !== null && !row.payload_json.includes(fastId)) {
+        if (
+          fastId !== null &&
+          !row.payload_json.includes(fastId) &&
+          !row.payload_json.includes("triage:")
+        ) {
           continue;
         }
         const parsed = parseJsonRecord(row.payload_json);
@@ -5968,7 +5978,10 @@ export class MainDb {
           continue;
         }
         const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
-        if (turn?.threadId && activeCoordThreads.has(turn.threadId)) {
+        if (
+          turn?.threadId &&
+          (activeCoordThreads.has(turn.threadId) || turn.threadId === `triage:${row.project_id}`)
+        ) {
           // 移行前の停止後に新しい発話・自律実行が始まった場合、古い停止を復元しない。
           if (
             turn.triggerKind === "user" ||

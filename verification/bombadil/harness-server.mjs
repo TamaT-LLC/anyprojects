@@ -2269,7 +2269,11 @@ export async function startHarnessServer(options = {}) {
       )
     )
       return "awaiting_permission";
-    return thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+    return thread.role !== "coordinator" &&
+      thread.remindAt !== null &&
+      thread.remindAt !== undefined
+      ? "reminded"
+      : "idle";
   }
 
   function isBusy(thread) {
@@ -2996,7 +3000,11 @@ export async function startHarnessServer(options = {}) {
         );
         if (!remaining) {
           const settledStatus =
-            thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+            thread.role !== "coordinator" &&
+            thread.remindAt !== null &&
+            thread.remindAt !== undefined
+              ? "reminded"
+              : "idle";
           const nextThread = { ...thread, status: settledStatus, updatedAt: now };
           state.threads[thread.id] = nextThread;
           ops.push({ op: "thread.upserted", thread: nextThread });
@@ -3928,7 +3936,11 @@ export async function startHarnessServer(options = {}) {
           );
           if (!remaining) {
             const settledStatus =
-              thread.remindAt !== null && thread.remindAt !== undefined ? "reminded" : "idle";
+              thread.role !== "coordinator" &&
+              thread.remindAt !== null &&
+              thread.remindAt !== undefined
+                ? "reminded"
+                : "idle";
             const nextThread = { ...thread, status: settledStatus, updatedAt: now };
             state.threads[thread.id] = nextThread;
             ops.push({ op: "thread.upserted", thread: nextThread });
@@ -5208,6 +5220,7 @@ export async function startHarnessServer(options = {}) {
         const reminded = {
           ...thread,
           status:
+            thread.role === "coordinator" ||
             thread.status === "running" ||
             thread.status === "awaiting_permission" ||
             thread.status === "queued" ||
@@ -6274,6 +6287,7 @@ export async function startHarnessServer(options = {}) {
         const authCheck = authorizeDecisionResolution({
           scope: authContext.mode === "local" ? "local" : authContext.scope,
           kind: decision.kind,
+          decisionReason: decision.reason ?? null,
           serverDerivedSandboxMode,
           hasCustomNote,
           recordToDecisionsDoc,

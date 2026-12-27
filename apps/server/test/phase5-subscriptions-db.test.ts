@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractTurnUsageMeta } from "@anyprojects/acp-adapters";
 import type { SubscriptionConfig } from "@anyprojects/contracts";
+import { authorizeDecisionResolution, classifyAttentionTier } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
+import { resolveThreadTrustLevel } from "../src/orchestrator/evidence.js";
 import {
   backgroundDelay,
   decide,
@@ -1662,3 +1664,176 @@ it.each(["github_pr", "github_ci"] as const)(
     ctx.db.close();
   },
 );
+
+it.each(["ignore", "briefing", "needs_decision", "malformed", "interrupt"])(
+  "隔離トリアージ %s の配送、永続化と引き継ぎ",
+  async (verdict) => {
+    const { queue, db, dbPath } = await createCtx();
+    const projectId = "p1",
+      threadId = "coord-p1",
+      subscriptionId = "watch";
+    const triage = vi.fn(async (job: import("../src/review-guide/runner.js").GuideJob) => {
+      expect(job.prompt).toContain("external-secret");
+      job.triage?.onUsage(50000);
+      if (verdict === "interrupt")
+        await new Promise<void>((resolve) =>
+          job.signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      return verdict === "malformed"
+        ? "oops"
+        : JSON.stringify({ verdict, headline: "model-secret", reasonCode: "review" });
+    });
+    const scheduler = new InboxScheduler({
+      mainDb: db,
+      commandQueue: queue,
+      triage,
+      debounceMs: 60000,
+    });
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CreateSubscription",
+        subscriptionId,
+        projectId,
+        name: "test",
+        enabled: true,
+        config: { source: "github_pr", repo: "org/app", events: ["opened"] },
+      },
+    });
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId,
+        coordinatorThreadId: threadId,
+        inboxItemId: "item",
+        cursorStateJson: null,
+        trigger: {
+          source: "github_pr",
+          subscriptionId,
+          dedupeKey: "opened",
+          causeKey: "pr:org/app#12",
+          summary: "external-secret",
+          body: "external-secret",
+          trustLevel: "untrusted",
+        },
+      },
+    });
+    const result = await scheduler.flushInboxNow(projectId, threadId);
+    expect(result?.command.type).toBe("StartTriage");
+    if (verdict === "interrupt") scheduler.close();
+    await scheduler.settleTriage();
+    scheduler.close();
+    expect(triage).toHaveBeenCalledOnce();
+    db.close();
+    const reopened = reopenQueue(dbPath);
+    try {
+      const state = reopened.queue.getState();
+      expect(state.threads["triage:p1"]).toMatchObject({
+        readOnly: true,
+        library: { status: "archived" },
+      });
+      expect(resolveThreadTrustLevel(state, threadId)).toBe("trusted");
+      expect(state.autonomousTurnsSinceUserByProject.p1).toBe(1);
+      expect(backgroundDelay(state, projectId, "other", 50000)).toBeGreaterThan(0);
+      expect(state.inboxItems.item?.status).toBe(verdict === "interrupt" ? "pending" : "delivered");
+      expect(Object.values(state.turns)[0]).toMatchObject({
+        trustLevel: "untrusted",
+        threadId: "triage:p1",
+        reportedTokens: 50000,
+        disposition:
+          verdict === "ignore"
+            ? "silent"
+            : verdict === "briefing" || verdict === "interrupt"
+              ? "briefing"
+              : "interrupt",
+      });
+      const d = Object.values(state.decisions)[0];
+      if (verdict === "ignore" || verdict === "interrupt") {
+        expect(d).toBeUndefined();
+        return;
+      }
+      expect(d).toMatchObject({
+        trustLevel: "untrusted",
+        riskLevel: verdict === "briefing" ? "low" : "high",
+        recommendedOptionId: null,
+      });
+      if (!d) throw Error();
+      expect(
+        classifyAttentionTier({
+          kind: "decision_requested",
+          decisionKind: d.kind,
+          decisionReason: d.reason ?? "",
+        }),
+      ).toBe(verdict === "briefing" ? "briefing" : "interrupt");
+      expect(
+        authorizeDecisionResolution({
+          scope: "supervisor",
+          kind: d.kind,
+          decisionReason: d.reason ?? "",
+        }).allowed,
+      ).toBe(false);
+      await reopened.queue.enqueue({
+        source: "external",
+        command: {
+          type: "ResolveDecision",
+          projectId,
+          decisionId: d.id,
+          optionId: "act",
+          responseNote: "human",
+        },
+      });
+      const pending = reopened.queue.getPendingInboxItemsForThread(threadId);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.summary).toContain("org/app#12");
+      expect(pending[0]?.summary).toContain("human");
+      expect(pending[0]?.summary).not.toContain("secret");
+      expect(resolveThreadTrustLevel(reopened.queue.getState(), threadId)).toBe("trusted");
+    } finally {
+      reopened.db.close();
+    }
+  },
+);
+
+it("Coordinator の再確認は予算が戻るまで配送しない", async () => {
+  const ctx = await createCtx();
+  const { queue, db } = ctx;
+  vi.useFakeTimers();
+  vi.setSystemTime(10000);
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue, debounceMs: 60000 });
+  try {
+    await backgroundTurn(ctx, "prior", "watch");
+    await queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordTurnUsage",
+        projectId: "p1",
+        threadId: "coord-p1",
+        turnId: "prior",
+        reportedTokens: 50000,
+      },
+    });
+    const target = { projectId: "p1", threadId: "coord-p1" };
+    await queue.enqueue({
+      source: "external",
+      command: {
+        type: "CoordinatorRequest",
+        tool: "schedule_followup",
+        ...target,
+        args: { action: "schedule", delayMinutes: 1 },
+        decisionId: "unused",
+      },
+    });
+    vi.setSystemTime(ctx.advanceClock(60001));
+    await queue.enqueue({ source: "runtime", command: { type: "TriggerDueReminder", ...target } });
+    expect(await scheduler.flushInboxNow("p1", "coord-p1")).toBeNull();
+    expect(queue.getPendingInboxItemsForThread("coord-p1")).toHaveLength(1);
+    vi.setSystemTime(ctx.advanceClock(86400000));
+    await scheduler.flushInboxNow("p1", "coord-p1");
+    expect(queue.getActiveTurnForThread("coord-p1")?.triggerKind).toBe("subscription");
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+    db.close();
+  }
+});

@@ -691,22 +691,23 @@ export async function startAnyProjectsServer(
             : {}),
           onUpdated: publishUsage,
         });
+        const runIsolated = (job: Parameters<typeof runGuide>[1]) =>
+          runGuide(
+            {
+              resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
+              db: mainDb,
+              scope: processScope,
+              env,
+              ...(options.shimPath ? { shimPath: options.shimPath } : {}),
+            },
+            job,
+          );
         const reviewGuides = new ReviewGuideService({
           store: new ReviewGuideStore(mainDb),
           pool: gitCheckpoint.semaphores,
           state: () => commandQueue.getState(),
           changed: (t) => wsGatewayRef?.broadcastReviewGuide(t),
-          generate: (job) =>
-            runGuide(
-              {
-                resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
-                db: mainDb,
-                scope: processScope,
-                env,
-                ...(options.shimPath ? { shimPath: options.shimPath } : {}),
-              },
-              job,
-            ),
+          generate: runIsolated,
         });
 
         const wsGateway = new WsGateway({
@@ -804,6 +805,7 @@ export async function startAnyProjectsServer(
         wsGatewayRef = wsGateway;
 
         const inboxScheduler = new InboxScheduler({
+          triage: runIsolated,
           commentCoalesceMs: 90000,
           failureCoalesceMs: 120000,
           isSafeMode: () => safeMode.active,
@@ -1474,6 +1476,7 @@ export async function startAnyProjectsServer(
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
       finalInboxScheduler.close();
+      await finalInboxScheduler.settleTriage();
       if (mode === "shutdown") {
         await finalSessionManager.gracefulShutdown();
         await writeFile(cleanShutdownFlagPath, `${Date.now()}\n`, "utf8");

@@ -916,6 +916,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                       when={
                         decision.reason !== "elicitation" &&
                         !routingPatch() &&
+                        !decision.evidence?.proposedChange &&
                         (decision.kind === "question" || hasSteerOption()) &&
                         !isSupervisor()
                       }
@@ -925,11 +926,13 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           type="text"
                           aria-label={tr("Decision response note")}
                           placeholder={
-                            hasSteerOption() && decision.kind !== "question"
-                              ? tr("Steering instructions (required to steer)…")
-                              : decision.kind === "question"
-                                ? tr("Reply instructions for worker (required to respond)…")
-                                : tr("Optional note for workers…")
+                            decision.evidence?.sources
+                              ? tr("Optional note for Coordinator…")
+                              : hasSteerOption() && decision.kind !== "question"
+                                ? tr("Steering instructions (required to steer)…")
+                                : decision.kind === "question"
+                                  ? tr("Reply instructions for worker (required to respond)…")
+                                  : tr("Optional note for workers…")
                           }
                           value={noteText()}
                           disabled={!props.isConnected}
@@ -941,7 +944,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                           }
                           class="w-full px-2 py-1 placeholder-(--fg-muted)"
                         />
-                        <Show when={decision.kind === "question"}>
+                        <Show when={decision.kind === "question" && !decision.evidence?.sources}>
                           <label class="inline-flex items-center gap-1.5 text-xs text-(--fg-default) select-none">
                             <input
                               type="checkbox"
