@@ -180,6 +180,9 @@
 .ap-main[data-space-view="true"] {
   isolation: isolate;
 }
+[data-space-context-dock="true"][data-compact="true"] > .ap-ui-body {
+  contain: none;
+}
 .ap-icon,
 .ap-small,
 .ap-link,

@@ -543,6 +543,7 @@ export function Space3DStage(p: Space3DStageProps) {
               <Card
                 padding="sm"
                 data-space-context-dock="true"
+                data-compact={sameDrawer() ? "true" : undefined}
                 class={sameDrawer() ? "min-w-0 flex-initial" : "min-w-0 flex-1"}
                 style={{
                   order: stackedHud() ? -1 : undefined,

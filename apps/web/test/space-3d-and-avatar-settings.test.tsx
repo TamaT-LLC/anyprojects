@@ -952,19 +952,24 @@ function checkProjection(){
   const drawer=document.createElement("aside")
   drawer.id="ap-right";drawer.tabIndex=-1;document.body.append(drawer)
   setProjection({...original,selectedThreadId:null,selectedArenaId:"ab"})
-  setOpened(true)
   const dock=get("[data-space-context-dock]")
+  const open=dock.querySelector("[data-space-dock-open]")
+  open.focus()
+  setOpened(true)
+  assert(document.activeElement===open,"compact dock lost focus")
   assert(dock.innerText.includes("Focus drawer")&&!dock.querySelector("strong"),"compact booth")
   const hud=get("[data-space-hud]"),find=get("[data-space-open-directory]"),zoom=get("[data-space-all-rooms]")
   hud.style.width="420px";resizeHud()
   assert(hud.offsetHeight<=100&&dock.offsetTop<find.offsetTop&&Math.abs(find.getBoundingClientRect().top-zoom.getBoundingClientRect().top)<2,"stacked HUD")
-  const open=dock.querySelector("[data-space-dock-open]")
   assert(open.classList.contains("w-full")&&open.offsetWidth>=dock.clientWidth-1,"stacked action width")
   const clear=getComputedStyle(dock.firstElementChild).backgroundColor
   const singleFrame=()=>{
+    for(let el=open.parentElement;el&&dock.contains(el);el=el.parentElement){
+      const style=getComputedStyle(el)
+      assert(style.contain==="none"&&style.overflow==="visible","dock focus clip "+el.className)
+    }
     const style=getComputedStyle(dock)
     return style.borderTopColor===clear&&style.backgroundColor===clear&&style.boxShadow==="none"
-      &&style.contain==="none"&&style.overflow==="visible"
   }
   assert(singleFrame(),"stacked dock frame "+dock.style.cssText)
   hud.style.width="620px";resizeHud()
@@ -974,7 +979,10 @@ function checkProjection(){
   get("canvas").focus()
   get("canvas").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))
   assert(latestReqGen===generation&&document.activeElement===drawer,"booth re-opened")
+  open.focus()
   drawer.remove();setOpened(false)
+  assert(document.activeElement===open,"expanded dock lost focus")
+  assert(getComputedStyle(dock.querySelector(".ap-ui-body")).contain!=="none","dock containment not restored")
   for(const locale of ["ja","en"]){
     setProjection(prev=>({...prev,locale}))
     assert(find.textContent.includes(locale==="ja"?"検索":"Find"),"HUD locale "+locale)
