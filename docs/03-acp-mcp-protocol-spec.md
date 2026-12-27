@@ -110,7 +110,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
 | `archive_worker` | `{ workerThreadId?, allCompleted? }` | 完了・非アクティブな単体 Worker をアーカイブし、競合解除・紐づきタスク同期（採用済みのみ `merged`、未採用は `cancelled`）・`REMOVE_WORKTREE` を実行する（`allCompleted: true` は採用済み・readOnly・worktree 無しの完了 Worker のみを対象にし、未マージ worktree はスキップする。未採用 Worker を明示指定してアーカイブする場合は `ap/*` ブランチを保持する。`untrusted` ターンでは拒否） |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
-| `read_repo_file` | `{ repoId?, path, ref?, startLine?, endLine? }` | 割当先のテキストまたは Git の通常ファイルを読み、`{ repoId, path, ref, startLine, endLine, totalLines, truncated, content }` を返す。行番号は 1 から始まり両端を含む。1 回につき 800 行、UTF-8 で 131072 バイトまで。 |
+| `read_repo_file` | `{ repoId?, path, ref?, startLine?, endLine? }` | 割当先のテキストまたは Git の通常ファイルを読み、`{ repoId, path, ref, resolvedCommitSha, blobOid, startLine, endLine, totalLines, truncated, content }` を返す。行番号は 1 から始まり両端を含む。1 回につき 800 行、UTF-8 で 131072 バイトまで。 |
 | `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | 2つの ref / コミット / チェックポイント間の差分を読み取り専用で返す（オプションインジェクション・パストラバーサルを拒否し、`maxBytes` 上限で切り詰め） |
 | `list_files` | `{ repoId?, path?, maxDepth?, maxEntries?, includeHidden? }` | Coordinator に `ls` / `find` を許さない代替として、シンボリックリンクを追跡せず接続リポジトリ（未接続時はプロジェクト Workspace）配下のファイル一覧を件数・深さ・時間上限付きで返す |
 | `search_files` | `{ query, repoId?, path?, caseSensitive?, maxResults?, includeHidden? }` | Coordinator に `rg` / `grep` を許さない代替として、リテラル部分一致（バイナリ・256KB超・シンボリックリンク・ハードリンク除外）でテキスト検索し、`{ file, line, text }` を上限付きで返す |
@@ -275,4 +275,4 @@ SessionManager が画像対応エンジンに image ブロックを渡す。一�
 
 ### 読み取り専用の調査とレビュー対象の固定
 
-Coordinator と review・explore は上記の調査ツール 5 種を使う。秘密パス、親への移動、シンボリックリンク、サブモジュール、バイナリを拒否する。フォルダと Git のない Workspace では `ref` を指定できない。Git の既定の読み取り先は固定したレビューコミット、割当作業ツリー、コミット済みの blob の順に選ぶ。HEAD、ブランチ、タグ、origin、そこから到達できるコミットとツリー、呼出元の固定 SHA、同じ Project のチェックポイント参照を許可する。`submit_review` は review 専用で、`git_diff` の既定の比較先と判定はともに固定した内容を指す。別の Worker やツリーへの判定は拒否する。
+Coordinator と review・explore は上記の調査ツール 5 種を使う。秘密パス、親への移動、シンボリックリンク、サブモジュール、バイナリを拒否する。フォルダと Git のない Workspace では `ref` を指定できない。明示した `HEAD` は固定したレビューコミット、割当作業ツリーの HEAD、既定ブランチの順で解決する。Git の既定の読み取り先は固定したレビューコミット、割当作業ツリー、コミット済みの blob の順に選ぶ。HEAD、ブランチ、タグ、origin、そこから到達できるコミットとツリー、呼出元の固定 SHA、同じ Project のチェックポイント参照を許可する。`submit_review` は review 専用で、`git_diff` の既定の比較先と判定はともに固定した内容を指す。別の Worker やツリーへの判定は拒否する。

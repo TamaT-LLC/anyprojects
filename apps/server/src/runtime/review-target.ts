@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
-import type { ProjectRepository } from "@anyprojects/contracts";
+import { isGitOid, type ProjectRepository } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { GitCheckpointService } from "../git/checkpoint.js";
 import type { GitWorktreeService } from "../git/worktree.js";
 import { OrchestratorError } from "../orchestrator/state-machine.js";
 import type { CommandQueue } from "./command-queue.js";
 
+export class ActiveReviewTargetError extends OrchestratorError {}
 export async function resolveReviewTarget(
   queue: CommandQueue,
   git: GitWorktreeService,
@@ -18,11 +19,14 @@ export async function resolveReviewTarget(
     if (
       !target ||
       target.projectId !== repo.projectId ||
-      queue.getRepositoryForThread(target, state)?.id !== repo.id ||
+      queue.getRepositoryForThread(target, state)?.id !== repo.id
+    )
+      throw new OrchestratorError("INVALID_STATE", "Invalid review target");
+    if (
       ["running", "queued", "awaiting_permission"].includes(target.status) ||
       queue.hasActiveTurnForThread(id)
     )
-      throw new OrchestratorError(
+      throw new ActiveReviewTargetError(
         "INVALID_STATE",
         "Review requires an idle target in the same repository",
       );
@@ -50,12 +54,9 @@ export async function resolveReviewTarget(
         : snapshot.commitSha;
   }
   const tree = sha ? await git.resolveTreeHash(repo.rootPath, sha) : null;
-  if (
-    !sha ||
-    !tree ||
-    ![sha, tree].every((x) => /^[a-f0-9]{40}$/.test(x)) ||
-    settled().latestCheckpointRef !== ref
-  )
+  if (settled().latestCheckpointRef !== ref)
+    throw new ActiveReviewTargetError("INVALID_STATE", "Review target changed during snapshot");
+  if (!isGitOid(sha) || !isGitOid(tree))
     throw new OrchestratorError("INVALID_STATE", "Missing or changed review snapshot");
   return { reviewTargetSha: sha, reviewTargetTreeHash: tree };
 }

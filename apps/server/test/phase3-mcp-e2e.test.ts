@@ -23,7 +23,9 @@ import {
 } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/index.js";
-import { resolveLocalFolderRoot } from "../src/git/worktree.js";
+import { GitWorktreeService, resolveLocalFolderRoot } from "../src/git/worktree.js";
+import { resolveReviewTarget } from "../src/runtime/review-target.js";
+import { isSecretRepositoryPath } from "../src/security/secret-paths.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -1572,6 +1574,10 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       return q.getState().worktrees[threadId];
     };
     const before = await turn();
+    if (!before) throw new Error("隔離先なし");
+    writeFileSync(join(before.worktreePath, ".DS_Store"), "local");
+    writeFileSync(join(before.worktreePath, ".gitignore"), "cache.tmp");
+    writeFileSync(join(before.worktreePath, "cache.tmp"), "ignored");
     writeFileSync(join(repoPath, "README.md"), "advanced");
     execFileSync("git", ["-C", repoPath, "commit", "-am", "advance"]);
     const after = await turn();
@@ -1581,6 +1587,8 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     if (!after) throw new Error("作業ツリーなし");
     expect(readFileSync(join(after.worktreePath, "README.md"), "utf8")).toBe("advanced");
+    execFileSync("git", ["-C", repoPath, "branch", "-m", "other"]);
+    expect((await turn())?.baseCommit).toBe(after.baseCommit);
   });
   it.each([
     "coordinator",
@@ -1675,6 +1683,108 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       for (const name of ["request_privileged_command", "get_privileged_command_result"])
         expect(names).not.toContain(name);
   });
+  it("秘密ファイルと通常のソース名を区別する", () => {
+    expect(isSecretRepositoryPath("apps/server/src/security/secret-paths.ts")).toBe(false);
+    for (const path of [
+      ".env",
+      ".env.local",
+      "id_ed25519",
+      ".pypirc",
+      ".kube/config",
+      ".aws/credentials",
+      "cert.pem",
+      "cert.key",
+      ".npmrc",
+      ".netrc",
+      "id_rsa",
+    ])
+      expect(isSecretRepositoryPath(path)).toBe(true);
+  });
+  it("SHA-256 のコミット、ツリー、blob を解決する", async () => {
+    const dir = makeTempDir("sha256-");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+    git("init", "--object-format=sha256", "-b", "main");
+    writeFileSync(join(dir, "file"), "ok");
+    git("add", "file");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "init");
+    const service = new GitWorktreeService();
+    expect(await service.resolveTreeHash(dir, "HEAD")).toHaveLength(64);
+    const { server } = await setupProject();
+    const q = server.commandQueue;
+    const state = q.getState();
+    const caller = state.threads["th-coord"],
+      repo = state.repositories["repo-mcp"];
+    if (!caller || !repo) throw new Error("テスト対象なし");
+    const target = {
+      ...caller,
+      id: "target",
+      role: "worker" as const,
+      repoId: repo.id,
+      latestCheckpointRef: git("rev-parse", "HEAD"),
+    };
+    const spy = vi
+      .spyOn(q, "getState")
+      .mockReturnValue({ ...state, threads: { ...state.threads, target } });
+    try {
+      expect(await resolveReviewTarget(q, service, { ...repo, rootPath: dir }, target.id)).toEqual({
+        reviewTargetSha: target.latestCheckpointRef,
+        reviewTargetTreeHash: git("rev-parse", "HEAD^{tree}"),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await service.readRepositoryBlob(dir, "file", "main", [], () => false)).toMatchObject({
+      resolvedCommitSha: git("rev-parse", "HEAD"),
+      blobOid: git("rev-parse", "HEAD:file"),
+    });
+  });
+  it("担当リポジトリを全調査ツールの既定にする", async () => {
+    const { server, coordBridge, udsMcpServer, sockPath } = await setupProject();
+    const rootPath = createTempGitRepo(makeTempDir("second-"));
+    writeFileSync(join(rootPath, "second.txt"), "secondary");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", rootPath, ...args], { encoding: "utf8" }).trim();
+    git("add", ".");
+    git("commit", "-m", "secondary");
+    await server.commandQueue.enqueueClientCommand(randomUUID(), {
+      type: "AttachRepository",
+      projectId: "proj-mcp",
+      repoId: "second",
+      rootPath,
+    });
+    const result = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "second",
+      prompt: "STAY_RUNNING",
+      role: "explore",
+      repoId: "second",
+    });
+    const threadId = String(result.payload.workerThreadId);
+    await vi.waitFor(
+      () => expect(server.commandQueue.getState().worktrees[threadId]).toBeDefined(),
+      { timeout: 10000 },
+    );
+    const bridge = McpStdioClient.spawn(
+      sockPath,
+      udsMcpServer.issueCapabilityToken({
+        threadId,
+        projectId: "proj-mcp",
+        role: "worker",
+        trustLevel: "trusted",
+      }).token,
+    );
+    for (const [name, args] of [
+      ["list_files", {}],
+      ["search_files", { query: "secondary" }],
+      ["git_summary", {}],
+      ["git_diff", { baseRef: git("rev-parse", "HEAD~1"), targetRef: "main" }],
+      ["read_repo_file", { path: "second.txt", ref: "HEAD" }],
+    ] as const) {
+      const r = await bridge.callTool(name, args);
+      expect(JSON.stringify(r.payload)).toMatch(/second.txt|secondary/);
+    }
+  });
   it("Git blob のモード、履歴、秘密パスとバイト境界を検査する", async () => {
     const { repoPath, coordBridge } = await setupProject();
     const git = (...args: string[]) =>
@@ -1686,13 +1796,39 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     writeFileSync(join(repoPath, "large"), "字".repeat(50000));
     writeFileSync(join(repoPath, "many"), "a\n".repeat(801));
     symlinkSync("README.md", join(repoPath, "link"));
+    const source = "apps/server/src/security/secret-paths.ts";
+    mkdirSync(join(repoPath, "apps/server/src/security"), { recursive: true });
+    writeFileSync(join(repoPath, source), "code");
+    mkdirSync(join(repoPath, ".kube"));
+    for (const name of [".env.local", "id_ed25519", ".pypirc", ".kube/config"])
+      writeFileSync(join(repoPath, name), "private");
     git("add", "-f", ".");
     git("update-index", "--add", "--cacheinfo", `160000,${original},module`);
     git("commit", "-m", "fixtures");
+    const base = git("rev-parse", "HEAD");
+    git("checkout", "-b", "user");
     writeFileSync(join(repoPath, "README.md"), "private");
+    git("commit", "-am", "private");
     const read = (path: string, ref?: string) =>
       coordBridge.callTool("read_repo_file", { path, ref });
-    for (const path of ["binary", "link", "module", ".env", "../outside", "/tmp/file"])
+    expect((await read(source, "HEAD")).payload).toMatchObject({
+      content: "code",
+      resolvedCommitSha: base,
+      ref: "HEAD",
+      blobOid: git("rev-parse", `main:${source}`),
+    });
+    for (const path of [
+      ".env.local",
+      "id_ed25519",
+      ".pypirc",
+      ".kube/config",
+      "binary",
+      "link",
+      "module",
+      ".env",
+      "../outside",
+      "/tmp/file",
+    ])
       expect((await read(path, "HEAD")).isError).toBe(true);
     expect((await read("README.md", "refs/anyprojects/checkpoints/foreign/x")).isError).toBe(true);
     for (const ref of [undefined, "main", original]) {
@@ -1731,6 +1867,16 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await vi.waitFor(() => expect(q.getState().threads[author]?.latestCheckpointRef).toBeTruthy(), {
       timeout: 10000,
     });
+    expect(
+      (
+        await coordBridge.callTool("spawn_worker", {
+          taskTitle: "bad",
+          prompt: "bad",
+          role: "implement",
+          reviewOf: author,
+        })
+      ).isError,
+    ).toBe(true);
     const busy = await spawnWorker("STAY_RUNNING");
     await vi.waitFor(() => expect(q.getActiveTurnForThread(busy)?.status).toBe("streaming"), {
       timeout: 10000,
@@ -1752,7 +1898,33 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(first).toMatch(/^[a-f0-9]{40}$/);
     const wt = q.getState().worktrees[author];
     if (!wt) throw new Error("作業ツリーなし");
+    const capacity = q.enqueue({
+      source: "external",
+      command: { type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 3 },
+    });
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId: author,
+        turnId: randomUUID(),
+        userMessageId: randomUUID(),
+        text: "STAY_RUNNING",
+      },
+    });
+    await vi.waitFor(() => expect(q.getActiveTurnForThread(author)?.status).toBe("streaming"), {
+      timeout: 10000,
+    });
+    await capacity;
+    await server.sessionManager["tryPromoteQueuedWorkers"](projectId);
+    expect(q.getState().threads[review]?.status).toBe("queued");
     writeFileSync(join(wt.worktreePath, "review-change.txt"), "new tree");
+    await q.enqueueClientCommand("stop-author", {
+      type: "CancelTurn",
+      projectId,
+      threadId: author,
+    });
     await q.enqueueClientCommand("stop", { type: "CancelTurn", projectId, threadId: busy });
     await vi.waitFor(() => expect(route()?.reviewTargetSha).not.toBe(first), { timeout: 10000 });
     const updated = q.getState().worktrees[review];
@@ -1818,6 +1990,14 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
           true,
         );
     }
+    const head = await reviewBridge.callTool("read_repo_file", {
+      path: "review-change.txt",
+      ref: "HEAD",
+    });
+    expect(head.payload.resolvedCommitSha).toBe(
+      server.commandQueue.getState().threads[String(review.payload.workerThreadId)]?.routing
+        ?.reviewTargetSha,
+    );
     const read = await reviewBridge.callTool("read_repo_file", { path: "review-change.txt" });
     expect(read.payload).toMatchObject({
       content: "checkpoint content",

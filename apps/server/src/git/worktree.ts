@@ -1773,7 +1773,7 @@ export class GitWorktreeService {
       (await this.runGit(root, ["--no-replace-objects", ...args], false, false)).stdout;
     const checkpoint = /^refs\/anyprojects\/checkpoints\/([^/]+)\/.+$/.exec(ref);
     if (checkpoint && !ownsCheckpoint(checkpoint[1] ?? "")) throw denied();
-    const raw = /^[a-f0-9]{40}$/.test(ref);
+    const raw = HEX_COMMIT_SHA_RE.test(ref);
     let oid: string | undefined;
     if (raw) {
       if (pins.includes(ref)) oid = ref;
@@ -1805,10 +1805,10 @@ export class GitWorktreeService {
       for (const name of names) {
         const r = await this.runGit(
           root,
-          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${name}^{tree}`],
+          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${name}^{}`],
           true,
         );
-        if (!r.exitCode && /^[a-f0-9]{40}$/.test(r.stdout)) {
+        if (!r.exitCode && HEX_COMMIT_SHA_RE.test(r.stdout)) {
           oid = r.stdout;
           break;
         }
@@ -1816,14 +1816,18 @@ export class GitWorktreeService {
     }
     if (!oid) throw denied();
     const entry = await git(["--literal-pathspecs", "ls-tree", "-z", oid, "--", path]);
-    const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t/.exec(entry)?.[1];
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t/.exec(entry)?.[1];
     if (
       !blob ||
       entry.slice(entry.indexOf("\t") + 1) !== `${path}\0` ||
       (await git(["cat-file", "-t", blob])).trim() !== "blob"
     )
       throw denied();
-    return git(["cat-file", "blob", blob]);
+    return {
+      content: await git(["cat-file", "blob", blob]),
+      blobOid: blob,
+      resolvedCommitSha: (await git(["cat-file", "-t", oid])).trim() === "commit" ? oid : null,
+    };
   }
 
   async resolveCommit(repoPath: string, ref: string): Promise<string | null> {
@@ -2426,14 +2430,8 @@ export class GitWorktreeService {
               (await Promise.all(markers.map((name) => pathExists(join(gitDir, name))))).some(
                 Boolean,
               ) ||
-              (
-                await this.runGit(worktreePath, [
-                  "status",
-                  "--porcelain",
-                  "--untracked-files=all",
-                  "--ignored",
-                ])
-              ).stdout
+              (await this.runGit(worktreePath, ["status", "--porcelain", "--untracked-files=no"]))
+                .stdout
             )
               throw new Error("Cannot refresh busy or dirty detached worktree");
             await this.runGit(worktreePath, [
@@ -4237,7 +4235,7 @@ export class GitWorktreeService {
       ["rev-parse", "--verify", "--end-of-options", `${ref}^{tree}`],
       true,
     );
-    return result.exitCode === 0 && /^[0-9a-f]{40}$/.test(result.stdout) ? result.stdout : null;
+    return result.exitCode === 0 && HEX_COMMIT_SHA_RE.test(result.stdout) ? result.stdout : null;
   }
 
   private async pruneMergedApBranchLocked(repoPath: string, branchName: string): Promise<boolean> {

@@ -169,7 +169,7 @@ import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
-import { resolveReviewTarget } from "./review-target.js";
+import { ActiveReviewTargetError, resolveReviewTarget } from "./review-target.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -4440,6 +4440,14 @@ export class SessionManager {
           return { worktree: null, outcome: "aborted" };
         }
 
+        if (
+          reviewId &&
+          (this.commandQueue.hasActiveTurnForThread(reviewId) ||
+            ["running", "queued", "awaiting_permission"].includes(
+              latestState.threads[reviewId]?.status ?? "",
+            ))
+        )
+          throw new ActiveReviewTargetError("INVALID_STATE", "Review target became active");
         const worktree: ThreadWorktreeInfo = {
           threadId: created.threadId,
           repoId: created.repoId,
@@ -4474,6 +4482,11 @@ export class SessionManager {
         }
         return { worktree, outcome: "ready" };
       } catch (err) {
+        if (err instanceof ActiveReviewTargetError) {
+          this.queuedWorkers.push(request);
+          this.scheduleQueuedWorkerRetry(request.projectId);
+          return { worktree: null, outcome: "aborted" };
+        }
         const detail = err instanceof Error ? err.message : String(err);
         try {
           this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
@@ -4574,7 +4587,7 @@ export class SessionManager {
       if (
         repo &&
         repo.kind !== "folder" &&
-        !worker.routing?.reviewOfThreadId &&
+        !(worker.routing?.slot === "review" && worker.routing.reviewOfThreadId) &&
         (!existingWt || !existsSync(existingWt.worktreePath))
       ) {
         const outcome = await this.ensureApprovedWorkerWorktree(request, worker, project, repo);
@@ -4806,16 +4819,6 @@ export class SessionManager {
     const targetId = worker.routing?.slot === "review" ? worker.routing.reviewOfThreadId : null;
     const repo = this.commandQueue.getRepositoryForThread(worker, state);
     if (targetId && repo && repo.kind !== "folder") {
-      const target = state.threads[targetId];
-      if (
-        target &&
-        (["running", "queued", "awaiting_permission"].includes(target.status) ||
-          this.commandQueue.hasActiveTurnForThread(targetId))
-      ) {
-        this.queuedWorkers.push(request);
-        this.scheduleQueuedWorkerRetry(request.projectId);
-        return false;
-      }
       if (
         (await this.ensureApprovedWorkerWorktree(
           request,
@@ -6127,39 +6130,51 @@ export class SessionManager {
 
       // Coordinator Layer 2: ensure isolated detached-HEAD `coordinator-ro` worktree so main checkout is never touched
       if (thread.role === "coordinator" && repo && existsSync(repo.rootPath)) {
-        const isGitRepo =
-          (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--is-inside-work-tree"])) === "true";
-        if (isGitRepo) {
-          const createdRo = await this.gitWorktree.createCoordinatorReadOnlyWorktree({
-            directoryName: `coordinator-ro-${repo.id}`,
-            repoPath: repo.rootPath,
-            repoId: repo.id,
-            worktreesRoot: this.worktreesRoot,
-            projectId,
-            threadId,
-            baseBranch: repo.defaultBaseBranch,
-          });
-          const wtInfo: ThreadWorktreeInfo = {
-            threadId: createdRo.threadId,
-            repoId: createdRo.repoId,
-            worktreePath: createdRo.worktreePath,
-            branchName: null,
-            baseBranch: createdRo.baseBranch,
-            baseCommit: createdRo.baseCommit,
-          };
-          if (
-            worktree?.baseCommit !== wtInfo.baseCommit ||
-            worktree.worktreePath !== wtInfo.worktreePath
-          )
-            await this.commandQueue.enqueue({
-              source: "runtime",
-              command: {
-                type: "RecordWorktreeCreated",
-                projectId,
-                worktree: wtInfo,
-              },
+        try {
+          const isGitRepo =
+            (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--is-inside-work-tree"])) ===
+            "true";
+          if (isGitRepo) {
+            const createdRo = await this.gitWorktree.createCoordinatorReadOnlyWorktree({
+              directoryName: `coordinator-ro-${repo.id}`,
+              repoPath: repo.rootPath,
+              repoId: repo.id,
+              worktreesRoot: this.worktreesRoot,
+              projectId,
+              threadId,
+              baseBranch: repo.defaultBaseBranch,
             });
-          worktree = wtInfo;
+            const wtInfo: ThreadWorktreeInfo = {
+              threadId: createdRo.threadId,
+              repoId: createdRo.repoId,
+              worktreePath: createdRo.worktreePath,
+              branchName: null,
+              baseBranch: createdRo.baseBranch,
+              baseCommit: createdRo.baseCommit,
+            };
+            if (
+              worktree?.baseCommit !== wtInfo.baseCommit ||
+              worktree.worktreePath !== wtInfo.worktreePath
+            )
+              await this.commandQueue.enqueue({
+                source: "runtime",
+                command: {
+                  type: "RecordWorktreeCreated",
+                  projectId,
+                  worktree: wtInfo,
+                },
+              });
+            worktree = wtInfo;
+          }
+        } catch (error) {
+          // 初回作成の失敗時は主 checkout に退避しない。更新できない場合だけ前回の隔離先を使う。
+          if (
+            !worktree ||
+            !existsSync(worktree.worktreePath) ||
+            worktree.branchName !== null ||
+            basename(worktree.worktreePath) !== `coordinator-ro-${repo.id}`
+          )
+            throw error;
         }
       }
 
