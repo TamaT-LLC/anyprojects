@@ -5276,7 +5276,7 @@ export class SessionManager {
             branchName: preserveBranch ? null : candidateBranchName,
             cleanup: {
               checkpointSafe,
-              root: join(this.dataDir, "worktrees"),
+              root: this.worktreesRoot,
               projectId,
               isIdle: () =>
                 !this.activeTurns.has(threadId) &&

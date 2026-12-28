@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Command, DomainEvent } from "@anyprojects/contracts";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { EventSink, JournalDb, MainDb } from "../src/db/index.js";
+import { EXPIRE_TOOL_OUTPUTS_SQL, PRUNE_ORPHANED_BLOBS_SQL } from "../src/db/main-db.js";
 import {
   applyEventToState,
   createEmptyOrchestratorState,
@@ -306,6 +307,9 @@ it("旧 DB のセッション制約を移行してもターンの参照とモデ
   db.close();
   const migrated = new MainDb(db.dbPath);
   try {
+    expect(
+      migrated.writer.prepare("SELECT engine_session_id FROM turns WHERE id='turn'").pluck().get(),
+    ).toBe("es");
     migrated.updateEngineSessionStatus("es", "closed");
     expect(
       migrated.writer.prepare("SELECT model,status FROM engine_sessions WHERE id='es'").get(),
@@ -328,4 +332,60 @@ it("ゴミ箱の期限を過ぎても進行中のターンを保護し、終了�
   expect(db.expireAgedToolOutputBlobs(expiry - 1)).toBe(0);
   expect(db.expireAgedToolOutputBlobs(expiry, 1)).toBe(1);
   expect(db.pruneOrphanedBlobs({ now: expiry })).toBe(0);
+});
+
+it("既存 DB でも Blob の外部キー検査と期限切れ回収に索引を使う", () => {
+  const { mainDb: db } = setup();
+  const references = [
+    ["turns", "idx_turns_preamble_blob"],
+    ["tool_calls", "idx_tool_calls_output_blob"],
+    ["verification_runs", "idx_verification_runs_log_blob"],
+    ["workspace_verification_runs", "idx_workspace_verification_runs_log_blob"],
+    ["arenas", "idx_arenas_context_blob"],
+  ] as const;
+  for (const [, name] of references) db.writer.exec(`DROP INDEX ${name}`);
+  db.close();
+  const reopened = new MainDb(db.dbPath);
+  try {
+    const sql = reopened.writer;
+    const plan = (query: string, ...params: (string | number)[]) =>
+      sql
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all(...params)
+        .map((row) => (row as { detail: string }).detail)
+        .join("\n");
+    const deletion = plan("DELETE FROM blobs WHERE sha256=?", "sha");
+    const prune = plan(PRUNE_ORPHANED_BLOBS_SQL, 1, 128);
+    for (const [table, name] of references) {
+      expect(
+        sql
+          .prepare("SELECT partial FROM pragma_index_list(?) WHERE name=?")
+          .pluck()
+          .get(table, name),
+      ).toBe(0);
+      expect(prune).toContain(`USING COVERING INDEX ${name}`);
+      // arenas は論理参照のみで、親行削除時の FK 検査はない。
+      if (table !== "arenas")
+        expect(deletion).toContain(`SEARCH ${table} USING COVERING INDEX ${name}`);
+      expect(deletion).not.toContain(`SCAN ${table}`);
+    }
+    const expiry = plan(EXPIRE_TOOL_OUTPUTS_SQL, 1, 1, 500);
+    expect(expiry).toMatch(/SEARCH c USING (COVERING )?INDEX idx_tool_calls_retention/);
+    expect(expiry).not.toMatch(/SCAN (c|t|turns|tool_calls)\b/);
+  } finally {
+    reopened.close();
+  }
+});
+
+it("旧セッション移行で参照違反を検出したら旧制約ごとロールバックする", () => {
+  const { mainDb: db } = setup();
+  const sql = db.writer;
+  const schema = () =>
+    String(sql.prepare("SELECT sql FROM sqlite_schema WHERE name='engine_sessions'").pluck().get());
+  sql.pragma("foreign_keys=OFF");
+  sql.exec(
+    `DROP TABLE engine_sessions; ${schema().replace(", 'closed'", "")}; UPDATE turns SET engine_session_id='missing'`,
+  );
+  expect(() => new MainDb(db.dbPath)).toThrow(/foreign_key_check/);
+  expect(schema()).not.toContain("'closed'");
 });

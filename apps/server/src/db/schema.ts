@@ -888,7 +888,19 @@ ${PHASE7_TABLES_SQL}
  * Secondary performance indexes created after legacy column migrations so older
  * databases receive newly-added columns before index creation runs.
  */
+export const BLOB_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_turns_preamble_blob ON turns(preamble_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_output_blob ON tool_calls(output_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_verification_runs_log_blob ON verification_runs(log_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_log_blob ON workspace_verification_runs(log_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_arenas_context_blob ON arenas(context_snapshot_sha256);
+CREATE INDEX IF NOT EXISTS idx_threads_archive_age ON threads(updated_at) WHERE status='archived';
+CREATE INDEX IF NOT EXISTS idx_threads_trash_age ON threads(library_changed_at) WHERE library_status='trashed';
+CREATE INDEX IF NOT EXISTS idx_tool_calls_retention ON tool_calls(thread_id) WHERE output_blob_sha256 IS NOT NULL;
+`;
+
 export const MAIN_DB_INDEXES_SQL = `
+${BLOB_INDEXES_SQL}
 -- Event log: partial covering index for global circuit events (zero write cost for normal events)
 CREATE INDEX IF NOT EXISTS idx_event_log_circuit_seq
   ON event_log(seq) WHERE event_type = 'EngineCircuitUpdated';

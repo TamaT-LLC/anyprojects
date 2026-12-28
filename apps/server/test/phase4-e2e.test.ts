@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -2883,6 +2884,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
 
     const server = await startAnyProjectsServer({
       dataDir,
+      worktreesRoot: join(dir, "wt-rem"),
       port: 0,
       enableControlSocket: false,
       enableWorkerFinishNudge: false,
@@ -3285,6 +3287,9 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       const pendingRow = server.mainDb.listAllOutbox().find((r) => r.id === outboxId);
       expect(pendingRow?.payloadJson).toContain(remWt.branchName);
 
+      // 再試行までにカスタムルート配下に生成物が残った場合も回収する。
+      mkdirSync(remWt.worktreePath, { recursive: true });
+      writeFileSync(join(remWt.worktreePath, "build.log"), "residual");
       // Re-running the same outbox effect with force=true deletes the lingering branch and marks done
       server.mainDb.updateOutboxPayloadAndStatus(
         outboxId,
@@ -3305,6 +3310,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       await waitForDbCondition(
         () => server.mainDb.listAllOutbox().find((r) => r.id === outboxId)?.status === "done",
       );
+      expect(existsSync(remWt.worktreePath)).toBe(false);
       expect(runGitSync(["-C", repoPath, "branch", "--list", remWt.branchName]).trim()).toBe("");
 
       // Run-17 Finding #6: StartArena committed receipt resend succeeds even after explicit baseBranch is deleted

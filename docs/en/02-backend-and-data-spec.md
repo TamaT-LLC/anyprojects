@@ -611,7 +611,7 @@ CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availab
 
 New tool output blobs are capped at 256 KiB. Oversized output stores the original byte count and SHA-256 with the head and tail in JSON. Verification logs, preambles and Arena snapshots are exempt. More than seven days after the last archived update or upon trash expiry, clear up to 500 output references per batch if no turn is active. Keep summaries and events. History and forks omit missing blob references. Shared blobs remain protected. New databases enable incremental reclamation. Only databases in incremental mode reclaim up to 128 pages per idle tick.
 
-Archiving closes active sessions. Idle disposal preserves them for resumption. After any required checkpoint succeeds, remove only inactive, unregistered residual Worktree directories under the managed root.
+Archiving closes active sessions. Idle disposal preserves them for resumption. After any required checkpoint succeeds, remove only inactive, unregistered residual Worktree directories under the managed root. Use the configured `worktreesRoot`. After confirming the directory is unregistered, allow removal only if its direct `.git` entry is absent or a regular file. Reject directories, symbolic links and other special files.
 
 #### Routing outcomes by model
 

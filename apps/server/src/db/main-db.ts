@@ -163,6 +163,7 @@ import {
   type RawWorkspaceVerificationRunRow,
 } from "./phase7-rows.js";
 import {
+  BLOB_INDEXES_SQL,
   ENGINE_SESSIONS_SQL,
   LIBRARY_COLUMNS,
   MAIN_DB_INDEXES_SQL,
@@ -171,6 +172,27 @@ import {
 } from "./schema.js";
 
 const LATEST_TURN_ORDER = "COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC";
+export const PRUNE_ORPHANED_BLOBS_SQL = `DELETE FROM blobs
+       WHERE rowid IN (
+         SELECT b.rowid
+         FROM blobs b
+         WHERE b.created_at < ?
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM verification_runs vr WHERE vr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM workspace_verification_runs wvr WHERE wvr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM arenas a WHERE a.context_snapshot_sha256 = b.sha256)
+         ORDER BY b.created_at ASC
+         LIMIT ?
+       )`;
+
+export const EXPIRE_TOOL_OUTPUTS_SQL = `UPDATE tool_calls SET output_blob_sha256 = NULL WHERE rowid IN (
+      SELECT c.rowid FROM threads t CROSS JOIN tool_calls c INDEXED BY idx_tool_calls_retention ON c.thread_id=t.id
+      WHERE c.output_blob_sha256 IS NOT NULL AND
+      ((t.status='archived' AND t.updated_at < ?) OR (t.library_status='trashed' AND t.library_changed_at <= ?))
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
+      LIMIT ?)`;
+
 const MAIN_DB_SCHEMA_VERSION = 27;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
@@ -1746,6 +1768,7 @@ export class MainDb {
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
     } else {
+      this.writer.exec(BLOB_INDEXES_SQL);
       // Idempotently ensure lightweight partial/expression indexes added for bounded snapshot
       // queries on up-to-date databases without bumping user_version.
       const existingBoundedIndexes = Number(
@@ -1794,6 +1817,12 @@ export class MainDb {
             ${ENGINE_SESSIONS_SQL}
             INSERT INTO engine_sessions (${columns}) SELECT * FROM session_copy;
             DROP TABLE session_copy;`);
+          if (
+            this.writer.prepare("PRAGMA foreign_key_check(engine_sessions)").get() ||
+            this.writer.prepare("PRAGMA foreign_key_check(turns)").get()
+          ) {
+            throw new Error("engine_sessions migration foreign_key_check failed");
+          }
         })();
       } finally {
         this.writer.pragma("foreign_keys = ON");
@@ -6915,21 +6944,7 @@ export class MainDb {
     const olderThanMs = Math.max(0, options?.olderThanMs ?? DEFAULT_BLOB_ORPHAN_GRACE_MS);
     const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT));
     const cutoff = now - olderThanMs;
-    const res = this.prepareWrite(
-      `DELETE FROM blobs
-       WHERE rowid IN (
-         SELECT b.rowid
-         FROM blobs b
-         WHERE b.created_at < ?
-           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM verification_runs vr WHERE vr.log_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM workspace_verification_runs wvr WHERE wvr.log_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM arenas a WHERE a.context_snapshot_sha256 = b.sha256)
-         ORDER BY b.created_at ASC
-         LIMIT ?
-       )`,
-    ).run(cutoff, limit);
+    const res = this.prepareWrite(PRUNE_ORPHANED_BLOBS_SQL).run(cutoff, limit);
     return res.changes;
   }
 
@@ -7005,12 +7020,7 @@ export class MainDb {
 
   expireAgedToolOutputBlobs(now: number, limit = 500): number {
     if (this.closed || this.writer.inTransaction) return 0;
-    return this.prepareWrite(`UPDATE tool_calls SET output_blob_sha256 = NULL WHERE rowid IN (
-      SELECT c.rowid FROM threads t JOIN tool_calls c ON c.thread_id=t.id
-      WHERE c.output_blob_sha256 IS NOT NULL AND
-      ((t.status='archived' AND t.updated_at < ?) OR (t.library_status='trashed' AND t.library_changed_at <= ?))
-      AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
-      LIMIT ?)`).run(
+    return this.prepareWrite(EXPIRE_TOOL_OUTPUTS_SQL).run(
       now - 7 * 86_400_000,
       now - TRASH_RETENTION_MS,
       Math.max(1, Math.min(500, limit)),
@@ -7037,7 +7047,7 @@ export class MainDb {
     const prunedBlobs = this.pruneOrphanedBlobs({
       now,
       ...(options?.blobMaxAgeMs !== undefined ? { olderThanMs: options.blobMaxAgeMs } : {}),
-      limit: batchLimit,
+      limit: Math.min(128, batchLimit),
     });
     if (
       this.writer.pragma("auto_vacuum", { simple: true }) === 2 &&
