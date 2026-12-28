@@ -925,6 +925,7 @@ export function buildReviewOutcome(
     null;
   const next =
     last?.finalReviewVerdict === "approve" &&
+    last.targetTreeHash !== verdict.targetTreeHash &&
     taskTurnId !== null &&
     taskTurnId !== last.reviewCycle?.taskTurnId;
   const prior = next ? undefined : last;

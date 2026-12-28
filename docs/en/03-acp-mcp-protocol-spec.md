@@ -29,7 +29,7 @@ Always line-filter ACP child `stdout` before passing it to `@agentclientprotocol
 
 ### 1.2 OAuth refresh races and error classification
 * Stagger concurrent same-engine Worker launches by 250–500 ms to avoid refresh token rotation races.
-* Normalize `EngineErrorKind` to `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `UnknownEngineError`. Authentication errors do not pause new launches.
+* Normalize `EngineErrorKind` to `QuotaExceededError` / `AuthExpiredError` / `ProcessCrashedError` / `TimeoutError` / `LocalFolderUnavailableError` / `UnknownEngineError`. These six kinds distinguish local folder failures from engine failures. A local folder failure keeps the retry slot and does not penalize the engine. Authentication errors do not pause new launches.
 * Classify ACP request timer expiry as `TimeoutError` regardless of previous stderr. Default `session/prompt` inactivity timeout is 20 minutes, or 45 minutes when the effective `effort` is `high`, `xhigh`, or `max`. An explicit `promptTimeoutMs` takes precedence. Nonpositive values disable the timer. Reset it on `session/update`, vendor extension notifications and requests, `quota/status_update`, and authorized AnyProjects MCP tool calls from the corresponding thread. Pause during approvals and synchronous form input and restart measurement once all resolve.
 * Treat timeout as an availability error without opening the Circuit Breaker or resending prompts. Timeline Retry submits the failed turn's user input as a new turn.
 

@@ -610,6 +610,7 @@ export class AutoUpdater {
         mode: 0o600,
       });
       this.enabled = enabled;
+      this.deferred = null;
       this.idleBuild = null;
       this.suppressed = null;
       return { ok: true };
@@ -732,9 +733,7 @@ export class AutoUpdater {
       throw e;
     } finally {
       this.checking = false;
-      if (this.candidate?.source === "github_release")
-        this.recordDeferral(this.candidate.buildId, false, guard?.(true));
-      else if (this.candidate?.source !== "local_bundle") this.deferred = null;
+      if (this.candidate?.source !== "local_bundle") this.deferred = null;
       notifyIfChanged();
     }
   }
@@ -751,7 +750,7 @@ export class AutoUpdater {
     // ローカル更新には退避版がないため、停止後の失敗時も現行パスから復帰する。
     return !this.backup;
   }
-  async validate(version: string) {
+  async validate(version: string): Promise<undefined | { relaunchBuildId: string }> {
     const c = this.candidate;
     const { root, boot } = this.opts;
     if (this.backup) throw new Error(guidance.rollback_failed);
@@ -762,6 +761,8 @@ export class AutoUpdater {
       if (disk.buildId !== c.buildId) throw new Error("Local build changed");
       if (this.platform !== "darwin") await verifyApp(this.io, root, this.platform);
       else await this.io.run(codesign, ["--verify", "--deep", "--strict", root]);
+      if (!disk.fingerprintOnly && !c.fingerprintOnly && disk.buildId !== boot.buildId)
+        return { relaunchBuildId: disk.buildId };
       return;
     }
     const reason = await manualUpdateReason(this.opts, this.io);
@@ -800,6 +801,7 @@ export class AutoUpdater {
         throw new Error("SHA256 mismatch");
     }
     await this.cleanStaleRollback();
+    return undefined;
   }
   async apply(version: string) {
     // ドレイン中にバンドルやステージが変更されていないことを再確認する。

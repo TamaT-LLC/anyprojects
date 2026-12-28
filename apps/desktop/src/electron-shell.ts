@@ -876,9 +876,10 @@ export class AnyProjectsDesktopShell {
       this.logger.info(`updated daemon to v${version}`);
       if (relaunch) {
         // ドレイン中に接続や入力が始まった場合もウィンドウを維持する。
-        const reason = idleOnly ? this.updateGuard(true) : undefined;
+        const reason = idleOnly || result.relaunchOnly ? this.updateGuard(true) : undefined;
         if (reason && details?.buildId) {
           this.applyStatus(result.status);
+          this.wakeReconnect?.();
           await auto.check(
             () => Promise.resolve(result.status),
             false,

@@ -55,6 +55,7 @@ export type DrainCancelReason =
 export type UpdateResult =
   | {
       readonly outcome: "completed";
+      readonly relaunchOnly?: true;
       readonly version: string;
       readonly status: DaemonStatusSnapshot;
     }
@@ -91,7 +92,7 @@ export interface DrainSafeUpdaterOptions {
   readonly healthTimeoutMs?: number;
   /** Listen to `status` pushes on top of polling (default `true` when supported). */
   readonly useStatusSubscription?: boolean;
-  readonly validateUpdate?: (version: string) => Promise<void>;
+  readonly validateUpdate?: (version: string) => Promise<undefined | { relaunchBuildId: string }>;
   readonly canRollback?: () => boolean;
   readonly canRestartAfterFailure?: () => boolean;
   readonly matchesBuild?: (status: DaemonStatusSnapshot) => boolean;
@@ -198,7 +199,19 @@ export class DrainSafeUpdateCoordinator {
       if (starts) await starts;
       if (this.options.validateUpdate) {
         try {
-          await this.options.validateUpdate(version);
+          const validated = await this.options.validateUpdate(version);
+          if (validated) {
+            const status = await this.options.control.getStatus();
+            if (status.buildId === validated.relaunchBuildId) {
+              if (
+                status.phase !== "running" ||
+                status.activeTurnCount !== 0 ||
+                status.pendingPermissionCount !== 0
+              )
+                return { outcome: "cancelled", reason: "no_longer_idle", status };
+              return { outcome: "completed", version, status, relaunchOnly: true };
+            }
+          }
         } catch (error) {
           this.options.updateLogger?.("validation-failed", { error });
           return this.failed("validating", describeError(error), false, true);

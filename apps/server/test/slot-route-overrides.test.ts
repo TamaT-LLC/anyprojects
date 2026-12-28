@@ -1635,6 +1635,8 @@ describe("実際に動いたモデルごとの実績", () => {
     });
     await verify(h, worker, ["gpt-5"]);
     await verify(h, worker, ["gpt-6"]);
+    await review(h, worker, "same", "approve", "fixed");
+    expect(outcome(h, `ro:review:${worker}:2`)).toBeUndefined();
     await review(h, worker, "next", "approve", "next");
     expect(outcome(h, `ro:review:${worker}:2`)).toMatchObject({
       firstPassReviewed: true,

@@ -24,7 +24,6 @@ import {
   HTML_ARTIFACT_MAX_TITLE_CHARS,
   type InboxNotificationPointer,
   inferModelFamily,
-  isAvailabilityErrorKind,
   isGitOid,
   isModelAdvertised,
   isSurfaceId,
@@ -50,6 +49,7 @@ import {
   type ReviewVerdictKind,
   type RoutingSlot,
   resolveWorkerRoute,
+  retryFailureKind,
   type SharedContextCurationEntryRetirement,
   type SharedContextDocName,
   type SharedContextEntryDocName,
@@ -1515,7 +1515,7 @@ export class UdsMcpServer {
     const latestTurn = this.commandQueue.getLatestTurnForThread(retryOfThreadId);
     let failureKind: RetryLineageInfo["failureKind"] = "none";
     if (latestTurn?.status === "failed") {
-      failureKind = isAvailabilityErrorKind(latestTurn.errorKind) ? "availability" : "quality";
+      failureKind = retryFailureKind(latestTurn.errorKind);
     } else if (prevThread.status === "failed" || prevThread.status === "blocked") {
       failureKind = "quality";
     }
