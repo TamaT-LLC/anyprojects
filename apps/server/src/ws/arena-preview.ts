@@ -9,20 +9,85 @@ import type { ArenaPreviewResult } from "@anyprojects/contracts";
 import { openVerifiedFile } from "../media/verified-open.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 
-// Only web artifacts, never a general-purpose file server or project runner.
+// Only dedicated preview & build artifacts, never a general-purpose file server or project runner.
 const ENTRY_POINTS = [
+  // 1. Dedicated HTML & static builds
   "preview.html",
   "preview/index.html",
   "dist/index.html",
   "build/index.html",
   "out/index.html",
+  "storybook-static/index.html",
   "apps/web/dist/index.html",
   "web/dist/index.html",
+  // 2. Images
   "preview.png",
   "preview.webp",
   "preview.jpg",
+  "preview.jpeg",
+  "preview.gif",
+  "preview.avif",
+  "preview.svg",
+  "preview/preview.png",
+  "preview/preview.webp",
+  "preview/preview.jpg",
+  "preview/preview.jpeg",
+  "preview/preview.gif",
+  "preview/preview.avif",
+  "preview/preview.svg",
+  "preview/index.svg",
+  // 3. Videos
+  "preview.mp4",
+  "preview.webm",
+  "preview.mov",
+  "preview/preview.mp4",
+  "preview/preview.webm",
+  "preview/preview.mov",
+  // 4. Audio
+  "preview.mp3",
+  "preview.wav",
+  "preview.ogg",
+  "preview.m4a",
+  "preview/preview.mp3",
+  "preview/preview.wav",
+  "preview/preview.ogg",
+  "preview/preview.m4a",
+  // 5. 3D Models
+  "preview.glb",
+  "preview.gltf",
+  "preview/preview.glb",
+  "preview/preview.gltf",
+  // 6. Diagrams
+  "preview.mmd",
+  "preview.mermaid",
+  "preview/preview.mmd",
+  "preview/diagram.mmd",
+  // 7. Markdown
+  "preview.md",
+  "preview/index.md",
+  "preview/README.md",
+  // 8. Tabular data
+  "preview.csv",
+  "preview.tsv",
+  "preview/preview.csv",
+  "preview/preview.tsv",
+  // 9. Structured data / text
+  "preview.json",
+  "preview.yaml",
+  "preview.yml",
+  "preview.toml",
+  "preview.xml",
+  "preview.sql",
+  "preview.txt",
+  "preview/preview.json",
+  "preview/preview.yaml",
+  "preview/preview.yml",
+  "preview/preview.toml",
+  "preview/preview.txt",
+  // 10. Root fallback HTML
   "index.html",
-];
+] as const;
+
 const CONTENT_TYPES = new Map(
   Object.entries({
     ".html": "text/html; charset=utf-8",
@@ -41,21 +106,53 @@ const CONTENT_TYPES = new Map(
     ".woff": "font/woff",
     ".ttf": "font/ttf",
     ".otf": "font/otf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".bin": "application/octet-stream",
+    ".wasm": "application/wasm",
+    ".json": "application/json; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".mmd": "text/plain; charset=utf-8",
+    ".mermaid": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".toml": "text/plain; charset=utf-8",
+    ".sql": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
   }),
 );
+
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
+const MAX_MODEL3D_BYTES = 32 * 1024 * 1024;
+const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
+const MAX_DIAGRAM_PREVIEW_BYTES = 256 * 1024;
 const MAX_SESSIONS = 12;
 const DISCOVER_HTML_CHUNK_BYTES = 64 * 1024;
 const DISCOVER_HTML_OVERLAP_CHARS = 512;
-const DISCOVER_IMAGE_HEADER_BYTES = 64;
+const DISCOVER_MEDIA_HEADER_BYTES = 64;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
 const UNBUILT_SOURCE_SCRIPT_RE =
   /<script\b[^>]*\bsrc\s*=\s*["']?(?:\.?\/?src\/|[^"'\s>]*\.(?:tsx?|jsx|vue|svelte)\b)/i;
 const ROOT_ASSET_ALLOWED_RE =
-  /^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg)$)/i;
+  /^(?:(?:assets|static|css|js|images|fonts|media|data|models)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|preview\.(?:json|wasm|glb|gltf|bin|csv|tsv|txt)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a)$)/i;
 const DOCTYPE_PREFIX_RE = /^(\s*(?:<!doctype\s+[^>]*>)?)/i;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
+const RANGE_HEADER_RE = /^bytes=(\d*)-(\d*)$/i;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const MEDIA_STREAM_EXTS = new Set([".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a"]);
 let listening = 0;
 
 interface Candidate {
@@ -114,11 +211,185 @@ export function previewCandidates(
   });
 }
 
-interface Site {
-  readonly root: string;
-  readonly entry: string;
-  readonly kind: "site" | "image";
-  readonly modifiedAt: number;
+type DataLanguage = Extract<ArenaPreviewResult, { kind: "data" }>["language"];
+type TableFormat = Extract<ArenaPreviewResult, { kind: "table" }>["format"];
+type Model3DFormat = Extract<ArenaPreviewResult, { kind: "model3d" }>["format"];
+
+type EntryClassification =
+  | { readonly kind: "site" | "image" | "video" | "audio" }
+  | { readonly kind: "model3d"; readonly format: Model3DFormat }
+  | { readonly kind: "markdown" | "diagram" }
+  | { readonly kind: "table"; readonly format: TableFormat }
+  | { readonly kind: "data"; readonly language: DataLanguage };
+
+type HttpSite =
+  | {
+      readonly root: string;
+      readonly entry: string;
+      readonly kind: "site" | "image" | "video" | "audio";
+      readonly modifiedAt: number;
+    }
+  | {
+      readonly root: string;
+      readonly entry: string;
+      readonly kind: "model3d";
+      readonly format: Model3DFormat;
+      readonly modifiedAt: number;
+    };
+
+type TextPreview = Extract<ArenaPreviewResult, { text: string }>;
+type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
+type LocalPreviewResult = Unavailable | Extract<ArenaPreviewResult, { url: string }> | TextPreview;
+
+function classifyEntry(entry: string): EntryClassification {
+  switch (extname(entry).toLowerCase()) {
+    case ".html":
+      return { kind: "site" };
+    case ".png":
+    case ".webp":
+    case ".jpg":
+    case ".jpeg":
+    case ".gif":
+    case ".avif":
+    case ".svg":
+      return { kind: "image" };
+    case ".mp4":
+    case ".webm":
+    case ".mov":
+      return { kind: "video" };
+    case ".mp3":
+    case ".wav":
+    case ".ogg":
+    case ".m4a":
+      return { kind: "audio" };
+    case ".glb":
+      return { kind: "model3d", format: "glb" };
+    case ".gltf":
+      return { kind: "model3d", format: "gltf" };
+    case ".mmd":
+    case ".mermaid":
+      return { kind: "diagram" };
+    case ".md":
+      return { kind: "markdown" };
+    case ".csv":
+      return { kind: "table", format: "csv" };
+    case ".tsv":
+      return { kind: "table", format: "tsv" };
+    case ".json":
+      return { kind: "data", language: "json" };
+    case ".yaml":
+    case ".yml":
+      return { kind: "data", language: "yaml" };
+    case ".toml":
+      return { kind: "data", language: "toml" };
+    case ".xml":
+      return { kind: "data", language: "xml" };
+    case ".sql":
+      return { kind: "data", language: "sql" };
+    default:
+      return { kind: "data", language: "text" };
+  }
+}
+
+function isTextClassification(
+  info: EntryClassification,
+): info is
+  | { readonly kind: "markdown" | "diagram" }
+  | { readonly kind: "table"; readonly format: TableFormat }
+  | { readonly kind: "data"; readonly language: DataLanguage } {
+  return (
+    info.kind === "markdown" ||
+    info.kind === "diagram" ||
+    info.kind === "table" ||
+    info.kind === "data"
+  );
+}
+
+function isHttpSite(value: HttpSite | TextPreview | Unavailable): value is HttpSite {
+  return (
+    value.kind === "site" ||
+    value.kind === "image" ||
+    value.kind === "video" ||
+    value.kind === "audio" ||
+    value.kind === "model3d"
+  );
+}
+
+function maxBytesForAsset(path: string): number {
+  const ext = extname(path).toLowerCase();
+  if (ext === ".html") return MAX_HTML_BYTES;
+  if (MEDIA_STREAM_EXTS.has(ext)) return MAX_MEDIA_BYTES;
+  if (ext === ".glb") return MAX_MODEL3D_BYTES;
+  return MAX_BYTES;
+}
+
+function maxBytesForDiscovery(info: EntryClassification): number {
+  switch (info.kind) {
+    case "site":
+      return MAX_HTML_BYTES;
+    case "video":
+    case "audio":
+      return MAX_MEDIA_BYTES;
+    case "model3d":
+      return info.format === "glb" ? MAX_MODEL3D_BYTES : MAX_BYTES;
+    case "diagram":
+      return MAX_DIAGRAM_PREVIEW_BYTES;
+    case "markdown":
+    case "table":
+    case "data":
+      return MAX_TEXT_PREVIEW_BYTES;
+    case "image":
+      return MAX_BYTES;
+  }
+}
+
+function decodeVerifiedUtf8(body: Buffer): string | null {
+  if (body.includes(0)) return null;
+  try {
+    return UTF8_DECODER.decode(body);
+  } catch {
+    return null;
+  }
+}
+
+function isValidGlbHeader(buf: Buffer): boolean {
+  return (
+    buf.byteLength >= 4 && buf[0] === 0x67 && buf[1] === 0x6c && buf[2] === 0x54 && buf[3] === 0x46
+  );
+}
+
+function isValidGltfJson(body: Buffer): boolean {
+  const text = decodeVerifiedUtf8(body);
+  if (text === null) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function buildTextPreview(
+  threadId: string,
+  entry: string,
+  modifiedAt: number,
+  info:
+    | { readonly kind: "markdown" | "diagram" }
+    | { readonly kind: "table"; readonly format: TableFormat }
+    | { readonly kind: "data"; readonly language: DataLanguage },
+  text: string,
+): TextPreview {
+  const meta = { threadId, entry, modifiedAt };
+  switch (info.kind) {
+    case "markdown":
+      return { ...meta, kind: "markdown", text };
+    case "diagram":
+      return { ...meta, kind: "diagram", text };
+    case "table":
+      return { ...meta, kind: "table", format: info.format, text };
+    case "data":
+      return { ...meta, kind: "data", language: info.language, text };
+  }
 }
 
 function hasControlChar(path: string): boolean {
@@ -146,12 +417,18 @@ function allowedPath(path: string): boolean {
   );
 }
 
-async function openVerifiedArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
-  if (!allowedPath(path)) return { ok: false as const, missing: false };
+async function openVerifiedArtifact(root: string, path: string, maxBytes?: number) {
+  if (!allowedPath(path)) return { ok: false as const, missing: false, tooLarge: false };
+  const limit =
+    maxBytes === undefined
+      ? maxBytesForAsset(path)
+      : path.endsWith(".html")
+        ? Math.min(maxBytes, MAX_HTML_BYTES)
+        : maxBytes;
   const res = await openVerifiedFile({
     rootDir: root,
     relativePath: path,
-    maxBytes: path.endsWith(".html") ? Math.min(maxBytes, MAX_HTML_BYTES) : maxBytes,
+    maxBytes: limit,
     minBytes: 1,
     requireCanonicalRoot: true,
   });
@@ -176,7 +453,7 @@ async function readHandleExact(handle: FileHandle, size: number): Promise<Buffer
   return body;
 }
 
-async function readArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
+async function readArtifact(root: string, path: string, maxBytes?: number) {
   const opened = await openVerifiedArtifact(root, path, maxBytes);
   if (!opened.ok) {
     return opened;
@@ -184,7 +461,7 @@ async function readArtifact(root: string, path: string, maxBytes = MAX_BYTES) {
   const { handle, stat } = opened;
   try {
     const body = await readHandleExact(handle, stat.size);
-    if (!body) return { ok: false as const, missing: false };
+    if (!body) return { ok: false as const, missing: false, tooLarge: false };
     return { ok: true as const, body, modifiedAt: stat.mtimeMs };
   } finally {
     await handle.close();
@@ -223,8 +500,34 @@ function ifNoneMatchMatches(header: string | string[] | undefined, etag: string)
   return false;
 }
 
-type Unavailable = Extract<ArenaPreviewResult, { kind: "unavailable" }>;
-async function discoverSite({ threadId, worktreePath }: Candidate): Promise<Site | Unavailable> {
+function parseSingleByteRange(
+  header: string,
+  size: number,
+): { readonly start: number; readonly end: number } | null {
+  const match = RANGE_HEADER_RE.exec(header.trim());
+  if (!match || size <= 0) return null;
+  const startRaw = match[1] ?? "";
+  const endRaw = match[2] ?? "";
+  if (!startRaw && !endRaw) return null;
+  if (!startRaw) {
+    const suffix = Number(endRaw);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(startRaw);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return null;
+  if (!endRaw) {
+    return { start, end: size - 1 };
+  }
+  const rawEnd = Number(endRaw);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return null;
+  return { start, end: Math.min(rawEnd, size - 1) };
+}
+
+async function discoverSite({
+  threadId,
+  worktreePath,
+}: Candidate): Promise<HttpSite | TextPreview | Unavailable> {
   const unavailable = (reason: Unavailable["reason"]): Unavailable => ({
     threadId,
     kind: "unavailable",
@@ -242,31 +545,64 @@ async function discoverSite({ threadId, worktreePath }: Candidate): Promise<Site
     let reason: Unavailable["reason"] = "missing";
     for (const entry of ENTRY_POINTS) {
       try {
-        const kind = entry.endsWith(".html") ? "site" : "image";
-        const opened = await openVerifiedArtifact(root, entry, MAX_BYTES);
+        const info = classifyEntry(entry);
+        const opened = await openVerifiedArtifact(root, entry, maxBytesForDiscovery(info));
         if (!opened.ok) {
-          if (!opened.missing) {
+          if (opened.tooLarge) {
+            reason = "too-large";
+          } else if (!opened.missing) {
             reason = "unreadable";
           }
           continue;
         }
         const { handle, stat } = opened;
         try {
-          if (kind === "site") {
+          if (info.kind === "site") {
             if (await containsUnbuiltSourceScript(handle, stat.size)) {
               reason = "build";
               continue;
             }
-          } else {
-            const probeLen = Math.min(stat.size, DISCOVER_IMAGE_HEADER_BYTES);
-            const probe = Buffer.allocUnsafe(probeLen);
-            const { bytesRead } = await handle.read(probe, 0, probeLen, 0);
-            if (bytesRead === 0) {
+            return { kind: "site", root, entry, modifiedAt: stat.mtimeMs };
+          }
+          if (isTextClassification(info)) {
+            const body = await readHandleExact(handle, stat.size);
+            if (!body) {
               reason = "unreadable";
               continue;
             }
+            const text = decodeVerifiedUtf8(body);
+            if (text === null) {
+              reason = "unreadable";
+              continue;
+            }
+            return buildTextPreview(threadId, entry, stat.mtimeMs, info, text);
           }
-          return { kind, root, entry, modifiedAt: stat.mtimeMs };
+          if (info.kind === "model3d") {
+            if (info.format === "glb") {
+              const probeLen = Math.min(stat.size, 4);
+              const probe = Buffer.allocUnsafe(probeLen);
+              const { bytesRead } = await handle.read(probe, 0, probeLen, 0);
+              if (bytesRead < 4 || !isValidGlbHeader(probe)) {
+                reason = "unreadable";
+                continue;
+              }
+            } else {
+              const body = await readHandleExact(handle, stat.size);
+              if (!body || !isValidGltfJson(body)) {
+                reason = "unreadable";
+                continue;
+              }
+            }
+            return { kind: "model3d", format: info.format, root, entry, modifiedAt: stat.mtimeMs };
+          }
+          const probeLen = Math.min(stat.size, DISCOVER_MEDIA_HEADER_BYTES);
+          const probe = Buffer.allocUnsafe(probeLen);
+          const { bytesRead } = await handle.read(probe, 0, probeLen, 0);
+          if (bytesRead === 0) {
+            reason = "unreadable";
+            continue;
+          }
+          return { kind: info.kind, root, entry, modifiedAt: stat.mtimeMs };
         } finally {
           await handle.close().catch(() => undefined);
         }
@@ -283,7 +619,7 @@ async function discoverSite({ threadId, worktreePath }: Candidate): Promise<Site
 async function discoverInline({
   threadId,
   worktreePath,
-}: Candidate): Promise<(Site & { body: Buffer }) | Unavailable> {
+}: Candidate): Promise<(HttpSite & { body: Buffer }) | TextPreview | Unavailable> {
   const unavailable = (reason: Unavailable["reason"]): Unavailable => ({
     threadId,
     kind: "unavailable",
@@ -301,8 +637,11 @@ async function discoverInline({
     let reason: Unavailable["reason"] = "missing";
     for (const entry of ENTRY_POINTS) {
       try {
-        const kind = entry.endsWith(".html") ? "site" : "image";
-        const artifact = await readArtifact(root, entry, INLINE_LIMIT);
+        const info = classifyEntry(entry);
+        const maxBytes = isTextClassification(info)
+          ? Math.min(INLINE_LIMIT, maxBytesForDiscovery(info))
+          : INLINE_LIMIT;
+        const artifact = await readArtifact(root, entry, maxBytes);
         if (!artifact.ok) {
           if (artifact.tooLarge) return unavailable("too-large");
           if (!artifact.missing) {
@@ -310,11 +649,53 @@ async function discoverInline({
           }
           continue;
         }
-        if (kind === "site" && UNBUILT_SOURCE_SCRIPT_RE.test(artifact.body.toString("utf8"))) {
-          reason = "build";
-          continue;
+        if (info.kind === "site") {
+          if (UNBUILT_SOURCE_SCRIPT_RE.test(artifact.body.toString("utf8"))) {
+            reason = "build";
+            continue;
+          }
+          return {
+            kind: "site",
+            root,
+            entry,
+            modifiedAt: artifact.modifiedAt,
+            body: artifact.body,
+          };
         }
-        return { kind, root, entry, modifiedAt: artifact.modifiedAt, body: artifact.body };
+        if (isTextClassification(info)) {
+          const text = decodeVerifiedUtf8(artifact.body);
+          if (text === null) {
+            reason = "unreadable";
+            continue;
+          }
+          return buildTextPreview(threadId, entry, artifact.modifiedAt, info, text);
+        }
+        if (info.kind === "model3d") {
+          if (info.format === "glb") {
+            if (!isValidGlbHeader(artifact.body)) {
+              reason = "unreadable";
+              continue;
+            }
+          } else if (!isValidGltfJson(artifact.body)) {
+            reason = "unreadable";
+            continue;
+          }
+          return {
+            kind: "model3d",
+            format: info.format,
+            root,
+            entry,
+            modifiedAt: artifact.modifiedAt,
+            body: artifact.body,
+          };
+        }
+        return {
+          kind: info.kind,
+          root,
+          entry,
+          modifiedAt: artifact.modifiedAt,
+          body: artifact.body,
+        };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") reason = "unreadable";
       }
@@ -364,11 +745,18 @@ const BRIDGE = `<script>
 })();
 </script>`;
 
-function resolveAsset(site: Site, url: string): string | null {
+function resolveAsset(site: HttpSite, url: string): string | null {
   if (!url.startsWith("/") || url.startsWith("//")) return null;
   const path = decodeURIComponent(url.slice(1).split("?")[0] ?? "");
   if (!path || path === basename(site.entry)) return site.entry;
-  if (site.kind === "image" || !allowedPath(path)) return null;
+  const canServeSiblings =
+    site.kind === "site" || (site.kind === "model3d" && site.format === "gltf");
+  if (!canServeSiblings || !allowedPath(path)) return null;
+  if (site.kind === "model3d") {
+    const ext = extname(path).toLowerCase();
+    const type = CONTENT_TYPES.get(ext) ?? "";
+    if (ext !== ".bin" && !type.startsWith("image/")) return null;
+  }
   const dir = dirname(site.entry);
   // A root-level preview is not a license to traverse repository source.
   if (dir === "." && !ROOT_ASSET_ALLOWED_RE.test(path)) return null;
@@ -382,21 +770,25 @@ function fail(res: ServerResponse, status = 404): void {
 
 const BRIDGE_BYTE_LENGTH = Buffer.byteLength(BRIDGE, "utf8");
 
-function createHandleReadStream(handle: FileHandle, totalBytes: number): Readable {
-  let cursor = 0;
+function createHandleReadStream(
+  handle: FileHandle,
+  endExclusive: number,
+  startOffset = 0,
+): Readable {
+  let cursor = startOffset;
   let reading = false;
   let activeHandle: FileHandle | null = handle;
   return new Readable({
     async read() {
       if (reading || !activeHandle || this.destroyed) return;
-      if (cursor >= totalBytes) {
+      if (cursor >= endExclusive) {
         this.push(null);
         return;
       }
       reading = true;
       const currentHandle = activeHandle;
       try {
-        const toRead = Math.min(STREAM_CHUNK_BYTES, totalBytes - cursor);
+        const toRead = Math.min(STREAM_CHUNK_BYTES, endExclusive - cursor);
         const buf = Buffer.allocUnsafe(toRead);
         const { bytesRead } = await currentHandle.read(buf, 0, toRead, cursor);
         reading = false;
@@ -433,7 +825,7 @@ function isClientDisconnected(req: IncomingMessage, res: ServerResponse): boolea
   return res.closed || res.destroyed || res.writableEnded || req.socket?.destroyed === true;
 }
 
-async function respond(req: IncomingMessage, res: ServerResponse, site: Site, host: string) {
+async function respond(req: IncomingMessage, res: ServerResponse, site: HttpSite, host: string) {
   const path = resolveAsset(site, req.url ?? "");
   if (!path) return fail(res);
   if (isClientDisconnected(req, res)) return;
@@ -451,26 +843,45 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
     const type = CONTENT_TYPES.get(extname(path).toLowerCase()) ?? "application/octet-stream";
     const isHtml = type.startsWith("text/html");
     const etag = buildAssetEtag(stat, isHtml);
-    const policy = [
-      "sandbox allow-scripts",
-      "default-src 'none'",
-      "base-uri 'none'",
-      "form-action 'none'",
-      "frame-ancestors http://localhost:* http://127.0.0.1:* file:",
-      `script-src 'unsafe-inline' ${origin}`,
-      `style-src 'unsafe-inline' ${origin}`,
-      `img-src data: blob: ${origin}`,
-      `font-src data: ${origin}`,
-      `connect-src ${origin}`,
-    ];
+    const policy = isHtml
+      ? [
+          "sandbox allow-scripts",
+          "default-src 'none'",
+          "base-uri 'none'",
+          "form-action 'none'",
+          "frame-ancestors http://localhost:* http://127.0.0.1:* file:",
+          `script-src 'unsafe-inline' ${origin}`,
+          `style-src 'unsafe-inline' ${origin}`,
+          `img-src data: blob: ${origin}`,
+          `media-src data: blob: ${origin}`,
+          `font-src data: ${origin}`,
+          `connect-src ${origin}`,
+        ]
+      : [
+          "sandbox",
+          "default-src 'none'",
+          "base-uri 'none'",
+          "form-action 'none'",
+          "frame-ancestors http://localhost:* http://127.0.0.1:* file:",
+          "style-src 'unsafe-inline'",
+          "img-src data:",
+          "media-src 'self'",
+        ];
+    const reqOrigin = req.headers.origin;
+    const allowLoopbackCors =
+      site.kind === "model3d" &&
+      typeof reqOrigin === "string" &&
+      LOOPBACK_ORIGIN_RE.test(reqOrigin);
     const baseHeaders: Record<string, string | number> = {
       "Content-Security-Policy": policy.join("; "),
-      "Access-Control-Allow-Origin": "null",
+      "Access-Control-Allow-Origin": allowLoopbackCors ? reqOrigin : "null",
+      ...(allowLoopbackCors ? { Vary: "Origin" } : {}),
       "Cross-Origin-Resource-Policy": "cross-origin",
       "Cache-Control": "private, no-cache",
       ETag: etag,
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      ...(isHtml ? {} : { "Accept-Ranges": "bytes" }),
     };
     if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
       res.writeHead(304, baseHeaders);
@@ -503,16 +914,50 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
       res.end(injected);
       return;
     }
+    if (isHead) {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": type,
+        "Content-Length": stat.size,
+      });
+      res.end();
+      return;
+    }
+    const rawRange = req.headers.range;
+    if (typeof rawRange === "string" && rawRange.trim().length > 0) {
+      const range = parseSingleByteRange(rawRange, stat.size);
+      if (!range) {
+        res.writeHead(416, {
+          ...baseHeaders,
+          "Content-Type": "text/plain",
+          "Content-Range": `bytes */${stat.size}`,
+          "Content-Length": 0,
+        });
+        res.end();
+        return;
+      }
+      const length = range.end - range.start + 1;
+      const stream = createHandleReadStream(handle, range.end + 1, range.start);
+      handedOff = true;
+      res.writeHead(206, {
+        ...baseHeaders,
+        "Content-Type": type,
+        "Content-Range": `bytes ${range.start}-${range.end}/${stat.size}`,
+        "Content-Length": length,
+      });
+      try {
+        await pipeline(stream, res);
+      } catch {
+        if (!stream.destroyed) stream.destroy();
+        if (!res.destroyed) res.destroy();
+      }
+      return;
+    }
     const headers: Record<string, string | number> = {
       ...baseHeaders,
       "Content-Type": type,
       "Content-Length": stat.size,
     };
-    if (isHead) {
-      res.writeHead(200, headers);
-      res.end();
-      return;
-    }
     const stream = createHandleReadStream(handle, stat.size);
     handedOff = true;
     res.writeHead(200, headers);
@@ -531,7 +976,7 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: Site, ho
 export class ArenaPreviewSession {
   private server: Server | null = null;
   private closed = false;
-  private readonly sites = new Map<string, Site>();
+  private readonly sites = new Map<string, HttpSite>();
 
   readonly requestId: string;
   readonly arenaId: string;
@@ -561,11 +1006,10 @@ export class ArenaPreviewSession {
     );
   }
 
-  async start(): Promise<(Unavailable | Extract<ArenaPreviewResult, { url: string }>)[]> {
+  async start(): Promise<LocalPreviewResult[]> {
     const results = await Promise.all(this.candidates.map((candidate) => discoverSite(candidate)));
     if (this.closed) return [];
-    if (results.every((entry): entry is Unavailable => entry.kind === "unavailable"))
-      return results;
+    if (!results.some(isHttpSite)) return results as LocalPreviewResult[];
     const failed = (): Unavailable[] =>
       this.candidates.map(({ threadId }) => ({
         threadId,
@@ -611,22 +1055,20 @@ export class ArenaPreviewSession {
       this.close();
       return failed();
     }
-    return results.map((site, index) => {
-      if (site.kind === "unavailable") return site;
+    return results.map((site, index): LocalPreviewResult => {
+      if (!isHttpSite(site)) return site;
       const host = `${randomBytes(16).toString("hex")}.localhost:${address.port}`;
-      this.sites.set(host, {
-        kind: site.kind,
-        root: site.root,
-        entry: site.entry,
-        modifiedAt: site.modifiedAt,
-      });
-      return {
+      this.sites.set(host, site);
+      const base = {
         threadId: this.candidates[index]?.threadId ?? "",
-        kind: site.kind,
         url: `http://${host}/`,
         entry: site.entry,
         modifiedAt: site.modifiedAt,
       };
+      if (site.kind === "model3d") {
+        return { ...base, kind: "model3d", format: site.format };
+      }
+      return { ...base, kind: site.kind };
     });
   }
 
@@ -644,8 +1086,9 @@ export class ArenaPreviewSession {
 
 const INLINE_LIMIT = 2 * 1024 * 1024;
 const INLINE_POLICY =
-  "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'\">";
-const TAG_RE = /<(base|link|script|img|meta)(?=[\s/>])(?:[^'"<>]|"[^"<]*"|'[^'<]*')*>/gi;
+  "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'\">";
+const TAG_RE =
+  /<(base|link|script|img|video|audio|source|meta)(?=[\s/>])(?:[^'"<>]|"[^"<]*"|'[^'<]*')*>/gi;
 const ATTR_RE = /(?<!\s)\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
 const SELF_CLOSING_RE = /(?<!\s)\s*\/>$/;
 const SCRIPT_END_RE = /<\/script\s*>/gi;
@@ -654,7 +1097,27 @@ function dataUrl(type: string, body: Buffer) {
   return `data:${type};base64,${body.toString("base64")}`;
 }
 
-async function inlineTag(site: Site, tag: string, name: string): Promise<string | null> {
+function matchesInlineTagType(name: string, type: string | undefined): boolean {
+  if (!type) return false;
+  switch (name) {
+    case "img":
+      return type.startsWith("image/");
+    case "video":
+      return type.startsWith("video/");
+    case "audio":
+      return type.startsWith("audio/");
+    case "source":
+      return type.startsWith("video/") || type.startsWith("audio/") || type.startsWith("image/");
+    case "link":
+      return type.startsWith("text/css");
+    case "script":
+      return type.startsWith("text/javascript");
+    default:
+      return false;
+  }
+}
+
+async function inlineTag(site: HttpSite, tag: string, name: string): Promise<string | null> {
   const attrs = new Map<string, { value: string; raw: string }>();
   const start = name === "script" ? tag.replace(SELF_CLOSING_RE, () => ">") : tag;
   for (const match of start.matchAll(ATTR_RE)) {
@@ -678,11 +1141,12 @@ async function inlineTag(site: Site, tag: string, name: string): Promise<string 
   }
   if (!file) return tag;
   const type = CONTENT_TYPES.get(extname(file).toLowerCase());
-  const expected = name === "img" ? "image/" : name === "link" ? "text/css" : "text/javascript";
-  if (!type?.startsWith(expected)) return tag;
+  if (!matchesInlineTagType(name, type) || !type) return tag;
   const read = await readArtifact(site.root, file, INLINE_LIMIT);
   if (!read.ok) return read.tooLarge ? null : tag;
-  if (name === "img") return tag.replace(attr.raw, () => ` src="${dataUrl(type, read.body)}"`);
+  if (name === "img" || name === "video" || name === "audio" || name === "source") {
+    return tag.replace(attr.raw, () => ` src="${dataUrl(type, read.body)}"`);
+  }
   const code = read.body.toString("utf8");
   if (name === "link")
     return `<style>${code.replace(/<\/style/gi, (m) => `<\\/${m.slice(2)}`)}</style>`;
@@ -692,7 +1156,7 @@ async function inlineTag(site: Site, tag: string, name: string): Promise<string 
 }
 
 async function inlineDocument(
-  site: Site,
+  site: HttpSite,
   html: string,
   cancelled: () => boolean,
 ): Promise<string | null> {
@@ -763,25 +1227,43 @@ async function collectInlinePreviews(
     const { threadId } = candidate;
     const large = { threadId, kind: "unavailable", reason: "too-large" } as const;
     try {
-      const site = await discoverInline(candidate);
-      if (site.kind === "unavailable") {
-        results.push(site);
+      const discovered = await discoverInline(candidate);
+      if (discovered.kind === "unavailable") {
+        results.push(discovered);
         continue;
       }
-      const { entry, modifiedAt, body } = site;
-      const meta = { threadId, entry, modifiedAt };
-      const payload =
-        site.kind === "image"
-          ? dataUrl(CONTENT_TYPES.get(extname(entry)) ?? "image/png", body)
-          : await inlineDocument(site, body.toString("utf8"), cancelled);
-      if (payload === null) {
-        results.push(large);
-        continue;
+      let result: ArenaPreviewResult;
+      if (!isHttpSite(discovered)) {
+        result = discovered;
+      } else {
+        const { entry, modifiedAt, body } = discovered;
+        const meta = { threadId, entry, modifiedAt };
+        if (discovered.kind === "site") {
+          const payload = await inlineDocument(discovered, body.toString("utf8"), cancelled);
+          if (payload === null) {
+            results.push(large);
+            continue;
+          }
+          result = { ...meta, kind: "site", srcdoc: payload };
+        } else if (discovered.kind === "model3d") {
+          const mime = discovered.format === "glb" ? "model/gltf-binary" : "model/gltf+json";
+          result = {
+            ...meta,
+            kind: "model3d",
+            format: discovered.format,
+            dataUrl: dataUrl(mime, body),
+          };
+        } else {
+          const mime =
+            CONTENT_TYPES.get(extname(entry).toLowerCase()) ??
+            (discovered.kind === "video"
+              ? "video/mp4"
+              : discovered.kind === "audio"
+                ? "audio/mpeg"
+                : "image/png");
+          result = { ...meta, kind: discovered.kind, dataUrl: dataUrl(mime, body) };
+        }
       }
-      const result: ArenaPreviewResult =
-        site.kind === "site"
-          ? { ...meta, kind: "site", srcdoc: payload }
-          : { ...meta, kind: "image", dataUrl: payload };
       const size = Buffer.byteLength(JSON.stringify(result));
       const extra = size - Buffer.byteLength(JSON.stringify(fallback[results.length]));
       if (size > INLINE_LIMIT || extra > remaining) {

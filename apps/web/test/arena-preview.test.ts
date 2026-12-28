@@ -1,5 +1,13 @@
-import type { ToolCallItem } from "@anyprojects/contracts";
-import { describe, expect, it } from "vitest";
+import { resolve } from "node:path";
+import type {
+  ArenaPreviewResult,
+  HtmlArtifactSummary,
+  MediaArtifact,
+  ToolCallItem,
+} from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { describe, expect, it, vi } from "vitest";
 import {
   isLocalPreviewConnection,
   isPreviewResult,
@@ -9,6 +17,13 @@ import {
   recordedChecks,
   scrollRatio,
 } from "../src/arena-preview.js";
+import { formatDataPreview, parseDelimitedTable } from "../src/components/ArenaPreviewRenderers.js";
+import {
+  collectNodes,
+  getText,
+  type TestNode,
+  universalRendererSource,
+} from "./universal-renderer.js";
 
 describe("Arena preview boundaries", () => {
   it("requires the page and WebSocket to be local", () => {
@@ -64,6 +79,140 @@ describe("Arena preview boundaries", () => {
     expect(isPreviewResult({ ...sample, modifiedAt: Infinity })).toBe(false);
     expect(isPreviewResult({ ...sample, entry: "a".repeat(121) })).toBe(false);
     expect(isPreviewResult({ ...sample, kind: "unknown" })).toBe(false);
+    // Extended preview kinds (video, audio, model3d, markdown, diagram, table, data)
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "video",
+        entry: "preview.mp4",
+        url: undefined,
+        dataUrl: "data:video/mp4;base64,YQ==",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "video",
+        entry: "preview.mp4",
+        url: undefined,
+        dataUrl: "data:text/html;base64,YQ==",
+      }),
+    ).toBe(false);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "audio",
+        entry: "preview.mp3",
+        url: undefined,
+        dataUrl: "data:audio/mpeg;base64,YQ==",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "model3d",
+        format: "glb",
+        entry: "preview.glb",
+        url: undefined,
+        dataUrl: "data:model/gltf-binary;base64,Z2xURg==",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "model3d",
+        format: "glb",
+        entry: "preview.glb",
+        url: undefined,
+        dataUrl: "data:model/gltf+json;base64,e30=",
+      }),
+    ).toBe(false);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "model3d",
+        format: "gltf",
+        entry: "preview.gltf",
+        url: undefined,
+        dataUrl: "data:model/gltf+json;base64,e30=",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "markdown",
+        entry: "preview.md",
+        url: undefined,
+        text: "# Hello",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "markdown",
+        entry: "preview.md",
+        url: undefined,
+        text: "bad\0nul",
+      }),
+    ).toBe(false);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "diagram",
+        entry: "preview.mmd",
+        url: undefined,
+        text: "flowchart TD\nA-->B",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "diagram",
+        entry: "preview.mmd",
+        url: undefined,
+        text: "x".repeat(256 * 1024 + 1),
+      }),
+    ).toBe(false);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "table",
+        format: "csv",
+        entry: "preview.csv",
+        url: undefined,
+        text: "a,b\n1,2",
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "table",
+        format: "xlsx",
+        entry: "preview.csv",
+        url: undefined,
+        text: "a,b\n1,2",
+      }),
+    ).toBe(false);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "data",
+        language: "json",
+        entry: "preview.json",
+        url: undefined,
+        text: '{"ok":true}',
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewResult({
+        ...sample,
+        kind: "data",
+        language: "python",
+        entry: "preview.py",
+        url: undefined,
+        text: "print(1)",
+      }),
+    ).toBe(false);
     for (const url of [
       "javascript:alert(0)",
       "file:///x",
@@ -190,5 +339,269 @@ describe("Arena check evidence", () => {
         "2",
       ),
     ).toEqual([]);
+  });
+});
+
+describe("Arena preview parsers and renderers", () => {
+  it("parses RFC 4180 CSV and TSV with quotes, CRLF, embedded newlines and bounds", () => {
+    const csv = 'name,note,score\r\n"Alice, A.","Line 1\n""quoted""",10\r\nBob,Simple\r\n';
+    expect(parseDelimitedTable(csv, ",")).toEqual({
+      headers: ["name", "note", "score"],
+      rows: [
+        ["Alice, A.", 'Line 1\n"quoted"', "10"],
+        ["Bob", "Simple", ""],
+      ],
+      totalRows: 2,
+      totalCols: 3,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
+    expect(parseDelimitedTable("k\tv\n1\t2", "\t")).toMatchObject({
+      headers: ["k", "v"],
+      rows: [["1", "2"]],
+    });
+    const big = `a,b,c\n${Array.from({ length: 5 }, (_, i) => `${i},x,y`).join("\n")}`;
+    expect(parseDelimitedTable(big, ",", 2, 2)).toEqual({
+      headers: ["a", "b"],
+      rows: [
+        ["0", "x"],
+        ["1", "x"],
+      ],
+      totalRows: 5,
+      totalCols: 3,
+      truncatedRows: true,
+      truncatedCols: true,
+    });
+  });
+
+  it("pretty-prints valid JSON and preserves invalid JSON or other data formats", () => {
+    expect(formatDataPreview("json", '{"a":1,"b":[2]}')).toBe(
+      '{\n  "a": 1,\n  "b": [\n    2\n  ]\n}',
+    );
+    expect(formatDataPreview("json", "{not-json")).toBe("{not-json");
+    expect(formatDataPreview("yaml", "a: 1\nb: 2")).toBe("a: 1\nb: 2");
+  });
+
+  it("renders multi-format previews and MCP artifact fallbacks directly in SolidJS DOM without iframes", async () => {
+    const renderer = "virtual:arena-preview-renderer";
+    const entry = "virtual:arena-preview-entry";
+    const source = `
+      import { createElement, render } from "${renderer}";
+      import { ArenaPreview, createPreviewBridge } from "/src/components/ArenaPreview.tsx";
+      export function mount(props) {
+        const root = createElement("div");
+        const bridge = createPreviewBridge(() => false);
+        const dispose = render(() => ArenaPreview({
+          label: "A · Codex",
+          loading: false,
+          local: true,
+          connected: true,
+          canPrepare: false,
+          startedAt: 0,
+          mode: "fit",
+          bridge,
+          attached: undefined,
+          version: 0,
+          reserved: [],
+          onAttach: () => {},
+          onPrepare: () => {},
+          onReload: () => {},
+          ...props,
+        }), root);
+        return { root, dispose };
+      }
+    `;
+    const built = await build({
+      root: resolve(import.meta.dirname, ".."),
+      configFile: false,
+      logLevel: "silent",
+      resolve: { conditions: ["browser"] },
+      plugins: [
+        {
+          name: "arena-preview-harness",
+          enforce: "pre",
+          resolveId(id) {
+            if (id.endsWith(entry)) return `\0${entry}`;
+            if (id === renderer) return `\0${renderer}`;
+            if (id.endsWith("/Icon.js") || id === "./Icon.js") {
+              return "\0icon-stub";
+            }
+            if (id.endsWith("/shiki-client.js") || id === "../shiki-client.js") {
+              return "\0shiki-stub";
+            }
+            if (id.endsWith("/PreviewModel3D.js") || id === "./PreviewModel3D.js") {
+              return "\0model3d-stub";
+            }
+            return null;
+          },
+          load(id) {
+            if (id === `\0${entry}`) return source;
+            if (id === `\0${renderer}`) return universalRendererSource;
+            if (id === "\0icon-stub") return "export function Icon() { return []; }";
+            if (id === "\0shiki-stub") {
+              return `export function getSharedShikiHighlightClient() {
+                return {
+                  getCachedHighlight: () => null,
+                  highlightLines: async (_lang, lines) => lines.map((l) => [{ content: l }]),
+                };
+              }`;
+            }
+            if (id === "\0model3d-stub") {
+              return "export default function PreviewModel3D() { return []; }";
+            }
+            return null;
+          },
+        },
+        solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
+      ],
+      build: {
+        write: false,
+        rollupOptions: { output: { inlineDynamicImports: true } },
+        lib: { entry, formats: ["es"], fileName: "entry" },
+      },
+    });
+    const output = Array.isArray(built) ? built[0] : built;
+    const chunk =
+      output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
+    if (chunk?.type !== "chunk") throw new Error("Failed to build ArenaPreview harness");
+    const { mount } = (await import(
+      `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+    )) as {
+      mount: (props: Record<string, unknown>) => { root: TestNode; dispose: () => void };
+    };
+
+    const cases: {
+      result: ArenaPreviewResult | undefined;
+      expectTag: string;
+      expectText: string;
+      extra?: Record<string, unknown>;
+    }[] = [
+      {
+        result: {
+          threadId: "a",
+          kind: "video",
+          entry: "preview.mp4",
+          modifiedAt: 1,
+          dataUrl: "data:video/mp4;base64,YQ==",
+        },
+        expectTag: "video",
+        expectText: "Video · preview.mp4",
+      },
+      {
+        result: {
+          threadId: "a",
+          kind: "audio",
+          entry: "preview.mp3",
+          modifiedAt: 1,
+          dataUrl: "data:audio/mpeg;base64,YQ==",
+        },
+        expectTag: "audio",
+        expectText: "Audio · preview.mp3",
+      },
+      {
+        result: {
+          threadId: "a",
+          kind: "markdown",
+          entry: "preview.md",
+          modifiedAt: 1,
+          text: '# Title\n\n```mermaid\nflowchart TD\nA["Start"] --> B["End"]\n```',
+        },
+        expectTag: "svg",
+        expectText: "Markdown · preview.md",
+      },
+      {
+        result: {
+          threadId: "a",
+          kind: "diagram",
+          entry: "preview.mmd",
+          modifiedAt: 1,
+          text: 'flowchart TD\nA["Start"] --> B["End"]',
+        },
+        expectTag: "svg",
+        expectText: "Diagram · preview.mmd",
+      },
+      {
+        result: {
+          threadId: "a",
+          kind: "table",
+          format: "csv",
+          entry: "preview.csv",
+          modifiedAt: 1,
+          text: "col1,col2\nval1,val2",
+        },
+        expectTag: "table",
+        expectText: "Table · preview.csv",
+      },
+      {
+        result: {
+          threadId: "a",
+          kind: "data",
+          language: "json",
+          entry: "preview.json",
+          modifiedAt: 1,
+          text: '{"hello":"world"}',
+        },
+        expectTag: "pre",
+        expectText: "Data · preview.json",
+      },
+      {
+        result: { threadId: "a", kind: "unavailable", reason: "missing" },
+        expectTag: "div",
+        expectText: "Artifact · Demo Report",
+        extra: {
+          htmlArtifacts: [
+            {
+              id: "h1",
+              kind: "htmlArtifact",
+              projectId: "p1",
+              threadId: "a",
+              turnId: "t1",
+              ordinal: 1,
+              title: "Demo Report",
+              byteLength: 42,
+              sha256: "0".repeat(64),
+              createdAt: 1,
+              untrusted: false,
+            } satisfies HtmlArtifactSummary,
+          ],
+          mediaArtifacts: [
+            {
+              id: "m1",
+              projectId: "p1",
+              repoId: null,
+              threadId: "a",
+              source: { kind: "turn", turnId: "t1" },
+              kind: "image",
+              mimeType: "image/png",
+              relativePath: "out.png",
+              label: "Shot",
+              sha256: "1".repeat(64),
+              byteLength: 100,
+              createdAt: 1,
+              trustLevel: "trusted",
+              availability: "available",
+            } satisfies MediaArtifact,
+          ],
+        },
+      },
+    ];
+
+    vi.stubGlobal("window", { location: { href: "http://127.0.0.1:5173/" } });
+    try {
+      for (const c of cases) {
+        const mounted = mount({ result: c.result, ...(c.extra ?? {}) });
+        try {
+          expect(collectNodes(mounted.root, (n) => n.tag === "iframe")).toHaveLength(0);
+          expect(collectNodes(mounted.root, (n) => n.tag === c.expectTag).length).toBeGreaterThan(
+            0,
+          );
+          expect(getText(mounted.root)).toContain(c.expectText);
+        } finally {
+          mounted.dispose();
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -14,10 +14,10 @@
 「隔離ワークスペース（Git なし）」を選び、回答・HTML・添付を比較する。完了した候補で `[data-arena-adopt]` → 「この結果を採用」を確定し、Git の適用方法が表示されないことを確認する。
 
 1. 検証環境の `arena-seed-01`（「カンファレンスの日程」）には完了済みの Worker が2つある。マークアップと差分には同じ[独立したサンプルページ](../../bombadil/fixtures/arena)を使う。プレビューサーバーは製品版と共通で、候補ごとにエージェント CLI や開発サーバーは起動しない。
-2. `article[data-arena-worker-id]` を `.ap-arena[data-mode="preview"]` 内で確認する。表示中のページはそれぞれ専用の `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]` を持つ。A で講演を保存し、B の状態が独立していることを確認する。「スクロール同期」を切り替え、ページをスクロールして相対位置を比べる。「モバイル・390px」、「デスクトップ・1280px」、「ペインに合わせる」を試す。表示を切り替えても操作状態は残る。候補を識別する属性は `[data-arena-worker-id]`。
+2. `article[data-arena-worker-id]` を `.ap-arena[data-mode="preview"]` 内で確認する。表示中の HTML ページはそれぞれ専用の `iframe[sandbox="allow-scripts"][referrerpolicy="no-referrer"]` を持ち、画像/SVG・動画（`[data-preview-video]`）・音声（`[data-preview-audio]`）・遅延ロードの 3D モデル `.glb`/`.gltf`（`[data-preview-model]`）・Mermaid 図（`[data-preview-diagram]`）・Markdown（`[data-preview-markdown]`）・CSV/TSV 表（`[data-preview-table]`）・構造化データ（`[data-preview-data]`）・MCP 成果物フォールバック（`[data-preview-artifacts]`）は `<iframe>` を使わず SolidJS DOM で直接描画する。A で講演を保存し、B の状態が独立していることを確認する。「スクロール同期」を切り替え、ページやスクロール可能なプレビューをスクロールして相対位置を比べる。「モバイル・390px」、「デスクトップ・1280px」、「ペインに合わせる」を試す。表示を切り替えても操作状態は残る。候補を識別する属性は `[data-arena-worker-id]`。
 3. 作業領域が幅756px未満なら `fieldset[aria-label="Switch version"]` で候補を切り替える。広い場合は拡大でき、3〜4候補なら「左の候補」と「右の候補」を選べる。反対側の候補を選ぶと左右が入れ替わる。
-4. 「要約」には Worker の報告、次の作業、警告、最新ターンに記録した確認コマンド、ファイル総数が含まれる。完了したコマンドには「実行済み」と表示される。出力は別途確認する。「コード」で Worker ごとの差分を開く。現在の表示は `.ap-arena[data-mode]` で識別する。
-5. 成果物がなければ先に要約を読む。「プレビューを設定」で Worker 宛ての未送信の下書きを用意できる。ローカルサーバーを指定できるのは利用者だけで、外部アドレス、予約ポート、認証情報は使えない。リモート接続では認証済み WebSocket 経由で検証済みの `srcdoc` または `dataUrl` プレビューを配信する。新たなポートは開かず、ローカルサーバー URL の手動指定も受け付けない。
+4. 「要約」には Worker の報告、次の作業、添付された MCP の HTML/メディア成果物、警告、最新ターンに記録した確認コマンド、ファイル総数が含まれる。完了したコマンドには「実行済み」と表示される。出力は別途確認する。「コード」で Worker ごとの差分を開く。現在の表示は `.ap-arena[data-mode]` で識別する。
+5. ワークスペースのプレビューファイルも MCP 成果物もなければ先に要約を読む。「プレビューを設定」で Worker 宛ての未送信の下書きを用意できる。ローカルサーバーを指定できるのは利用者だけで、外部アドレス、予約ポート、認証情報は使えない。リモート接続では認証済み WebSocket 経由で検証済みの `srcdoc`・`dataUrl`・UTF-8 `text` プレビューを配信する。新たなポートは開かず、ローカルサーバー URL の手動指定も受け付けない。
 
 ## 確定とキャンセル
 

@@ -1,11 +1,34 @@
-import type { ArenaPreviewResult } from "@anyprojects/contracts";
+import type {
+  ArenaPreviewResult,
+  HtmlArtifactSummary,
+  MediaArtifact,
+  MediaDeliveryMode,
+} from "@anyprojects/contracts";
 import { AppWindow, Link2, MessageSquarePlus, Unlink } from "lucide";
-import { createMemo, createSignal, Show } from "solid-js";
-import { localAppUrl, type PreviewMode, previewUnavailableMessage } from "../arena-preview.js";
+import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import {
+  localAppUrl,
+  type PreviewMode,
+  type PreviewSource,
+  previewUnavailableMessage,
+} from "../arena-preview.js";
 import { tParts, t as tr } from "../i18n/index.js";
+import type { MediaSessionManager } from "../media-session.js";
+import {
+  PreviewAudio,
+  PreviewData,
+  PreviewDiagram,
+  PreviewImage,
+  PreviewMarkdown,
+  PreviewModel3DHost,
+  PreviewTable,
+  PreviewVideo,
+} from "./ArenaPreviewRenderers.js";
+import { HtmlArtifactCard } from "./HtmlArtifactCard.js";
 import { Icon } from "./Icon.js";
 import { ArenaPreviewFrame } from "./IsolatedHtmlFrame.js";
 import type { createPreviewBridge } from "./isolated-html.js";
+import { MediaGallery } from "./MediaGallery.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 import { Button } from "./ui/index.js";
 
@@ -13,30 +36,45 @@ export { createPreviewBridge } from "./isolated-html.js";
 
 const IPV6_APP_URL = /^https?:\/\/\[[0-9a-f:.]+\]/i;
 
-function PreviewImage(props: { url: string; label: string; onRetry: () => void }) {
-  const [failed, setFailed] = createSignal(false);
-  return (
-    <div class="ap-preview-image ap-scroll">
-      <Show
-        when={!failed()}
-        fallback={
-          <div role="status" class="ap-preview-warning">
-            <span>{tr("Couldn’t display this screenshot.")}</span>
-            <button type="button" onClick={props.onRetry}>
-              {tr("Retry")}
-            </button>
-          </div>
-        }
-      >
-        <img
-          src={props.url}
-          alt={tr("Screenshot of {p0}", { p0: props.label })}
-          referrerpolicy="no-referrer"
-          onError={() => setFailed(true)}
-        />
-      </Show>
-    </div>
-  );
+function resolvedMediaUrl(item: { readonly url?: string; readonly dataUrl?: string }): string {
+  return item.dataUrl ?? item.url ?? "";
+}
+
+function previewCaptionText(
+  attached: string | undefined,
+  source: PreviewSource | undefined,
+  primaryArtifactLabel: string | undefined,
+  old: boolean,
+): string {
+  if (attached) return tr("Attached · {p0}", { p0: attached });
+  if (source) {
+    return `${old ? tr("Predates this run · ") : ""}${previewKindLabel(source.kind)} · ${source.entry}`;
+  }
+  if (primaryArtifactLabel) return tr("Artifact · {p0}", { p0: primaryArtifactLabel });
+  return tr("Already running an app?");
+}
+
+function previewKindLabel(kind: PreviewSource["kind"]): string {
+  switch (kind) {
+    case "site":
+      return tr("Interactive");
+    case "image":
+      return tr("Image");
+    case "video":
+      return tr("Video");
+    case "audio":
+      return tr("Audio");
+    case "model3d":
+      return tr("3D model");
+    case "diagram":
+      return tr("Diagram");
+    case "markdown":
+      return tr("Markdown");
+    case "table":
+      return tr("Table");
+    case "data":
+      return tr("Data");
+  }
 }
 
 export function ArenaPreview(props: {
@@ -52,6 +90,11 @@ export function ArenaPreview(props: {
   attached: string | undefined;
   version: number;
   reserved: readonly string[];
+  mediaArtifacts?: readonly MediaArtifact[] | undefined;
+  htmlArtifacts?: readonly HtmlArtifactSummary[] | undefined;
+  requestHtmlArtifact?: ((item: HtmlArtifactSummary) => Promise<string>) | undefined;
+  mediaSession?: MediaSessionManager | undefined;
+  mediaDeliveryMode?: MediaDeliveryMode | undefined;
   onAttach: (url: string | undefined) => void;
   onPrepare: () => void;
   onReload: () => void;
@@ -62,16 +105,35 @@ export function ArenaPreview(props: {
     const result = props.result;
     return result && result.kind !== "unavailable" ? result : undefined;
   });
-  const display = createMemo(() =>
-    props.local && props.attached
-      ? { url: props.attached, version: props.version, kind: "attached" as const }
-      : source(),
+  const mediaArtifacts = () => props.mediaArtifacts ?? [];
+  const htmlArtifacts = () => props.htmlArtifacts ?? [];
+  const hasMcpArtifacts = createMemo(
+    () => mediaArtifacts().length > 0 || htmlArtifacts().length > 0,
   );
+  const primaryArtifactLabel = createMemo(() => {
+    const firstHtml = htmlArtifacts()[0];
+    if (firstHtml) return firstHtml.title;
+    const firstMedia = mediaArtifacts()[0];
+    if (firstMedia) return firstMedia.label?.trim() || firstMedia.relativePath;
+    return undefined;
+  });
+  const display = createMemo(() => {
+    if (props.local && props.attached) {
+      return { url: props.attached, version: props.version, kind: "attached" as const };
+    }
+    const s = source();
+    if (s) return s;
+    if (hasMcpArtifacts()) {
+      return { kind: "artifacts" as const };
+    }
+    return undefined;
+  });
+
   if (textOnlyPreview())
     return (
       <div class="ap-preview">
         <Show
-          when={props.attached ?? source()?.entry}
+          when={props.attached ?? source()?.entry ?? primaryArtifactLabel()}
           fallback={
             <span>
               {props.loading
@@ -84,7 +146,9 @@ export function ArenaPreview(props: {
         </Show>
       </div>
     );
+
   const old = () => !props.attached && (source()?.modifiedAt ?? Infinity) < (props.startedAt ?? 0);
+
   return (
     <div class="ap-preview">
       <Show
@@ -105,8 +169,21 @@ export function ArenaPreview(props: {
               <Show when={props.connected}>
                 <p>
                   {tParts(
-                    "Use a static build, a standalone {html} or a {image} screenshot in this version’s workspace.",
-                    { html: <code>preview.html</code>, image: <code>preview.png</code> },
+                    "Use a static build, {html}, images/SVG ({image}/{svg}), video/audio ({video}/{audio}), 3D ({model}), Markdown/diagrams/data ({doc}/{diagram}/{table}/{data}), or MCP {attach}/{present}.",
+                    {
+                      html: <code>preview.html</code>,
+                      image: <code>preview.png</code>,
+                      svg: <code>.svg</code>,
+                      video: <code>preview.mp4</code>,
+                      audio: <code>.mp3</code>,
+                      model: <code>preview.glb</code>,
+                      doc: <code>preview.md</code>,
+                      diagram: <code>.mmd</code>,
+                      table: <code>.csv</code>,
+                      data: <code>.json</code>,
+                      attach: <code>attach_artifact</code>,
+                      present: <code>present_html</code>,
+                    },
                   )}
                 </p>
                 <Show when={props.canPrepare}>
@@ -120,25 +197,104 @@ export function ArenaPreview(props: {
           </div>
         }
       >
-        {(item) =>
-          item.kind === "image" ? (
-            <PreviewImage
-              url={item.dataUrl ?? item.url}
-              label={props.label}
-              onRetry={props.onReload}
-            />
-          ) : (
-            <ArenaPreviewFrame
-              url={item.url}
-              srcdoc={item.kind === "site" ? item.srcdoc : undefined}
-              title={tr("Preview of {p0}", { p0: props.label })}
-              mode={props.mode}
-              bridge={props.bridge}
-              managed={item.kind === "site"}
-              onRetry={props.onReload}
-            />
-          )
-        }
+        {(item) => (
+          <Switch>
+            <Match when={item.kind === "attached" || item.kind === "site"}>
+              <ArenaPreviewFrame
+                url={
+                  item.kind === "attached" ? item.url : item.kind === "site" ? item.url : undefined
+                }
+                srcdoc={item.kind === "site" ? item.srcdoc : undefined}
+                title={tr("Preview of {p0}", { p0: props.label })}
+                mode={props.mode}
+                bridge={props.bridge}
+                managed={item.kind === "site"}
+                onRetry={props.onReload}
+              />
+            </Match>
+            <Match when={item.kind === "image" && item}>
+              {(img) => (
+                <PreviewImage
+                  url={resolvedMediaUrl(img())}
+                  label={props.label}
+                  bridge={props.bridge}
+                  onRetry={props.onReload}
+                />
+              )}
+            </Match>
+            <Match when={item.kind === "video" && item}>
+              {(vid) => (
+                <PreviewVideo
+                  url={resolvedMediaUrl(vid())}
+                  label={props.label}
+                  onRetry={props.onReload}
+                />
+              )}
+            </Match>
+            <Match when={item.kind === "audio" && item}>
+              {(aud) => (
+                <PreviewAudio
+                  url={resolvedMediaUrl(aud())}
+                  entry={aud().entry}
+                  label={props.label}
+                  onRetry={props.onReload}
+                />
+              )}
+            </Match>
+            <Match when={item.kind === "model3d" && item}>
+              {(model) => (
+                <PreviewModel3DHost
+                  url={resolvedMediaUrl(model())}
+                  label={props.label}
+                  onRetry={props.onReload}
+                />
+              )}
+            </Match>
+            <Match when={item.kind === "markdown" && item}>
+              {(doc) => <PreviewMarkdown text={doc().text} bridge={props.bridge} />}
+            </Match>
+            <Match when={item.kind === "diagram" && item}>
+              {(diag) => <PreviewDiagram text={diag().text} />}
+            </Match>
+            <Match when={item.kind === "table" && item}>
+              {(tbl) => (
+                <PreviewTable format={tbl().format} text={tbl().text} bridge={props.bridge} />
+              )}
+            </Match>
+            <Match when={item.kind === "data" && item}>
+              {(data) => (
+                <PreviewData language={data().language} text={data().text} bridge={props.bridge} />
+              )}
+            </Match>
+            <Match when={item.kind === "artifacts"}>
+              <div
+                class="ap-preview-artifacts ap-scroll"
+                data-preview-artifacts="true"
+                ref={(el) => {
+                  const handle = props.bridge.bindScrollable(el);
+                  onCleanup(() => handle.dispose());
+                }}
+              >
+                <For each={htmlArtifacts()}>
+                  {(artifact) => (
+                    <HtmlArtifactCard
+                      artifact={artifact}
+                      request={props.requestHtmlArtifact}
+                      ready={props.connected}
+                    />
+                  )}
+                </For>
+                <Show when={mediaArtifacts().length > 0}>
+                  <MediaGallery
+                    artifacts={mediaArtifacts()}
+                    mediaSession={props.mediaSession}
+                    mediaDeliveryMode={props.mediaDeliveryMode}
+                  />
+                </Show>
+              </div>
+            </Match>
+          </Switch>
+        )}
       </Show>
       <Show when={props.local && props.connected && !props.loading}>
         <Show
@@ -147,13 +303,9 @@ export function ArenaPreview(props: {
             <div class="ap-preview-caption">
               <span
                 style={{ color: old() ? "var(--privileged-fg)" : undefined }}
-                title={props.attached ?? source()?.entry}
+                title={props.attached ?? source()?.entry ?? primaryArtifactLabel()}
               >
-                {props.attached
-                  ? tr("Attached · {p0}", { p0: props.attached })
-                  : source()
-                    ? `${old() ? tr("Predates this run · ") : ""}${source()?.kind === "image" ? tr("Screenshot") : tr("Interactive")} · ${source()?.entry}`
-                    : tr("Already running an app?")}
+                {previewCaptionText(props.attached, source(), primaryArtifactLabel(), old())}
               </span>
               <Show
                 when={props.attached}

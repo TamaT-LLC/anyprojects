@@ -1554,7 +1554,7 @@ function Workspace(props: {
   const preparePreview = (threadId: string) => {
     const current = draftsByThread()[threadId] ?? "";
     const request =
-      "Please prepare a preview of the actual changes in this workspace using the project’s existing build, a self-contained preview.html, or a preview.png screenshot. Explain anything you couldn’t verify. Ask before installing dependencies or starting a server.";
+      "Please prepare a preview of the actual changes in this workspace using the project’s static build, a standalone preview.html, an image/SVG (preview.png/.svg), video/audio (preview.mp4/.mp3), 3D model (preview.glb), Markdown/diagram/data (preview.md/.mmd/.csv/.json), or attach_artifact / present_html. Explain anything you couldn’t verify. Ask before installing dependencies or starting a server.";
     if (!current.includes(request)) {
       setDraftsByThread((prev) => ({
         ...prev,
@@ -1897,7 +1897,7 @@ function Workspace(props: {
     const shortTitle =
       promptChars.length > 48 ? `${promptChars.slice(0, 48).join("").trim()}…` : input.prompt;
     const prompt = input.requestPreview
-      ? `${input.prompt}\n\nFor web changes, leave a preview of the actual result in the existing static build output, a standalone preview.html or a preview.png screenshot. Summarize checks and anything unverified. Ask before installing dependencies or starting a server.`
+      ? `${input.prompt}\n\nLeave a preview of the actual result in the existing static build output, a standalone preview.html, an image/SVG (preview.png/.svg), video/audio (preview.mp4/.mp3), 3D model (preview.glb), Markdown/diagram/data (preview.md/.mmd/.csv/.json), or via attach_artifact / present_html. Summarize checks and anything unverified. Ask before installing dependencies or starting a server.`
       : input.prompt;
     const draft = currentThreadDraft();
     const res = wsClient?.startArena({

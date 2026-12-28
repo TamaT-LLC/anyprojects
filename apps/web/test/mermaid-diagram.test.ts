@@ -55,3 +55,14 @@ it("終端への矢印とラベルを残す", () => {
     d: expect.stringMatching(/^M/),
   });
 });
+
+it("辺上にインライン定義されたノードとラベルを展開する", () => {
+  const g = parseDiagram('flowchart LR\nA["Input"] -->|"parse"| B["Parse"]\nB --> C["Render"]');
+  expect(g.nodes.map((n) => [n.id, n.label])).toEqual([
+    ["A", "Input"],
+    ["B", "Parse"],
+    ["C", "Render"],
+  ]);
+  expect(g.edges).toHaveLength(2);
+  expect(g.edges[0]?.label).toBe("parse");
+});

@@ -13,35 +13,45 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArenaPreviewSession, buildInlineArenaPreviews } from "../src/ws/arena-preview.js";
 
-function fetchAsset(url: string, path = "/", method = "GET", wrongHost = false) {
+function fetchAsset(
+  url: string,
+  path = "/",
+  method = "GET",
+  wrongHost = false,
+  extraHeaders: Record<string, string> = {},
+) {
   const { port, host } = new URL(url);
-  return new Promise<{ code: number | undefined; body: string; policy?: string | undefined }>(
-    (resolve, reject) => {
-      const req = request(
-        {
-          hostname: "127.0.0.1",
-          agent: false,
-          port,
-          path,
-          method,
-          headers: { host: wrongHost ? "localhost" : host },
-        },
-        (res) => {
-          const raw: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => raw.push(chunk));
-          res.on("end", () =>
-            resolve({
-              code: res.statusCode,
-              body: Buffer.concat(raw).toString(),
-              policy: String(res.headers["content-security-policy"]),
-            }),
-          );
-        },
-      );
-      req.on("error", reject);
-      req.end();
-    },
-  );
+  return new Promise<{
+    code: number | undefined;
+    body: string;
+    policy?: string | undefined;
+    headers: Record<string, string | string[] | undefined>;
+  }>((resolve, reject) => {
+    const req = request(
+      {
+        hostname: "127.0.0.1",
+        agent: false,
+        port,
+        path,
+        method,
+        headers: { host: wrongHost ? "localhost" : host, ...extraHeaders },
+      },
+      (res) => {
+        const raw: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => raw.push(chunk));
+        res.on("end", () =>
+          resolve({
+            code: res.statusCode,
+            body: Buffer.concat(raw).toString(),
+            policy: String(res.headers["content-security-policy"]),
+            headers: res.headers,
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 describe("local Arena artifacts", () => {
@@ -237,5 +247,204 @@ describe("local Arena artifacts", () => {
     const pending = session.start();
     session.close();
     expect(await pending).toEqual([]);
+  });
+
+  it("discovers storybook, SVG, GIF, video, audio, 3D, Mermaid, Markdown, CSV and JSON previews", async () => {
+    write(join(a, "storybook-static/index.html"), "<h1>Storybook</h1>");
+    write(join(b, "preview.svg"), "<svg><circle r='5'/></svg>");
+    const [story, svg] = await session.start();
+    expect(story).toMatchObject({ kind: "site", entry: "storybook-static/index.html" });
+    expect(svg).toMatchObject({ kind: "image", entry: "preview.svg" });
+    if (story?.kind !== "site" || svg?.kind !== "image") throw new Error("missing story/svg");
+    const storyRes = await fetchAsset(story.url);
+    expect(storyRes.policy).toContain("sandbox allow-scripts");
+    expect(storyRes.policy).toContain("media-src data: blob:");
+    const svgRes = await fetchAsset(svg.url);
+    expect(svgRes.code).toBe(200);
+    expect(svgRes.policy).toContain("sandbox;");
+    expect(svgRes.policy).not.toContain("allow-scripts");
+    expect(svgRes.headers["accept-ranges"]).toBe("bytes");
+    session.close();
+
+    const dir = (name: string) => {
+      const p = join(temp, "project", name);
+      mkdirSync(p, { recursive: true });
+      return p;
+    };
+    const dGif = dir("gif");
+    const dMp4 = dir("mp4");
+    const dMp3 = dir("mp3");
+    const dGlb = dir("glb");
+    const dGltf = dir("gltf");
+    const dMmd = dir("mmd");
+    const dMd = dir("md");
+    const dCsv = dir("csv");
+    const dJson = dir("json");
+    write(join(dGif, "preview.gif"), "GIF89a");
+    write(join(dMp4, "preview.mp4"), "0123456789abcdef");
+    write(join(dMp3, "preview.mp3"), "ID3-audio-payload");
+    writeFileSync(join(dGlb, "preview.glb"), Buffer.from([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0]));
+    write(join(dGltf, "preview/preview.gltf"), '{"asset":{"version":"2.0"}}');
+    write(join(dGltf, "preview/mesh.bin"), "BIN!");
+    write(join(dMmd, "preview.mmd"), 'flowchart TD\nA["Start"] --> B["End"]');
+    write(join(dMd, "preview.md"), "# Report\n\nHello **world**.");
+    write(join(dCsv, "preview.csv"), "name,score\nA,10\nB,20\n");
+    write(join(dJson, "preview.json"), '{"ok":true}');
+
+    const mediaSession = new ArenaPreviewSession("req-media", "arena", [
+      { threadId: "gif", worktreePath: dGif },
+      { threadId: "mp4", worktreePath: dMp4 },
+      { threadId: "mp3", worktreePath: dMp3 },
+      { threadId: "glb", worktreePath: dGlb },
+    ]);
+    try {
+      const [gif, mp4, mp3, glb] = await mediaSession.start();
+      expect(gif).toMatchObject({ kind: "image", entry: "preview.gif" });
+      expect(mp4).toMatchObject({ kind: "video", entry: "preview.mp4" });
+      expect(mp3).toMatchObject({ kind: "audio", entry: "preview.mp3" });
+      expect(glb).toMatchObject({ kind: "model3d", format: "glb", entry: "preview.glb" });
+      if (mp4?.kind !== "video" || mp3?.kind !== "audio" || glb?.kind !== "model3d") {
+        throw new Error("missing media results");
+      }
+
+      // HTTP Range streaming (206), 416 invalid range, and 304 If-None-Match precedence
+      const fullVideo = await fetchAsset(mp4.url);
+      expect(fullVideo.code).toBe(200);
+      expect(fullVideo.headers["accept-ranges"]).toBe("bytes");
+      expect(fullVideo.policy).not.toContain("allow-scripts");
+      const etag = String(fullVideo.headers.etag ?? "");
+      expect(etag).not.toBe("");
+
+      const notMod = await fetchAsset(mp4.url, "/", "GET", false, {
+        "if-none-match": etag,
+        range: "bytes=0-3",
+      });
+      expect(notMod.code).toBe(304);
+
+      const partial = await fetchAsset(mp4.url, "/", "GET", false, { range: "bytes=2-5" });
+      expect(partial.code).toBe(206);
+      expect(partial.body).toBe("2345");
+      expect(partial.headers["content-range"]).toBe("bytes 2-5/16");
+      expect(partial.headers["content-length"]).toBe("4");
+
+      const tail = await fetchAsset(mp4.url, "/", "GET", false, { range: "bytes=-4" });
+      expect(tail.code).toBe(206);
+      expect(tail.body).toBe("cdef");
+      expect(tail.headers["content-range"]).toBe("bytes 12-15/16");
+
+      const openEnd = await fetchAsset(mp3.url, "/", "GET", false, { range: "bytes=4-" });
+      expect(openEnd.code).toBe(206);
+      expect(openEnd.body).toBe("audio-payload");
+
+      for (const badRange of ["bytes=99-120", "bytes=8-3", "bytes=0-1,2-3", "bytes=-0"]) {
+        const bad = await fetchAsset(mp4.url, "/", "GET", false, { range: badRange });
+        expect(bad.code, badRange).toBe(416);
+        expect(bad.headers["content-range"]).toBe("bytes */16");
+      }
+
+      // 3D model allows loopback CORS only
+      const okCors = await fetchAsset(glb.url, "/", "GET", false, {
+        origin: "http://localhost:5173",
+      });
+      expect(okCors.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+      const blockedCors = await fetchAsset(glb.url, "/", "GET", false, {
+        origin: "https://evil.example",
+      });
+      expect(blockedCors.headers["access-control-allow-origin"]).toBe("null");
+    } finally {
+      mediaSession.close();
+    }
+
+    const gltfSession = new ArenaPreviewSession("req-gltf", "arena", [
+      { threadId: "gltf", worktreePath: dGltf },
+    ]);
+    try {
+      const [gltf] = await gltfSession.start();
+      if (gltf?.kind !== "model3d") throw new Error("missing gltf");
+      expect(gltf.format).toBe("gltf");
+      expect(await fetchAsset(gltf.url, "/mesh.bin")).toMatchObject({ code: 200, body: "BIN!" });
+      expect(await fetchAsset(gltf.url, "/script.js")).toMatchObject({ code: 404 });
+    } finally {
+      gltfSession.close();
+    }
+
+    // Text-only candidates return directly without opening an HTTP port
+    const textSession = new ArenaPreviewSession("req-text", "arena", [
+      { threadId: "mmd", worktreePath: dMmd },
+      { threadId: "md", worktreePath: dMd },
+      { threadId: "csv", worktreePath: dCsv },
+      { threadId: "json", worktreePath: dJson },
+    ]);
+    try {
+      const textResults = await textSession.start();
+      expect(textSession.port).toBe(null);
+      expect(textResults).toMatchObject([
+        { threadId: "mmd", kind: "diagram", entry: "preview.mmd" },
+        { threadId: "md", kind: "markdown", entry: "preview.md" },
+        { threadId: "csv", kind: "table", format: "csv", entry: "preview.csv" },
+        { threadId: "json", kind: "data", language: "json", entry: "preview.json" },
+      ]);
+    } finally {
+      textSession.close();
+    }
+  });
+
+  it("packages inline media tags, standalone media/3D/text, and rejects invalid UTF-8, NUL, oversized text and bad GLB magic", async () => {
+    write(
+      join(a, "preview.html"),
+      '<video src="./clip.mp4"></video><audio src="./track.mp3"></audio><video><source src="./alt.webm" type="video/webm"></video>',
+    );
+    write(join(a, "clip.mp4"), "MP4DATA");
+    write(join(a, "track.mp3"), "MP3DATA");
+    write(join(a, "alt.webm"), "WEBMDATA");
+    writeFileSync(join(b, "preview.glb"), Buffer.from([0x67, 0x6c, 0x54, 0x46, 0, 0, 0, 0]));
+
+    const [site, model] = await buildInlineArenaPreviews(session.candidates);
+    if (site?.kind !== "site" || model?.kind !== "model3d") throw new Error("missing inline");
+    expect(site.srcdoc).toContain("media-src data: blob:");
+    expect(site.srcdoc).toContain("data:video/mp4;base64,");
+    expect(site.srcdoc).toContain("data:audio/mpeg;base64,");
+    expect(site.srcdoc).toContain("data:video/webm;base64,");
+    expect(model.format).toBe("glb");
+    expect(model.dataUrl).toMatch(/^data:model\/gltf-binary;base64,/);
+
+    const badDir = (name: string) => {
+      const p = join(temp, "project", name);
+      mkdirSync(p, { recursive: true });
+      return p;
+    };
+    const badGlb = badDir("bad-glb");
+    const badUtf8 = badDir("bad-utf8");
+    const nulMd = badDir("nul-md");
+    const hugeMd = badDir("huge-md");
+    writeFileSync(join(badGlb, "preview.glb"), Buffer.from("NOT_GLTF"));
+    writeFileSync(join(badUtf8, "preview.md"), Buffer.from([0xff, 0xfe, 0xfd]));
+    writeFileSync(join(nulMd, "preview.md"), Buffer.from("hello\0world"));
+    write(join(hugeMd, "preview.md"), "a".repeat(512 * 1024 + 1));
+
+    const badCandidates = [
+      { threadId: "bad-glb", worktreePath: badGlb },
+      { threadId: "bad-utf8", worktreePath: badUtf8 },
+      { threadId: "nul-md", worktreePath: nulMd },
+      { threadId: "huge-md", worktreePath: hugeMd },
+    ];
+    expect(await buildInlineArenaPreviews(badCandidates)).toEqual([
+      { threadId: "bad-glb", kind: "unavailable", reason: "unreadable" },
+      { threadId: "bad-utf8", kind: "unavailable", reason: "unreadable" },
+      { threadId: "nul-md", kind: "unavailable", reason: "unreadable" },
+      { threadId: "huge-md", kind: "unavailable", reason: "too-large" },
+    ]);
+    const localBad = new ArenaPreviewSession("req-bad", "arena", badCandidates);
+    try {
+      expect(await localBad.start()).toEqual([
+        { threadId: "bad-glb", kind: "unavailable", reason: "unreadable" },
+        { threadId: "bad-utf8", kind: "unavailable", reason: "unreadable" },
+        { threadId: "nul-md", kind: "unavailable", reason: "unreadable" },
+        { threadId: "huge-md", kind: "unavailable", reason: "too-large" },
+      ]);
+      expect(localBad.port).toBe(null);
+    } finally {
+      localBad.close();
+    }
   });
 });

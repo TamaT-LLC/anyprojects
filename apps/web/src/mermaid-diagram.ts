@@ -70,10 +70,51 @@ export function parseDiagram(source: string) {
   let group = "",
     lr = false;
   const title = decodeLabel(source.match(/^---\r?\ntitle: "([^\n]+)"/)?.[1] ?? "");
+  const registerNode = (id: string, label: string, shape: string, overwrite = true) => {
+    if (!id || id === "title" || id === "[*]") return;
+    if (!overwrite && nodes.has(id)) return;
+    const clipped = label.slice(0, 4096);
+    const box = {
+      id,
+      label: clipped,
+      shape,
+      group,
+      color: "",
+      x: 0,
+      y: 0,
+      rank: -1,
+      order: 0,
+      ...wrap(group && group !== "Legend" ? `${group}\n${clipped}` : clipped),
+    };
+    if (box.shape === "((") {
+      const diameter = Math.ceil(Math.hypot(box.w, box.h));
+      box.w = diameter;
+      box.h = diameter;
+    }
+    if (group === "Legend") legend.push(box);
+    else nodes.set(id, box);
+  };
+  const NODE_TOKEN_RE = /^(\w+)(?:\s*(\(\[|\(\(|\{\{|\[|\()(?:"([^"]*)"|([^\])}"]*))[\])}]+)?$/;
+  const EDGE_LINE_RE =
+    /^(\[\*\]|\w+(?:\s*(?:\(\[|\(\(|\{\{|\[|\()(?:"[^"]*"|[^\])}"]*)[\])}]+)?)\s*(-->|==>|-\.->)(?:\|"?([^"|]*)"?\|)?\s*(\[\*\]|\w+(?:\s*(?:\(\[|\(\(|\{\{|\[|\()(?:"[^"]*"|[^\])}"]*)[\])}]+)?)(?::\s*(.*))?$/;
+  const parseEndpoint = (token: string): string => {
+    if (token === "[*]") return token;
+    const m = NODE_TOKEN_RE.exec(token);
+    if (!m) return token;
+    const id = m[1] ?? token;
+    const shape = m[2];
+    const rawLabel = m[3] ?? m[4];
+    if (shape !== undefined && rawLabel !== undefined) {
+      registerNode(id, decodeLabel(rawLabel), shape, true);
+    } else if (!nodes.has(id) && group !== "Legend") {
+      registerNode(id, id, "[", false);
+    }
+    return id;
+  };
   for (const raw of source.split("\n")) {
     const line = raw.trim();
     if (nodes.size + legend.length >= 500 || edges.length >= 2000) break;
-    if (line === "flowchart LR") {
+    if (line === "flowchart LR" || line === "graph LR") {
       lr = true;
       continue;
     }
@@ -91,42 +132,24 @@ export function parseDiagram(source: string) {
       for (const id of cls[1]?.split(",") ?? []) classes.set(id, cls[2] ?? "");
       continue;
     }
-    const edge = line.match(
-      /^(\w+|\[\*\])\s*(-->|==>|-\.->)(?:\|"([^"]*)"\|)?\s*(\w+|\[\*\])(?::\s*(.*))?$/,
-    );
+    const edge = EDGE_LINE_RE.exec(line);
     if (edge) {
+      const from = parseEndpoint(edge[1] ?? "");
+      const to = parseEndpoint(edge[4] ?? "");
       edges.push({
-        from: edge[1] ?? "",
+        from,
         style: edge[2] ?? "",
-        to: edge[4] ?? "",
+        to,
         label: decodeLabel(edge[3] ?? edge[5] ?? ""),
       });
       continue;
     }
-    const flow = line.match(/^(\w+)(\[|\(\[|\(\(|\(|\{\{)"(.*)"[\])}]+$/);
+    const flow = line.match(/^(\w+)(\(\[|\(\(|\{\{|\[|\()(?:"(.*)"|([^\])}"]*))[\])}]+$/);
     const state = line.match(/^(\w+):\s*(.*)$/);
     const id = flow?.[1] ?? state?.[1];
     if (!id || id === "title") continue;
-    const label = decodeLabel(flow?.[3] ?? state?.[2] ?? "").slice(0, 4096);
-    const box = {
-      id,
-      label,
-      shape: flow?.[2] ?? "(",
-      group,
-      color: "",
-      x: 0,
-      y: 0,
-      rank: -1,
-      order: 0,
-      ...wrap(group && group !== "Legend" ? `${group}\n${label}` : label),
-    };
-    if (box.shape === "((") {
-      const diameter = Math.ceil(Math.hypot(box.w, box.h));
-      box.w = diameter;
-      box.h = diameter;
-    }
-    if (group === "Legend") legend.push(box);
-    else nodes.set(id, box);
+    const label = decodeLabel(flow?.[3] ?? flow?.[4] ?? state?.[2] ?? "");
+    registerNode(id, label, flow?.[2] ?? "(", true);
   }
   for (const n of [...nodes.values(), ...legend])
     n.color = colors.get(classes.get(n.id) ?? "") ?? "var(--accent-fg)";

@@ -483,6 +483,11 @@ async function buildPhase9UiHarness() {
       write: false,
       minify: false,
       sourcemap: false,
+      rollupOptions: {
+        output: {
+          inlineDynamicImports: true,
+        },
+      },
       lib: {
         entry: entryModuleId,
         formats: ["es"],

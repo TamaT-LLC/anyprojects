@@ -3,6 +3,8 @@ import type {
   ArenaPreviewResult,
   DiffFileEntry,
   HtmlArtifactSummary,
+  MediaArtifact,
+  MediaDeliveryMode,
   Permission,
   PermissionDecision,
   Project,
@@ -75,6 +77,7 @@ import {
   resolveThreadRepositoryForEvidence,
   type ThreadEvidenceState,
 } from "../evidence.js";
+import type { MediaSessionManager } from "../media-session.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import type { CommandErrorNotice } from "../store.js";
@@ -362,9 +365,16 @@ function CandidateSummary(props: {
   isConnected?: boolean | undefined;
   canRunVerification?: boolean | undefined;
   onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
+  htmlArtifacts?: readonly HtmlArtifactSummary[] | undefined;
+  mediaArtifacts?: readonly MediaArtifact[] | undefined;
+  requestHtmlArtifact?: ((item: HtmlArtifactSummary) => Promise<string>) | undefined;
+  mediaSession?: MediaSessionManager | undefined;
+  mediaDeliveryMode?: MediaDeliveryMode | undefined;
   onCode: () => void;
 }) {
   const totals = createMemo(() => computeArenaDiffTotals(props.entry.diff));
+  const hasArtifacts = () =>
+    (props.htmlArtifacts?.length ?? 0) > 0 || (props.mediaArtifacts?.length ?? 0) > 0;
   return (
     <div class="ap-result ap-scroll">
       <Show when={props.evidence}>
@@ -393,6 +403,25 @@ function CandidateSummary(props: {
       <Show when={props.entry.thread?.finishNextSteps}>
         <h3>{tr("Next step")}</h3>
         <p>{props.entry.thread?.finishNextSteps}</p>
+      </Show>
+      <Show when={hasArtifacts()}>
+        <h3>{tr("Attached artifacts")}</h3>
+        <For each={props.htmlArtifacts ?? []}>
+          {(artifact) => (
+            <HtmlArtifactCard
+              artifact={artifact}
+              request={props.requestHtmlArtifact}
+              ready={props.isConnected ?? true}
+            />
+          )}
+        </For>
+        <Show when={(props.mediaArtifacts?.length ?? 0) > 0}>
+          <MediaGallery
+            artifacts={props.mediaArtifacts ?? []}
+            mediaSession={props.mediaSession}
+            mediaDeliveryMode={props.mediaDeliveryMode}
+          />
+        </Show>
       </Show>
       <h3>{tr("Checks in this run")}</h3>
       <Show
@@ -635,13 +664,66 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     const target = decision();
     return target && typeof target !== "string" ? entriesById()[target.threadId] : undefined;
   });
+  const mediaArtifactsByWorker = createMemo(() => {
+    const map = new Map<string, MediaArtifact[]>();
+    const all = media?.mediaArtifacts();
+    if (!all) return map;
+    const indexMap = workerIndexById();
+    for (const artifact of Object.values(all)) {
+      if (!indexMap.has(artifact.threadId)) continue;
+      const list = map.get(artifact.threadId);
+      if (list) list.push(artifact);
+      else map.set(artifact.threadId, [artifact]);
+    }
+    return map;
+  });
+  const htmlArtifactsByWorker = createMemo(() => {
+    const map = new Map<string, HtmlArtifactSummary[]>();
+    const itemsRecord = props.items;
+    const timelineRecord = props.timeline;
+    const isHtmlItem = (item: TimelineItem | undefined): item is HtmlArtifactSummary =>
+      item?.kind === "html" || item?.kind === "htmlArtifact" || item?.kind === "interactive";
+    if (timelineRecord) {
+      for (const workerId of props.arena.workerThreadIds) {
+        const itemIds = timelineRecord[workerId];
+        if (!itemIds || itemIds.length === 0) continue;
+        let list: HtmlArtifactSummary[] | undefined;
+        for (const itemId of itemIds) {
+          const item = itemsRecord[itemId];
+          if (!isHtmlItem(item) || item.threadId !== workerId) continue;
+          if (!list) {
+            list = [];
+            map.set(workerId, list);
+          }
+          list.push(item);
+        }
+      }
+      return map;
+    }
+    const indexMap = workerIndexById();
+    for (const item of Object.values(itemsRecord)) {
+      if (!isHtmlItem(item) || !indexMap.has(item.threadId)) continue;
+      const list = map.get(item.threadId);
+      if (list) list.push(item);
+      else map.set(item.threadId, [item]);
+    }
+    return map;
+  });
+  const hasMcpArtifacts = createMemo(() =>
+    props.arena.workerThreadIds.some(
+      (id) =>
+        (mediaArtifactsByWorker().get(id)?.length ?? 0) > 0 ||
+        (htmlArtifactsByWorker().get(id)?.length ?? 0) > 0,
+    ),
+  );
   const canSeePreview = () => props.isConnected && props.canPreview && !isFinalized();
   const sourceFor = (threadId: string) => sources()?.find((item) => item.threadId === threadId);
   const hasSite = createMemo(
     () =>
       !isFinalized() &&
       (sources()?.some((item) => item.kind !== "unavailable") ||
-        Object.values(attachments()).some(Boolean)),
+        Object.values(attachments()).some(Boolean) ||
+        hasMcpArtifacts()),
   );
   const view = createMemo<View>(() =>
     workspace() && (!chosenView() || chosenView() === "code")
@@ -656,8 +738,27 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
   const pairIds = () => pair().map((index) => props.arena.workerThreadIds[index] ?? "");
   const interactive = () =>
     pairIds().some((id) => sourceFor(id)?.kind === "site" || !!attachments()[id]);
-  const syncable = () =>
-    pairIds().every((id) => sourceFor(id)?.kind === "site" && !attachments()[id]);
+  const isScrollablePreview = (id: string) => {
+    if (attachments()[id]) return false;
+    const kind = sourceFor(id)?.kind;
+    if (
+      kind === "site" ||
+      kind === "image" ||
+      kind === "markdown" ||
+      kind === "table" ||
+      kind === "data"
+    ) {
+      return true;
+    }
+    if (!kind || kind === "unavailable") {
+      return (
+        (mediaArtifactsByWorker().get(id)?.length ?? 0) > 0 ||
+        (htmlArtifactsByWorker().get(id)?.length ?? 0) > 0
+      );
+    }
+    return false;
+  };
+  const syncable = () => pairIds().every((id) => isScrollablePreview(id));
   const bridge = createPreviewBridge(() => synced() && syncable());
   const reviewable = () => props.canManage && props.isConnected && !isFinalized() && !pendingId();
   const letter = (index: number) => String.fromCharCode(65 + index);
@@ -955,6 +1056,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                   )}
                 </For>
               </fieldset>
+            </Show>
+            <Show when={interactive() || syncable()}>
               <button
                 type="button"
                 class="ap-icon"
@@ -964,7 +1067,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                 title={
                   syncable()
                     ? tr("Sync scroll position between previews")
-                    : tr("Requires two interactive builds")
+                    : tr("Requires two scrollable previews")
                 }
                 onClick={() => setSynced((value) => !value)}
               >
@@ -1307,6 +1410,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                               url && id !== workerId ? [url] : [],
                             ),
                           ]}
+                          mediaArtifacts={mediaArtifactsByWorker().get(workerId)}
+                          htmlArtifacts={htmlArtifactsByWorker().get(workerId)}
+                          requestHtmlArtifact={props.requestHtmlArtifact}
+                          mediaSession={media?.mediaSession}
+                          mediaDeliveryMode={media?.mediaDeliveryMode()}
                           onAttach={(url) => attach((prev) => ({ ...prev, [workerId]: url }))}
                           onPrepare={() => props.onPreparePreview(workerId)}
                           onReload={() => refresh((n) => n + 1)}
@@ -1363,6 +1471,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                               ? (baseTarget) => props.onRunVerification?.(workerId, baseTarget)
                               : undefined
                           }
+                          htmlArtifacts={htmlArtifactsByWorker().get(workerId)}
+                          mediaArtifacts={mediaArtifactsByWorker().get(workerId)}
+                          requestHtmlArtifact={props.requestHtmlArtifact}
+                          mediaSession={media?.mediaSession}
+                          mediaDeliveryMode={media?.mediaDeliveryMode()}
                           onCode={() => setView("code")}
                         />
                       </Show>
