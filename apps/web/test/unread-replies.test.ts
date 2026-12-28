@@ -12,6 +12,96 @@ import {
 
 vi.mock("solid-js", () => vi.importActual("solid-js/dist/solid.js"));
 describe("返信の未読境界", () => {
+  it("500件から退避した既読位置を復活させない", () => {
+    const reads = remember(
+      {
+        baselineAt: 0,
+        readByThread: Object.fromEntries(
+          Array.from({ length: 500 }, (_, i) => [`t${i}`, { at: i + 1, turnId: null }]),
+        ),
+      },
+      "new",
+      { at: 501, turnId: null },
+    );
+    expect(Object.keys(reads.readByThread)).toHaveLength(500);
+    expect(isUnread(reads, "t0", { at: 1, turnId: "old" })).toBe(false);
+  });
+  it.each(["@chats", "project"])(
+    "%s で非選択返信を受信し、窓外の既読・ライブ表示・Space・タイトルを同期する",
+    (projectId) => {
+      vi.stubGlobal("window", new EventTarget());
+      vi.stubGlobal(
+        "document",
+        Object.assign(new EventTarget(), {
+          visibilityState: "visible",
+          hasFocus: () => true,
+          title: "AnyProjects",
+        }),
+      );
+      vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
+      const [selected, select] = createSignal("a");
+      const [at, complete] = createSignal(0);
+      const [live, arrive] = createSignal(false);
+      const state = {
+        epoch: "e",
+        projectId,
+        threads: {},
+        get selectedThreadId() {
+          return selected();
+        },
+        threadSummaries: {
+          a: { id: "a", role: "chat", projectId },
+          b: {
+            id: "b",
+            role: "chat",
+            projectId,
+            get latestReplyAt() {
+              return at();
+            },
+            get latestReplyTurnId() {
+              return String(at());
+            },
+          },
+        },
+        timeline: {
+          get a() {
+            return live() ? ["m"] : [];
+          },
+          b: [],
+        },
+        items: {
+          m: { kind: "message", role: "assistant", status: "complete", turnId: "t", text: "yes" },
+        },
+        turns: { t: { id: "t", status: "completed", endedAt: 1 } },
+      } as unknown as WorkspaceStoreState;
+      const { dispose, r } = createRoot((dispose) => {
+        const r = createUnreadReplies(state, () => "h");
+        createEffect(() => r.view(selected(), false, false));
+        return { dispose, r };
+      });
+      try {
+        arrive(true);
+        expect(r.divider()).toBeUndefined();
+        expect(r.selected()).toBe(false);
+        complete(2);
+        expect(r.unread().has("b")).toBe(true);
+        expect(document.title).toBe("(1) AnyProjects");
+        select("b");
+        expect(r.selected()).toBe(false);
+        select("a");
+        complete(3);
+        r.drawer("b");
+        expect(r.others()).toBe(false);
+        complete(4);
+        expect(r.others()).toBe(true);
+      } finally {
+        dispose();
+        expect(document.title).toBe("AnyProjects");
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("非アクティブと過去ログ閲覧中は未読を保ち、既読後も送信または移動まで区切りを残す", () => {
     const win = new EventTarget();
     let focused = false;
@@ -28,6 +118,7 @@ describe("返信の未読境界", () => {
     const [away, scroll] = createSignal(false);
     const state = {
       epoch: "e",
+      threads: {},
       get selectedThreadId() {
         return selected();
       },
@@ -77,12 +168,12 @@ describe("返信の未読境界", () => {
     try {
       const old = { at: 200, turnId: "one" },
         next = { at: 201, turnId: "two" };
-      const first = initialize("host", [old], 100);
+      const first = initialize("host", [old]);
       expect(isUnread(first, "a", old)).toBe(false);
-      const reload = initialize("host", [next], 300);
+      const reload = initialize("host", [next]);
       expect(isUnread(reload, "a", next)).toBe(true);
       expect(isUnread(remember(reload, "a", next), "a", { ...next, at: 202 })).toBe(false);
-      expect(initialize("other", [next], 300).baselineAt).toBe(300);
+      expect(initialize("other", [next]).baselineAt).toBe(201);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -92,7 +183,16 @@ describe("返信の未読境界", () => {
     expect(eligible("coordinator", { triggerKind: "inbox", disposition: "briefing" })).toBe(true);
     expect(eligible("coordinator", { triggerKind: "user" })).toBe(true);
     expect(eligible("worker", { triggerKind: "coordinator_steer" })).toBe(false);
-    expect(eligible("worker", { triggerKind: "user" })).toBe(true);
+    expect(eligible("worker", { triggerKind: "user" }, {})).toBe(true);
+    for (const thread of [
+      { scheduledBy: "coordinator" as const },
+      { planId: "plan" },
+      { origin: "spawned" as const, parentThreadId: "coord" },
+    ]) {
+      expect(eligible("worker", { triggerKind: "user", ordinal: 1 }, thread)).toBe(false);
+      expect(eligible("worker", { triggerKind: "user", ordinal: 2 }, thread)).toBe(true);
+    }
+    expect(eligible("worker", { triggerKind: "user", ordinal: 2 }, { readOnly: true })).toBe(false);
     expect(eligible("chat", { triggerKind: "inbox" })).toBe(true);
   });
   it("フォーカス復帰後に本文の下端が見えた場合だけ既読にする", () => {

@@ -81,6 +81,7 @@ function PreviewItem(props: { item: TimelineItem }) {
 }
 
 export function SpaceThreadDrawer(props: {
+  onView?: (id: string) => void;
   space: SpaceController;
   store: WorkspaceStore;
   privileged: WorkspaceWsClient["privileged"];
@@ -264,6 +265,10 @@ export function SpaceThreadDrawer(props: {
   const synced = createMemo(() => {
     const item = space.stamp();
     return item && space.canAct(item) ? item : undefined;
+  });
+  createEffect(() => {
+    const id = space.selectedThreadId();
+    if (props.onView && id && synced() && !space.syncing()) props.onView(id);
   });
   return (
     <section

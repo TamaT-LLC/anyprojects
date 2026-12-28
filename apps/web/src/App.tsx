@@ -2690,6 +2690,7 @@ function Workspace(props: {
                 <Match when={!selectedArena()}>
                   <div class="ap-chat-stage">
                     <ChatTimeline
+                      onLeave={replies.leave}
                       unread={replies.selected()}
                       divider={replies.divider()}
                       onView={(id, away) =>
@@ -2942,6 +2943,10 @@ function Workspace(props: {
               spaceActive={space.open()}
               spaceThreadDrawer={() => (
                 <SpaceThreadDrawer
+                  onView={(id) => {
+                    if (space.open() && panels.right() && rightTab() === "thread")
+                      replies.drawer(id);
+                  }}
                   space={space}
                   store={store}
                   privileged={wsClient.privileged}

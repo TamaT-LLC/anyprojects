@@ -458,6 +458,7 @@ export function partitionThreadCoordinatorViolations(
 export interface ChatTimelineProps extends ProjectActions {
   unread?: boolean;
   divider?: string | undefined;
+  onLeave?: () => void;
   onView?: (id: string, away: boolean) => void;
   readonly registerAction?: (fn: ((action: "commands" | "compare") => void) | undefined) => void;
   readonly openSurface?: (id: string) => void;
@@ -1900,10 +1901,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.onComposerFocused();
   });
 
+  onCleanup(() => props.onLeave?.());
   const activeThreadId = createMemo(() => props.thread?.id);
   createEffect(() => {
     const id = activeThreadId();
     if (id && !props.historyLoading && !props.newChat) props.onView?.(id, awayFromBottom());
+    else props.onLeave?.();
   });
   const newBelow = () =>
     props.unread ||

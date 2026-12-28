@@ -975,6 +975,17 @@ describe("UX log-driven improvements (server)", () => {
       expect(db.readThreadSummariesByIds(["w1", "coord"]).find((s) => s.id === "w1")).toMatchObject(
         reply,
       );
+      db.writer.exec("UPDATE threads SET parent_thread_id='coord' WHERE id='w1'");
+      expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
+      db.writer.exec(
+        "UPDATE threads SET parent_thread_id=NULL,scheduled_by='coordinator' WHERE id='w1'",
+      );
+      expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
+      db.writer.exec("UPDATE turns SET ordinal=2 WHERE id='t1'");
+      expect(db.readAllThreadSummaries().w1).toMatchObject(reply);
+      db.writer.exec("UPDATE threads SET read_only=1 WHERE id='w1'");
+      expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
+      db.writer.exec("UPDATE threads SET read_only=0 WHERE id='w1'");
       db.writer.exec("UPDATE messages SET text='   ' WHERE id='m'");
       expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
       db.writer.exec(

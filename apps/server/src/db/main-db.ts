@@ -293,7 +293,11 @@ function latestReplySql(th: string): string {
     WHERE tu.thread_id = ${th}.id AND tu.status = 'completed'
       AND (${th}.role = 'chat'
         OR (${th}.role = 'coordinator' AND COALESCE(json_extract(tu.attention_json, '$.disposition'), '') <> 'silent')
-        OR (${th}.role = 'worker' AND tu.trigger_kind = 'user'))
+        OR (${th}.role = 'worker' AND tu.trigger_kind = 'user'
+          AND COALESCE(${th}.read_only, 0) = 0 AND ${th}.origin <> 'arena' AND ${th}.arena_group_id IS NULL
+          AND (tu.ordinal > 1 OR (COALESCE(${th}.scheduled_by, '') <> 'coordinator'
+            AND ${th}.routing_json IS NULL AND ${th}.plan_id IS NULL
+            AND NOT (${th}.origin = 'spawned' AND ${th}.parent_thread_id IS NOT NULL)))))
       AND EXISTS (
         SELECT 1 FROM messages m WHERE m.turn_id = tu.id
           AND m.role = 'assistant' AND m.status = 'complete'

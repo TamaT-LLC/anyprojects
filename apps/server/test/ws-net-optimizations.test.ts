@@ -317,7 +317,7 @@ describe("Server WS/Net optimizations regressions", () => {
     expect(downloadsMap.has(largeItem.sha256)).toBe(false);
   });
 
-  it("enables perMessageDeflate on WsGateway, skips sidebar on pure liveThreads switch, skips same-project threadSummaries, bounds deltaHistory LRU, and guards hard backpressure", async () => {
+  it("enables perMessageDeflate on WsGateway, skips sidebar on pure liveThreads switch, pushes same-project threadSummaries, bounds deltaHistory LRU, and guards hard backpressure", async () => {
     const dir = makeTempDir("ap-opt-ws-");
     const mainDb = new MainDb(join(dir, "main.db"));
     const eventSink = new EventSink(mainDb);
@@ -391,7 +391,7 @@ describe("Server WS/Net optimizations regressions", () => {
     if (snap?.t !== "snapshot") throw new Error("Expected snapshot");
     frames.length = 0;
 
-    // 2. Same-project commit skips readThreadSummariesByIds and skips threadSummaries frame
+    // 非選択スレッドの変更も同じ購読範囲へ配信する。
     const summarySpy = vi.spyOn(mainDb, "readThreadSummariesByIds");
     await commandQueue.enqueueClientCommand("cmd-worker-15", {
       type: "CreateThread",
@@ -406,8 +406,15 @@ describe("Server WS/Net optimizations regressions", () => {
     await vi.waitFor(() => {
       expect(frames.some((f) => f.t === "delta")).toBe(true);
     });
-    expect(summarySpy).not.toHaveBeenCalled();
-    expect(frames.some((f) => f.t === "threadSummaries")).toBe(false);
+    await vi.waitFor(() =>
+      expect(
+        frames.some(
+          (f) => f.t === "threadSummaries" && f.summaries.some((s) => s.id === "worker-15"),
+        ),
+      ).toBe(true),
+    );
+    expect(summarySpy).toHaveBeenCalledWith(["worker-15"]);
+    summarySpy.mockClear();
     const seqAfterWorker = mainDb.readLatestSeq("proj-15");
 
     // 3. Pure liveThreads switch skips redundant sidebarFrame() & mainDb.readSidebar()
@@ -446,6 +453,72 @@ describe("Server WS/Net optimizations regressions", () => {
     });
     expect(summarySpy).toHaveBeenCalledTimes(1);
 
+    // 本文を購読していない同一スコープの返信も、完了直後にサマリーで届く。
+    for (const projectId of ["proj-15", CHAT_SCOPE]) {
+      const chat = projectId === CHAT_SCOPE;
+      const threadId = chat ? "chat-b" : "worker-15";
+      const turnId = `turn-${threadId}`;
+      const target = { projectId, threadId, turnId };
+      if (chat) {
+        await commandQueue.enqueueClientCommand("start-a", {
+          type: "StartChat",
+          threadId: "chat-a",
+          turnId: "turn-a",
+          userMessageId: "user-a",
+          text: "A",
+          engine: "codex",
+        });
+        frames.length = 0;
+        ws.send(JSON.stringify({ t: "subscribe", projectId, liveThreads: ["chat-a"] }));
+        await vi.waitFor(() =>
+          expect(frames.some((f) => f.t === "snapshot" && f.state.projectId === projectId)).toBe(
+            true,
+          ),
+        );
+      }
+      const prompt = { threadId, turnId, userMessageId: `user-${threadId}`, text: "B" };
+      await commandQueue.enqueueClientCommand(
+        `send-${threadId}`,
+        chat
+          ? { type: "StartChat", ...prompt, engine: "codex" }
+          : { type: "SendPrompt", projectId, ...prompt },
+      );
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "DispatchTurn",
+          ...target,
+          engineSessionId: null,
+          startCheckpointRef: null,
+          preambleBlobSha256: null,
+        },
+      });
+      const messageId = `assistant-${threadId}`;
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: { type: "StartMessage", ...target, messageId, role: "assistant" },
+      });
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteMessage", ...target, messageId, text: "reply" },
+      });
+      await commandQueue.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", ...target, endCheckpointRef: null },
+      });
+      await vi.waitFor(() =>
+        expect(
+          frames.some(
+            (f) =>
+              f.t === "threadSummaries" &&
+              f.summaries.some(
+                (s) =>
+                  s.id === threadId && s.latestReplyTurnId === turnId && s.latestReplyAt != null,
+              ),
+          ),
+        ).toBe(true),
+      );
+    }
     // 5. Backpressure guard: tolerates transient/draining bursts above soft limit, closes sustained stalls after grace window, and enforces extreme OOM fuse immediately
     const emitEvent = () =>
       gateway.broadcastSystemEvent({

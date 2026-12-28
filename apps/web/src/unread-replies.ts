@@ -1,4 +1,4 @@
-import type { ThreadRole, Turn } from "@anyprojects/contracts";
+import type { Thread, ThreadRole, Turn } from "@anyprojects/contracts";
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import type { WorkspaceStoreState } from "./store.js";
 
@@ -10,11 +10,25 @@ interface Reads {
   baselineAt: number;
   readByThread: Record<string, Reply>;
 }
-export function eligible(role: ThreadRole, turn: Pick<Turn, "triggerKind" | "disposition">) {
+export function eligible(
+  role: ThreadRole,
+  turn: Pick<Turn, "triggerKind" | "disposition" | "ordinal">,
+  thread?: Partial<Thread>,
+) {
   return (
     role === "chat" ||
     (role === "coordinator" && turn.disposition !== "silent") ||
-    (role === "worker" && turn.triggerKind === "user")
+    (role === "worker" &&
+      turn.triggerKind === "user" &&
+      !!thread &&
+      !thread.readOnly &&
+      thread.origin !== "arena" &&
+      thread.arenaGroupId == null &&
+      ((turn.ordinal ?? 0) > 1 ||
+        (!(thread.origin === "spawned" && thread.parentThreadId != null) &&
+          thread.scheduledBy !== "coordinator" &&
+          !thread.routing &&
+          !thread.planId)))
   );
 }
 export function isUnread(reads: Reads, id: string, r: Reply) {
@@ -22,10 +36,10 @@ export function isUnread(reads: Reads, id: string, r: Reply) {
   return r.at > (prev?.at ?? reads.baselineAt) && (!prev?.turnId || r.turnId !== prev.turnId);
 }
 export function remember(reads: Reads, id: string, r: Reply): Reads {
-  const entries = Object.entries(reads.readByThread)
-    .filter(([key]) => key !== id)
-    .slice(-499);
-  return { ...reads, readByThread: { ...Object.fromEntries(entries), [id]: r } };
+  const entries = Object.entries(reads.readByThread).filter(([key]) => key !== id);
+  let baselineAt = reads.baselineAt;
+  while (entries.length >= 500) baselineAt = Math.max(baselineAt, entries.shift()?.[1].at ?? 0);
+  return { baselineAt, readByThread: { ...Object.fromEntries(entries), [id]: r } };
 }
 function save(key: string, reads: Reads) {
   try {
@@ -34,7 +48,7 @@ function save(key: string, reads: Reads) {
     /* 保存不可でもメモリで継続 */
   }
 }
-export function initialize(key: string, replies: Iterable<Reply>, now = Date.now()): Reads {
+export function initialize(key: string, replies: Iterable<Reply>): Reads {
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? "null");
     if (
@@ -49,8 +63,9 @@ export function initialize(key: string, replies: Iterable<Reply>, now = Date.now
   } catch {
     /* 初回と同じ扱い */
   }
-  for (const r of replies) now = Math.max(now, r.at);
-  const reads = { baselineAt: now, readByThread: {} };
+  let baselineAt = 0;
+  for (const r of replies) baselineAt = Math.max(baselineAt, r.at);
+  const reads = { baselineAt, readByThread: {} };
   save(key, reads);
   return reads;
 }
@@ -73,7 +88,7 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
         const m = state.items[mid];
         if (m?.kind !== "message" || m.role !== "assistant" || m.status !== "complete") continue;
         const t = state.turns[m.turnId];
-        if (t?.status !== "completed" || !eligible(s.role, t)) continue;
+        if (t?.status !== "completed" || !eligible(s.role, t, state.threads[s.id])) continue;
         const at = t.endedAt ?? t.startedAt;
         if (at > (result.get(s.id)?.at ?? 0) && m.text.trim())
           result.set(s.id, { at, turnId: t.id });
@@ -83,7 +98,7 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
   });
   const ready = createMemo(() => !!state.epoch || Object.keys(state.threadSummaries).length > 0);
   const session = createMemo(() => {
-    const key = `anyprojects.unread.v1:${host() ?? "local"}`;
+    const key = `anyprojects.unread.v2:${host() ?? "local"}`;
     if (!ready()) return;
     const [reads, set] = createSignal(untrack(() => initialize(key, latest().values())));
     return {
@@ -112,6 +127,7 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
   window.addEventListener("blur", blur);
   document.addEventListener("visibilitychange", update);
   onCleanup(() => {
+    document.title = "AnyProjects";
     window.removeEventListener("focus", update);
     window.removeEventListener("blur", blur);
     document.removeEventListener("visibilitychange", update);
@@ -127,39 +143,49 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
       s.write(remember(s.reads(), id, boundary ?? { at: s.reads().baselineAt, turnId: null }));
     }
   }
+  let watching: string | undefined;
+  function leave() {
+    watching = undefined;
+  }
+  function visible(covered: boolean, away: boolean) {
+    return canRead(
+      focused() && document.hasFocus(),
+      document.visibilityState === "visible",
+      covered,
+      away,
+    );
+  }
+  function drawer(id: string) {
+    if (visible(false, false) && unread().has(id)) read(id);
+  }
   function view(id: string, covered: boolean, away: boolean) {
     const s = session();
+    const live = visible(covered, away) && id === state.selectedThreadId;
+    const alreadyWatching = watching === id;
+    watching = live ? id : undefined;
     if (!s || id !== state.selectedThreadId || !unread().has(id)) return;
-    let rendered = false;
-    for (const mid of state.timeline[id] ?? []) {
-      const m = state.items[mid];
-      if (
-        m?.kind !== "message" ||
-        m.role !== "assistant" ||
-        m.status !== "complete" ||
-        !m.text.trim()
-      )
-        continue;
-      const t = state.turns[m.turnId];
-      const th = state.threadSummaries[id];
-      if (!t || !th || t.status !== "completed" || !eligible(th.role, t)) continue;
-      if (
-        anchor()?.id !== id &&
-        isUnread(s.reads(), id, { at: t.endedAt ?? t.startedAt, turnId: t.id })
-      )
-        setAnchor({ id, mid });
-      if (t.id === latest().get(id)?.turnId) rendered = true;
+    if (!alreadyWatching || !live) {
+      for (const mid of state.timeline[id] ?? []) {
+        const m = state.items[mid];
+        if (
+          m?.kind !== "message" ||
+          m.role !== "assistant" ||
+          m.status !== "complete" ||
+          !m.text.trim()
+        )
+          continue;
+        const t = state.turns[m.turnId];
+        const th = state.threadSummaries[id];
+        if (!t || !th || t.status !== "completed" || !eligible(th.role, t, state.threads[id]))
+          continue;
+        if (isUnread(s.reads(), id, { at: t.endedAt ?? t.startedAt, turnId: t.id })) {
+          if (anchor()?.id !== id) setAnchor({ id, mid });
+          break;
+        }
+      }
     }
-    if (
-      rendered &&
-      canRead(
-        focused() && document.hasFocus(),
-        document.visibilityState === "visible",
-        covered,
-        away,
-      )
-    )
-      read(id);
+    // 直近80件から返信が外れていてもサマリーの位置まで進める。
+    if (live) read(id);
   }
   createEffect(() => {
     const count = unread().size;
@@ -171,6 +197,8 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
     selected,
     others: () => unread().size > Number(selected()),
     view,
+    leave,
+    drawer,
     read,
     divider: () => anchor()?.mid,
   };

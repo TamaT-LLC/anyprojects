@@ -2543,7 +2543,15 @@ export async function startHarnessServer(options = {}) {
                 t.status === "completed" &&
                 (thread.role === "chat" ||
                   (thread.role === "worker"
-                    ? t.triggerKind === "user"
+                    ? t.triggerKind === "user" &&
+                      !thread.readOnly &&
+                      thread.origin !== "arena" &&
+                      thread.arenaGroupId == null &&
+                      (t.ordinal > 1 ||
+                        (!(thread.origin === "spawned" && thread.parentThreadId != null) &&
+                          thread.scheduledBy !== "coordinator" &&
+                          !thread.routing &&
+                          !thread.planId))
                     : t.disposition !== "silent")),
             )
             .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))[0];
