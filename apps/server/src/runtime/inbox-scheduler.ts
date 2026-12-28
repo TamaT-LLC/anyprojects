@@ -687,7 +687,7 @@ export class InboxScheduler {
       (time, item) => Math.min(time, item.receivedAt ?? now),
       now,
     );
-    // タイマーの種類を切り替えても、既に確定した期限を延ばさない。
+    // 集約開始時は先着した外部通知の期限を捨て、緊急通知への切替時は集約期限を守る。
     const completionDeadline =
       this.completionWindowMs > 0
         ? items.reduce(
@@ -699,7 +699,7 @@ export class InboxScheduler {
           )
         : Infinity;
     const deadline = Math.min(
-      this.wakeDeadlines.get(threadId) ?? Infinity,
+      waiting ? (this.wakeDeadlines.get(threadId) ?? Infinity) : Infinity,
       waiting && !urgent.length
         ? now
         : oldest + (group ? this.completionWindowMs : this.debounceMs),

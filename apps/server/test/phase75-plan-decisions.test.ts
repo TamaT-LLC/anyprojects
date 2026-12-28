@@ -617,6 +617,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       "single",
       "deadline",
       "late-question",
+      "external-first",
       "last",
       "stopped",
       "questions",
@@ -639,6 +640,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       });
       const scheduler = new InboxScheduler({
         commentCoalesceMs: 30000,
+        ...(mode === "external-first" ? { triage: async () => "" } : {}),
         mainDb: db,
         commandQueue: queue,
         nextId,
@@ -726,6 +728,53 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(turn()?.triggerKind).toBe("inbox");
+        return;
+      }
+      if (mode === "external-first") {
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateSubscription",
+            projectId: "proj-1",
+            subscriptionId: "sub-pr",
+            name: "PR Watcher",
+            config: { source: "github_pr", repo: "acme/app", events: ["opened"] },
+            enabled: true,
+          },
+        });
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordSubscriptionTrigger",
+            projectId: "proj-1",
+            coordinatorThreadId: "coord-1",
+            inboxItemId: "external",
+            cursorStateJson: "{}",
+            triggeredAt: Date.now(),
+            trigger: {
+              subscriptionId: "sub-pr",
+              source: "github_pr",
+              dedupeKey: "github_pr:acme/app#42:opened",
+              summary: "PR #42",
+              body: "PR #42",
+              url: "https://github.com/acme/app/pull/42",
+              trustLevel: "untrusted",
+            },
+          },
+        });
+        expect(queue.getState().inboxItems.external).toMatchObject({
+          wakes: true,
+          trustLevel: "untrusted",
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        await finish(1);
+        await vi.advanceTimersByTimeAsync(400);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(9599);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(turn()?.triggerKind).toBe("inbox");
+        expect(queue.getState().inboxItems.external?.status).toBe("pending");
         return;
       }
       const received = Date.now();
