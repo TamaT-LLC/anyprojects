@@ -4,6 +4,7 @@ import type {
   EngineId,
   ThreadOrigin,
   ThreadRole,
+  TurnTriggerKind,
 } from "@anyprojects/contracts";
 
 export const DEFAULT_CONTRACT_REINJECT_INTERVAL = 8;
@@ -452,6 +453,7 @@ export function composeTurnPrompt(input: PromptComposeInput): ComposedTurnPrompt
 }
 
 export interface RehydrationMessageEntry {
+  readonly triggerKind?: TurnTriggerKind;
   readonly id: string;
   readonly turnId: string;
   readonly role: "user" | "assistant" | "thought";
@@ -546,7 +548,10 @@ export interface ComposedRehydrationPacket {
 
 function summarizeToolLine(tc: RehydrationToolCallEntry): string {
   const compactInput = tc.inputSummary.replace(WHITESPACE_RE, " ").trim();
-  const clipped = compactInput.length > 160 ? `${compactInput.slice(0, 160)}…` : compactInput;
+  const clipped =
+    compactInput.length > 160
+      ? `${compactInput.slice(0, 160).replace(/[\uD800-\uDBFF]$/, "")}…`
+      : compactInput;
   return `- [${tc.status}] ${tc.toolName} (${tc.toolKind}): ${clipped}`;
 }
 
@@ -582,6 +587,20 @@ function formatFullTranscript(
     lines.push("");
   }
   return lines.join("\n");
+}
+
+function excerpt(value: string, limit: number): string {
+  if (limit <= 0) return "";
+  if (value.length <= limit) return value;
+  const marker = "… [truncated; see spilled transcript] …";
+  if (limit <= marker.length) return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+  const room = limit - marker.length;
+  const head = Math.ceil(room / 2);
+  return (
+    value.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") +
+    marker +
+    value.slice(value.length - (room - head)).replace(/^[\uDC00-\uDFFF]/, "")
+  );
 }
 
 function buildConversationDigest(input: RehydrationPacketInput): {
@@ -683,7 +702,10 @@ function buildConversationDigest(input: RehydrationPacketInput): {
       for (const turnId of olderAssistantTurns) {
         const turnTexts = olderAssistantTextsByTurn.get(turnId);
         const combined = turnTexts ? turnTexts.join(" ").replace(WHITESPACE_RE, " ").trim() : "";
-        const excerpt = combined.length > 200 ? `${combined.slice(0, 200)}…` : combined;
+        const excerpt =
+          combined.length > 200
+            ? `${combined.slice(0, 200).replace(/[\uD800-\uDBFF]$/, "")}…`
+            : combined;
         olderAssistantSectionLines.push(
           `- [turn=${turnId}] (no explicit checkpoint) ${excerpt || "(empty)"}`,
         );
@@ -704,80 +726,26 @@ function buildConversationDigest(input: RehydrationPacketInput): {
   const htmlNotice =
     omittedHtml > 0 ? `(${omittedHtml} earlier HTML artifacts omitted from the inline list)` : "";
 
-  const buildDigestText = (
-    maxCharsPerMessage: number | null,
-    spillNotice: string | null,
-  ): string => {
-    const parts: string[] = [];
-    if (spillNotice) {
-      parts.push(spillNotice);
-      // 末尾を予算で切り詰めても省略件数が残るよう、冒頭に記載する。
-      if (htmlNotice) parts.push(htmlNotice);
-    }
-
-    // User messages: all verbatim (only trimmed if spill compaction is active)
-    parts.push("### User Messages (Verbatim)");
-    if (userMessages.length === 0) {
-      parts.push("(No prior user messages.)");
-    } else {
-      for (const msg of userMessages) {
-        const content =
-          maxCharsPerMessage !== null && msg.text.length > maxCharsPerMessage
-            ? `${msg.text.slice(0, maxCharsPerMessage)}… [truncated; see spilled transcript]`
-            : msg.text;
-        parts.push(`- [turn=${msg.turnId}] ${content}`);
-      }
-    }
-
-    // Older assistant turns -> checkpoint summaries
-    for (const line of olderAssistantSectionLines) {
-      parts.push(line);
-    }
-
-    // Last N assistant turns verbatim
-    parts.push("");
-    parts.push(`### Recent Assistant Turns (Last ${verbatimLimit} Verbatim)`);
-    if (verbatimAssistantMessages.length === 0) {
-      parts.push("(No prior assistant responses.)");
-    } else {
-      for (const msg of verbatimAssistantMessages) {
-        const statusTag = msg.status === "interrupted" ? " [interrupted]" : "";
-        const content =
-          maxCharsPerMessage !== null && msg.text.length > maxCharsPerMessage
-            ? `${msg.text.slice(0, maxCharsPerMessage)}… [truncated; see spilled transcript]`
-            : msg.text;
-        parts.push(`- [turn=${msg.turnId}${statusTag}] ${content}`);
-      }
-    }
-
-    if (htmlLines.length > 0) {
-      parts.push("", "### HTML artifacts (metadata only)");
-      for (let i = spillNotice ? omittedHtml : 0; i < htmlLines.length; i++) {
-        parts.push(htmlLines[i] as string);
-      }
-    }
-
-    // Tool call history summary
-    parts.push("");
-    parts.push("### Tool Call History");
-    if (summarizedToolLines.length === 0) {
-      parts.push("(No tool calls recorded.)");
-    } else {
-      const startIdx =
-        maxCharsPerMessage !== null ? Math.max(0, summarizedToolLines.length - 25) : 0;
-      if (startIdx > 0) {
-        parts.push(`(${startIdx} earlier tool calls omitted; see spilled transcript)`);
-      }
-      for (let i = startIdx; i < summarizedToolLines.length; i += 1) {
-        parts.push(summarizedToolLines[i] as string);
-      }
-    }
-
-    return parts.join("\n");
-  };
-
-  const maxDigestChars = input.maxDigestChars ?? DEFAULT_MAX_DIGEST_CHARS;
-  const fullDigest = buildDigestText(null, null);
+  const maxDigestChars = Math.max(0, input.maxDigestChars ?? DEFAULT_MAX_DIGEST_CHARS);
+  const line = (m: RehydrationMessageEntry) =>
+    `- [turn=${m.turnId}${m.role === "assistant" && m.status === "interrupted" ? " [interrupted]" : ""}] ${m.text}`;
+  const usersTitle = "### User Messages (Verbatim)";
+  const recentTitle = `### Recent Assistant Turns (Last ${verbatimLimit} Verbatim)`;
+  const recent = verbatimAssistantMessages.map(line);
+  const artifacts = "### HTML artifacts (metadata only)";
+  const tools = "### Tool Call History";
+  const fullDigest = [
+    usersTitle,
+    ...(userMessages.length ? userMessages.map(line) : ["(No prior user messages.)"]),
+    ...olderAssistantSectionLines,
+    "",
+    recentTitle,
+    ...(recent.length ? recent : ["(No prior assistant responses.)"]),
+    ...(htmlLines.length ? ["", artifacts, ...htmlLines] : []),
+    "",
+    tools,
+    ...(summarizedToolLines.length ? summarizedToolLines : ["(No tool calls recorded.)"]),
+  ].join("\n");
 
   if (fullDigest.length <= maxDigestChars) {
     return {
@@ -803,21 +771,102 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     ? `> Transcript exceeded inline budget (${fullDigest.length} > ${maxDigestChars} chars). Full transcript spilled to: ${spillPath}`
     : `> Transcript exceeded inline budget (${fullDigest.length} > ${maxDigestChars} chars) and was compacted.`;
 
-  // Compute deterministic per-message clip budget so the compacted digest fits cleanly inside maxDigestChars
-  const totalDisplayedMsgs = Math.max(1, userMessages.length + verbatimAssistantMessages.length);
-  const overheadAllowance = 1_200;
-  const perMsgBudget = Math.max(
-    120,
-    Math.floor(Math.max(400, maxDigestChars - overheadAllowance) / totalDisplayedMsgs),
-  );
-  let compacted = buildDigestText(perMsgBudget, spillNotice);
-  if (compacted.length > maxDigestChars) {
-    const hardSlice = Math.max(0, maxDigestChars - 64);
-    compacted = `${compacted.slice(0, hardSlice)}\n... [compacted; see spilled transcript]`;
+  const instructions: string[] = [];
+  const background: RehydrationMessageEntry[] = [];
+  const groups = new Map<string, { first: string; last: string; count: number }>();
+  for (const msg of userMessages) {
+    const kind = msg.triggerKind ?? "user";
+    if (kind === "user" || (input.role === "worker" && kind === "coordinator_steer")) {
+      instructions.push(line(msg));
+      continue;
+    }
+    background.push(msg);
+    const group = groups.get(kind) ?? { first: msg.turnId, last: msg.turnId, count: 0 };
+    group.last = msg.turnId;
+    group.count++;
+    groups.set(kind, group);
   }
-
+  const header = [spillNotice, htmlNotice, usersTitle, recentTitle].filter(Boolean).join("\n");
+  let left = maxDigestChars - header.length;
+  const counts = Array.from(
+    groups,
+    ([kind, g]) => `- ${kind}: ${g.count} (turns ${g.first}..${g.last})`,
+  );
+  const omitted = (n: number, what: string) =>
+    n > 0 ? `(${n} earlier ${what} omitted; see spilled transcript)` : "";
+  const reserve = (text: string) => {
+    if (!text || text.length + 1 > left) return "";
+    left -= text.length + 1;
+    return text;
+  };
+  // 各必須行の最低枠を先に確保し、余りを最新の応答から配分する。
+  const latest = instructions.at(-1);
+  const required = [...recent, ...(latest ? [latest] : [])];
+  const minimum = Math.min(256, Math.floor(Math.max(0, left) / (required.length + 1)));
+  const sizes = required.map((t) => Math.min(t.length + 1, minimum));
+  left -= sizes.reduce((a, b) => a + b, 0);
+  const userReserve = reserve(omitted(instructions.length - 1, "user messages"));
+  const stats = reserve(counts.length ? ["### Background wakeups", ...counts].join("\n") : "");
+  function expand(i: number) {
+    const value = required[i] ?? "";
+    const size = Math.min(value.length + 1, (sizes[i] ?? 0) + left);
+    left -= size - (sizes[i] ?? 0);
+    return excerpt(value, size - 1);
+  }
+  const answers: string[] = [];
+  for (let i = recent.length - 1; i >= 0; i--) answers.push(expand(i));
+  const chosen = latest ? [expand(recent.length)] : [];
+  for (let i = instructions.length - 2; i >= 0; i--) {
+    const row = reserve(instructions[i] ?? "");
+    if (!row) break;
+    chosen.push(row);
+  }
+  if (userReserve) left += userReserve.length + 1;
+  const skipped = reserve(omitted(instructions.length - chosen.length, "user messages"));
+  function tail(title: string, rows: string[], what: string, limit = rows.length) {
+    if (!rows.length) return "";
+    const entries: string[] = [];
+    let room = left - title.length - 1;
+    for (let i = rows.length - 1; i >= 0 && entries.length < limit; i--) {
+      const row = rows[i] ?? "";
+      if (row.length + 1 + (what && i ? omitted(i, what).length + 1 : 0) > room) break;
+      room -= row.length + 1;
+      entries.push(row);
+    }
+    const note = what ? omitted(rows.length - entries.length, what) : "";
+    return reserve([title, note, ...entries.reverse()].filter(Boolean).join("\n"));
+  }
+  const extra = [
+    tail(tools, summarizedToolLines, "tool calls", 25),
+    tail(artifacts, htmlLines.slice(-25), ""),
+    tail(
+      olderAssistantSectionLines[1] ?? "",
+      olderAssistantSectionLines.slice(2),
+      "assistant summaries",
+    ),
+    stats,
+    stats
+      ? tail(
+          "Recent wakeups",
+          background.slice(-3).map((m) => excerpt(line(m).replace(/\s+/g, " "), 160)),
+          "",
+        )
+      : "",
+  ];
+  const body = [
+    spillNotice,
+    htmlNotice,
+    usersTitle,
+    skipped,
+    ...chosen.reverse(),
+    recentTitle,
+    ...answers.reverse(),
+    ...extra,
+  ]
+    .filter(Boolean)
+    .join("\n");
   return {
-    sectionBody: compacted,
+    sectionBody: header.length > maxDigestChars ? excerpt(header, maxDigestChars) : body,
     spilled: true,
     spillContent,
     spillFilePath: spillPath,
@@ -874,7 +923,7 @@ export function composeRehydrationPacket(input: RehydrationPacketInput): Compose
   const trimmedTaskDef = input.taskDefinition?.trim() ?? "";
   taskLines.push(
     trimmedTaskDef.length > 0
-      ? trimmedTaskDef
+      ? excerpt(trimmedTaskDef, DEFAULT_MAX_DIGEST_CHARS)
       : "(No explicit task definition recorded; follow the user messages below.)",
   );
   if (input.acceptanceCriteria && input.acceptanceCriteria.length > 0) {

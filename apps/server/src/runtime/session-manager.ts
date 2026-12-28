@@ -8,7 +8,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +71,7 @@ import {
   isHidden,
   isPermissionMode,
   isPlaceholderToolSummary,
+  isTrashExpired,
   matchesExtraAllowedCommands,
   normalizeToolCallDisplay,
   type PermissionEscalationCode,
@@ -177,6 +178,7 @@ import type { EngineUsageService } from "./engine-usage-service.js";
 import type { InboxScheduler } from "./inbox-scheduler.js";
 import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
+import { RehydrationFiles } from "./rehydration-files.js";
 import { ActiveReviewTargetError, resolveReviewTarget } from "./review-target.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
@@ -1782,6 +1784,24 @@ export function binaryStartupFailure(error: unknown, initializing: boolean, stde
   );
 }
 
+export function launchFailureNotice(
+  threadId: string,
+  exitCode: number | null,
+  workerTrust: TrustLevel,
+  sourceTrust?: TrustLevel,
+) {
+  const code =
+    exitCode === null
+      ? "worktree_creation_failed"
+      : `setup_script_failed exitCode=${Number(exitCode)}`;
+  return {
+    kind: "worker_question",
+    wakes: true,
+    trustLevel: sourceTrust === "untrusted" ? "untrusted" : workerTrust,
+    summary: `${code} workerThreadId=${threadId}`,
+  } as const;
+}
+
 export class SessionManager {
   private readonly startupTargets = new WeakMap<AcpSessionClient, readonly Target[]>();
   private readonly checkedSessions = new WeakSet<SessionHandle>();
@@ -1839,6 +1859,7 @@ export class SessionManager {
   readonly folderWriters = new FolderTurnLocks();
   private readonly authChanges = new Map<EngineId, Promise<void>>();
   private readonly sessionUsers = new Map<string, EngineId>();
+  private readonly transcripts: RehydrationFiles;
   private readonly activeTurns = new Map<string, ActiveTurnContext>();
   private readonly conflictDetectionGen = new Map<string, number>();
   private conflictDetectionSeq = 0;
@@ -2009,6 +2030,7 @@ export class SessionManager {
           }
         },
       });
+    this.transcripts = new RehydrationFiles(join(this.dataDir, "rehydration"));
     this.diffBlobRegistry =
       options.diffBlobRegistry ??
       new DiffBlobRegistry({
@@ -2069,7 +2091,20 @@ export class SessionManager {
       }
       if (this.activeTurns.size === 0 && this.commandQueue.getActiveTurnCount() === 0) {
         try {
-          this.mainDb.runPeriodicMaintenance({ now: this.now() });
+          const now = this.now();
+          this.mainDb.runPeriodicMaintenance({ now });
+          void this.transcripts
+            .maintain((id) => {
+              const state = this.commandQueue.getState();
+              const thread = state.threads[id];
+              if (!thread) return false;
+              return [
+                thread.library,
+                state.projects[thread.projectId]?.library,
+                thread.arenaGroupId ? state.arenas[thread.arenaGroupId]?.library : undefined,
+              ].some((lib) => lib && isTrashExpired(lib, now));
+            })
+            .catch((err) => console.warn("Transcript maintenance failed", err));
         } catch {
           // Best-effort idle maintenance must never interrupt daemon operation
         }
@@ -3945,9 +3980,16 @@ export class SessionManager {
             : event.payload.target.kind === "project"
               ? this.commandQueue.getThreadIdsForProject(event.projectId)
               : event.payload.target.kind === "arena"
-                ? []
+                ? event.payload.operation === "delete"
+                  ? (result.state.arenas[event.payload.target.arenaGroupId]?.workerThreadIds ?? [])
+                  : []
                 : [event.payload.target.threadId];
         for (const id of ids) {
+          if (event.eventType === "LibraryItemChanged" && event.payload.operation === "delete") {
+            void this.transcripts
+              .remove(id)
+              .catch((err) => console.warn("Transcript cleanup failed", err));
+          }
           this.udsMcpServer?.revokeThreadTokens(id);
           if (event.eventType === "LibraryItemChanged") {
             this.workerFinishCalledThreads.delete(id);
@@ -4491,11 +4533,11 @@ export class SessionManager {
           created.setupExitCode !== undefined &&
           created.setupExitCode !== 0
         ) {
-          await this.notifySetupScriptFailure(
+          await this.notifyLaunchFailure(
             request.projectId,
             request.workerThreadId,
-            worker.title || request.workerThreadId,
             created.setupExitCode,
+            request.reason === "untrusted_approval" ? "untrusted" : request.trustLevel,
           );
         }
         return { worktree, outcome: "ready" };
@@ -4505,17 +4547,17 @@ export class SessionManager {
           this.scheduleQueuedWorkerRetry(request.projectId);
           return { worktree: null, outcome: "aborted" };
         }
-        const detail = err instanceof Error ? err.message : String(err);
+        console.warn("Worktree creation failed", err);
         try {
           this.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
         } catch {
           // ignore
         }
-        await this.notifyWorktreeCreationFailure(
+        await this.notifyLaunchFailure(
           request.projectId,
           request.workerThreadId,
-          worker.title || request.workerThreadId,
-          detail,
+          null,
+          request.reason === "untrusted_approval" ? "untrusted" : request.trustLevel,
         );
         await this.markWorkerTaskFailed(request.projectId, request.taskId);
         return { worktree: null, outcome: "failed" };
@@ -4821,13 +4863,12 @@ export class SessionManager {
         } catch {
           // ignore
         }
-        const unavailableReason =
-          "Isolated Arena worktree is unavailable; refusing to run worker on main checkout";
-        await this.notifyWorktreeCreationFailure(
+
+        await this.notifyLaunchFailure(
           request.projectId,
           request.workerThreadId,
-          worker.title || request.workerThreadId,
-          unavailableReason,
+          null,
+          request.reason === "untrusted_approval" ? "untrusted" : request.trustLevel,
         );
         await this.markWorkerTaskFailed(request.projectId, request.taskId);
         return false;
@@ -4952,16 +4993,18 @@ export class SessionManager {
     }
   }
 
-  private async notifyWorktreeCreationFailure(
+  private async notifyLaunchFailure(
     projectId: string,
     threadId: string,
-    threadTitle: string,
-    detail: string,
+    exitCode: number | null,
+    sourceTrust?: TrustLevel,
   ): Promise<void> {
     if (this.shuttingDown) {
       return;
     }
     const state = this.commandQueue.getState();
+    const worker = state.threads[threadId];
+    if (worker?.role !== "worker" || worker.projectId !== projectId) return;
     const coord = this.commandQueue.getCoordinatorThreadForProject(projectId);
     if (!coord) {
       return;
@@ -4974,47 +5017,14 @@ export class SessionManager {
           projectId,
           threadId: coord.id,
           itemId: this.nextId(),
-          kind: "worker_question",
           refId: threadId,
-          refRev: state.threads[threadId]?.revision ?? 0,
-          wakes: false,
-          trustLevel: "trusted",
-          summary: `Worktree creation failed for "${threadTitle}": ${detail}`,
-        },
-      });
-    } catch {
-      // Ignore if coordinator/project unavailable
-    }
-  }
-
-  private async notifySetupScriptFailure(
-    projectId: string,
-    threadId: string,
-    threadTitle: string,
-    exitCode: number,
-  ): Promise<void> {
-    if (this.shuttingDown) {
-      return;
-    }
-    const state = this.commandQueue.getState();
-    const coord = this.commandQueue.getCoordinatorThreadForProject(projectId);
-    if (!coord) {
-      return;
-    }
-    try {
-      await this.commandQueue.enqueue({
-        source: "runtime",
-        command: {
-          type: "EnqueueInboxItem",
-          projectId,
-          threadId: coord.id,
-          itemId: this.nextId(),
-          kind: "worker_question",
-          refId: threadId,
-          refRev: state.threads[threadId]?.revision ?? 0,
-          wakes: false,
-          trustLevel: "trusted",
-          summary: `Worktree setup script failed (exit code ${exitCode}) for "${threadTitle}"; worktree kept without completed setup.`,
+          refRev: worker.revision,
+          ...launchFailureNotice(
+            threadId,
+            exitCode,
+            resolveThreadTrustLevel(state, threadId),
+            sourceTrust,
+          ),
         },
       });
     } catch {
@@ -5052,6 +5062,7 @@ export class SessionManager {
             "failed",
             `Repository ${repoId} or thread ${threadId} unavailable`,
           );
+          await this.notifyLaunchFailure(projectId, threadId, null);
           return null;
         }
 
@@ -5123,12 +5134,7 @@ export class SessionManager {
         if ("setupExitCode" in created && created.setupExitCode !== 0) {
           const setupDetail = `worktree setup script exited with code ${created.setupExitCode}`;
           this.safeUpdateOutboxStatus(effect.id, "failed", setupDetail);
-          await this.notifySetupScriptFailure(
-            projectId,
-            threadId,
-            thread.title,
-            created.setupExitCode,
-          );
+          await this.notifyLaunchFailure(projectId, threadId, created.setupExitCode);
           return worktree;
         }
         this.safeUpdateOutboxStatus(effect.id, "done", null);
@@ -5149,6 +5155,7 @@ export class SessionManager {
         }
         const detail = err instanceof Error ? err.message : String(err);
         this.safeUpdateOutboxStatus(effect.id, "failed", detail);
+        await this.notifyLaunchFailure(projectId, threadId, null);
         return null;
       } finally {
         this.pendingWorktrees.delete(threadId);
@@ -5931,6 +5938,9 @@ export class SessionManager {
       await Promise.all(turnCtx.folderPermissionTasks);
       this.sessionUsers.delete(turnId);
       this.folderWriters.release(turnId);
+      await this.transcripts
+        .release(threadId, turnId)
+        .catch((err) => console.warn("Transcript cleanup failed", err));
       turnCtx.finished = true;
       turnCtx.budgetTimer?.dispose();
       turnCtx.budgetTimer = null;
@@ -6130,7 +6140,7 @@ export class SessionManager {
             },
           });
         }
-        await this.notifyWorktreeCreationFailure(projectId, threadId, thread.title, reason);
+        await this.notifyLaunchFailure(projectId, threadId, null);
         this.safeDeleteJournalByTurn(turnId);
         this.safeUpdateOutboxStatus(outboxId, "failed", reason);
         return;
@@ -7586,7 +7596,16 @@ export class SessionManager {
         }
       }
 
-      const firstUserMessage = priorMessages.find((m) => m.role === "user");
+      const triggers = this.mainDb.listTurnTriggers(thread.id);
+      if (session.needsParentHistory && thread.parentThreadId) {
+        for (const [id, kind] of this.mainDb.listTurnTriggers(thread.parentThreadId))
+          triggers.set(id, kind);
+      }
+      const firstUserMessage = priorMessages.find(
+        (m) =>
+          m.role === "user" &&
+          (thread.role === "worker" || (triggers.get(m.turnId) ?? "user") === "user"),
+      );
       const checkpointRef =
         thread.latestCheckpointRef ??
         (thread.role === "worker" && thread.repoId ? previousTurn?.endCheckpointRef : null) ??
@@ -7608,12 +7627,7 @@ export class SessionManager {
         ]);
       }
 
-      const spillFilePath = join(
-        this.dataDir,
-        "rehydration",
-        `${thread.id}-gen${session.generation}.txt`,
-      );
-
+      const spillFilePath = this.transcripts.path(thread.id, session.generation);
       const composedPacket = composeRehydrationPacket({
         threadId: thread.id,
         threadTitle: contextStart > 0 ? "Chat" : thread.title,
@@ -7629,6 +7643,7 @@ export class SessionManager {
         contextSnapshotText: sharedContext.snapshotText,
         taskDefinition: firstUserMessage?.text ?? (contextStart > 0 ? null : thread.title),
         messages: priorMessages.map((m) => ({
+          triggerKind: triggers.get(m.turnId) ?? "user",
           id: m.id,
           turnId: m.turnId,
           role: m.role,
@@ -7671,8 +7686,12 @@ export class SessionManager {
       });
 
       if (composedPacket.spilled && composedPacket.spillContent && composedPacket.spillFilePath) {
-        await mkdir(dirname(composedPacket.spillFilePath), { recursive: true });
-        await writeFile(composedPacket.spillFilePath, composedPacket.spillContent, "utf8");
+        await this.transcripts.save(
+          thread.id,
+          turnId,
+          session.generation,
+          composedPacket.spillContent,
+        );
       }
 
       rehydrationPacket = composedPacket.packet;

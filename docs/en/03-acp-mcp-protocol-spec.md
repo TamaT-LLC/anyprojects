@@ -234,7 +234,7 @@ Because `codex-acp` and `grok` lack `systemPrompt` capability, use three channel
 On engine change, `session/resume` expiry or cross-engine `/fork`, deterministically compose five sections from `main.db` and Git Checkpoint Ref without LLM calls for the first new-session prompt.
 1. **Role Contract and Shared Context Snapshot** pinned to a version
 2. **Task Definition** with original instructions and acceptance criteria
-3. **Conversation Digest** with all user messages verbatim, assistant messages verbatim for the last three turns and earlier `checkpoint` summaries, and only tool names and target paths for calls. Write logs exceeding engine token limits to temporary files and reference by path.
+3. **Conversation Digest** keeps user messages, the last three assistant turns, older checkpoint summaries and tool history inline up to 24,000 characters. On overflow, reserve recent replies and the latest human instructions (including Worker `coordinator_steer`) newest first, then display them chronologically. Group background inputs by trigger and turn range. Coordinator and Chat task definitions exclude background inputs. Keep both ends of oversized messages. Store transcripts under `rehydration/` (0700, files 0600), retaining the latest two generations per thread plus active references. Remove them on permanent deletion.
 4. **Filesystem State** with `git diff <base_commit>...<latest_checkpoint_ref> --stat` and current uncommitted `git status --short`
 5. **Resume Instruction** with latest `checkpoint.nextSteps` and, after interruption, an explicit instruction to check `git status` and current files before continuing
 

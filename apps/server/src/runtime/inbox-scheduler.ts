@@ -22,7 +22,7 @@ export function selectAutonomousBatch(items: readonly CoordinatorInboxItem[]) {
 }
 
 export const DEFAULT_INBOX_DEBOUNCE_MS = 500;
-export const DEFAULT_QUESTION_BATCH_WINDOW_MS = 15_000;
+export const DEFAULT_QUESTION_BATCH_WINDOW_MS = 10_000;
 export const RESPOND_TO_USER_FIRST_DIRECTIVE =
   "Respond to the user first. Address the user's message directly before acting on the pending inbox notifications.";
 
@@ -35,9 +35,11 @@ export interface InboxSchedulerOptions {
   /** Debounce window before launching an autonomous inbox batch turn (default: 500ms). */
   readonly debounceMs?: number;
   /**
-   * Batch window to hold `worker_question` wakeups while sibling workers are still running
-   * so concurrent questions can be compressed together (default: 15_000ms; 0 disables batching).
+   * Batch window to hold `worker_finished` wakeups while sibling workers are still running
+   * so concurrent completions can be compressed together (default: 10_000ms; 0 disables batching).
    */
+  readonly completionWindowMs?: number;
+  /** 既存の設定名も受け付ける。 */
   readonly questionBatchWindowMs?: number;
   /** Optional hook waiting for a cancelled ACP turn to settle before launching the interrupting turn. */
   readonly waitForTurnSettled?: (threadId: string, timeoutMs?: number) => Promise<void>;
@@ -88,7 +90,7 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
 export class InboxScheduler {
   private readonly commandQueue: CommandQueue;
   private readonly debounceMs: number;
-  private readonly questionBatchWindowMs: number;
+  private readonly completionWindowMs: number;
   private waitForTurnSettled: ((threadId: string, timeoutMs?: number) => Promise<void>) | undefined;
   private readonly isSafeMode: () => boolean;
   private canDispatchAutonomousTurn: (() => boolean) | undefined;
@@ -96,7 +98,7 @@ export class InboxScheduler {
 
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly questionBatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly completionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
   private readonly priorityDirectiveByTurn = new Map<string, string>();
   private readonly turnDeliveryPromises = new Map<string, Promise<void>>();
@@ -123,9 +125,11 @@ export class InboxScheduler {
     this.failureMs = options.failureCoalesceMs ?? 0;
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
-    this.questionBatchWindowMs = Math.max(
+    this.completionWindowMs = Math.max(
       0,
-      options.questionBatchWindowMs ?? DEFAULT_QUESTION_BATCH_WINDOW_MS,
+      options.completionWindowMs ??
+        options.questionBatchWindowMs ??
+        DEFAULT_QUESTION_BATCH_WINDOW_MS,
     );
     this.waitForTurnSettled = options.waitForTurnSettled;
     this.isSafeMode = options.isSafeMode ?? (() => false);
@@ -370,10 +374,10 @@ export class InboxScheduler {
     this.debounceTimers.clear();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
-    for (const timer of this.questionBatchTimers.values()) {
+    for (const timer of this.completionTimers.values()) {
       clearTimeout(timer);
     }
-    this.questionBatchTimers.clear();
+    this.completionTimers.clear();
     for (const queue of this.queuedUserPrompts.values()) {
       for (const entry of queue) {
         entry.reject(new Error("InboxScheduler closed before queued user prompt could run"));
@@ -470,11 +474,11 @@ export class InboxScheduler {
     });
   }
 
-  private clearQuestionBatchTimer(threadId: string): void {
-    const existing = this.questionBatchTimers.get(threadId);
+  private clearCompletionTimer(threadId: string): void {
+    const existing = this.completionTimers.get(threadId);
     if (existing !== undefined) {
       clearTimeout(existing);
-      this.questionBatchTimers.delete(threadId);
+      this.completionTimers.delete(threadId);
     }
   }
 
@@ -489,7 +493,7 @@ export class InboxScheduler {
       clearTimeout(existing);
       this.debounceTimers.delete(threadId);
     }
-    this.clearQuestionBatchTimer(threadId);
+    this.clearCompletionTimer(threadId);
   }
 
   private countRunningWorkersInProject(
@@ -501,7 +505,11 @@ export class InboxScheduler {
       if (
         thread.projectId === projectId &&
         thread.role === "worker" &&
-        thread.status === "running"
+        thread.status === "running" &&
+        !thread.readOnly &&
+        thread.origin !== "btw" &&
+        thread.finishSummary === null &&
+        !isHidden(thread)
       ) {
         running += 1;
       }
@@ -547,12 +555,6 @@ export class InboxScheduler {
         const thread = result.state.threads[event.payload.threadId];
         if (thread?.role === "coordinator") {
           this.onCoordinatorIdle(event.projectId, thread.id);
-        } else if (thread?.role === "worker") {
-          for (const coord of this.commandQueue.getCoordinatorThreadsForProject(event.projectId)) {
-            if (this.questionBatchTimers.has(coord.id)) {
-              this.scheduleOrEvaluateCoordinator(event.projectId, coord.id);
-            }
-          }
         }
       } else if (event.eventType === "AutonomousLoopResumed") {
         const coord =
@@ -561,6 +563,17 @@ export class InboxScheduler {
         if (coord) {
           this.scheduleOrEvaluateCoordinator(event.projectId, coord.id);
         }
+      }
+    }
+    // finish、失敗、キャンセル、アーカイブのどの経路でも最後の兄弟を検出する。
+    for (const id of this.completionTimers.keys()) {
+      const project = result.state.threads[id]?.projectId;
+      if (
+        project &&
+        result.events.some((e) => e.projectId === project) &&
+        !this.countRunningWorkersInProject(result.state, project)
+      ) {
+        this.scheduleOrEvaluateCoordinator(project, id);
       }
     }
   }
@@ -648,46 +661,61 @@ export class InboxScheduler {
       return;
     }
 
-    const hasUrgentNonQuestion = pendingWaking.some((item) => item.kind !== "worker_question");
-    const runningWorkers = this.countRunningWorkersInProject(state, projectId);
-
-    if (this.questionBatchWindowMs > 0 && !hasUrgentNonQuestion && runningWorkers > 0) {
-      if (this.questionBatchTimers.has(threadId)) {
-        return;
-      }
-      // untrusted の先着で開いた短い窓が trusted の質問待ちを打ち切らないようにする。
-      this.clearDebounceTimer(threadId);
-      const timer = setTimeout(() => {
-        this.questionBatchTimers.delete(threadId);
-        void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
-      }, this.questionBatchWindowMs);
-      timer.unref();
-      this.questionBatchTimers.set(threadId, timer);
-      return;
-    }
-
-    if (this.questionBatchTimers.has(threadId) && runningWorkers === 0) {
-      this.clearDebounceTimer(threadId);
-      void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
-      return;
-    }
-
-    if (this.questionBatchTimers.has(threadId)) {
-      this.clearQuestionBatchTimer(threadId);
-    }
-
-    if (pendingWaking.some((i) => i.kind !== "subscription")) this.clearDebounceTimer(threadId);
-    // Open (or keep open) the debounce window
-    if (this.debounceTimers.has(threadId)) {
-      return;
-    }
-
+    const trusted = pendingWaking.filter((i) => i.trustLevel === "trusted");
+    const items = trusted.length ? trusted : pendingWaking;
+    const urgent = items.filter(
+      (i) => i.kind !== "worker_finished" || this.advancesPlan(state, threadId, i.refId),
+    );
+    const waiting = this.completionTimers.has(threadId);
+    const group =
+      !urgent.length &&
+      this.completionWindowMs > 0 &&
+      this.countRunningWorkersInProject(state, projectId) > 0;
+    if (group && waiting) return;
+    if (!group && this.debounceTimers.has(threadId)) return;
+    const now = this.commandQueue.currentTime();
+    const oldest = (urgent.length ? urgent : items).reduce(
+      (time, item) => Math.min(time, item.receivedAt ?? now),
+      now,
+    );
+    const delay =
+      waiting && !urgent.length
+        ? 0
+        : Math.max(0, oldest + (group ? this.completionWindowMs : this.debounceMs) - now);
+    this.clearDebounceTimer(threadId);
+    const timers = group ? this.completionTimers : this.debounceTimers;
     const timer = setTimeout(() => {
-      this.debounceTimers.delete(threadId);
+      timers.delete(threadId);
       void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
-    }, this.debounceMs);
+    }, delay);
     timer.unref();
-    this.debounceTimers.set(threadId, timer);
+    timers.set(threadId, timer);
+  }
+
+  private advancesPlan(
+    state: ReturnType<CommandQueue["getState"]>,
+    coordinator: string,
+    worker: string,
+  ) {
+    return Object.values(state.executionPlans).some((plan) => {
+      if (
+        plan.coordinatorThreadId !== coordinator ||
+        (plan.status !== "running" && plan.status !== "completed")
+      )
+        return false;
+      const nodes = state.executionPlanNodes[plan.id] ?? [];
+      const node = nodes.find((n) => n.assignedThreadId === worker);
+      if (!node) return false;
+      const done = new Set(
+        nodes.filter((n) => n.status === "verified" || n === node).map((n) => n.nodeId),
+      );
+      return (
+        done.size === nodes.length ||
+        nodes.some(
+          (n) => n.dependsOn.includes(node.nodeId) && n.dependsOn.every((id) => done.has(id)),
+        )
+      );
+    });
   }
 
   private async executeTriage(

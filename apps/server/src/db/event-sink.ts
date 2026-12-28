@@ -2396,14 +2396,15 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           item.createdSeq > 0 ? item.createdSeq : eventSeq,
           item.summary ?? null,
         );
-        if (item.subscriptionId || item.scheduledBy)
+        const workerNotice = item.kind === "worker_question" || item.kind === "worker_finished";
+        if (item.subscriptionId || item.scheduledBy || workerNotice)
           this.db.writer.prepare("UPDATE coordinator_inbox SET trigger_json=? WHERE id=?").run(
             JSON.stringify({
               subscriptionId: item.subscriptionId,
               scheduledBy: item.scheduledBy,
               causeKey: item.causeKey,
               receivedSource: item.receivedSource,
-              receivedAt: item.receivedAt,
+              receivedAt: item.receivedAt ?? (workerNotice ? event.createdAt : undefined),
               coalescedFromIds: item.coalescedFromIds,
               failure: item.failure,
             }),

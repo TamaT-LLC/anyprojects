@@ -383,6 +383,74 @@ describe("composeRehydrationPacket", () => {
     expect(full.packet).not.toContain("earlier HTML artifacts omitted");
   });
 
+  it.each(["worker", "coordinator"] as const)(
+    "1500 ターンでも最新の指示と応答を保護する %s",
+    (role) => {
+      const turns = Array.from({ length: 1500 }, (_, i) => i);
+      const messages = turns.flatMap((i) => {
+        const turnId = String(i);
+        const triggerKind =
+          i % 15 === 0 ? "user" : role === "worker" ? "coordinator_steer" : "inbox";
+        const base = { turnId, status: "complete", triggerKind } as const;
+        return [
+          {
+            ...base,
+            id: `u${i}`,
+            ordinal: i * 2,
+            role: "user" as const,
+            text: `${triggerKind === "inbox" ? "[Inbox Batch]" : "指示"}${i} ${"あ".repeat(300)}`,
+          },
+          {
+            ...base,
+            id: `a${i}`,
+            ordinal: i * 2 + 1,
+            role: "assistant" as const,
+            text: `回答${i} ${"い".repeat(200)}`,
+          },
+        ];
+      });
+      const input = {
+        threadId: "th",
+        threadTitle: "test",
+        role,
+        generation: 3,
+        targetEngine: "codex",
+        previousEngine: "claude",
+        reason: "engine_switch",
+        contractVersion: 1,
+        contextVersion: 1,
+        contextSnapshotText: null,
+        taskDefinition: "初回タスク",
+        messages,
+        toolCalls: turns.map((i) => ({
+          turnId: String(i),
+          ordinal: i,
+          toolName: "read",
+          toolKind: "read",
+          status: "completed" as const,
+          inputSummary: "test",
+        })),
+      } as const;
+      const result = composeRehydrationPacket(input);
+      const digest =
+        result.packet.split("## 3. Conversation Digest\n")[1]?.split("\n\n## 4.")[0] ?? "";
+      expect(result.packet).toContain("初回タスク");
+      expect(digest.length).toBeLessThanOrEqual(24000);
+      expect(digest).toContain(`指示${role === "worker" ? 1499 : 1485} ${"あ".repeat(300)}`);
+      for (const i of [1497, 1498, 1499]) expect(digest).toContain(`回答${i} ${"い".repeat(200)}`);
+      if (role === "coordinator") expect(digest).toContain("inbox: 1400");
+      expect(digest).toContain("earlier user messages omitted");
+      const huge = `先頭${"😀".repeat(30000)}末尾`;
+      const clipped = composeRehydrationPacket({
+        ...input,
+        taskDefinition: huge,
+        messages: messages.slice(-8).map((m) => ({ ...m, triggerKind: "user", text: huge })),
+      });
+      expect(clipped.packet.match(/末尾/g)).toHaveLength(5);
+      expect(clipped.packet).not.toMatch(/[\uD800-\uDFFF]/u);
+    },
+  );
+
   it("spills oversized transcripts deterministically and includes spillFilePath in the packet", () => {
     const hugeChunk = "X".repeat(2_500);
     const messages = [

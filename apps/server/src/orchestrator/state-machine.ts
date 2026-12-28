@@ -3954,7 +3954,10 @@ function applyEventsToState(
             idx.deliveredInboxByTurn.delete(prevItem.deliveredTurnId, prevItem.id);
           }
         }
-        target[item.id] = item;
+        target[item.id] =
+          item.kind === "worker_finished" || item.kind === "worker_question"
+            ? { ...item, receivedAt: item.receivedAt ?? event.createdAt }
+            : item;
         if (idx) {
           if (item.status === "pending") {
             idx.pendingInboxByThread.add(item.threadId, item.id);

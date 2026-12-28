@@ -664,7 +664,7 @@ Git の `reviewOf` は対象の停止を確認し、起動前に作業ツリー�
 | Coordinator の現在状態 | 到着イベント | スケジューラの動作 |
 | :--- | :--- | :--- |
 | `idle` | `wakes = 0` の通知（`/btw` 等） | `pending` として保存するのみ。ターンは起動しない |
-| `idle` | `wakes = 1` の Worker / System 通知 | 500ms デバウンス窓を開き、trusted の起床通知がある場合のみ trusted 項目をまとめる。外部の untrusted 項目は隔離トリアージに送り、主 Coordinator にはポインタも渡さない（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
+| `idle` | `wakes = 1` の Worker / System 通知 | 先着から500ms（兄弟実装 Worker が稼働中の通常完了だけは最大10秒、最後の兄弟停止時に即配送）で、trusted の起床通知がある場合のみ trusted 項目をまとめる。外部の untrusted 項目は隔離トリアージに送り、主 Coordinator にはポインタも渡さない（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
 | `idle` | ユーザー発話 | デバウンスなしで即座に `trusted` な `pending` 項目のみをマージしてターン起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず、保留する） |
 | `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、`trusted` な `pending` 項目のみをマージしユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず保留する。待機中に daemon が drain へ入った場合はターンを開始せずキューへ保留） |
 | `running` (`trigger_kind == 'user'`) | ユーザー発話 | キューに積み、現ターン完了直後に次ターンを起動（UI に明示的な `[Interrupt & Send Now]` ボタンも併設） |

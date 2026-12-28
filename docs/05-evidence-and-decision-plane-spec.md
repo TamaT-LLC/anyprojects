@@ -301,7 +301,7 @@ Inbox・Permission Tray・Failover バナー・Arena 選択・Context Proposal �
 
 ### 4.2 決定論的バッチ集約と質問圧縮プロトコル（Phase 7.5）
 
-1. ステージ境界・短時間集約窓: Worker が `finish(needs_input)` を返した際、同一 Project（または同一 `ExecutionPlan` ステージ）内で他に `running` 中の兄弟 Worker が存在する場合、最大 `15s`（または全稼働兄弟のターン終了まで）の集約窓を設けてから Coordinator へ一括配送する。緊急の `permission` は遅延させない。
+1. Coordinator がアイドルなら、trusted の質問、起動失敗、ExecutionPlan の依存解除・最終完了は先着から500ms以内に配送する。通常の trusted 完了通知だけが実行中の兄弟実装 Worker を最古の受信から最大10秒待ち、最後の兄弟停止時に即配送する。単独なら500msとし、どちらの窓も延長しない。起動失敗は由来の信頼状態を保ち、失敗種別・終了コード・Worker ID のみを通知する。緊急の権限要求は遅延させない。
 2. 重複質問の集約と原子的回答伝播: Coordinator は複数 Worker からの質問を `escalate_decision` MCP ツールで1枚の `Decision(kind: "question", blockedThreadIds: [...])` に統合できる。`ResolveDecision` 実行時、全対象 Worker へ確定選択肢プリアンブルを注入して再開し、`full` / `local` 権限かつ `recordToDecisionsDoc: true` の場合のみ `SharedContext.decisions` に追記する。
 
 ---
