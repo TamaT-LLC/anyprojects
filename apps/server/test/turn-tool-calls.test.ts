@@ -189,3 +189,143 @@ describe("ターン終了時のツール呼び出し", () => {
     verify(command.type === "FailTurn" ? "failed" : "cancelled");
   });
 });
+
+it("同一内容の再登録は猶予を延長し、検証ログや preamble の保存サイズは制限しない", () => {
+  const { mainDb: db } = setup();
+  const text = "a".repeat(300000);
+  const { sha256 } = db.putBlob(text, "text/plain", 1);
+  db.putBlob(text, "text/plain", 1000);
+  db.putBlob(text, "text/plain", 10);
+  expect(db.pruneOrphanedBlobs({ now: 1010, olderThanMs: 20 })).toBe(0);
+  const preamble = db.putBlob(`p${text}`, "text/markdown", 1);
+  db.writer.prepare("UPDATE turns SET preamble_blob_sha256=? WHERE id='turn'").run(preamble.sha256);
+  db.writer
+    .prepare(`INSERT INTO workspace_verification_runs
+    (id,project_id,thread_id,turn_id,manifest_sha256,file_count,total_bytes,status,log_blob_sha256,started_at)
+    VALUES ('run','p','coord','turn','manifest',1,1,'queued',?,1)`)
+    .run(sha256);
+  db.runPeriodicMaintenance({ now: 2000, blobMaxAgeMs: 0 });
+  expect(db.getBlob(sha256)?.content.toString() === text).toBe(true);
+  expect(db.getBlob(preamble.sha256)?.content.toString() === `p${text}`).toBe(true);
+  expect(db.writer.pragma("auto_vacuum", { simple: true })).toBe(2);
+});
+
+it("出力の保持期限とセッション寿命を分離し、履歴の欠損参照を除く", () => {
+  const { mainDb: db, commit, start, dispatch } = setup();
+  const day = 86400000;
+  const now = 10 * day;
+  const sha = db.putBlob("old", "text/plain", 1).sha256;
+  const shared = db.putBlob("shared", "text/plain", 1).sha256;
+  for (const [toolCallId, outputBlobSha256] of [
+    ["ask_question", sha],
+    ["Agent Task", shared],
+  ] as const) {
+    commit({
+      type: "RecordToolCallCompleted",
+      ...turn,
+      toolCallId,
+      outputBlobSha256,
+      outputSummary: "summary",
+      status: "completed",
+    });
+  }
+  commit({ type: "CompleteTurn", ...turn });
+  commit({
+    type: "CreateThread",
+    projectId: "p",
+    threadId: "worker",
+    role: "worker",
+    origin: "spawned",
+    title: "Worker",
+    preferredEngine: "codex",
+    createWorktree: false,
+  });
+  const worker = { ...turn, threadId: "worker", turnId: "worker-turn" };
+  dispatch(worker);
+  start(worker, "live");
+  commit({
+    type: "RecordToolCallCompleted",
+    ...worker,
+    toolCallId: "live",
+    outputBlobSha256: shared,
+    status: "completed",
+  });
+  commit({ type: "CompleteTurn", ...worker });
+  const sql = db.writer;
+  sql.exec(
+    "INSERT INTO engine_sessions(id,thread_id,engine,generation,cli_version,status,created_at) SELECT id,id,'codex',1,'1','active',1 FROM threads",
+  );
+  const status = (id: string) =>
+    sql.prepare("SELECT status FROM engine_sessions WHERE id=?").pluck().get(id);
+  for (const state of ["idle", "completed"]) {
+    sql.prepare("UPDATE threads SET status=? WHERE id='worker'").run(state);
+    db.runPeriodicMaintenance({ now });
+    expect(status("worker")).toBe("active");
+  }
+  sql
+    .prepare("UPDATE threads SET status='archived',updated_at=? WHERE id='coord'")
+    .run(now - 7 * day);
+  db.runPeriodicMaintenance({ now });
+  expect(status("coord")).toBe("closed");
+  expect(db.getBlob(sha)).not.toBeNull();
+  db.runPeriodicMaintenance({ now: now + 1 });
+  expect(db.getBlob(sha)).toBeNull();
+  expect(db.getBlob(shared)).not.toBeNull();
+  expect(db.listToolCallsForThread("worker")[0]?.outputBlobSha256).toBe(shared);
+  for (const calls of [
+    db.listToolCallsForThread("coord"),
+    db.reconstructThreadHistoryUpToSeq("p", "coord", db.readLatestSeq("p")).toolCalls,
+  ]) {
+    expect(calls[0]).toMatchObject({ outputSummary: "summary", outputBlobSha256: null });
+  }
+  commit({
+    type: "ForkThread",
+    projectId: "p",
+    sourceThreadId: "coord",
+    newThreadId: "fork",
+    fromSeq: db.readLatestSeq("p"),
+    engine: "codex",
+    title: "Fork",
+  });
+  expect(db.writer.pragma("foreign_key_check")).toEqual([]);
+  commit({ type: "ArchiveWorkers", projectId: "p", threadIds: ["worker"] });
+  expect(status("worker")).toBe("closed");
+});
+
+it("旧 DB のセッション制約を移行してもターンの参照とモデルを保持する", () => {
+  const { mainDb: db } = setup();
+  const sql = db.writer;
+  const schema = String(
+    sql.prepare("SELECT sql FROM sqlite_schema WHERE name='engine_sessions'").pluck().get(),
+  );
+  sql.pragma("foreign_keys = OFF");
+  sql.exec(`DROP TABLE engine_sessions;
+ ${schema.replace(", 'closed'", "")};
+ INSERT INTO engine_sessions(id,thread_id,engine,model,generation,cli_version,status,created_at) VALUES('es','coord','codex','model',1,'1','active',1);
+ UPDATE turns SET engine_session_id='es';`);
+  db.close();
+  const migrated = new MainDb(db.dbPath);
+  try {
+    migrated.updateEngineSessionStatus("es", "closed");
+    expect(
+      migrated.writer.prepare("SELECT model,status FROM engine_sessions WHERE id='es'").get(),
+    ).toEqual({ model: "model", status: "closed" });
+    expect(migrated.writer.pragma("foreign_key_check")).toEqual([]);
+    expect(migrated.writer.pragma("foreign_keys", { simple: true })).toBe(1);
+  } finally {
+    migrated.close();
+  }
+});
+
+it("ゴミ箱の期限を過ぎても進行中のターンを保護し、終了後は指定件数ずつ回収する", () => {
+  const { mainDb: db, commit } = setup();
+  const sha = db.putBlob("log", "text/plain", 1).sha256;
+  db.writer.prepare("UPDATE tool_calls SET output_blob_sha256=?").run(sha);
+  db.writer.exec("UPDATE threads SET library_status='trashed', library_changed_at=1");
+  const expiry = 1 + 30 * 86400000;
+  expect(db.expireAgedToolOutputBlobs(expiry)).toBe(0);
+  commit({ type: "CompleteTurn", ...turn });
+  expect(db.expireAgedToolOutputBlobs(expiry - 1)).toBe(0);
+  expect(db.expireAgedToolOutputBlobs(expiry, 1)).toBe(1);
+  expect(db.pruneOrphanedBlobs({ now: expiry })).toBe(0);
+});

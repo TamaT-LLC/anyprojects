@@ -566,7 +566,7 @@ export class EventSink {
       `INSERT INTO tool_calls
          (id, thread_id, turn_id, acp_tool_call_id, tool_name, tool_kind,
           status, input_summary, output_summary, output_blob_sha256, ordinal, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT sha256 FROM blobs WHERE sha256=?), ?, ?)`,
     );
     this.stmtUpdateToolCallMetadata = w.prepare(
       `UPDATE tool_calls
@@ -579,7 +579,7 @@ export class EventSink {
       `UPDATE tool_calls
        SET status = ?,
            failure_attribution_json = ?, output_summary = ?,
-           output_blob_sha256 = ?,
+           output_blob_sha256 = (SELECT sha256 FROM blobs WHERE sha256=?),
            tool_name = COALESCE(?, tool_name),
            tool_kind = COALESCE(?, tool_kind),
            input_summary = COALESCE(?, input_summary)
@@ -1653,6 +1653,12 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       }
 
       case "ThreadStatusChanged": {
+        if (event.payload.status === "archived")
+          this.db.writer
+            .prepare(
+              "UPDATE engine_sessions SET status='closed' WHERE thread_id=? AND status='active'",
+            )
+            .run(event.payload.threadId);
         const updatedRow = this.stmtUpdateThreadStatus.get(
           event.payload.status,
           event.createdAt,

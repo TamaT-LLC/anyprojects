@@ -180,6 +180,7 @@ import { type Target, waitForMcp } from "./mcp-readiness.js";
 import { resolvedModel } from "./model-catalog.js";
 import { RehydrationFiles } from "./rehydration-files.js";
 import { ActiveReviewTargetError, resolveReviewTarget } from "./review-target.js";
+import { boundedToolOutput } from "./tool-output.js";
 
 const BLOB_INLINE_THRESHOLD_BYTES = 64 * 1024;
 const DEFAULT_PROMPT_TIMEOUT_MS = 20 * 60_000;
@@ -2105,15 +2106,15 @@ export class SessionManager {
               ].some((lib) => lib && isTrashExpired(lib, now));
             })
             .catch((err) => console.warn("Transcript maintenance failed", err));
-        } catch {
-          // Best-effort idle maintenance must never interrupt daemon operation
+        } catch (err) {
+          console.warn("Database maintenance failed", err);
         }
         try {
           if (this.journalDb.isIdle()) {
             this.journalDb.checkpointWal("TRUNCATE");
           }
-        } catch {
-          // Best-effort journal checkpoint
+        } catch (err) {
+          console.warn("Journal checkpoint failed", err);
         }
       }
       this.scheduleDbMaintenance();
@@ -5249,6 +5250,7 @@ export class SessionManager {
         const candidateBranchName = worktree?.branchName ?? fallbackBranchName;
         const preserveBranch = effect.payload.preserveBranch === true;
         try {
+          let checkpointSafe = !preserveBranch;
           if (preserveBranch && existsSync(targetWorktreePath)) {
             const cp = await this.gitCheckpoint.createCheckpointChecked({
               repoId: repo.id,
@@ -5257,6 +5259,7 @@ export class SessionManager {
               worktreePath: targetWorktreePath,
               message: `anyprojects: pre-archive safety checkpoint for ${threadId}`,
             });
+            checkpointSafe = cp.ok;
             if (!cp.ok) {
               this.safeUpdateOutboxStatus(
                 effect.id,
@@ -5271,6 +5274,19 @@ export class SessionManager {
             repoId: repo.id,
             worktreePath: targetWorktreePath,
             branchName: preserveBranch ? null : candidateBranchName,
+            cleanup: {
+              checkpointSafe,
+              root: join(this.dataDir, "worktrees"),
+              projectId,
+              isIdle: () =>
+                !this.activeTurns.has(threadId) &&
+                !this.sessions.has(threadId) &&
+                !this.disposingSessionByThread.has(threadId) &&
+                ![...this.deferredSessionDisposals.values()].some((handles) =>
+                  handles.some((handle) => handle.threadId === threadId),
+                ) &&
+                this.commandQueue.getActiveTurnsForThread(threadId).length === 0,
+            },
             pruneMergedBranchName: preserveBranch ? candidateBranchName : null,
             force: force ?? true,
           });
@@ -8978,7 +8994,7 @@ export class SessionManager {
             Buffer.byteLength(serialized, "utf8") > BLOB_INLINE_THRESHOLD_BYTES
           ) {
             outputBlobSha256 = this.mainDb.putBlob(
-              serialized,
+              boundedToolOutput(serialized),
               "application/json",
               this.now(),
             ).sha256;

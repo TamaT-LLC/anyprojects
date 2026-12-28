@@ -201,7 +201,7 @@ export type MaxRepairAttempts = 1 | 2 | 3;
 export const DEFAULT_PROJECT_AUTO_REPAIR_ENABLED = false;
 export const DEFAULT_PROJECT_MAX_REPAIR_ATTEMPTS: MaxRepairAttempts = 2;
 
-export type EngineSessionStatus = "active" | "superseded" | "expired" | "crashed";
+export type EngineSessionStatus = "closed" | "active" | "superseded" | "expired" | "crashed";
 
 export type PermissionMode = "standard" | "auto_worktree" | "auto_trusted";
 export const ALL_PERMISSION_MODES: readonly PermissionMode[] = [

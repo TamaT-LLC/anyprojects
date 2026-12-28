@@ -380,6 +380,22 @@ CREATE INDEX IF NOT EXISTS idx_elicitations_thread_created
 CREATE INDEX IF NOT EXISTS idx_elicitations_pending_thread
   ON elicitations(thread_id, created_at) WHERE status = 'pending';`;
 
+export const ENGINE_SESSIONS_SQL = `CREATE TABLE IF NOT EXISTS engine_sessions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine TEXT NOT NULL,
+  model TEXT,
+  acp_session_id TEXT,
+  generation INTEGER NOT NULL,
+  synced_through_seq INTEGER NOT NULL DEFAULT 0,
+  contract_version_injected INTEGER,
+  context_version_injected INTEGER,
+  cli_version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed', 'closed')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);`;
+
 export const MAIN_DB_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS avatar_assets (
  id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -508,21 +524,7 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
   PRIMARY KEY (thread_id, repo_id)
 );
 
-CREATE TABLE IF NOT EXISTS engine_sessions (
-  id TEXT PRIMARY KEY,
-  thread_id TEXT NOT NULL REFERENCES threads(id),
-  engine TEXT NOT NULL,
-  model TEXT,
-  acp_session_id TEXT,
-  generation INTEGER NOT NULL,
-  synced_through_seq INTEGER NOT NULL DEFAULT 0,
-  contract_version_injected INTEGER,
-  context_version_injected INTEGER,
-  cli_version TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
-  created_at INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
+${ENGINE_SESSIONS_SQL}
 
 CREATE TABLE IF NOT EXISTS turns (${TURNS_COLUMNS_SQL}
 );
