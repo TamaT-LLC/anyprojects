@@ -8,6 +8,18 @@ export function isControlKeyName(name: string): boolean {
   return name.toLowerCase() === "control.key";
 }
 
+export function isSecretRepositoryPath(path: string) {
+  const parts = path.toLowerCase().split("/");
+  return parts.some(
+    (name, index) =>
+      isControlKeyName(name) ||
+      /^(?:\.env.*|\.git|\.ssh|\.aws|\.netrc|\.npmrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-].*)?|(?:.*[-_.])?(?:credentials?|private[-_]?key|secrets?)(?:\.(?:json|ya?ml|toml|ini|txt|xml|conf))?|.*\.(?:key|pem|p12|pfx))$/.test(
+        name,
+      ) ||
+      (name === "config" && parts[index - 1] === ".kube"),
+  );
+}
+
 export function isWithinDirectory(path: string, dir: string): boolean {
   const rel = relative(dir, path);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);

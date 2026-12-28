@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { realpathSync, statSync } from "node:fs";
 import {
   access,
@@ -13,7 +14,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { createInterface } from "node:readline";
 import type {
   DiffFileEntry,
   DiffFileStatus,
@@ -25,6 +27,7 @@ import type {
 } from "@anyprojects/contracts";
 import { isUnsafeWindowsPath, projectRootConflict } from "@anyprojects/contracts";
 import { childEnv, systemTool } from "../runtime/windows-tools.js";
+import { isSecretRepositoryPath } from "../security/secret-paths.js";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -153,6 +156,7 @@ export interface CreateCoordinatorReadOnlyWorktreeOptions {
 }
 
 export interface CreateDetachedReadOnlyWorktreeOptions {
+  readonly refresh?: boolean;
   readonly repoPath: string;
   readonly repoId?: string;
   readonly worktreesRoot: string;
@@ -1382,10 +1386,17 @@ export class GitWorktreeService {
 
       let spawnErrorMessage: string | null = null;
       child.on("error", (err) => {
+        if (child.pid === undefined) {
+          child.off("close", onClose);
+          child.stdout?.removeAllListeners("data").destroy();
+          child.stderr?.removeAllListeners("data").destroy();
+          finish({ setupOutput: err.message, setupExitCode: 1 });
+          return;
+        }
         spawnErrorMessage = err.message;
       });
 
-      child.on("close", (code) => {
+      const onClose = (code: number | null) => {
         clearTimeout(timeoutTimer);
         const stdout = Buffer.concat(stdoutChunks).toString("utf8").trimEnd();
         const stderr = Buffer.concat(stderrChunks).toString("utf8").trimEnd();
@@ -1429,7 +1440,8 @@ export class GitWorktreeService {
           setupOutput: parts.join("\n"),
           setupExitCode: typeof code === "number" ? code : 1,
         });
-      });
+      };
+      child.once("close", onClose);
     });
   }
 
@@ -1757,6 +1769,116 @@ export class GitWorktreeService {
   ): Promise<CleanupThreadVerificationRefsResult> {
     const checkpoints = new GitCheckpointService(this.semaphores);
     return checkpoints.cleanupThreadVerificationRefs(options);
+  }
+
+  private async reachableRevision(root: string, ref: string) {
+    const args = [
+      "--no-replace-objects",
+      "log",
+      "--format=%H %T",
+      "--no-notes",
+      "--no-show-signature",
+      "--branches",
+      "--tags",
+      "--remotes=origin/*",
+      "HEAD",
+    ];
+    const child = spawn(gitExecutable(), gitArgs(args), {
+      cwd: root,
+      env: createIsolatedGitEnv(),
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = createInterface({ input: child.stdout });
+    let spawnFailure: unknown;
+    const closed = once(child, "close").catch((error: unknown) => {
+      spawnFailure = error;
+      lines.close();
+    });
+    let found = false;
+    try {
+      for await (const line of lines) {
+        if (line.split(" ").includes(ref)) {
+          found = true;
+          break;
+        }
+      }
+    } finally {
+      lines.close();
+      child.stdout.destroy();
+      if (child.pid !== undefined && child.exitCode === null) child.kill();
+      await closed;
+    }
+    if (spawnFailure) throw spawnFailure;
+    return found;
+  }
+  async resolveInspectionRevision(
+    root: string,
+    ref: string,
+    pins: readonly string[],
+    ownsCheckpoint: (id: string) => boolean,
+  ) {
+    const denied = () => new Error("Repository revision or file is not allowed");
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(ref) || ref.includes("..")) throw denied();
+    const checkpoint = /^refs\/anyprojects\/checkpoints\/([^/]+)\/.+$/.exec(ref);
+    if (checkpoint && !ownsCheckpoint(checkpoint[1] ?? "")) throw denied();
+    const raw = HEX_COMMIT_SHA_RE.test(ref);
+    let oid: string | undefined;
+    if (raw) {
+      if (pins.includes(ref)) oid = ref;
+      else {
+        if (await this.reachableRevision(root, ref)) oid = ref;
+      }
+    } else {
+      const names =
+        ref === "HEAD" || checkpoint || /^refs\/(heads|tags|remotes\/origin)\//.test(ref)
+          ? [ref]
+          : ref.startsWith("refs/")
+            ? []
+            : [
+                `refs/heads/${ref}`,
+                `refs/tags/${ref}`,
+                ...(ref.startsWith("origin/") ? [`refs/remotes/${ref}`] : []),
+              ];
+      for (const name of names) {
+        const r = await this.runGit(
+          root,
+          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${name}^{}`],
+          true,
+        );
+        if (!r.exitCode && HEX_COMMIT_SHA_RE.test(r.stdout)) {
+          oid = r.stdout;
+          break;
+        }
+      }
+    }
+    if (!oid) throw denied();
+    return oid;
+  }
+  async readRepositoryBlob(
+    root: string,
+    path: string,
+    ref: string,
+    pins: readonly string[],
+    ownsCheckpoint: (id: string) => boolean,
+  ) {
+    const oid = await this.resolveInspectionRevision(root, ref, pins, ownsCheckpoint);
+    const denied = () => new Error("Repository file is not allowed");
+    const git = async (args: string[]) =>
+      (await this.runGit(root, ["--no-replace-objects", ...args], false, false)).stdout;
+    const entry = await git(["--literal-pathspecs", "ls-tree", "-z", oid, "--", path]);
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t/.exec(entry)?.[1];
+    if (
+      !blob ||
+      entry.slice(entry.indexOf("\t") + 1) !== `${path}\0` ||
+      (await git(["cat-file", "-t", blob])).trim() !== "blob"
+    )
+      throw denied();
+    return {
+      content: await git(["cat-file", "blob", blob]),
+      blobOid: blob,
+      resolvedCommitSha: (await git(["cat-file", "-t", oid])).trim() === "commit" ? oid : null,
+    };
   }
 
   async resolveCommit(repoPath: string, ref: string): Promise<string | null> {
@@ -2287,7 +2409,14 @@ export class GitWorktreeService {
         }
         baseCommit = baseCommitRes.stdout.trim();
       } else {
-        baseCommit = await this.resolveBranchStartCommit(repoPath, options.baseBranch);
+        const remote =
+          options.refresh && options.baseBranch !== "HEAD"
+            ? await this.resolveCommit(
+                repoPath,
+                `refs/remotes/origin/${normalizeBranchName(options.baseBranch)}`,
+              )
+            : null;
+        baseCommit = remote ?? (await this.resolveBranchStartCommit(repoPath, options.baseBranch));
       }
 
       if (await pathExists(worktreePath)) {
@@ -2297,15 +2426,12 @@ export class GitWorktreeService {
           true,
         );
         if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
-          const [repoCommonDir, existingCommonDir] = await Promise.all([
-            this.resolveGitCommonDirRealpath(repoPath),
-            this.resolveGitCommonDirRealpath(worktreePath),
-          ]);
-          if (existingCommonDir !== repoCommonDir) {
-            throw new Error(
-              `Existing worktree at ${worktreePath} belongs to repository ${existingCommonDir}, not ${repoCommonDir}`,
-            );
-          }
+          await this.verifyDetachedLocation(
+            repoPath,
+            options.worktreesRoot,
+            options.projectId,
+            worktreePath,
+          );
           const headRefRes = await this.runGit(
             worktreePath,
             ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -2325,7 +2451,42 @@ export class GitWorktreeService {
           if (headRes.exitCode !== 0 || currentHead.length === 0) {
             throw new Error(`Failed to resolve HEAD in detached worktree ${worktreePath}`);
           }
-          if (fromCommitArg && fromCommitArg.length > 0 && currentHead !== baseCommit) {
+          if (options.refresh && currentHead !== baseCommit) {
+            if (
+              directoryName !== buildDetachedReadOnlyDirName(options.threadId) &&
+              directoryName !== `coordinator-ro-${repoId}` &&
+              directoryName !== "coordinator-ro"
+            )
+              throw new Error("Refusing unmanaged detached worktree refresh");
+            const gitDir = await this.resolveWorktreeGitDir(worktreePath);
+            const markers = [
+              "index.lock",
+              "HEAD.lock",
+              "rebase-apply",
+              "rebase-merge",
+              "MERGE_HEAD",
+              "CHERRY_PICK_HEAD",
+              "REVERT_HEAD",
+              "sequencer",
+              "BISECT_LOG",
+            ];
+            if (
+              (await Promise.all(markers.map((name) => pathExists(join(gitDir, name))))).some(
+                Boolean,
+              ) ||
+              (await this.runGit(worktreePath, ["status", "--porcelain", "--untracked-files=no"]))
+                .stdout
+            )
+              throw new Error("Cannot refresh busy or dirty detached worktree");
+            await this.runGit(worktreePath, [
+              "-c",
+              "core.hooksPath=/dev/null",
+              "checkout",
+              "--detach",
+              "--no-overwrite-ignore",
+              baseCommit,
+            ]);
+          } else if (fromCommitArg && fromCommitArg.length > 0 && currentHead !== baseCommit) {
             throw new Error(
               `Detached read-only worktree at ${worktreePath} is at ${currentHead}, expected ${baseCommit}`,
             );
@@ -2336,7 +2497,7 @@ export class GitWorktreeService {
             worktreePath,
             branchName: null,
             baseBranch: normalizeBranchName(options.baseBranch),
-            baseCommit: currentHead,
+            baseCommit: options.refresh ? baseCommit : currentHead,
             alreadyExisted: true,
           };
         }
@@ -2363,11 +2524,55 @@ export class GitWorktreeService {
    * `<worktreesRoot>/<projectId>/coordinator-ro` (docs/03 §3.1 Layer 2).
    * Idempotent if the worktree already exists.
    */
+  async verifyCoordinatorIsolation(
+    repo: ProjectRepository,
+    root: string,
+    projectId: string,
+    path: string,
+  ) {
+    const expected = resolve(root, projectId, `coordinator-ro-${repo.id}`);
+    if (resolve(path) !== expected) throw new Error("Unexpected Coordinator directory");
+    const key = await this.resolveLockKey(repo.rootPath, repo.id);
+    await this.semaphores.runExclusive(key, async () => {
+      await this.verifyDetachedLocation(repo.rootPath, root, projectId, path);
+      const symbolic = await this.runGit(path, ["symbolic-ref", "-q", "HEAD"], true);
+      if (
+        symbolic.execFailed ||
+        symbolic.exitCode !== 1 ||
+        !(await this.resolveCommit(path, "HEAD"))
+      )
+        throw new Error("Coordinator requires a detached commit");
+    });
+  }
+  private async verifyDetachedLocation(
+    repoPath: string,
+    root: string,
+    project: string,
+    path: string,
+  ) {
+    const gitDir = await this.resolveWorktreeGitDir(path);
+    const marker = join(path, ".git");
+    const common = await this.resolveGitCommonDirRealpath(repoPath);
+    const actual = await this.resolveGitCommonDirRealpath(path);
+    if (common !== actual)
+      throw new Error(
+        `Existing worktree at ${path} belongs to repository ${actual}, not ${common}`,
+      );
+    if (
+      (await realpath(path)) !== join(await realpath(root), project, basename(path)) ||
+      !(await lstat(marker)).isFile() ||
+      dirname(await realpath(gitDir)) !== join(common, "worktrees") ||
+      (await realpath((await readFile(join(gitDir, "gitdir"), "utf8")).trim())) !==
+        (await realpath(marker))
+    )
+      throw new Error("Invalid detached worktree ownership");
+  }
   async createCoordinatorReadOnlyWorktree(
     options: CreateCoordinatorReadOnlyWorktreeOptions,
   ): Promise<CoordinatorWorktreeCreationResult> {
     return this.createDetachedReadOnlyWorktree({
       ...options,
+      refresh: true,
       directoryName: options.directoryName ?? "coordinator-ro",
     });
   }
@@ -3689,7 +3894,14 @@ export class GitWorktreeService {
    * then verifies the worktree is clean. Refuses unless target is a detached linked worktree
    * (never the main checkout).
    */
-  async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
+  async existingUntrackedPaths(path: string) {
+    const result = await this.runGit(path, ["ls-files", "--others", "-z"], false, false);
+    return result.stdout.split("\0").filter(Boolean);
+  }
+  async inspectAndRevertDirtyWorktree(
+    worktreePath: string,
+    existing: readonly string[] = [],
+  ): Promise<DirtyWorktreeCheckResult> {
     const resolvedPath = resolve(worktreePath);
     const lockKey = await this.resolveLockKey(resolvedPath);
     return this.semaphores.runExclusive(lockKey, async () => {
@@ -3754,9 +3966,12 @@ export class GitWorktreeService {
         }
       }
 
+      const preserve = existing.length
+        ? ["--", ...existing.map((path) => `:(exclude,literal)${path}`)]
+        : [];
       const statusRes = await this.runGit(
         resolvedPath,
-        ["status", "--porcelain", "--untracked-files=normal"],
+        ["status", "--porcelain", "--untracked-files=normal", ...preserve],
         true,
         false,
       );
@@ -3776,10 +3991,10 @@ export class GitWorktreeService {
         .filter((p) => p.length > 0);
 
       const resetRes = await this.runGit(resolvedPath, ["reset", "--hard", "HEAD"], true);
-      const cleanRes = await this.runGit(resolvedPath, ["clean", "-fd"], true);
+      const cleanRes = await this.runGit(resolvedPath, ["clean", "-fd", ...preserve], true);
       const afterStatusRes = await this.runGit(
         resolvedPath,
-        ["status", "--porcelain", "--untracked-files=normal"],
+        ["status", "--porcelain", "--untracked-files=normal", ...preserve],
         true,
         false,
       );
@@ -3887,7 +4102,7 @@ export class GitWorktreeService {
       const verify = (type: "commit" | "tree") =>
         this.runGit(
           repoPath,
-          ["rev-parse", "--verify", "--end-of-options", `${ref}^{${type}}`],
+          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${ref}^{${type}}`],
           true,
         );
       const commit = await verify("commit");
@@ -3910,14 +4125,32 @@ export class GitWorktreeService {
     const baseSha = baseVerify.stdout.trim();
     const targetSha = targetVerify.stdout.trim();
 
-    const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    const diffArgs = [
+      "--no-replace-objects",
+      "diff",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--ignore-submodules=all",
+    ];
     if (options.statOnly === true) {
       diffArgs.push("--stat");
     }
-    diffArgs.push(baseSha, targetSha);
-    if (safePath !== null) {
-      diffArgs.push("--", safePath);
-    }
+    if (safePath && isSecretRepositoryPath(safePath)) throw new Error("Protected diff path");
+    const range = [baseSha, targetSha, "--", ...(safePath ? [`:(literal)${safePath}`] : [])];
+    const names = await this.runGit(
+      repoPath,
+      [...diffArgs.filter((arg) => arg !== "--stat"), "--name-only", "-z", ...range],
+      false,
+      false,
+    );
+    if (names.stdout.includes("\uFFFD")) throw new Error("Unsupported diff filename");
+    const excluded = names.stdout
+      .split("\0")
+      .filter(isSecretRepositoryPath)
+      .map((path) => `:(exclude,literal)${path}`);
+    diffArgs.push(...range, ...excluded);
     const maxBytes = Math.min(262_144, Math.max(1024, Math.floor(options.maxBytes ?? 65_536)));
     const diffRes = await this.runGitStreamCapped(repoPath, diffArgs, maxBytes, 15_000);
     if (!diffRes.truncated && diffRes.exitCode !== 0) {
@@ -4117,7 +4350,7 @@ export class GitWorktreeService {
       ["rev-parse", "--verify", "--end-of-options", `${ref}^{tree}`],
       true,
     );
-    return result.exitCode === 0 && /^[0-9a-f]{40}$/.test(result.stdout) ? result.stdout : null;
+    return result.exitCode === 0 && HEX_COMMIT_SHA_RE.test(result.stdout) ? result.stdout : null;
   }
 
   private async pruneMergedApBranchLocked(repoPath: string, branchName: string): Promise<boolean> {

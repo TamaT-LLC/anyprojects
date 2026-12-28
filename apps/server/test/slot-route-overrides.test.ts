@@ -160,7 +160,7 @@ describe("spawn_worker はスロットの固定を適用する", () => {
       projectId: "p",
       slotRouteOverrides: { visual: opus },
     });
-    const visual = await spawn(visualArgs);
+    const visual = await spawn({ ...visualArgs, workspace: true });
     expect(visual.thread).toMatchObject({
       preferredEngine: "claude",
       preferredModel: "claude-opus-5-6",

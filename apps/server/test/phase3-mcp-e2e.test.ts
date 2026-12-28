@@ -17,12 +17,15 @@ import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   COORDINATOR_TOOL_NAMES,
+  getToolsForRole,
   resolveMcpBridgeLaunchSpec,
   WORKER_TOOL_NAMES,
 } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/index.js";
-import { resolveLocalFolderRoot } from "../src/git/worktree.js";
+import { GitWorktreeService, resolveLocalFolderRoot } from "../src/git/worktree.js";
+import { resolveReviewTarget } from "../src/runtime/review-target.js";
+import { isSecretRepositoryPath } from "../src/security/secret-paths.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -1547,6 +1550,514 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     expect(reviewed.payload["status"]).toBe("accepted");
   });
 
+  it("Coordinator の次ターンで detached HEAD と保存済みベースを更新する", async () => {
+    const { server, repoPath } = await setupProject();
+    const q = server.commandQueue,
+      projectId = "proj-mcp",
+      threadId = "th-coord";
+    const turn = async () => {
+      const turnId = randomUUID();
+      await q.enqueue({
+        source: "external",
+        command: {
+          type: "SendPrompt",
+          projectId,
+          threadId,
+          turnId,
+          userMessageId: randomUUID(),
+          text: "check",
+        },
+      });
+      await vi.waitFor(() => expect(q.getState().turns[turnId]?.status).toBe("completed"), {
+        timeout: 10000,
+      });
+      return q.getState().worktrees[threadId];
+    };
+    const before = await turn();
+    if (!before) throw new Error("隔離先なし");
+    writeFileSync(join(before.worktreePath, ".DS_Store"), "local");
+    writeFileSync(join(before.worktreePath, ".gitignore"), "cache.tmp");
+    writeFileSync(join(before.worktreePath, "cache.tmp"), "ignored");
+    writeFileSync(join(repoPath, "README.md"), "advanced");
+    execFileSync("git", ["-C", repoPath, "commit", "-am", "advance"]);
+    const after = await turn();
+    expect(after?.worktreePath).toBe(before?.worktreePath);
+    expect(after?.baseCommit).toBe(
+      execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+    );
+    if (!after) throw new Error("作業ツリーなし");
+    expect(readFileSync(join(after.worktreePath, "README.md"), "utf8")).toBe("advanced");
+    writeFileSync(join(repoPath, "cache.tmp"), "tracked");
+    execFileSync("git", ["-C", repoPath, "add", "cache.tmp"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "collision"]);
+    expect((await turn())?.baseCommit).toBe(after.baseCommit);
+    expect(readFileSync(join(after.worktreePath, "cache.tmp"), "utf8")).toBe("ignored");
+    execFileSync("git", ["-C", repoPath, "branch", "-m", "other"]);
+    expect((await turn())?.baseCommit).toBe(after.baseCommit);
+    execFileSync("git", ["-C", after.worktreePath, "switch", "-c", "attached"]);
+    const invalid = randomUUID();
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: invalid,
+        userMessageId: randomUUID(),
+        text: "invalid",
+      },
+    });
+    await vi.waitFor(() => expect(q.getState().turns[invalid]?.status).toBe("failed"), {
+      timeout: 5000,
+    });
+  });
+  it.each([
+    "coordinator",
+    "explore",
+    "review",
+    "implement",
+    "chore",
+    "chat",
+    "unfiled_chat",
+  ] as const)("%s の実セッションでカタログ、トークン、調査権限が一致する", async (role) => {
+    const { server, udsMcpServer, coordBridge } = await setupProject();
+    const issue = vi.spyOn(udsMcpServer, "issueCapabilityToken");
+    const projectId = "proj-mcp";
+    let threadId: string;
+    if (role === "chat" || role === "unfiled_chat") {
+      threadId = "inspect-chat";
+      await server.commandQueue.enqueueClientCommand(randomUUID(), {
+        type: "StartChat",
+        ...(role === "chat" ? { projectId } : {}),
+        threadId,
+        userMessageId: randomUUID(),
+        text: "STAY_RUNNING",
+      });
+    } else if (role === "coordinator") {
+      threadId = "th-coord";
+      await server.commandQueue.enqueueClientCommand(randomUUID(), {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: randomUUID(),
+        userMessageId: randomUUID(),
+        text: "STAY_RUNNING",
+      });
+    } else {
+      const result = await coordBridge.callTool("spawn_worker", {
+        taskTitle: "inspect",
+        role,
+        prompt: "STAY_RUNNING",
+      });
+      expect(result.isError).toBe(false);
+      threadId = String(result.payload.workerThreadId);
+    }
+    await vi.waitFor(
+      () =>
+        expect(issue).toHaveBeenCalledWith(
+          expect.objectContaining({
+            threadId,
+            ...(role === "explore" || role === "review" ? { workerIntentRole: role } : {}),
+          }),
+        ),
+      { timeout: 10000 },
+    );
+    const token =
+      issue.mock.results[issue.mock.calls.findIndex(([a]) => a.threadId === threadId)]?.value.token;
+    const listed = await udsMcpServer.handleRequest({ token, id: 1, method: "tools/list" });
+    const names = (listed.result as { tools: { name: string }[] }).tools.map((t) => t.name);
+    for (const name of [
+      "list_files",
+      "search_files",
+      "read_repo_file",
+      "git_summary",
+      "git_diff",
+    ]) {
+      const allowed =
+        ["coordinator", "explore", "review"].includes(role) ||
+        (role === "chat" && name === "git_summary");
+      expect(names.includes(name)).toBe(allowed);
+      expect(getToolsForRole(role).some((t) => t.name === name)).toBe(allowed);
+      const r = await udsMcpServer.handleRequest({
+        token,
+        id: 2,
+        method: "tools/call",
+        params: {
+          name,
+          arguments:
+            name === "read_repo_file"
+              ? { path: "README.md" }
+              : name === "git_diff"
+                ? { baseRef: "main", targetRef: "HEAD" }
+                : name === "search_files"
+                  ? { query: "initial" }
+                  : {},
+        },
+      });
+      if (allowed) {
+        expect(r.error).toBeUndefined();
+        expect(r.result).not.toMatchObject({ isError: true });
+      } else expect(r.error?.code).toBe(-32004);
+    }
+    expect(names.includes("submit_review")).toBe(role === "review");
+    if (role === "explore" || role === "review")
+      for (const name of ["request_privileged_command", "get_privileged_command_result"])
+        expect(names).not.toContain(name);
+  });
+  it("調査境界で秘密ファイルの検索と列挙を拒否する", async () => {
+    const { server, coordBridge } = await setupProject();
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("protected-"));
+    await server.commandQueue.enqueueClientCommand(
+      randomUUID(),
+      {
+        type: "AttachRepository",
+        projectId: "proj-mcp",
+        repoId: "folder",
+        rootPath,
+        kind: "folder",
+      },
+      undefined,
+      checkoutIdentity,
+    );
+    writeFileSync(join(rootPath, ".env"), "dummy-value");
+    const args = { repoId: "folder", includeHidden: true };
+    const search = { ...args, query: "dummy" };
+    expect((await coordBridge.callTool("search_files", { ...search, path: ".env" })).isError).toBe(
+      true,
+    );
+    expect((await coordBridge.callTool("search_files", search)).payload.matches).toEqual([]);
+    expect((await coordBridge.callTool("list_files", args)).payload.files).toEqual([]);
+  });
+  it("調査境界で Workspace の Git 既定参照を拒否する", async () => {
+    const { coordBridge, udsMcpServer, sockPath } = await setupProject();
+    const worker = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "workspace",
+      prompt: "STAY_RUNNING",
+      workspace: true,
+      role: "explore",
+    });
+    const grant = udsMcpServer.issueCapabilityToken({
+      threadId: String(worker.payload.workerThreadId),
+      projectId: "proj-mcp",
+      role: "worker",
+      workerIntentRole: "explore",
+    });
+    const bridge = McpStdioClient.spawn(sockPath, grant.token);
+    expect(
+      (await bridge.callTool("read_repo_file", { path: "README.md", ref: "main" })).isError,
+    ).toBe(true);
+    expect((await bridge.callTool("git_summary")).isError).toBe(true);
+  });
+  it("調査境界で別 Project の差分と秘密パスを除外する", async () => {
+    const { repoPath, coordBridge } = await setupProject();
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repoPath, ...args], { encoding: "utf8" }).trim();
+    const baseRef = git("rev-parse", "HEAD"),
+      foreign = "refs/anyprojects/checkpoints/foreign/x";
+    git("update-ref", foreign, baseRef);
+    writeFileSync(join(repoPath, ".env"), "dummy-value");
+    writeFileSync(join(repoPath, "public"), "visible");
+    git("add", "-f", ".");
+    git("commit", "-m", "update");
+    for (const args of [
+      { baseRef: foreign, targetRef: "main" },
+      { baseRef, targetRef: foreign },
+    ])
+      expect((await coordBridge.callTool("git_diff", args)).isError).toBe(true);
+    const diff = await coordBridge.callTool("git_diff", { baseRef, targetRef: "main" });
+    expect(diff.payload.diff).toContain("visible");
+    expect(diff.payload.diff).not.toContain("dummy-value");
+  });
+  it("秘密ファイルと通常のソース名を区別する", () => {
+    expect(isSecretRepositoryPath("apps/server/src/security/secret-paths.ts")).toBe(false);
+    for (const path of [
+      ".env",
+      ".env.local",
+      "id_ed25519",
+      ".pypirc",
+      ".kube/config",
+      ".aws/credentials",
+      "cert.pem",
+      "cert.key",
+      ".npmrc",
+      ".netrc",
+      "id_rsa",
+    ])
+      expect(isSecretRepositoryPath(path)).toBe(true);
+  });
+  it("SHA-256 のコミット、ツリー、blob を解決する", async () => {
+    const dir = makeTempDir("sha256-");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+    git("init", "--object-format=sha256", "-b", "main");
+    writeFileSync(join(dir, "file"), "ok");
+    git("add", "file");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "init");
+    const service = new GitWorktreeService();
+    expect(await service.resolveTreeHash(dir, "HEAD")).toHaveLength(64);
+    for (const revision of [git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")]) {
+      expect(await service.resolveInspectionRevision(dir, revision, [], () => false)).toBe(
+        revision,
+      );
+    }
+    await expect(
+      service.resolveInspectionRevision(dir, "a".repeat(64), [], () => false),
+    ).rejects.toThrow("not allowed");
+    const { server } = await setupProject();
+    const q = server.commandQueue;
+    const state = q.getState();
+    const caller = state.threads["th-coord"],
+      repo = state.repositories["repo-mcp"];
+    if (!caller || !repo) throw new Error("テスト対象なし");
+    const target = {
+      ...caller,
+      id: "target",
+      role: "worker" as const,
+      repoId: repo.id,
+      latestCheckpointRef: git("rev-parse", "HEAD"),
+    };
+    const spy = vi
+      .spyOn(q, "getState")
+      .mockReturnValue({ ...state, threads: { ...state.threads, target } });
+    try {
+      expect(await resolveReviewTarget(q, service, { ...repo, rootPath: dir }, target.id)).toEqual({
+        reviewTargetSha: target.latestCheckpointRef,
+        reviewTargetTreeHash: git("rev-parse", "HEAD^{tree}"),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await service.readRepositoryBlob(dir, "file", "main", [], () => false)).toMatchObject({
+      resolvedCommitSha: git("rev-parse", "HEAD"),
+      blobOid: git("rev-parse", "HEAD:file"),
+    });
+  });
+  it("担当リポジトリを全調査ツールの既定にする", async () => {
+    const { server, coordBridge, udsMcpServer, sockPath } = await setupProject();
+    const rootPath = createTempGitRepo(makeTempDir("second-"));
+    writeFileSync(join(rootPath, "second.txt"), "secondary");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", rootPath, ...args], { encoding: "utf8" }).trim();
+    git("add", ".");
+    git("commit", "-m", "secondary");
+    await server.commandQueue.enqueueClientCommand(randomUUID(), {
+      type: "AttachRepository",
+      projectId: "proj-mcp",
+      repoId: "second",
+      rootPath,
+    });
+    const result = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "second",
+      prompt: "STAY_RUNNING",
+      role: "explore",
+      repoId: "second",
+    });
+    const threadId = String(result.payload.workerThreadId);
+    await vi.waitFor(
+      () => expect(server.commandQueue.getState().worktrees[threadId]).toBeDefined(),
+      { timeout: 10000 },
+    );
+    const bridge = McpStdioClient.spawn(
+      sockPath,
+      udsMcpServer.issueCapabilityToken({
+        threadId,
+        projectId: "proj-mcp",
+        role: "worker",
+        trustLevel: "trusted",
+      }).token,
+    );
+    for (const [name, args] of [
+      ["list_files", {}],
+      ["search_files", { query: "secondary" }],
+      ["git_summary", {}],
+      ["git_diff", { baseRef: git("rev-parse", "HEAD~1"), targetRef: "main" }],
+      ["read_repo_file", { path: "second.txt", ref: "HEAD" }],
+    ] as const) {
+      const r = await bridge.callTool(name, args);
+      expect(JSON.stringify(r.payload)).toMatch(/second.txt|secondary/);
+    }
+  });
+  it("Git blob のモード、履歴、秘密パスとバイト境界を検査する", async () => {
+    const { repoPath, coordBridge } = await setupProject();
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repoPath, ...args], { encoding: "utf8" }).trim();
+    const original = git("rev-parse", "HEAD");
+    git("update-ref", "refs/anyprojects/checkpoints/foreign/x", original);
+    writeFileSync(join(repoPath, "binary"), "a\0b");
+    writeFileSync(join(repoPath, ".env"), "hidden");
+    writeFileSync(join(repoPath, "large"), "字".repeat(50000));
+    writeFileSync(join(repoPath, "many"), "a\n".repeat(801));
+    symlinkSync("README.md", join(repoPath, "link"));
+    const source = "apps/server/src/security/secret-paths.ts";
+    mkdirSync(join(repoPath, "apps/server/src/security"), { recursive: true });
+    writeFileSync(join(repoPath, source), "code");
+    mkdirSync(join(repoPath, ".kube"));
+    for (const name of [".env.local", "id_ed25519", ".pypirc", ".kube/config"])
+      writeFileSync(join(repoPath, name), "private");
+    git("add", "-f", ".");
+    git("update-index", "--add", "--cacheinfo", `160000,${original},module`);
+    git("commit", "-m", "fixtures");
+    const base = git("rev-parse", "HEAD");
+    git("checkout", "-b", "user");
+    writeFileSync(join(repoPath, "README.md"), "private");
+    git("commit", "-am", "private");
+    const read = (path: string, ref?: string) =>
+      coordBridge.callTool("read_repo_file", { path, ref });
+    expect((await read(source, "HEAD")).payload).toMatchObject({
+      content: "code",
+      resolvedCommitSha: base,
+      ref: "HEAD",
+      blobOid: git("rev-parse", `main:${source}`),
+    });
+    for (const path of [
+      ".env.local",
+      "id_ed25519",
+      ".pypirc",
+      ".kube/config",
+      "binary",
+      "link",
+      "module",
+      ".env",
+      "../outside",
+      "/tmp/file",
+    ])
+      expect((await read(path, "HEAD")).isError).toBe(true);
+    expect((await read("README.md", "refs/anyprojects/checkpoints/foreign/x")).isError).toBe(true);
+    for (const ref of [undefined, "main", original]) {
+      const r = await read("README.md", ref);
+      expect(r.payload.content, JSON.stringify([ref, r.raw])).toBe("initial readme");
+    }
+    expect((await read("many", "HEAD")).payload).toMatchObject({
+      totalLines: 801,
+      endLine: 800,
+      truncated: true,
+    });
+    expect((await read("large", "HEAD")).payload).toMatchObject({
+      truncated: true,
+      content: "字".repeat(43690),
+    });
+  });
+  it("待機したレビューは昇格時の作業ツリーに固定し、実行中の対象を拒否する", async () => {
+    const { server, coordBridge } = await setupProject();
+    const q = server.commandQueue,
+      projectId = "proj-mcp";
+    await q.enqueue({
+      source: "external",
+      command: { type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 1 },
+    });
+    const spawnWorker = async (prompt: string, reviewOf?: string) => {
+      const res = await coordBridge.callTool("spawn_worker", {
+        taskTitle: prompt,
+        prompt,
+        role: reviewOf ? "review" : "implement",
+        reviewOf,
+      });
+      expect(res.isError, JSON.stringify(res.raw)).toBe(false);
+      return String(res.payload.workerThreadId);
+    };
+    const author = await spawnWorker("MAKE_REVIEW_CHANGE");
+    await vi.waitFor(() => expect(q.getState().threads[author]?.latestCheckpointRef).toBeTruthy(), {
+      timeout: 10000,
+    });
+    expect(
+      (
+        await coordBridge.callTool("spawn_worker", {
+          taskTitle: "bad",
+          prompt: "bad",
+          role: "implement",
+          reviewOf: author,
+        })
+      ).isError,
+    ).toBe(true);
+    const busy = await spawnWorker("STAY_RUNNING");
+    await vi.waitFor(() => expect(q.getActiveTurnForThread(busy)?.status).toBe("streaming"), {
+      timeout: 10000,
+    });
+    expect(
+      (
+        await coordBridge.callTool("spawn_worker", {
+          taskTitle: "active",
+          prompt: "active",
+          role: "review",
+          reviewOf: busy,
+        })
+      ).isError,
+    ).toBe(true);
+    const review = await spawnWorker("inspect", author);
+    const route = () => q.getState().threads[review]?.routing;
+    expect(q.getState().threads[review]?.status).toBe("queued");
+    const first = route()?.reviewTargetSha;
+    expect(first).toMatch(/^[a-f0-9]{40}$/);
+    const wt = q.getState().worktrees[author];
+    if (!wt) throw new Error("作業ツリーなし");
+    const capacity = q.enqueue({
+      source: "external",
+      command: { type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 3 },
+    });
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId: author,
+        turnId: randomUUID(),
+        userMessageId: randomUUID(),
+        text: "STAY_RUNNING",
+      },
+    });
+    await vi.waitFor(() => expect(q.getActiveTurnForThread(author)?.status).toBe("streaming"), {
+      timeout: 10000,
+    });
+    await capacity;
+    await server.sessionManager["tryPromoteQueuedWorkers"](projectId);
+    expect(q.getState().threads[review]?.status).toBe("queued");
+    writeFileSync(join(wt.worktreePath, "review-change.txt"), "new tree");
+    const enqueue = q.enqueue.bind(q);
+    let injected = false;
+    const spy = vi.spyOn(q, "enqueue").mockImplementation(async (input) => {
+      const cmd = input.command;
+      if (!injected && cmd.type === "SendPrompt" && cmd.threadId === review && cmd.promoteQueued) {
+        injected = true;
+        await enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            threadId: author,
+            projectId,
+            turnId: randomUUID(),
+            userMessageId: randomUUID(),
+            text: "STAY_RUNNING",
+          },
+        });
+      }
+      return enqueue(input);
+    });
+    await q.enqueueClientCommand("stop-author", {
+      type: "CancelTurn",
+      projectId,
+      threadId: author,
+    });
+    await q.enqueueClientCommand("stop", { type: "CancelTurn", projectId, threadId: busy });
+    await vi.waitFor(
+      () => expect(injected && q.getActiveTurnForThread(author)?.status).toBe("streaming"),
+      { timeout: 10000 },
+    );
+    spy.mockRestore();
+    expect(q.getState().threads[review]?.status).toBe("queued");
+    writeFileSync(join(wt.worktreePath, "review-change.txt"), "final tree");
+    await q.enqueueClientCommand("stop-again", { type: "CancelTurn", projectId, threadId: author });
+    await vi.waitFor(() => expect(q.getState().threads[review]?.status).not.toBe("queued"), {
+      timeout: 10000,
+    });
+    await vi.waitFor(() => expect(route()?.reviewTargetSha).not.toBe(first), { timeout: 10000 });
+    const updated = q.getState().worktrees[review];
+    expect(updated?.baseCommit).toBe(route()?.reviewTargetSha);
+    if (!updated) throw new Error("レビュー作業ツリーなし");
+    expect(readFileSync(join(updated.worktreePath, "review-change.txt"), "utf8")).toBe(
+      "final tree",
+    );
+  });
   it("レビュー対象の最新チェックポイントを暗黙に選び、tree SHA で同じ差分を再取得できる", async () => {
     const { repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();
     const author = await coordBridge.callTool("spawn_worker", {
@@ -1605,12 +2116,57 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
           true,
         );
     }
+    const head = await reviewBridge.callTool("read_repo_file", {
+      path: "review-change.txt",
+      ref: "HEAD",
+    });
+    expect(head.payload.resolvedCommitSha).toBe(
+      server.commandQueue.getState().threads[String(review.payload.workerThreadId)]?.routing
+        ?.reviewTargetSha,
+    );
+    const read = await reviewBridge.callTool("read_repo_file", { path: "review-change.txt" });
+    expect(read.payload).toMatchObject({
+      content: "checkpoint content",
+      startLine: 1,
+      endLine: 1,
+      totalLines: 1,
+      truncated: false,
+    });
+    const verdict = { targetThreadId: authorId, verdict: "approve", summary: "checked" };
+    for (const change of [
+      { targetThreadId: String(review.payload["workerThreadId"]) },
+      { targetTreeHash: "0".repeat(40) },
+    ])
+      expect(
+        (await reviewBridge.callTool("submit_review", { ...verdict, ...change })).isError,
+      ).toBe(true);
+    for (const params of [
+      { path: ".env" },
+      { path: ".env", ref: "HEAD" },
+      { path: "notes.md", repoId: "ref", ref: "HEAD" },
+      { path: "review-change.txt", ref: "refs/anyprojects/checkpoints/foreign/x" },
+    ])
+      expect((await reviewBridge.callTool("read_repo_file", params)).isError).toBe(true);
+    writeFileSync(join(ref, "lines"), "one\ntwo\nthree\n");
+    expect(
+      (
+        await reviewBridge.callTool("read_repo_file", {
+          repoId: "ref",
+          path: "lines",
+          startLine: 2,
+          endLine: 2,
+        })
+      ).payload,
+    ).toMatchObject({ content: "two", totalLines: 3 });
     const diff = await reviewBridge.callTool("git_diff", { baseRef: "main" });
     expect(diff.isError).toBe(false);
     expect(diff.payload["targetSha"]).toBe(
       execFileSync("git", ["-C", repoPath, "rev-parse", checkpoint], { encoding: "utf8" }).trim(),
     );
     expect(diff.payload["diff"]).toContain("+checkpoint content");
+    expect((await reviewBridge.callTool("submit_review", verdict)).payload.targetTreeHash).toBe(
+      diff.payload.targetTreeHash,
+    );
     const pinned = await reviewBridge.callTool("git_diff", {
       baseRef: "main",
       targetRef: diff.payload["targetTreeHash"],

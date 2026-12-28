@@ -103,8 +103,13 @@ import { PRIVILEGED_COMMAND_RULE } from "../prompt/composer.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
 import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
+import { resolveReviewTarget } from "../runtime/review-target.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
-import { isControlKeyName, SECRET_PATH_DENIAL } from "../security/secret-paths.js";
+import {
+  isControlKeyName,
+  isSecretRepositoryPath,
+  SECRET_PATH_DENIAL,
+} from "../security/secret-paths.js";
 import { getVerificationPlaybook, isPlaybookInput } from "../verification/playbook.js";
 
 const JSONRPC_INVALID_REQUEST = -32600;
@@ -250,10 +255,6 @@ function optionalBoundedInt(
     throw new Error(`Invalid argument "${key}": expected integer between ${min} and ${max}`);
   }
   return val;
-}
-
-function hasProtectedSegment(relativePath: string): boolean {
-  return relativePath.split("/").some((part) => part === ".git" || isControlKeyName(part));
 }
 
 function hasHiddenSegment(relativePath: string): boolean {
@@ -756,12 +757,12 @@ export class UdsMcpServer {
   }): CapabilityTokenGrant {
     const id = randomBytes(16).toString("hex");
     const token = `${id}.${randomBytes(32).toString("hex")}`;
+    const slot =
+      params.role === "worker"
+        ? this.commandQueue.getState().threads[params.threadId]?.routing?.slot
+        : undefined;
     const inferredIntentRole =
-      params.workerIntentRole ??
-      (params.role === "worker" &&
-      this.commandQueue.getState().threads[params.threadId]?.routing?.slot === "review"
-        ? "review"
-        : undefined);
+      params.workerIntentRole ?? (slot === "review" || slot === "explore" ? slot : undefined);
     const grant: CapabilityTokenGrant = {
       token,
       projectId: params.projectId,
@@ -1325,6 +1326,8 @@ export class UdsMcpServer {
         return this.handleArchiveWorker(grant, args);
       case "git_summary":
         return this.handleGitSummary(grant, args);
+      case "read_repo_file":
+        return this.handleReadRepoFile(grant, args);
       case "git_diff":
         return this.handleGitDiff(grant, args);
       case "list_files":
@@ -1432,6 +1435,7 @@ export class UdsMcpServer {
     }
     const state = this.commandQueue.getState();
     const thread = state.threads[grant.threadId];
+    if (thread?.routing?.slot === "explore") return "explore";
     if (thread?.routing?.slot === "review") {
       return "review";
     }
@@ -1577,6 +1581,8 @@ export class UdsMcpServer {
     }
 
     const requestedReviewOf = optionalString(args, "reviewOf")?.trim() || null;
+    if (requestedReviewOf !== null && role !== "review")
+      throw new Error('Argument "reviewOf" is only valid when role="review"');
     const retryOfThreadId = optionalString(args, "retryOf")?.trim() || null;
 
     const stateSnapshot = this.commandQueue.getState();
@@ -1760,7 +1766,18 @@ export class UdsMcpServer {
 
       resolvedRouting = routeResult;
       resolvedReadOnly = routeResult.readOnly;
-      const { routing, readOnly } = routeResult;
+      const { readOnly } = routeResult;
+      const routing = {
+        ...routeResult.routing,
+        ...(role === "review" && reviewOfThreadId && selectedRepo && selectedRepo.kind !== "folder"
+          ? await resolveReviewTarget(
+              this.commandQueue,
+              this.gitWorktree,
+              selectedRepo,
+              reviewOfThreadId,
+            )
+          : {}),
+      };
 
       try {
         latestResult = await this.commandQueue.enqueue({
@@ -1811,7 +1828,7 @@ export class UdsMcpServer {
                 taskId: tId,
                 prompt,
                 baseBranch: baseBranch ?? null,
-                fromCommit: null,
+                fromCommit: routing.reviewTargetSha ?? null,
                 reason: st === "awaiting_permission" ? "untrusted_approval" : "queued",
                 permissionId:
                   st === "awaiting_permission" ? (entryAfter?.permissionId ?? null) : null,
@@ -1856,6 +1873,7 @@ export class UdsMcpServer {
         taskId: finalTaskId,
         prompt,
         baseBranch,
+        fromCommit: finalRouting.reviewTargetSha ?? null,
         reason: finalStatus === "awaiting_permission" ? "untrusted_approval" : "queued",
         permissionId: finalPermId,
       });
@@ -2605,11 +2623,21 @@ export class UdsMcpServer {
     };
   }
 
+  private inspectionRepo(grant: CapabilityTokenGrant, requested?: string) {
+    const caller = this.commandQueue.getState().threads[grant.threadId];
+    if (requested === undefined && caller?.role === "worker")
+      return this.commandQueue.getRepositoryForThread(caller);
+    const id = requested ?? caller?.repoId;
+    if (id == null) return this.commandQueue.getPrimaryRepositoryForProject(grant.projectId);
+    const repo = this.commandQueue.selectRepository(grant.projectId, id);
+    if (!repo) throw new OrchestratorError("NOT_FOUND", "Unknown repository");
+    return repo;
+  }
   private async handleGitSummary(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorOrReviewer(grant, "git_summary");
+    if (grant.role !== "chat") this.requireRepositoryReader(grant, "git_summary");
     const refRange = optionalString(args, "refRange");
     const rawMaxCommits = args["maxCommits"];
     const maxCommits =
@@ -2618,10 +2646,7 @@ export class UdsMcpServer {
         : undefined;
 
     const requestedRepoId = optionalString(args, "repoId");
-    const repo =
-      requestedRepoId === undefined
-        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
-        : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
+    const repo = this.inspectionRepo(grant, requestedRepoId);
     if (repo?.kind === "folder")
       throw new OrchestratorError(
         "INVALID_STATE",
@@ -2651,7 +2676,7 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorOrReviewer(grant, "git_diff");
+    this.requireRepositoryReader(grant, "git_diff");
     const baseRef = requireNonEmptyString(args, "baseRef");
     const targetRef = optionalString(args, "targetRef");
     const pathFilter = optionalString(args, "path");
@@ -2661,11 +2686,7 @@ export class UdsMcpServer {
 
     const state = this.commandQueue.getState();
     const callerThread = state.threads[grant.threadId];
-    const effectiveRepoId = requestedRepoId ?? callerThread?.repoId ?? undefined;
-    const repo =
-      effectiveRepoId === undefined
-        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
-        : this.commandQueue.selectRepository(grant.projectId, effectiveRepoId);
+    const repo = this.inspectionRepo(grant, requestedRepoId);
     if (repo?.kind === "folder")
       throw new OrchestratorError(
         "INVALID_STATE",
@@ -2678,12 +2699,19 @@ export class UdsMcpServer {
       );
     }
 
-    const isReviewer = grant.role === "worker" && grant.workerIntentRole === "review";
+    const isReviewer =
+      grant.role === "worker" && this.resolveGrantWorkerIntentRole(grant) === "review";
     let effectiveTargetRef = targetRef;
     if (isReviewer && targetRef === undefined) {
       const reviewTargetId = callerThread?.routing?.reviewOfThreadId;
       const reviewTarget = reviewTargetId ? state.threads[reviewTargetId] : undefined;
-      if (reviewTarget && reviewTarget.projectId === grant.projectId) {
+      if (callerThread?.routing?.reviewTargetSha && callerThread.repoId === repo.id) {
+        effectiveTargetRef = callerThread.routing.reviewTargetSha;
+      } else if (
+        reviewTarget &&
+        reviewTarget.projectId === grant.projectId &&
+        reviewTarget.repoId === repo.id
+      ) {
         effectiveTargetRef =
           reviewTarget.latestCheckpointRef ??
           state.worktrees[reviewTarget.id]?.branchName ??
@@ -2698,18 +2726,38 @@ export class UdsMcpServer {
     }
 
     const callerWorktree = state.worktrees[grant.threadId];
-    const diffRepoPath =
-      effectiveTargetRef === undefined &&
-      callerWorktree &&
-      callerWorktree.repoId === repo.id &&
-      existsSync(callerWorktree.worktreePath)
-        ? callerWorktree.worktreePath
-        : repo.rootPath;
-
+    const own =
+      callerWorktree?.repoId === repo.id &&
+      existsSync(callerWorktree.worktreePath) &&
+      (await realpath(callerWorktree.worktreePath)) !== (await realpath(repo.rootPath))
+        ? callerWorktree
+        : null;
+    const routing = callerThread?.repoId === repo.id ? callerThread.routing : undefined;
+    const resolveRef = async (ref: string) => {
+      if (ref === "HEAD") {
+        const head =
+          routing?.reviewTargetSha ??
+          (own ? await this.gitWorktree.resolveCommit(own.worktreePath, "HEAD") : null) ??
+          (repo.defaultBaseBranch !== "HEAD"
+            ? await this.gitWorktree.resolveBranchStartCommit(repo.rootPath, repo.defaultBaseBranch)
+            : null);
+        if (!head) throw new Error("No assigned HEAD or base branch");
+        return head;
+      }
+      return this.gitWorktree.resolveInspectionRevision(
+        repo.rootPath,
+        ref,
+        [routing?.reviewTargetSha, routing?.reviewTargetTreeHash, own?.baseCommit].filter(
+          (v): v is string => !!v,
+        ),
+        (id) => state.threads[id]?.projectId === grant.projectId,
+      );
+    };
+    const diffRepoPath = repo.rootPath;
     const result = await this.gitWorktree.getGitDiff({
       repoPath: diffRepoPath,
-      baseRef,
-      ...(effectiveTargetRef !== undefined ? { targetRef: effectiveTargetRef } : {}),
+      baseRef: await resolveRef(baseRef),
+      targetRef: await resolveRef(effectiveTargetRef ?? "HEAD"),
       ...(pathFilter !== undefined ? { path: pathFilter } : {}),
       ...(statOnly !== undefined ? { statOnly } : {}),
       maxBytes,
@@ -2735,18 +2783,9 @@ export class UdsMcpServer {
     readonly realTarget: string;
     readonly isFile: boolean;
   }> {
-    const repo =
-      requestedRepoId === undefined
-        ? this.commandQueue.getPrimaryRepositoryForProject(grant.projectId)
-        : this.commandQueue.selectRepository(grant.projectId, requestedRepoId);
+    const repo = this.inspectionRepo(grant, requestedRepoId);
 
     let rawRoot: string | undefined;
-    if (requestedRepoId !== undefined && !repo) {
-      throw new OrchestratorError(
-        "NOT_FOUND",
-        `Connected repository "${requestedRepoId}" not found for project ${grant.projectId}`,
-      );
-    }
     if (repo) {
       const state = this.commandQueue.getState();
       const worktree =
@@ -2802,10 +2841,8 @@ export class UdsMcpServer {
       );
     }
 
-    if (normalizedSubpath.split("/").includes(".git")) {
-      throw new OrchestratorError("FORBIDDEN", `Refusing .git metadata path: ${normalizedSubpath}`);
-    }
-
+    if (isSecretRepositoryPath(normalizedSubpath))
+      throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
     const candidate = join(realRoot, normalizedSubpath);
     if (!isPathStrictlyInside(candidate, realRoot)) {
       throw new OrchestratorError("FORBIDDEN", `Path escapes root directory: ${normalizedSubpath}`);
@@ -2851,11 +2888,139 @@ export class UdsMcpServer {
     };
   }
 
+  private async handleReadRepoFile(grant: CapabilityTokenGrant, args: Record<string, unknown>) {
+    this.requireRepositoryReader(grant, "read_repo_file");
+    const path = normalizeVerifiedRelativePath(typeof args.path === "string" ? args.path : "");
+    if (!path || isSecretRepositoryPath(path))
+      throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
+    const startLine = args.startLine === undefined ? 1 : args.startLine;
+    const end = args.endLine === undefined ? Number.MAX_SAFE_INTEGER : args.endLine;
+    if (
+      typeof startLine !== "number" ||
+      typeof end !== "number" ||
+      !Number.isSafeInteger(startLine) ||
+      !Number.isSafeInteger(end) ||
+      startLine < 1 ||
+      end < startLine
+    )
+      throw new Error("Invalid line range");
+    const state = this.commandQueue.getState(),
+      caller = state.threads[grant.threadId];
+    const requested = optionalString(args, "repoId");
+    const repo = this.inspectionRepo(grant, requested);
+    if (args.ref === null) throw new Error("Invalid ref");
+    let ref = optionalString(args, "ref");
+    const wt = repo ? this.mainDb.getThreadWorktree(grant.threadId, repo.id) : undefined;
+    const route = caller?.repoId === repo?.id ? caller?.routing : undefined;
+    let content: string;
+    let resolvedCommitSha: string | null = null,
+      blobOid: string | null = null;
+    const own =
+      repo &&
+      wt &&
+      existsSync(wt.worktreePath) &&
+      (await realpath(wt.worktreePath)) !== (await realpath(repo.rootPath))
+        ? wt.worktreePath
+        : null;
+    if (repo && repo.kind !== "folder" && (ref !== undefined || route?.reviewTargetSha || !own)) {
+      ref ??= route?.reviewTargetSha ?? "HEAD";
+      const revision =
+        ref !== "HEAD"
+          ? ref
+          : (route?.reviewTargetSha ??
+            (own ? await this.gitWorktree.resolveCommit(own, "HEAD") : null) ??
+            (repo.defaultBaseBranch === "HEAD"
+              ? null
+              : await this.gitWorktree.resolveBranchStartCommit(
+                  repo.rootPath,
+                  repo.defaultBaseBranch,
+                )));
+      if (!revision) throw new Error("No assigned HEAD or base branch");
+      ({ content, resolvedCommitSha, blobOid } = await this.gitWorktree.readRepositoryBlob(
+        repo.rootPath,
+        path,
+        revision,
+        [
+          route?.reviewTargetSha,
+          route?.reviewTargetTreeHash,
+          wt?.baseCommit,
+          ref === "HEAD" ? revision : null,
+        ].filter((v): v is string => !!v),
+        (tid) => state.threads[tid]?.projectId === grant.projectId,
+      ));
+    } else {
+      if (ref !== undefined) throw new Error("ref requires a Git repository");
+      const root =
+        repo?.kind === "folder"
+          ? isCurrentLocalFolder(repo)
+            ? repo.rootPath
+            : undefined
+          : (wt?.worktreePath ??
+            this.resolveWorkspaceDir?.(grant.threadId) ??
+            this.resolveDefaultWorkerWorkspaceRootSync(
+              grant.threadId,
+              grant.role,
+              grant.projectId,
+            ));
+      const rootDir = root && (await resolveCanonicalRoot(root, { rejectSymlinkRoot: true }));
+      if (!rootDir) throw new Error("Workspace unavailable");
+      const file = await openVerifiedFile({
+        rootDir,
+        relativePath: path,
+        maxBytes: 32 * 1024 * 1024,
+        minBytes: 0,
+        requireCanonicalRoot: true,
+      });
+      if (!file.ok) throw new Error("File unavailable");
+      try {
+        content = await file.handle.readFile("utf8");
+      } finally {
+        await file.handle.close();
+      }
+    }
+    if (content.includes("\0")) throw new Error("Binary file");
+    // 改行が多いファイルでも、要求範囲外の行を配列に展開しない。
+    let totalLines = 0;
+    const requestedLast = Math.min(end, startLine + 799);
+    let from = content.length,
+      to = content.length;
+    for (let offset = 0; offset < content.length; ) {
+      totalLines++;
+      if (totalLines === startLine) from = offset;
+      const newline = content.indexOf("\n", offset);
+      if (newline < 0) break;
+      if (
+        totalLines === requestedLast ||
+        (newline === content.length - 1 && totalLines < requestedLast)
+      )
+        to = newline;
+      offset = newline + 1;
+    }
+    const last = Math.min(totalLines, requestedLast);
+    const slice = content.slice(from, to);
+    const bytes = Buffer.from(slice);
+    let limit = Math.min(bytes.length, 131072);
+    while (limit < bytes.length && ((bytes[limit] ?? 0) & 192) === 128) limit--;
+    const result = bytes.toString("utf8", 0, limit);
+    return {
+      repoId: repo?.id ?? null,
+      path,
+      ref: ref ?? null,
+      resolvedCommitSha,
+      blobOid,
+      startLine,
+      endLine: last < startLine ? last : startLine + result.split("\n").length - 1,
+      totalLines,
+      truncated: limit < bytes.length || last < Math.min(totalLines, end),
+      content: result,
+    };
+  }
+
   private async handleListFiles(
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorOrReviewer(grant, "list_files");
+    this.requireRepositoryReader(grant, "list_files");
     const requestedRepoId = optionalString(args, "repoId");
     const rawSubpath = optionalString(args, "path");
     const maxDepth = optionalBoundedInt(
@@ -2903,7 +3068,7 @@ export class UdsMcpServer {
       const fullRel = target.normalizedSubpath
         ? `${target.normalizedSubpath}/${entry.relativePath}`
         : entry.relativePath;
-      if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+      if (isSecretRepositoryPath(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
         continue;
       }
       if (files.length >= maxEntries) {
@@ -2927,7 +3092,7 @@ export class UdsMcpServer {
     grant: CapabilityTokenGrant,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.requireCoordinatorOrReviewer(grant, "search_files");
+    this.requireRepositoryReader(grant, "search_files");
     const query = requireNonEmptyString(args, "query");
     if (query.length > SEARCH_FILES_MAX_QUERY_LENGTH) {
       throw new Error(
@@ -2974,7 +3139,7 @@ export class UdsMcpServer {
         const fullRel = target.normalizedSubpath
           ? `${target.normalizedSubpath}/${entry.relativePath}`
           : entry.relativePath;
-        if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+        if (isSecretRepositoryPath(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
           continue;
         }
         candidateRelPaths.push(fullRel);
@@ -3435,11 +3600,19 @@ export class UdsMcpServer {
       );
     }
 
-    const targetTreeHash = await this.resolveReviewTree(
-      state,
-      targetThreadId,
-      optionalString(args, "targetTreeHash")?.trim(),
-    );
+    const route = reviewerThread.routing;
+    const explicit = optionalString(args, "targetTreeHash");
+    if (route?.reviewOfThreadId && route.reviewOfThreadId !== targetThreadId)
+      throw new OrchestratorError("FORBIDDEN", "Review target mismatch");
+    if (
+      route?.reviewTargetTreeHash &&
+      explicit !== undefined &&
+      explicit !== route.reviewTargetTreeHash
+    )
+      throw new OrchestratorError("INVALID_STATE", "STALE_REVIEW_TREE");
+    const targetTreeHash =
+      route?.reviewTargetTreeHash ??
+      (await this.resolveReviewTree(state, targetThreadId, explicit?.trim()));
     if (!targetTreeHash) {
       throw new OrchestratorError(
         "INVALID_STATE",
@@ -3819,16 +3992,17 @@ export class UdsMcpServer {
     }
   }
 
-  private requireCoordinatorOrReviewer(grant: CapabilityTokenGrant, toolName: string): void {
+  private requireRepositoryReader(grant: CapabilityTokenGrant, toolName: string): void {
     if (grant.role === "coordinator") {
       return;
     }
-    if (grant.role === "worker" && grant.workerIntentRole === "review") {
+    const intent = this.resolveGrantWorkerIntentRole(grant);
+    if (grant.role === "worker" && (intent === "review" || intent === "explore")) {
       return;
     }
     throw new OrchestratorError(
       "FORBIDDEN",
-      `Only coordinator or review workers may invoke "${toolName}"`,
+      `Only coordinator, explore or review workers may invoke "${toolName}"`,
     );
   }
 

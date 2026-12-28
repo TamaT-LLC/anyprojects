@@ -309,6 +309,7 @@ export type PermissionResolution =
     }
   | {
       readonly decision: "deny" | "denied";
+      readonly hint?: string;
       readonly optionId?: string;
       readonly always?: boolean;
     }
@@ -2334,7 +2335,12 @@ export class AcpSessionClient {
     const wrote = this.writeJson({
       jsonrpc: "2.0",
       id: entry.jsonRpcId,
-      result: { outcome },
+      result: {
+        outcome,
+        ...("hint" in resolution && resolution.hint
+          ? { _meta: { "anyprojects.dev/hint": resolution.hint } }
+          : {}),
+      },
     });
     this.syncActivityTimers(entry.sessionId);
     return wrote;

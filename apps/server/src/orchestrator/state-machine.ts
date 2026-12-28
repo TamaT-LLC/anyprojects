@@ -8744,6 +8744,20 @@ function decideCommand(
       }
 
       if (command.promoteTaskId || command.promoteQueued) {
+        const reviewId = thread.routing?.slot === "review" ? thread.routing.reviewOfThreadId : null;
+        if (reviewId && thread.requiresDetachedWorktree) {
+          const target = state.threads[reviewId];
+          const generation = command.reviewGeneration;
+          if (
+            !target ||
+            !generation ||
+            ["running", "queued", "awaiting_permission"].includes(target.status) ||
+            getOrchestratorStateIndex(state).activeTurnIdsByThread.get(reviewId)?.size ||
+            generation.turnId !== (findLatestTurnForThread(state, reviewId)?.id ?? null) ||
+            generation.checkpoint !== (target.latestCheckpointRef ?? null)
+          )
+            throw new OrchestratorError("THREAD_BUSY", "Review target changed before promotion");
+        }
         if (
           thread.status !== "queued" &&
           thread.status !== "awaiting_permission" &&
@@ -11051,6 +11065,31 @@ function decideCommand(
         createdAt: ctx.now,
         payload: { worktree: command.worktree },
       });
+      if (
+        command.reviewTargetTreeHash &&
+        thread.routing?.slot === "review" &&
+        thread.routing.reviewOfThreadId
+      ) {
+        events.push({
+          eventId: ctx.nextId(),
+          projectId: command.projectId,
+          repoId: null,
+          aggregateKind: "thread",
+          aggregateId: thread.id,
+          eventType: "WorkerRouted",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            threadId: thread.id,
+            routing: {
+              ...thread.routing,
+              reviewTargetSha: command.worktree.baseCommit,
+              reviewTargetTreeHash: command.reviewTargetTreeHash,
+            },
+          },
+        });
+      }
       return finalizeDecision(state, events, outboxEffects);
     }
 
@@ -11926,6 +11965,13 @@ function decideCommand(
       let effectiveRouting = command.routing ?? null;
       if (effectiveRouting?.slot === "review" && effectiveRouting.reviewOfThreadId) {
         const targetThread = state.threads[effectiveRouting.reviewOfThreadId];
+        if (
+          effectiveRouting.reviewTargetSha &&
+          (!targetThread ||
+            ["running", "queued", "awaiting_permission"].includes(targetThread.status) ||
+            getOrchestratorStateIndex(state).activeTurnIdsByThread.get(targetThread.id)?.size)
+        )
+          throw new OrchestratorError("INVALID_STATE", "Review target is no longer idle");
         if (targetThread) {
           const committedFamilies = new Set<ModelFamily>(
             effectiveRouting.reviewAuthorFamilies ?? [],
@@ -12147,6 +12193,9 @@ function decideCommand(
               repoId: repo.id,
               baseBranch: command.baseBranch ?? repo.defaultBaseBranch,
               ...(command.requiresDetachedWorktree ? { detached: true } : {}),
+              ...(effectiveRouting?.reviewTargetSha
+                ? { fromCommit: effectiveRouting.reviewTargetSha }
+                : {}),
             },
           });
         }

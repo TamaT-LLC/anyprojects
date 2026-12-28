@@ -202,6 +202,10 @@ export interface SendPromptCommand {
   readonly trustLevel?: TrustLevel;
   readonly promoteTaskId?: string;
   readonly promoteQueued?: boolean;
+  readonly reviewGeneration?: {
+    readonly turnId: string | null;
+    readonly checkpoint: string | null;
+  };
 }
 
 export interface UpdateThreadPermissionModeCommand {
@@ -462,6 +466,7 @@ export interface ExpirePendingPermissionsCommand {
 }
 
 export interface RecordWorktreeCreatedCommand {
+  readonly reviewTargetTreeHash?: string;
   readonly type: "RecordWorktreeCreated";
   readonly projectId: string;
   readonly worktree: ThreadWorktreeInfo;

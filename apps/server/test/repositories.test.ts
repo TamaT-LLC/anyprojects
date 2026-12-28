@@ -742,7 +742,20 @@ describe("プロジェクトのリポジトリと Worker の対象", () => {
       ).toBe(true);
     }
     expect((await call({ ...review, repoId: "a" })).isError).toBe(true);
-    const retry = await call({ ...review, retryOf: second.structuredContent?.workerThreadId });
+    expect(
+      (await call({ ...review, retryOf: second.structuredContent?.workerThreadId })).isError,
+    ).toBe(true);
+    const threadId = String(review.reviewOf);
+    const turnId = queue.getActiveTurnsForThread(threadId)[0]?.id;
+    if (!turnId) throw new Error("ターンなし");
+    const target = { projectId: "p", threadId, turnId };
+    await queue.enqueue({
+      source: "runtime",
+      command: { ...target, type: "DispatchTurn", engineSessionId: null },
+    });
+    await queue.enqueue({ source: "runtime", command: { ...target, type: "CompleteTurn" } });
+    expect((await call(review)).isError).toBe(true);
+    const retry = await call({ retryOf: second.structuredContent?.workerThreadId });
     expect(retry.structuredContent?.repoId).toBe("b");
     for (const repoId of ["docs", "images", "notes"])
       await send(
