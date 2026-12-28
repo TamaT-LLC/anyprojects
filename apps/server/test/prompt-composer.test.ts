@@ -440,6 +440,25 @@ describe("composeRehydrationPacket", () => {
       for (const i of [1497, 1498, 1499]) expect(digest).toContain(`回答${i} ${"い".repeat(200)}`);
       if (role === "coordinator") expect(digest).toContain("inbox: 1400");
       expect(digest).toContain("earlier user messages omitted");
+      const instruction = `最新指示${"中".repeat(4000)}終端`;
+      const long = composeRehydrationPacket({
+        ...input,
+        messages: messages.slice(-6).map((m) => ({
+          ...m,
+          triggerKind: role === "worker" ? "coordinator_steer" : "user",
+          text:
+            m.role === "assistant"
+              ? "応".repeat(10000)
+              : m === messages.at(-2)
+                ? instruction
+                : "過去の指示",
+        })),
+      });
+      expect(long.packet).toContain(instruction);
+      expect(long.packet).toContain(input.taskDefinition);
+      expect(
+        long.packet.split("## 3. Conversation Digest\n")[1]?.split("\n\n## 4.")[0]?.length,
+      ).toBeLessThanOrEqual(24000);
       const huge = `先頭${"😀".repeat(30000)}末尾`;
       const clipped = composeRehydrationPacket({
         ...input,

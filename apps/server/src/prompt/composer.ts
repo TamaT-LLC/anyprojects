@@ -799,7 +799,7 @@ function buildConversationDigest(input: RehydrationPacketInput): {
     left -= text.length + 1;
     return text;
   };
-  // 各必須行の最低枠を先に確保し、余りを最新の応答から配分する。
+  // 最低枠のほか、応答と競合する場合は残りの半分まで最新指示に先取りする。
   const latest = instructions.at(-1);
   const required = [...recent, ...(latest ? [latest] : [])];
   const minimum = Math.min(256, Math.floor(Math.max(0, left) / (required.length + 1)));
@@ -807,6 +807,12 @@ function buildConversationDigest(input: RehydrationPacketInput): {
   left -= sizes.reduce((a, b) => a + b, 0);
   const userReserve = reserve(omitted(instructions.length - 1, "user messages"));
   const stats = reserve(counts.length ? ["### Background wakeups", ...counts].join("\n") : "");
+  if (latest) {
+    const base = sizes[recent.length] ?? 0;
+    const extra = Math.min(latest.length + 1 - base, Math.floor(Math.max(0, left) / 2));
+    sizes[recent.length] = base + extra;
+    left -= extra;
+  }
   function expand(i: number) {
     const value = required[i] ?? "";
     const size = Math.min(value.length + 1, (sizes[i] ?? 0) + left);

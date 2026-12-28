@@ -161,7 +161,10 @@ export class InboxScheduler {
     for (const thread of this.commandQueue.getCoordinatorThreads()) {
       if (
         this.getPendingInboxItems(thread.id).some(
-          (i) => (i.kind === "subscription" && i.receivedAt !== undefined) || i.kind === "reminder",
+          (i) =>
+            (i.kind === "subscription" && i.receivedAt !== undefined) ||
+            i.kind === "reminder" ||
+            (i.wakes && (i.kind === "worker_finished" || i.kind === "worker_question")),
         )
       )
         this.scheduleOrEvaluateCoordinator(thread.projectId, thread.id);
@@ -508,7 +511,6 @@ export class InboxScheduler {
         thread.status === "running" &&
         !thread.readOnly &&
         thread.origin !== "btw" &&
-        thread.finishSummary === null &&
         !isHidden(thread)
       ) {
         running += 1;
@@ -662,7 +664,12 @@ export class InboxScheduler {
     }
 
     const trusted = pendingWaking.filter((i) => i.trustLevel === "trusted");
-    const items = trusted.length ? trusted : pendingWaking;
+    const now = this.commandQueue.currentTime();
+    // 定期通知だけが残る場合は配送側で次の再評価を予約する。
+    const eligible = trusted.filter(
+      (i) => !this.recurring(state, i) || this.backgroundWait(state, projectId, i, now) <= 0,
+    );
+    const items = eligible.length ? eligible : trusted.length ? trusted : pendingWaking;
     const urgent = items.filter(
       (i) => i.kind !== "worker_finished" || this.advancesPlan(state, threadId, i.refId),
     );
@@ -673,7 +680,6 @@ export class InboxScheduler {
       this.countRunningWorkersInProject(state, projectId) > 0;
     if (group && waiting) return;
     if (!group && this.debounceTimers.has(threadId)) return;
-    const now = this.commandQueue.currentTime();
     const oldest = (urgent.length ? urgent : items).reduce(
       (time, item) => Math.min(time, item.receivedAt ?? now),
       now,
@@ -690,6 +696,30 @@ export class InboxScheduler {
     }, delay);
     timer.unref();
     timers.set(threadId, timer);
+  }
+
+  private backgroundWait(
+    state: ReturnType<CommandQueue["getState"]>,
+    projectId: string,
+    item: CoordinatorInboxItem,
+    now: number,
+  ) {
+    return Math.max(
+      backgroundDelay(state, projectId, item.causeKey ?? item.refId, now),
+      item.receivedAt === undefined ||
+        (item.causeKey?.startsWith("cron:") &&
+          item.subscriptionId &&
+          state.subscriptions[item.subscriptionId]?.source === "cron")
+        ? 0
+        : item.receivedAt + (item.failure ? this.failureMs : this.commentMs) - now,
+    );
+  }
+
+  private recurring(state: ReturnType<CommandQueue["getState"]>, i: CoordinatorInboxItem) {
+    if (i.kind === "reminder" && i.scheduledBy === "coordinator") return true;
+    if (i.kind !== "subscription") return false;
+    const sub = i.subscriptionId ? state.subscriptions[i.subscriptionId] : undefined;
+    return !sub || getGithubPrOneShotWatch(sub.config) === null;
   }
 
   private advancesPlan(
@@ -816,26 +846,12 @@ export class InboxScheduler {
         );
       const now = Date.now();
       this.clearRetry(threadId);
-      const recurring = (i: CoordinatorInboxItem) => {
-        if (i.kind === "reminder" && i.scheduledBy === "coordinator") return true;
-        if (i.kind !== "subscription") return false;
-        const sub = i.subscriptionId ? state.subscriptions[i.subscriptionId] : undefined;
-        return !sub || getGithubPrOneShotWatch(sub.config) === null;
-      };
-      const immediate = candidates.some((i) => !recurring(i) && i.wakes);
+      const immediate = candidates.some((i) => !this.recurring(state, i) && i.wakes);
       let retry = Infinity;
       const due = candidates.filter((item) => {
-        if (!recurring(item)) return true;
+        if (!this.recurring(state, item)) return true;
         if (immediate) return false;
-        const delay = Math.max(
-          backgroundDelay(state, projectId, item.causeKey ?? item.refId, now),
-          item.receivedAt === undefined ||
-            (item.causeKey?.startsWith("cron:") &&
-              item.subscriptionId &&
-              state.subscriptions[item.subscriptionId]?.source === "cron")
-            ? 0
-            : item.receivedAt + (item.failure ? this.failureMs : this.commentMs) - now,
-        );
+        const delay = this.backgroundWait(state, projectId, item, now);
         if (delay > 0) {
           retry = Math.min(retry, delay);
           return false;
@@ -856,10 +872,12 @@ export class InboxScheduler {
         this.retryTimers.set(threadId, timer);
         return null;
       }
-      const backgroundSources = pending.filter(recurring).map((i) => ({
-        subscriptionId: i.subscriptionId ?? i.refId,
-        causeKey: i.causeKey ?? i.refId,
-      }));
+      const backgroundSources = pending
+        .filter((i) => this.recurring(state, i))
+        .map((i) => ({
+          subscriptionId: i.subscriptionId ?? i.refId,
+          causeKey: i.causeKey ?? i.refId,
+        }));
       const triggerKind = backgroundSources.length ? "subscription" : "inbox";
       if (!pending.length) {
         return null;

@@ -2136,7 +2136,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     expect(upgraded.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(false);
     expect(upgraded.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
     expect(upgraded.mainDb.listPendingV21Wakeups()).toEqual([]);
-    // 通常の再起動では未配信の自律通知を起動しない。
+    // 通常の再起動でも未配信の Worker 通知を一度だけ配送する。
     upgraded.inboxScheduler.close();
     await upgraded.commandQueue.enqueue({
       source: "runtime",
@@ -2154,9 +2154,15 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     await upgraded.shutdown();
     activeServers.pop();
     const normal = await start();
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(normal.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(true);
-    expect(normal.mainDb.listTurnsForThread(threadId)).toHaveLength(7);
+    await vi.waitFor(
+      () =>
+        expect(
+          normal.mainDb.listTurnsForThread(threadId).filter((t) => t.status === "completed"),
+        ).toHaveLength(8),
+      { timeout: 5000 },
+    );
+    expect(normal.commandQueue.hasWakingPendingInboxForThread(threadId)).toBe(false);
+    expect(normal.mainDb.listTurnsForThread(threadId)).toHaveLength(8);
   });
 
   it("implements Coordinator Inbox Scheduler: wakes=0 no-wake, System-turn user-interrupt auto-cancel + requeue, and autonomous turn limit pause & resume", async () => {
