@@ -65,6 +65,38 @@ export function remember(
     readByThread: { ...Object.fromEntries(entries), [id]: r },
   };
 }
+function mergeReads(
+  memory: Reads,
+  saved: Reads | undefined,
+  latest: ReadonlyMap<string, Reply>,
+): Reads {
+  if (!saved) return memory;
+  const baselineAt = Math.max(memory.baselineAt, saved.baselineAt);
+  const evictedThrough = Math.max(
+    baselineAt,
+    memory.evictedThrough ?? 0,
+    saved.evictedThrough ?? 0,
+  );
+  const pending = { ...memory.pending };
+  for (const [id, at] of Object.entries(saved.pending ?? {})) {
+    pending[id] = Math.max(pending[id] ?? baselineAt, at);
+  }
+  const entries = new Map(Object.entries(memory.readByThread));
+  for (const [id, r] of Object.entries(saved.readByThread)) {
+    const prior = entries.get(id);
+    if (!prior || prior.at < r.at) {
+      entries.delete(id);
+      entries.set(id, r);
+    }
+  }
+  for (const id of entries.keys()) delete pending[id];
+  const merged = { baselineAt, evictedThrough, pending, readByThread: Object.fromEntries(entries) };
+  if (entries.size <= 500) return merged;
+  // タブ間の和集合にも通常の退避規則を適用する。
+  const newest = Array.from(entries).at(-1);
+  return newest ? remember(merged, newest[0], newest[1], latest) : merged;
+}
+
 function save(key: string, reads: Reads) {
   try {
     localStorage.setItem(key, JSON.stringify(reads));
@@ -137,7 +169,7 @@ export function createUnreadReplies(
     const sync = (event: StorageEvent) => {
       if (event.key !== key) return;
       const saved = loadReads(key);
-      if (saved) set(saved);
+      if (saved) set((current) => mergeReads(current, saved, latest()));
     };
     window.addEventListener("storage", sync);
     onCleanup(() => window.removeEventListener("storage", sync));
@@ -145,7 +177,7 @@ export function createUnreadReplies(
       reads,
       write(id: string, reply: Reply) {
         // 同じホストの別タブが保存した他スレッドの位置を引き継ぐ。
-        const base = loadReads(key) ?? reads();
+        const base = mergeReads(reads(), loadReads(key), latest());
         const prev = base.readByThread[id];
         const next = remember(base, id, prev && prev.at > reply.at ? prev : reply, latest());
         save(key, next);
@@ -166,11 +198,44 @@ export function createUnreadReplies(
   const update = () => setFocused(document.visibilityState === "visible" && document.hasFocus());
   const blur = () => setFocused(false);
   const [focused, setFocused] = createSignal(false);
+  // 子コンポーネントのモーダルも対象。返信と開閉が同じ描画に重なる場合はDOMを直接確認する。
+  const [modalRevision, refreshModal] = createSignal(0, { equals: false });
+  const changed = () => refreshModal(0);
+  const modalSelector = 'dialog[open], [aria-modal="true"]:not(dialog):not([hidden])';
+  let blocked = false;
+  function modalOpen() {
+    modalRevision();
+    blocked = !!document.querySelector?.(modalSelector);
+    return blocked;
+  }
+  const observer =
+    typeof MutationObserver !== "undefined" && document.body
+      ? new MutationObserver((records) => {
+          if (
+            records.some((record) =>
+              record.type === "attributes"
+                ? record.attributeName === "aria-modal" ||
+                  (record.target as Element).tagName === "DIALOG"
+                : blocked && record.removedNodes.length > 0,
+            )
+          )
+            changed();
+        })
+      : undefined;
+  observer?.observe(document.body, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["open", "aria-modal"],
+  });
+  document.addEventListener("close", changed, true);
   update();
   window.addEventListener("focus", update);
   window.addEventListener("blur", blur);
   document.addEventListener("visibilitychange", update);
   onCleanup(() => {
+    observer?.disconnect();
+    document.removeEventListener("close", changed, true);
     document.title = "AnyProjects";
     window.removeEventListener("focus", update);
     window.removeEventListener("blur", blur);
@@ -195,7 +260,7 @@ export function createUnreadReplies(
     return canRead(
       focused() && document.hasFocus(),
       document.visibilityState === "visible",
-      covered || obscured(),
+      covered || obscured() || modalOpen(),
       away,
     );
   }

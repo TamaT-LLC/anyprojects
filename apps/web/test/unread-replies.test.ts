@@ -12,6 +12,69 @@ import {
 
 vi.mock("solid-js", () => vi.importActual("solid-js/dist/solid.js"));
 describe("返信の未読境界", () => {
+  it.each(["chat", "drawer", "quota"])("%s の子ダイアログと保存失敗中も既読位置を守る", (mode) => {
+    const win = new EventTarget();
+    let open = false;
+    const doc = Object.assign(new EventTarget(), {
+      visibilityState: "visible",
+      hasFocus: () => true,
+      querySelector: (selector: string) => (open && selector.includes("dialog[open]") ? {} : null),
+    });
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", doc);
+    const saved = { baselineAt: 1, readByThread: { a: { at: 2, turnId: "old" } } };
+    vi.stubGlobal("localStorage", {
+      getItem: () => JSON.stringify(saved),
+      setItem: () => {
+        throw new Error("quota");
+      },
+    });
+    const [at, reply] = createSignal(0);
+    const state = {
+      epoch: "e",
+      selectedThreadId: "a",
+      timeline: {},
+      threadSummaries: Object.fromEntries(
+        ["a", "b"].map((id) => [
+          id,
+          {
+            id,
+            role: "chat",
+            get latestReplyAt() {
+              return at();
+            },
+            latestReplyTurnId: id,
+          },
+        ]),
+      ),
+    } as unknown as WorkspaceStoreState;
+    const { r, dispose } = createRoot((dispose) => {
+      const r = createUnreadReplies(state, () => "h");
+      if (mode !== "quota")
+        createEffect(() => (mode === "chat" ? r.view("a", false, false) : r.drawer("a", false)));
+      return { r, dispose };
+    });
+    try {
+      open = mode !== "quota";
+      reply(10);
+      expect(r.selected()).toBe(true);
+      if (mode === "quota") {
+        r.read("a");
+        r.read("b");
+        expect(r.unread().size).toBe(0);
+        win.dispatchEvent(Object.assign(new Event("storage"), { key: "anyprojects.unread.v2:h" }));
+        expect(r.unread().size).toBe(0);
+      } else {
+        open = false;
+        doc.dispatchEvent(new Event("close"));
+        expect(r.selected()).toBe(false);
+        expect(r.others()).toBe(true);
+      }
+    } finally {
+      dispose();
+      vi.unstubAllGlobals();
+    }
+  });
   it("500件から退避した既読位置を復活させない", () => {
     const reads = remember(
       {
