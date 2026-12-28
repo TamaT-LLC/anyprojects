@@ -380,6 +380,22 @@ CREATE INDEX IF NOT EXISTS idx_elicitations_thread_created
 CREATE INDEX IF NOT EXISTS idx_elicitations_pending_thread
   ON elicitations(thread_id, created_at) WHERE status = 'pending';`;
 
+export const ENGINE_SESSIONS_SQL = `CREATE TABLE IF NOT EXISTS engine_sessions (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  engine TEXT NOT NULL,
+  model TEXT,
+  acp_session_id TEXT,
+  generation INTEGER NOT NULL,
+  synced_through_seq INTEGER NOT NULL DEFAULT 0,
+  contract_version_injected INTEGER,
+  context_version_injected INTEGER,
+  cli_version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed', 'closed')),
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);`;
+
 export const MAIN_DB_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS avatar_assets (
  id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -508,21 +524,7 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
   PRIMARY KEY (thread_id, repo_id)
 );
 
-CREATE TABLE IF NOT EXISTS engine_sessions (
-  id TEXT PRIMARY KEY,
-  thread_id TEXT NOT NULL REFERENCES threads(id),
-  engine TEXT NOT NULL,
-  model TEXT,
-  acp_session_id TEXT,
-  generation INTEGER NOT NULL,
-  synced_through_seq INTEGER NOT NULL DEFAULT 0,
-  contract_version_injected INTEGER,
-  context_version_injected INTEGER,
-  cli_version TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
-  created_at INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
+${ENGINE_SESSIONS_SQL}
 
 CREATE TABLE IF NOT EXISTS turns (${TURNS_COLUMNS_SQL}
 );
@@ -886,7 +888,23 @@ ${PHASE7_TABLES_SQL}
  * Secondary performance indexes created after legacy column migrations so older
  * databases receive newly-added columns before index creation runs.
  */
+export const BLOB_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_turns_preamble_blob ON turns(preamble_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_output_blob ON tool_calls(output_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_verification_runs_log_blob ON verification_runs(log_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_workspace_verification_runs_log_blob ON workspace_verification_runs(log_blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_arenas_context_blob ON arenas(context_snapshot_sha256);
+CREATE INDEX IF NOT EXISTS idx_projects_trash_age ON projects(library_changed_at,id) WHERE library_status='trashed';
+CREATE INDEX IF NOT EXISTS idx_arenas_trash_age ON arenas(library_changed_at,id) WHERE library_status='trashed';
+CREATE INDEX IF NOT EXISTS idx_threads_retention_project ON threads(project_id) WHERE project_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_threads_retention_arena ON threads(arena_group_id) WHERE arena_group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_threads_archive_age ON threads(updated_at) WHERE status='archived';
+CREATE INDEX IF NOT EXISTS idx_threads_trash_age ON threads(library_changed_at) WHERE library_status='trashed';
+CREATE INDEX IF NOT EXISTS idx_tool_calls_retention ON tool_calls(thread_id) WHERE output_blob_sha256 IS NOT NULL;
+`;
+
 export const MAIN_DB_INDEXES_SQL = `
+${BLOB_INDEXES_SQL}
 -- Event log: partial covering index for global circuit events (zero write cost for normal events)
 CREATE INDEX IF NOT EXISTS idx_event_log_circuit_seq
   ON event_log(seq) WHERE event_type = 'EngineCircuitUpdated';
@@ -985,7 +1003,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'slot_route_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'additional_write_repo_ids_json', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'arena_group_id', 'additional_write_repo_ids_json', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity', 'kind', 'shared_write')) +
                  (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name IN ('privileged','escalation_reason_json')) +

@@ -3715,3 +3715,62 @@ describe("GitWorktreeService", () => {
     expect(unchanged).toHaveLength(records.length);
   });
 });
+
+it("管理下の未登録残骸だけを撤去する", async () => {
+  const { repoPath } = createTempRepo();
+  const root = makeTempDir("ap-clean-");
+  const project = join(root, "p");
+  mkdirSync(project);
+  const service = new GitWorktreeService();
+  const remove = (worktreePath: string, idle = true, checkpointSafe = true) =>
+    service.removeWorktree({
+      repoPath,
+      worktreePath,
+      cleanup: { checkpointSafe, root, projectId: "p", isIdle: () => idle },
+    });
+  const target = join(project, "worker");
+  mkdirSync(target);
+  writeFileSync(join(target, "build"), "content");
+  const link = join(project, "link");
+  symlinkSync(target, link);
+  const outside = makeTempDir("ap-outside-");
+  for (const path of [link, outside, project, repoPath]) {
+    await expect(remove(path)).rejects.toThrow();
+    expect(existsSync(path)).toBe(true);
+  }
+  await expect(remove(target, true, false)).rejects.toThrow();
+  await expect(remove(target, false)).rejects.toThrow();
+  const nested = join(project, "nested");
+  mkdirSync(join(nested, ".git"), { recursive: true });
+  await expect(remove(nested)).rejects.toThrow();
+  const live = join(project, "live");
+  runGitSync(["-C", repoPath, "worktree", "add", "--detach", live]);
+  runGitSync(["-C", repoPath, "worktree", "lock", live]);
+  await expect(remove(live)).rejects.toThrow();
+  expect(existsSync(live)).toBe(true);
+  await remove(target);
+  expect(existsSync(target)).toBe(false);
+});
+
+it("削除再試行先を再利用した別リポジトリの Worktree と所有元不明の .git を保護する", async () => {
+  const { repoPath } = createTempRepo();
+  const other = createTempRepo();
+  const root = makeTempDir("ap-retry-");
+  const worktreePath = join(root, "p", "worker");
+  runGitSync(["-C", other.repoPath, "worktree", "add", "--detach", worktreePath]);
+  const draft = join(worktreePath, "shared.txt");
+  writeFileSync(draft, "uncommitted");
+  const service = new GitWorktreeService();
+  const retry = () =>
+    service.removeWorktree({
+      repoPath,
+      worktreePath,
+      force: true,
+      cleanup: { root, projectId: "p", checkpointSafe: true, isIdle: () => true },
+    });
+  await expect(retry()).rejects.toThrow();
+  expect(readFileSync(draft, "utf8")).toBe("uncommitted");
+  writeFileSync(join(worktreePath, ".git"), "gitdir: missing");
+  await expect(retry()).rejects.toThrow();
+  expect(readFileSync(draft, "utf8")).toBe("uncommitted");
+});

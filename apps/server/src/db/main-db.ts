@@ -106,6 +106,7 @@ import {
   type SurfaceDraftRequest,
   type SurfaceTarget,
   slotRouteOverridesFromProfiles,
+  TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
@@ -162,6 +163,8 @@ import {
   type RawWorkspaceVerificationRunRow,
 } from "./phase7-rows.js";
 import {
+  BLOB_INDEXES_SQL,
+  ENGINE_SESSIONS_SQL,
   LIBRARY_COLUMNS,
   MAIN_DB_INDEXES_SQL,
   MAIN_DB_SCHEMA_SQL,
@@ -169,6 +172,29 @@ import {
 } from "./schema.js";
 
 const LATEST_TURN_ORDER = "COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC";
+export const PRUNE_ORPHANED_BLOBS_SQL = `DELETE FROM blobs
+       WHERE rowid IN (
+         SELECT b.rowid
+         FROM blobs b
+         WHERE b.created_at < ?
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM verification_runs vr WHERE vr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM workspace_verification_runs wvr WHERE wvr.log_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM arenas a WHERE a.context_snapshot_sha256 = b.sha256)
+         ORDER BY b.created_at ASC
+         LIMIT ?
+       )`;
+
+export const EXPIRE_TOOL_OUTPUTS_SQL = `UPDATE tool_calls SET output_blob_sha256 = NULL WHERE rowid IN (
+      SELECT c.rowid FROM threads t CROSS JOIN tool_calls c INDEXED BY idx_tool_calls_retention ON c.thread_id=t.id
+      WHERE c.output_blob_sha256 IS NOT NULL AND
+      ((t.status='archived' AND t.updated_at < ?) OR (t.library_status='trashed' AND t.library_changed_at <= ?)
+       OR t.project_id IN (SELECT id FROM projects WHERE library_status='trashed' AND library_changed_at <= ?)
+       OR t.arena_group_id IN (SELECT id FROM arenas WHERE library_status='trashed' AND library_changed_at <= ?))
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
+      LIMIT ?)`;
+
 const MAIN_DB_SCHEMA_VERSION = 27;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
@@ -1560,6 +1586,8 @@ export class MainDb {
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     this.writer = new Database(dbPath);
+    if (this.writer.pragma("page_count", { simple: true }) === 0)
+      this.writer.pragma("auto_vacuum = INCREMENTAL");
     if (dbPath !== ":memory:") {
       this.writer.pragma("journal_mode = WAL");
       this.writer.pragma("mmap_size = 33554432");
@@ -1577,7 +1605,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 101 &&
+      ) === 102 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1627,6 +1655,7 @@ export class MainDb {
           ["kind", "TEXT NOT NULL DEFAULT 'git'"],
         ]);
         const addedThreadCols = ensureColumns(this.writer, "threads", [
+          ["arena_group_id", "TEXT"],
           ...libraryEntries,
           ["repo_id", "TEXT REFERENCES project_repositories(id)"],
           ["requires_worktree", "INTEGER NOT NULL DEFAULT 0"],
@@ -1742,6 +1771,7 @@ export class MainDb {
         this.writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
       })();
     } else {
+      this.writer.exec(BLOB_INDEXES_SQL);
       // Idempotently ensure lightweight partial/expression indexes added for bounded snapshot
       // queries on up-to-date databases without bumping user_version.
       const existingBoundedIndexes = Number(
@@ -1771,6 +1801,34 @@ export class MainDb {
           CREATE INDEX IF NOT EXISTS idx_turns_thread_latest
             ON turns(thread_id, COALESCE(ordinal, -1), started_at);
         `);
+      }
+    }
+
+    // 旧 CHECK 制約のみを移行。後付けの model 列は列順が異なる。
+    if (
+      !this.writer
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='engine_sessions' AND instr(sql, ?)>0")
+        .get("'closed'")
+    ) {
+      this.writer.pragma("foreign_keys = OFF");
+      try {
+        this.writer.transaction(() => {
+          const columns =
+            "id, thread_id, engine, model, acp_session_id, generation, synced_through_seq, contract_version_injected, context_version_injected, cli_version, status, created_at";
+          this.writer.exec(`CREATE TEMP TABLE session_copy AS SELECT ${columns} FROM engine_sessions;
+            DROP TABLE engine_sessions;
+            ${ENGINE_SESSIONS_SQL}
+            INSERT INTO engine_sessions (${columns}) SELECT * FROM session_copy;
+            DROP TABLE session_copy;`);
+          if (
+            this.writer.prepare("PRAGMA foreign_key_check(engine_sessions)").get() ||
+            this.writer.prepare("PRAGMA foreign_key_check(turns)").get()
+          ) {
+            throw new Error("engine_sessions migration foreign_key_check failed");
+          }
+        })();
+      } finally {
+        this.writer.pragma("foreign_keys = ON");
       }
     }
 
@@ -4140,8 +4198,8 @@ export class MainDb {
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     const sha256 = createHash("sha256").update(buf).digest("hex");
     this.prepareWrite(
-      `INSERT OR IGNORE INTO blobs (sha256, byte_length, mime_type, content, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO blobs (sha256, byte_length, mime_type, content, created_at)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO UPDATE SET created_at = MAX(blobs.created_at, excluded.created_at)`,
     ).run(sha256, buf.byteLength, mimeType, buf, now);
     return { sha256, byteLength: buf.byteLength };
   }
@@ -4993,9 +5051,15 @@ export class MainDb {
     const messages = [...messagesById.values()]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
+    const exists = this.prepareRead("SELECT 1 FROM blobs WHERE sha256 = ?");
     const toolCalls = [...toolCallsById.values()]
       .sort((a, b) => a.ordinal - b.ordinal)
-      .map((entry) => ({ ...entry.item, ordinal: entry.ordinal }));
+      .map(({ item, ordinal }) => ({
+        ...item,
+        ordinal,
+        outputBlobSha256:
+          item.outputBlobSha256 && exists.get(item.outputBlobSha256) ? item.outputBlobSha256 : null,
+      }));
     return {
       messages,
       toolCalls,
@@ -6883,21 +6947,7 @@ export class MainDb {
     const olderThanMs = Math.max(0, options?.olderThanMs ?? DEFAULT_BLOB_ORPHAN_GRACE_MS);
     const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT));
     const cutoff = now - olderThanMs;
-    const res = this.prepareWrite(
-      `DELETE FROM blobs
-       WHERE rowid IN (
-         SELECT b.rowid
-         FROM blobs b
-         WHERE b.created_at < ?
-           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM verification_runs vr WHERE vr.log_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM workspace_verification_runs wvr WHERE wvr.log_blob_sha256 = b.sha256)
-           AND NOT EXISTS (SELECT 1 FROM arenas a WHERE a.context_snapshot_sha256 = b.sha256)
-         ORDER BY b.created_at ASC
-         LIMIT ?
-       )`,
-    ).run(cutoff, limit);
+    const res = this.prepareWrite(PRUNE_ORPHANED_BLOBS_SQL).run(cutoff, limit);
     return res.changes;
   }
 
@@ -6971,6 +7021,18 @@ export class MainDb {
     return res.changes;
   }
 
+  expireAgedToolOutputBlobs(now: number, limit = 500): number {
+    if (this.closed || this.writer.inTransaction) return 0;
+    const trashCutoff = now - TRASH_RETENTION_MS;
+    return this.prepareWrite(EXPIRE_TOOL_OUTPUTS_SQL).run(
+      now - 7 * 86_400_000,
+      trashCutoff,
+      trashCutoff,
+      trashCutoff,
+      Math.max(1, Math.min(500, limit)),
+    ).changes;
+  }
+
   /**
    * Runs bounded idle maintenance: prunes aged orphaned blobs, aged command receipts,
    * and aged terminal outbox rows, then executes a non-blocking WAL truncate checkpoint
@@ -6982,11 +7044,24 @@ export class MainDb {
     }
     const now = options?.now ?? Date.now();
     const batchLimit = options?.batchLimit ?? DEFAULT_MAINTENANCE_BATCH_LIMIT;
+    this.prepareWrite(`UPDATE engine_sessions SET status='closed' WHERE rowid IN (
+      SELECT s.rowid FROM engine_sessions s JOIN threads t ON t.id=s.thread_id
+      WHERE s.status='active' AND t.status='archived'
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
+      LIMIT 500)`).run();
+    this.expireAgedToolOutputBlobs(now, batchLimit);
     const prunedBlobs = this.pruneOrphanedBlobs({
       now,
       ...(options?.blobMaxAgeMs !== undefined ? { olderThanMs: options.blobMaxAgeMs } : {}),
-      limit: batchLimit,
+      limit: Math.min(128, batchLimit),
     });
+    if (
+      this.writer.pragma("auto_vacuum", { simple: true }) === 2 &&
+      !this.prepareWrite(
+        "SELECT 1 FROM turns WHERE status IN ('requested','dispatched','streaming') LIMIT 1",
+      ).get()
+    )
+      this.writer.pragma("incremental_vacuum(128)");
     const prunedReceipts = this.pruneOldCommandReceipts({
       now,
       ...(options?.receiptMaxAgeMs !== undefined ? { olderThanMs: options.receiptMaxAgeMs } : {}),

@@ -285,7 +285,7 @@ CREATE TABLE engine_sessions (
   contract_version_injected INTEGER,
   context_version_injected INTEGER,
   cli_version TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed', 'closed')),
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
@@ -608,6 +608,10 @@ CREATE INDEX idx_media_artifacts_thread_created ON media_artifacts(thread_id, cr
 CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_id, created_at ASC);
 CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
 ```
+
+New tool output blobs are capped at 256 KiB. Oversized output stores the original byte count and SHA-256 with the head and tail in JSON. Verification logs, preambles and Arena snapshots are exempt. More than seven days after the last archived update or upon trash expiry of the thread, its current Project or its Arena, clear up to 500 output references per batch if no turn is active. Keep summaries and events. History and forks omit missing blob references. Shared blobs remain protected. New databases enable incremental reclamation. Only databases in incremental mode reclaim up to 128 pages per idle tick.
+
+Archiving closes active sessions. Idle disposal preserves them for resumption. After any required checkpoint succeeds, remove only inactive, unregistered residual Worktree directories under the managed root. Use the configured `worktreesRoot`. After confirming the directory is unregistered, allow removal only if its direct `.git` entry is absent. Even a regular file can point to another repository.
 
 #### Routing outcomes by model
 

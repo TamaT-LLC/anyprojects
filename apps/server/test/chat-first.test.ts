@@ -140,6 +140,7 @@ describe("チャットとプロジェクトの整理", () => {
         createdAt: 1,
         updatedAt: 1,
       });
+    base.db.writer.exec("DROP INDEX idx_arenas_trash_age");
     for (const column of ["library_status", "library_changed_at", "library_version"])
       base.db.writer.exec(`ALTER TABLE arenas DROP COLUMN ${column}`);
     base.db.close();

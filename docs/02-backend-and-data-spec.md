@@ -285,7 +285,7 @@ CREATE TABLE engine_sessions (
   contract_version_injected INTEGER,
   context_version_injected INTEGER,
   cli_version TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired', 'crashed', 'closed')),
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX idx_engine_sessions_gen ON engine_sessions(thread_id, generation);
@@ -608,6 +608,10 @@ CREATE INDEX idx_media_artifacts_thread_created ON media_artifacts(thread_id, cr
 CREATE INDEX idx_media_artifacts_source ON media_artifacts(source_kind, source_id, created_at ASC);
 CREATE INDEX idx_media_artifacts_sha256_avail ON media_artifacts(sha256, availability);
 ```
+
+ツール出力の新規 Blob は 256 KiB までとし、超過時は元のバイト数・SHA-256 と先頭・末尾を JSON に保存する。検証ログ、preamble、Arena のスナップショットは対象外。アーカイブの最終更新から 7 日超またはスレッド自身・現在所属する Project・Arena のいずれかのゴミ箱期限後、進行中のターンがなければ出力参照を最大 500 件ずつ解除する。要約とイベントは保持し、履歴と fork は欠損した Blob を参照しない。共有参照が残る本体は保持する。新規 DB は増分回収を有効にし、アイドル時に対応 DB のみ最大 128 ページずつ回収する。
+
+アーカイブ時に active セッションを closed にする。アイドル解放では再開用に保持する。Worktree の残骸は必要なチェックポイント成功後、稼働のない管理下の未登録ディレクトリに限って撤去する。管理ルートは設定済みの `worktreesRoot` を使う。Git の登録を確認した後、直下の `.git` が存在しない場合のみ撤去する。別リポジトリを指す可能性があるため、通常ファイルも拒否する。
 
 #### モデルごとの Routing 実績
 
