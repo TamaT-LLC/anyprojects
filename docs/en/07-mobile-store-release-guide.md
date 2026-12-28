@@ -6,9 +6,9 @@ The [bilingual submission kit](../store/play-store-and-app-store.md) includes li
 
 ## Reviewer instructions
 
-Use the following in Google Play App access and App Store Connect under App Review Information → Notes.
+Use the following in Google Play App access and App Store Connect under App Review Information → Notes. For a Japanese submission, see the [Japanese example](../07-mobile-store-release-guide.md).
 
-> No Mac, account, camera or network connection is required. On first launch or under Hosts, select Try Demo Workspace. In the acme-shop Inbox, approve or deny the test request. Ask the Coordinator a question in Chat. Replies and test results are simulated. Open Work to inspect Tasks and Context. Select Hosts → Exit Demo to discard the demo session.
+> Tap Try Demo Workspace on first launch or in Hosts. No account, desktop, camera or internet is needed. In Projects, tap Coordinator under acme-shop and ask a question. Return to Projects and tap Cart quantity limit > Work > Evidence > src/cart.ts to inspect the diff. Open Inbox. In Decisions, tap Approve or Deny for “Run pnpm test cart? (simulation)”. Check the result in Chat. Replies and tests are simulated. Tap Hosts > Exit Demo to leave.
 
 To test a real connection, enable a route in Remote Access on the Mac and issue a QR code. Scan it on the phone or use Paste pairing link or code with an `anyprojects://pair?...` link or QR JSON. Keep live tickets out of review notes.
 
@@ -38,7 +38,7 @@ Enable Push Notifications and Time Sensitive Notifications for the explicit Appl
 
 ### Xcode verification
 
-Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The initial version is 0.1.0 (1). Increment the build number for subsequent uploads.
+Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The build number for v0.5.0 is 9. Increment the build number for subsequent uploads.
 
 `build-ios` and `upload-ios-testflight` run on the GitHub-hosted `xcode-27` runner. `build-ios` selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. If no stable Xcode is found or either version is older than 27, the job fails before archiving. App Store Connect requires builds with the iOS 27 SDK or later starting April 2027 (ITMS-90725). Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
 
@@ -57,6 +57,13 @@ The independent `publish-release` job can publish a GitHub Release even if the u
 ### Upload and review
 
 Create an App Store Connect record with the same Bundle ID. If you skip automatic upload, [upload](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/) the signed IPA with Transporter or open `apps/mobile/ios/App/App.xcworkspace`, archive and distribute from Organizer. Answer encryption export compliance questions. Test the demo and paired operation in TestFlight. Assign the build to the version and submit with screenshots, description, support URL, privacy details and review notes.
+
+## Manual submission with Store Publish
+
+In GitHub Actions, run **Store Publish** (`.github/workflows/store-publish.yml`, `workflow_dispatch`) from `main`. Choose a release tag (for example, `v0.5.0`) and a target (`both`, `ios` or `android`). Check the release notes in `docs/store/play-store-and-app-store.md` against the tag. The defaults request App Review with automatic release after approval and a completed Google Play production release.
+
+- **iOS** — `tools/publish-app-store.mjs` uses the existing `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID` secrets to create or update the App Store Connect version, set What’s New for `ja` and `en-US` from the kit on updates only, and attach the processed TestFlight build. Turn off `ios_submit_for_review` to save without submitting, or select `MANUAL` for manual release after approval. Leave `ios_uses_non_exempt_encryption` at `unset` to preserve the export declaration.
+- **Android** — Set `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64` to the Base64-encoded service account JSON. The workflow downloads `AnyProjects-<version>-android.aab` from the GitHub Release, verifies its SHA-256 against `SHA256SUMS.txt` and runs `tools/publish-google-play.mjs` for the selected track and status. If Play requires a draft, check the saved draft in Play Console. Without the secret, `both` skips Android and `android` fails. You can still upload the signed AAB manually.
 
 ## Data disclosures
 
