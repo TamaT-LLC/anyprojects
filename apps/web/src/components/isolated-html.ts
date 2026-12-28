@@ -42,10 +42,12 @@ export function isolatedSrcdoc(html: string): string {
 
 export function createPreviewBridge(sync: () => boolean) {
   const frames = new Set<HTMLIFrameElement>();
+  const scrollables = new Set<HTMLElement>();
+  const targets = new WeakMap<HTMLElement, number>();
   // A phone shows one version at a time. The other frame may still be unloaded
   // when a user scrolls, so align it when it first reports ready.
   let position: number | undefined;
-  function align(frame: HTMLIFrameElement) {
+  function alignFrame(frame: HTMLIFrameElement) {
     if (position !== undefined && sync()) {
       frame.contentWindow?.postMessage(
         { type: "anyprojects.preview.scroll", ratio: position },
@@ -53,32 +55,86 @@ export function createPreviewBridge(sync: () => boolean) {
       );
     }
   }
-  return (frame: HTMLIFrameElement, status: (value: "ready" | "error") => void) => {
+  function alignElement(element: HTMLElement) {
+    if (position === undefined || !sync()) return;
+    const range = Math.max(0, element.scrollHeight - element.clientHeight);
+    if (range <= 0) return;
+    const target = Math.round(position * range);
+    targets.set(element, target);
+    element.scrollTop = target;
+  }
+  function broadcast(source: HTMLIFrameElement | HTMLElement) {
+    for (const peer of frames) {
+      if (peer !== source) alignFrame(peer);
+    }
+    for (const peer of scrollables) {
+      if (peer !== source) alignElement(peer);
+    }
+  }
+  function bindFrame(frame: HTMLIFrameElement, status: (value: "ready" | "error") => void) {
     frames.add(frame);
     const receive = (event: MessageEvent) => {
       if (event.source !== frame.contentWindow || event.origin !== "null") return;
       if (event.data?.type === "anyprojects.preview.ready") {
         status("ready");
-        align(frame);
+        alignFrame(frame);
       }
       if (event.data?.type === "anyprojects.preview.error") status("error");
       const ratio = scrollRatio(event.data);
       if (ratio === null || !sync()) return;
       position = ratio;
-      for (const peer of frames) {
-        if (peer !== frame) align(peer);
-      }
+      broadcast(frame);
     };
     window.addEventListener("message", receive);
     return {
-      show: () => align(frame),
+      show: () => alignFrame(frame),
       dispose() {
         frames.delete(frame);
-        if (!frames.size) position = undefined;
+        if (!frames.size && !scrollables.size) position = undefined;
         window.removeEventListener("message", receive);
       },
     };
-  };
+  }
+  function bindScrollable(element: HTMLElement) {
+    if (typeof element?.addEventListener !== "function") {
+      return { show: () => {}, dispose: () => {} };
+    }
+    scrollables.add(element);
+    let visible = element.clientWidth > 0 && element.clientHeight > 0;
+    alignElement(element);
+    const onScroll = () => {
+      const target = targets.get(element);
+      if (target !== undefined && Math.abs(element.scrollTop - target) <= 1) return;
+      targets.delete(element);
+      const range = Math.max(0, element.scrollHeight - element.clientHeight);
+      if (range <= 0 || !sync()) return;
+      position = Math.min(1, Math.max(0, element.scrollTop / range));
+      broadcast(element);
+    };
+    element.addEventListener("scroll", onScroll, { passive: true });
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        const nowVisible = element.clientWidth > 0 && element.clientHeight > 0;
+        if (!visible && nowVisible) {
+          alignElement(element);
+        }
+        visible = nowVisible;
+      });
+      resizeObserver.observe(element);
+    }
+    return {
+      show: () => alignElement(element),
+      dispose() {
+        resizeObserver?.disconnect();
+        scrollables.delete(element);
+        targets.delete(element);
+        if (!frames.size && !scrollables.size) position = undefined;
+        element.removeEventListener("scroll", onScroll);
+      },
+    };
+  }
+  return Object.assign(bindFrame, { bindScrollable });
 }
 
 export interface InteractiveBridge {

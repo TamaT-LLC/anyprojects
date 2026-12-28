@@ -31,6 +31,58 @@ export function isLocalPreviewConnection(
 }
 
 const PREVIEW_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:[1-9]\d{0,4}\/$/;
+const PREVIEW_ORIGIN_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:([1-9]\d{0,4})(?:\/|$)/i;
+const SAFE_MODEL3D_DATA_RE =
+  /^data:(?:application\/(?:octet-stream|gltf-buffer)|image\/(?:png|jpeg|jpg|webp|gif|avif))(?:;[^,]*)?,/i;
+const MODEL3D_ENTRY_DATA_RE = /^data:model\/gltf(?:-binary|\+json);base64,[a-z0-9+/=]+$/i;
+const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+function validPreviewOriginUrl(url: string): URL | null {
+  const match = PREVIEW_ORIGIN_URL_RE.exec(url);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.username || parsed.password ? null : parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Restricts Three.js GLTFLoader sub-resource requests so untrusted .gltf/.glb
+ * models cannot trigger external, LAN, loopback-daemon, file:, or SVG/HTML fetches.
+ */
+export function resolveSafeModel3DResourceUrl(
+  resourceUrl: string,
+  entrySourceUrl: string,
+): string | null {
+  const trimmed = resourceUrl.trim();
+  if (!trimmed) return null;
+  if (/^blob:/i.test(trimmed)) return trimmed;
+  if (trimmed === entrySourceUrl && MODEL3D_ENTRY_DATA_RE.test(trimmed)) return trimmed;
+  if (SAFE_MODEL3D_DATA_RE.test(trimmed)) return trimmed;
+  if (/^data:/i.test(trimmed)) return null;
+  if (/^data:/i.test(entrySourceUrl.trim())) return null;
+
+  const entryUrl = validPreviewOriginUrl(entrySourceUrl.trim());
+  if (!entryUrl) return null;
+  if (trimmed.startsWith("//")) return null;
+  if (SCHEME_PREFIX_RE.test(trimmed)) {
+    const candidate = validPreviewOriginUrl(trimmed);
+    return candidate && candidate.origin === entryUrl.origin ? candidate.href : null;
+  }
+  try {
+    const resolved = new URL(trimmed, entryUrl);
+    if (resolved.origin !== entryUrl.origin || resolved.username || resolved.password) {
+      return null;
+    }
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
 // 親 CSP の frame-src では IPv6 リテラルを表現できないため、手入力でも許可しない。
 const LOCAL_APP_URL_RE = /^https?:\/\/(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1):\d+(?:\/|$)/i;
 const EXEC_TOOL_KIND_RE = /^(exec|execute|shell|bash|terminal|run_command)$/i;
@@ -42,25 +94,103 @@ const TEST_CMD_RE =
   /^(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|-F|--workspace|-w)\s+\S+\s+)?(?:run\s+)?(?:test|check|typecheck|lint)|(?:(?:npx|pnpm(?: exec)?|yarn|bunx)\s+)?(?:vitest|jest|playwright test|tsc --noEmit)|(?:python3? -m )?pytest|go test|cargo test|node --test)(?=$|[\s"';&:])/i;
 
 const IMAGE_DATA_RE = /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i;
-function validSource(entry: Record<string, unknown>) {
-  if (entry.url !== undefined)
-    return (
-      entry.srcdoc === undefined &&
-      entry.dataUrl === undefined &&
-      typeof entry.url === "string" &&
-      PREVIEW_URL_RE.test(entry.url) &&
-      Number(entry.url.split(":")[2]?.slice(0, -1)) <= 65535
-    );
-  const site = entry.kind === "site";
-  const value = site ? entry.srcdoc : entry.dataUrl;
-  const limit = 4 * 1024 * 1024;
+const VIDEO_DATA_RE = /^data:video\/(?:mp4|webm|quicktime);base64,[a-z0-9+/=]+$/i;
+const AUDIO_DATA_RE = /^data:audio\/(?:mpeg|wav|ogg|mp4|x-m4a);base64,[a-z0-9+/=]+$/i;
+const GLB_DATA_RE = /^data:model\/gltf-binary;base64,[a-z0-9+/=]+$/i;
+const GLTF_DATA_RE = /^data:model\/gltf\+json;base64,[a-z0-9+/=]+$/i;
+const INLINE_PAYLOAD_LIMIT = 4 * 1024 * 1024;
+const TEXT_PREVIEW_LIMIT = 512 * 1024;
+const DIAGRAM_PREVIEW_LIMIT = 256 * 1024;
+const DATA_LANGUAGES = new Set(["json", "yaml", "toml", "xml", "sql", "text"]);
+
+function validPreviewUrl(url: unknown): boolean {
   return (
-    (site ? entry.dataUrl : entry.srcdoc) === undefined &&
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= limit &&
-    (site ? new TextEncoder().encode(value).length <= limit : IMAGE_DATA_RE.test(value))
+    typeof url === "string" &&
+    PREVIEW_URL_RE.test(url) &&
+    Number(url.split(":")[2]?.slice(0, -1)) <= 65535
   );
+}
+
+function validUtf8Text(value: unknown, maxBytes: number): boolean {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= maxBytes &&
+    !value.includes("\0") &&
+    new TextEncoder().encode(value).length <= maxBytes
+  );
+}
+
+function validUrlOrDataUrl(entry: Record<string, unknown>, dataRe: RegExp): boolean {
+  if (entry.srcdoc !== undefined || entry.text !== undefined) return false;
+  if (entry.url !== undefined) {
+    return entry.dataUrl === undefined && validPreviewUrl(entry.url);
+  }
+  return (
+    typeof entry.dataUrl === "string" &&
+    entry.dataUrl.length > 0 &&
+    entry.dataUrl.length <= INLINE_PAYLOAD_LIMIT &&
+    dataRe.test(entry.dataUrl)
+  );
+}
+
+function validSource(entry: Record<string, unknown>): boolean {
+  switch (entry.kind) {
+    case "site": {
+      if (entry.dataUrl !== undefined || entry.text !== undefined) return false;
+      if (entry.url !== undefined) {
+        return entry.srcdoc === undefined && validPreviewUrl(entry.url);
+      }
+      return (
+        typeof entry.srcdoc === "string" &&
+        entry.srcdoc.length > 0 &&
+        entry.srcdoc.length <= INLINE_PAYLOAD_LIMIT &&
+        new TextEncoder().encode(entry.srcdoc).length <= INLINE_PAYLOAD_LIMIT
+      );
+    }
+    case "image":
+      return validUrlOrDataUrl(entry, IMAGE_DATA_RE);
+    case "video":
+      return validUrlOrDataUrl(entry, VIDEO_DATA_RE);
+    case "audio":
+      return validUrlOrDataUrl(entry, AUDIO_DATA_RE);
+    case "model3d":
+      if (entry.format !== "glb" && entry.format !== "gltf") return false;
+      return validUrlOrDataUrl(entry, entry.format === "glb" ? GLB_DATA_RE : GLTF_DATA_RE);
+    case "markdown":
+      return (
+        entry.url === undefined &&
+        entry.srcdoc === undefined &&
+        entry.dataUrl === undefined &&
+        validUtf8Text(entry.text, TEXT_PREVIEW_LIMIT)
+      );
+    case "diagram":
+      return (
+        entry.url === undefined &&
+        entry.srcdoc === undefined &&
+        entry.dataUrl === undefined &&
+        validUtf8Text(entry.text, DIAGRAM_PREVIEW_LIMIT)
+      );
+    case "table":
+      return (
+        (entry.format === "csv" || entry.format === "tsv") &&
+        entry.url === undefined &&
+        entry.srcdoc === undefined &&
+        entry.dataUrl === undefined &&
+        validUtf8Text(entry.text, TEXT_PREVIEW_LIMIT)
+      );
+    case "data":
+      return (
+        typeof entry.language === "string" &&
+        DATA_LANGUAGES.has(entry.language) &&
+        entry.url === undefined &&
+        entry.srcdoc === undefined &&
+        entry.dataUrl === undefined &&
+        validUtf8Text(entry.text, TEXT_PREVIEW_LIMIT)
+      );
+    default:
+      return false;
+  }
 }
 
 /** Keep untrusted WS values out of iframe src, even on a local connection. */
@@ -78,7 +208,6 @@ export function isPreviewResult(value: unknown): value is ArenaPreviewResult {
     );
   }
   return (
-    (entry.kind === "site" || entry.kind === "image") &&
     validSource(entry) &&
     typeof entry.modifiedAt === "number" &&
     Number.isFinite(entry.modifiedAt) &&

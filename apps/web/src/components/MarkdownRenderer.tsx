@@ -28,8 +28,10 @@ import {
   type TableAlignment,
 } from "../markdown.js";
 import type { MediaSessionManager } from "../media-session.js";
+import { parseDiagram } from "../mermaid-diagram.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import { MediaGalleryItem, useMediaContext } from "./MediaGallery.js";
+import { MermaidDiagramView } from "./MermaidDiagramView.js";
 
 const MAX_INLINE_DEPTH = 4;
 const MAX_BLOCK_DEPTH = 4;
@@ -775,6 +777,24 @@ function CodeBlockView(props: {
   };
 
   const displayLang = () => props.lang.trim() || "text";
+  const isMermaid = createMemo(() => {
+    const lang = props.lang.trim().toLowerCase();
+    return !isStreamingOpen() && (lang === "mermaid" || lang === "mmd");
+  });
+  const canRenderMermaid = createMemo(() => {
+    if (!isMermaid()) return false;
+    const diagram = parseDiagram(props.code);
+    return diagram.complete && diagram.nodes.length > 0;
+  });
+  const [mermaidMode, setMermaidMode] = createSignal<"diagram" | "source">("diagram");
+  createEffect(
+    on(
+      () => props.code,
+      () => {
+        setMermaidMode("diagram");
+      },
+    ),
+  );
 
   return (
     <div class="ap-md-code-card" data-code-lang={displayLang()}>
@@ -785,6 +805,19 @@ function CodeBlockView(props: {
             when={!isStreamingOpen()}
             fallback={<span class="ap-md-code-streaming">streaming…</span>}
           >
+            <Show when={canRenderMermaid()}>
+              <button
+                type="button"
+                class="ap-md-copy-btn"
+                data-mermaid-toggle=""
+                aria-pressed={mermaidMode() === "diagram"}
+                onClick={() =>
+                  setMermaidMode((prev) => (prev === "diagram" ? "source" : "diagram"))
+                }
+              >
+                <span>{mermaidMode() === "diagram" ? tr("Source") : tr("Diagram")}</span>
+              </button>
+            </Show>
             <Show when={props.code.length > 0}>
               <button
                 type="button"
@@ -803,13 +836,20 @@ function CodeBlockView(props: {
           </Show>
         </div>
       </div>
-      <pre class="ap-code-block ap-md-code-pre ap-scroll">
-        <code>
-          <Show when={highlightedTokens()} fallback={props.code}>
-            {(tokens) => <>{renderHighlightedCodeTokens(tokens())}</>}
-          </Show>
-        </code>
-      </pre>
+      <Show
+        when={canRenderMermaid() && mermaidMode() === "diagram"}
+        fallback={
+          <pre class="ap-code-block ap-md-code-pre ap-scroll">
+            <code>
+              <Show when={highlightedTokens()} fallback={props.code}>
+                {(tokens) => <>{renderHighlightedCodeTokens(tokens())}</>}
+              </Show>
+            </code>
+          </pre>
+        }
+      >
+        <MermaidDiagramView text={props.code} compact />
+      </Show>
     </div>
   );
 }

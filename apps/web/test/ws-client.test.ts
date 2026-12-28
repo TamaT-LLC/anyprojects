@@ -2082,6 +2082,78 @@ describe("Ephemeral Arena previews", () => {
     expect(socket.sent.map((f) => f.t)).toEqual(["subscribe"]);
     client.disconnect();
   });
+  it("accepts text-only and mixed text+url previews on local connections while rejecting inline site srcdoc locally", () => {
+    const { client, socket } = setup("ws://localhost:43120/ws");
+    const receiveTextOnly = vi.fn();
+    const stop1 = client.observePreviews("arena-text", receiveTextOnly);
+    const frame1 = latest(socket);
+    const textOnlyPreviews = [
+      {
+        threadId: "a",
+        kind: "markdown" as const,
+        entry: "preview.md",
+        modifiedAt: 1,
+        text: "# Candidate A",
+      },
+      {
+        threadId: "b",
+        kind: "table" as const,
+        format: "csv" as const,
+        entry: "preview.csv",
+        modifiedAt: 2,
+        text: "k,v\n1,2",
+      },
+    ];
+    socket.simulateMessage({ ...frame1, previews: textOnlyPreviews });
+    expect(receiveTextOnly).toHaveBeenCalledExactlyOnceWith(textOnlyPreviews);
+    stop1();
+
+    const receiveMixed = vi.fn();
+    const stop2 = client.observePreviews("arena-mixed", receiveMixed);
+    const frame2 = latest(socket);
+    // Reject inline srcdoc on local connection
+    socket.simulateMessage({
+      ...frame2,
+      previews: [
+        {
+          threadId: "a",
+          kind: "markdown" as const,
+          entry: "preview.md",
+          modifiedAt: 1,
+          text: "# A",
+        },
+        {
+          threadId: "b",
+          kind: "site" as const,
+          entry: "preview.html",
+          modifiedAt: 2,
+          srcdoc: "<b>inline</b>",
+        },
+      ],
+    });
+    expect(receiveMixed).not.toHaveBeenCalled();
+
+    const mixedPreviews = [
+      {
+        threadId: "a",
+        kind: "markdown" as const,
+        entry: "preview.md",
+        modifiedAt: 1,
+        text: "# A",
+      },
+      {
+        threadId: "b",
+        kind: "site" as const,
+        entry: "preview.html",
+        modifiedAt: 2,
+        url: `http://${"a".repeat(32)}.localhost:43121/`,
+      },
+    ];
+    socket.simulateMessage({ ...frame2, previews: mixedPreviews });
+    expect(receiveMixed).toHaveBeenCalledExactlyOnceWith(mixedPreviews);
+    stop2();
+    client.disconnect();
+  });
 });
 
 describe("Native repository directory picker", () => {

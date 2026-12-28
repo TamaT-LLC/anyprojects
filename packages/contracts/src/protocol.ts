@@ -307,22 +307,64 @@ export type ArenaPreviewResult =
       readonly modifiedAt: number;
     } & (
       | {
-          readonly kind: "site" | "image";
+          readonly kind: "site" | "image" | "video" | "audio";
           readonly url: string;
           readonly srcdoc?: never;
           readonly dataUrl?: never;
+          readonly text?: never;
         }
       | {
           readonly kind: "site";
           readonly url?: never;
           readonly srcdoc: string;
           readonly dataUrl?: never;
+          readonly text?: never;
         }
       | {
-          readonly kind: "image";
+          readonly kind: "image" | "video" | "audio";
           readonly url?: never;
           readonly srcdoc?: never;
           readonly dataUrl: string;
+          readonly text?: never;
+        }
+      | {
+          readonly kind: "model3d";
+          readonly format: "glb" | "gltf";
+          readonly url: string;
+          readonly srcdoc?: never;
+          readonly dataUrl?: never;
+          readonly text?: never;
+        }
+      | {
+          readonly kind: "model3d";
+          readonly format: "glb" | "gltf";
+          readonly url?: never;
+          readonly srcdoc?: never;
+          readonly dataUrl: string;
+          readonly text?: never;
+        }
+      | {
+          readonly kind: "markdown" | "diagram";
+          readonly text: string;
+          readonly url?: never;
+          readonly srcdoc?: never;
+          readonly dataUrl?: never;
+        }
+      | {
+          readonly kind: "table";
+          readonly format: "csv" | "tsv";
+          readonly text: string;
+          readonly url?: never;
+          readonly srcdoc?: never;
+          readonly dataUrl?: never;
+        }
+      | {
+          readonly kind: "data";
+          readonly language: "json" | "yaml" | "toml" | "xml" | "sql" | "text";
+          readonly text: string;
+          readonly url?: never;
+          readonly srcdoc?: never;
+          readonly dataUrl?: never;
         }
     ))
   | {

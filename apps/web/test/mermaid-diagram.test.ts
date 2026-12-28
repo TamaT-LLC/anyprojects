@@ -55,3 +55,85 @@ it("終端への矢印とラベルを残す", () => {
     d: expect.stringMatching(/^M/),
   });
 });
+
+it("辺上にインライン定義されたノードとラベルを展開する", () => {
+  const g = parseDiagram('flowchart LR\nA["Input"] -->|"parse"| B["Parse"]\nB --> C["Render"]');
+  expect(g.complete).toBe(true);
+  expect(g.nodes.map((n) => [n.id, n.label])).toEqual([
+    ["A", "Input"],
+    ["B", "Parse"],
+    ["C", "Render"],
+  ]);
+  expect(g.edges).toHaveLength(2);
+  expect(g.edges[0]?.label).toBe("parse");
+});
+
+it("ひし形ノード、無向リンク、連結エッジを完全解析し、未対応構文では complete: false を返す", () => {
+  const g = parseDiagram(
+    "flowchart TD\nA[Start] --> B{Decision} -->|yes| C(Done)\nB --- D([Alt])\nD -.- E((End))",
+  );
+  expect(g.complete).toBe(true);
+  expect(g.unparsedLines).toBe(0);
+  expect(g.nodes.find((n) => n.id === "B")).toMatchObject({ label: "Decision", shape: "{" });
+  expect(g.edges.map((e) => [e.from, e.style, e.to, e.label])).toEqual([
+    ["A", "-->", "B", ""],
+    ["B", "-->", "C", "yes"],
+    ["B", "---", "D", ""],
+    ["D", "-.-", "E", ""],
+  ]);
+
+  const seq = parseDiagram("sequenceDiagram\nAlice->>Bob: Hello");
+  expect(seq.complete).toBe(false);
+  expect(seq.nodes).toHaveLength(0);
+
+  const partial = parseDiagram("flowchart TD\nA --> B\nunknownDirective foo bar");
+  expect(partial.complete).toBe(false);
+  expect(partial.unparsedLines).toBe(1);
+  expect(partial.nodes).toHaveLength(2);
+
+  // Verify bundled TLA+ and Lean charts remain complete: true
+  expect(load("tla/turn-outbox-recovery/out/chart.mmd").complete).toBe(true);
+  expect(load("lean/out/turn-contract/proof.mmd").complete).toBe(true);
+});
+
+it("インライン :::className 付与を正しく扱い、不正な重複 ::: は unparsed 扱いにする", () => {
+  const g1 = parseDiagram('flowchart LR\nA:::blue --> B["End"]:::teal');
+  expect(g1.complete).toBe(true);
+  expect(g1.nodes.find((n) => n.id === "A")).toMatchObject({
+    label: "A",
+    color: "var(--accent-fg)",
+  });
+  expect(g1.nodes.find((n) => n.id === "B")).toMatchObject({
+    label: "End",
+    color: "var(--success-fg)",
+  });
+  expect(g1.edges).toHaveLength(1);
+
+  const g2 = parseDiagram('flowchart TD\nA["Node"]:::orange\nA:::teal');
+  expect(g2.complete).toBe(true);
+  expect(g2.nodes).toHaveLength(1);
+  expect(g2.nodes[0]).toMatchObject({ id: "A", label: "Node", color: "var(--success-fg)" });
+
+  const g3 = parseDiagram("stateDiagram-v2\nA --> B:::closed: done");
+  expect(g3.complete).toBe(true);
+  expect(g3.nodes.find((n) => n.id === "B")).toMatchObject({
+    label: "B",
+    color: "var(--success-fg)",
+  });
+  expect(g3.edges[0]).toMatchObject({ from: "A", to: "B", label: "done" });
+
+  const invalid = parseDiagram("flowchart TD\nA:::foo:::bar --> B");
+  expect(invalid.complete).toBe(false);
+  expect(invalid.unparsedLines).toBeGreaterThan(0);
+});
+
+it("単一行の長大な連結エッジでも上限 500 ノード / 2000 辺を強制し O(V+E) で完了する", () => {
+  const chain = `flowchart LR\n${Array.from({ length: 2501 }, (_, i) => `N${i}`).join(" --> ")}`;
+  const start = performance.now();
+  const g = parseDiagram(chain);
+  const elapsedMs = performance.now() - start;
+  expect(g.nodes.length).toBeLessThanOrEqual(500);
+  expect(g.edges.length).toBeLessThanOrEqual(2000);
+  expect(g.complete).toBe(false);
+  expect(elapsedMs).toBeLessThan(200);
+});
