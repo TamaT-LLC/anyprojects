@@ -959,6 +959,10 @@ export class CommandQueue {
     this.beforeCommitValidator = validator;
   }
 
+  currentTime(): number {
+    return this.now();
+  }
+
   getState(): OrchestratorState {
     return this.state;
   }

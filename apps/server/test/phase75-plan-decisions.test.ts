@@ -612,15 +612,268 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     expect(scheduler.getQueuedUserPromptCount(threadId)).toBe(0);
   });
 
-  describe("AC-751: InboxScheduler question batching", () => {
-    it("defaults questionBatchWindowMs to 15_000ms and holds worker_question while sibling runs, flushing immediately when last sibling ends", async () => {
-      expect(DEFAULT_QUESTION_BATCH_WINDOW_MS).toBe(15_000);
+  describe("AC-751: InboxScheduler completion batching", () => {
+    it.each([
+      "single",
+      "deadline",
+      "late-question",
+      "external-first",
+      "last",
+      "stopped",
+      "questions",
+      "mixed",
+      "busy",
+      "steer",
+      "reminder",
+      "restart",
+    ] as const)("完了通知と質問の発火時刻 %s", async (mode) => {
       vi.useFakeTimers();
 
       const { db, sink } = setupDbHarness();
       const nextId = makeSeqIds("inbox");
-      let t = 1000;
-      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+
+      const queue = new CommandQueue({
+        mainDb: db,
+        eventSink: sink,
+        nextId,
+        now: () => Date.now(),
+      });
+      const scheduler = new InboxScheduler({
+        commentCoalesceMs: 30000,
+        ...(mode === "external-first" ? { triage: async () => "" } : {}),
+        mainDb: db,
+        commandQueue: queue,
+        nextId,
+      });
+      cleanups.push(() => scheduler.close());
+
+      await queue.enqueue({
+        source: "external",
+        command: {
+          type: "CreateProject",
+          projectId: "proj-1",
+          repoId: "repo-1",
+          primaryThreadId: "coord-1",
+          name: "InboxProj",
+          rootPath: "/tmp/inbox-proj",
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        },
+      });
+
+      const count = mode === "single" ? 1 : mode === "steer" ? 2 : 3;
+      for (let i = 1; i <= count; i++)
+        await createAndStartWorker(queue, `w-${i}`, `t-${i}`, nextId);
+      const finish = (i: number, status: "done" | "needs_input" = "done") =>
+        queue.enqueue({
+          source: "external",
+          command: {
+            type: "RecordWorkerFinished",
+            projectId: "proj-1",
+            workerThreadId: `w-${i}`,
+            turnId: `t-${i}`,
+            status,
+            summary: `report-${i}`,
+            nextSteps: null,
+          },
+        });
+      const turn = () => queue.getActiveTurnForThread("coord-1");
+      if (mode === "busy")
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "SendPrompt",
+            projectId: "proj-1",
+            threadId: "coord-1",
+            turnId: "busy",
+            userMessageId: nextId(),
+            text: "busy",
+            triggerKind: "user",
+          },
+        });
+      if (mode === "steer") {
+        await finish(2);
+        await queue.enqueue({
+          source: "runtime",
+          command: { type: "CompleteTurn", projectId: "proj-1", threadId: "w-2", turnId: "t-2" },
+        });
+        await vi.advanceTimersByTimeAsync(10000);
+        await completeQueuedTurn(queue, "coord-1", turn()?.id ?? "");
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "SteerWorker",
+            projectId: "proj-1",
+            workerThreadId: "w-2",
+            turnId: "again",
+            userMessageId: nextId(),
+            feedbackPrompt: "修正",
+          },
+        });
+        await finish(1);
+        await vi.advanceTimersByTimeAsync(9999);
+        expect(turn()).toBeUndefined();
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "RecordWorkerFinished",
+            projectId: "proj-1",
+            workerThreadId: "w-2",
+            turnId: "again",
+            status: "done",
+            summary: "fixed",
+            nextSteps: null,
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(turn()?.triggerKind).toBe("inbox");
+        return;
+      }
+      if (mode === "external-first") {
+        await queue.enqueue({
+          source: "external",
+          command: {
+            type: "CreateSubscription",
+            projectId: "proj-1",
+            subscriptionId: "sub-pr",
+            name: "PR Watcher",
+            config: { source: "github_pr", repo: "acme/app", events: ["opened"] },
+            enabled: true,
+          },
+        });
+        await queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordSubscriptionTrigger",
+            projectId: "proj-1",
+            coordinatorThreadId: "coord-1",
+            inboxItemId: "external",
+            cursorStateJson: "{}",
+            triggeredAt: Date.now(),
+            trigger: {
+              subscriptionId: "sub-pr",
+              source: "github_pr",
+              dedupeKey: "github_pr:acme/app#42:opened",
+              summary: "PR #42",
+              body: "PR #42",
+              url: "https://github.com/acme/app/pull/42",
+              trustLevel: "untrusted",
+            },
+          },
+        });
+        expect(queue.getState().inboxItems.external).toMatchObject({
+          wakes: true,
+          trustLevel: "untrusted",
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        await finish(1);
+        await vi.advanceTimersByTimeAsync(400);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(9599);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(turn()?.triggerKind).toBe("inbox");
+        expect(queue.getState().inboxItems.external?.status).toBe("pending");
+        return;
+      }
+      const received = Date.now();
+      await finish(1, mode === "questions" ? "needs_input" : "done");
+      expect(db.listInboxItems("coord-1")[0]?.receivedAt).toBe(received);
+      if (mode === "late-question") {
+        await vi.advanceTimersByTimeAsync(9900);
+        await finish(2, "needs_input");
+        await vi.advanceTimersByTimeAsync(99);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(turn()?.triggerKind).toBe("inbox");
+        expect(queue.getDeliveredInboxItemsForTurn("coord-1", turn()?.id ?? "")).toHaveLength(2);
+        return;
+      }
+      if (mode === "restart" || mode === "reminder") {
+        await vi.advanceTimersByTimeAsync(2000);
+        if (mode === "restart") {
+          scheduler.close();
+          const resumed = new InboxScheduler({ mainDb: db, commandQueue: queue, nextId });
+          cleanups.push(() => resumed.close());
+          resumed.resumeSubscriptionWindows();
+        } else {
+          const pending = queue.getPendingInboxItemsForThread.bind(queue);
+          const first = pending("coord-1")[0];
+          if (!first) throw new Error("missing completion");
+          const mock = vi.spyOn(queue, "getPendingInboxItemsForThread").mockImplementation((id) => [
+            ...pending(id),
+            {
+              ...first,
+              id: "later",
+              kind: "reminder",
+              scheduledBy: "coordinator",
+              receivedAt: received,
+            },
+          ]);
+          scheduler.resumePendingInboxes();
+          mock.mockRestore();
+        }
+        await vi.advanceTimersByTimeAsync(7999);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(turn()?.triggerKind).toBe("inbox");
+        return;
+      }
+      if (mode === "busy") {
+        await vi.advanceTimersByTimeAsync(11000);
+        await completeQueuedTurn(queue, "coord-1", "busy");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(turn()?.triggerKind).toBe("inbox");
+        return;
+      }
+      if (mode === "last" || mode === "deadline" || mode === "stopped") {
+        await vi.advanceTimersByTimeAsync(2000);
+        await finish(2);
+        await vi.advanceTimersByTimeAsync(mode === "deadline" ? 7999 : 2000);
+        expect(turn()).toBeUndefined();
+        if (mode === "last") await finish(3);
+        if (mode === "stopped")
+          await queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "CompleteTurn",
+              projectId: "proj-1",
+              threadId: "w-3",
+              turnId: "t-3",
+            },
+          });
+        await vi.advanceTimersByTimeAsync(mode === "deadline" ? 1 : 0);
+      } else {
+        if (mode === "mixed") {
+          await vi.advanceTimersByTimeAsync(1000);
+          await finish(2, "needs_input");
+        }
+        await vi.advanceTimersByTimeAsync(300);
+        if (mode === "questions") await finish(2, "needs_input");
+        await vi.advanceTimersByTimeAsync(199);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      expect(turn()?.triggerKind).toBe("inbox");
+      expect(
+        Object.values(queue.getState().inboxItems).filter((i) => i.deliveredTurnId === turn()?.id),
+      ).toHaveLength(mode === "single" ? 1 : mode === "last" ? 3 : 2);
+    });
+
+    it("質問は兄弟の完了を待たず、外部通知と混在させない", async () => {
+      expect(DEFAULT_QUESTION_BATCH_WINDOW_MS).toBe(10_000);
+      vi.useFakeTimers();
+
+      const { db, sink } = setupDbHarness();
+      const nextId = makeSeqIds("inbox");
+
+      const queue = new CommandQueue({
+        mainDb: db,
+        eventSink: sink,
+        nextId,
+        now: () => Date.now(),
+      });
       const scheduler = new InboxScheduler({
         mainDb: db,
         commandQueue: queue,
@@ -647,7 +900,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       await createAndStartWorker(queue, "w-1", "turn-w-1", nextId);
       await createAndStartWorker(queue, "w-2", "turn-w-2", nextId);
 
-      // 先着の外部通知で開いた debounce 窓は trusted の質問待ちに引き継がない。
+      // 先着の外部通知で開いた debounce 窓は trusted の完了待ちに引き継がない。
       await queue.enqueue({
         source: "runtime",
         command: {
@@ -679,34 +932,23 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       if (!finished) throw new Error("missing finish");
       expect(isSupersededNotification(finished, result.events, result.state)).toBe(true);
       expect(isSupersededNotification(finished, [finished], result.state)).toBe(false);
-      // Past debounceMs (20ms) but inside questionBatchWindowMs (500ms) -> still held!
-      await vi.advanceTimersByTimeAsync(100);
-      expect(queue.getActiveTurnForThread("coord-1")).toBeUndefined();
-
-      // Now w-2 finishes its turn (last running sibling!) -> flushes immediately without waiting 400ms
-      await queue.enqueue({
-        source: "runtime",
-        command: {
-          type: "CompleteTurn",
-          projectId: "proj-1",
-          threadId: "w-2",
-          turnId: "turn-w-2",
-        },
-      });
-      await vi.advanceTimersByTimeAsync(0);
-
-      const coordTurn = queue.getActiveTurnForThread("coord-1");
-      expect(coordTurn).toBeDefined();
-      expect(coordTurn?.triggerKind).toBe("inbox");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(queue.getActiveTurnForThread("coord-1")?.triggerKind).toBe("inbox");
+      expect(queue.getState().inboxItems.external?.status).toBe("pending");
     });
 
-    it("flushes held worker_question batch when questionBatchWindowMs expires even if sibling still runs", async () => {
+    it("flushes held worker_finished batch when questionBatchWindowMs expires even if sibling still runs", async () => {
       vi.useFakeTimers();
 
       const { db, sink } = setupDbHarness();
       const nextId = makeSeqIds("inbox-exp");
-      let t = 1000;
-      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+
+      const queue = new CommandQueue({
+        mainDb: db,
+        eventSink: sink,
+        nextId,
+        now: () => Date.now(),
+      });
       const scheduler = new InboxScheduler({
         mainDb: db,
         commandQueue: queue,
@@ -740,7 +982,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           projectId: "proj-1",
           workerThreadId: "w-1",
           turnId: "turn-w-1",
-          status: "needs_input",
+          status: "done",
           summary: "Q1",
           nextSteps: null,
         },
@@ -753,13 +995,18 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       expect(queue.getActiveTurnForThread("coord-1")?.triggerKind).toBe("inbox");
     });
 
-    it("wakes immediately for urgent non-question item during batch hold", async () => {
+    it("wakes immediately for urgent question item during batch hold", async () => {
       vi.useFakeTimers();
 
       const { db, sink } = setupDbHarness();
       const nextId = makeSeqIds("inbox-urg");
-      let t = 1000;
-      const queue = new CommandQueue({ mainDb: db, eventSink: sink, nextId, now: () => ++t });
+
+      const queue = new CommandQueue({
+        mainDb: db,
+        eventSink: sink,
+        nextId,
+        now: () => Date.now(),
+      });
       const scheduler = new InboxScheduler({
         mainDb: db,
         commandQueue: queue,
@@ -793,7 +1040,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           projectId: "proj-1",
           workerThreadId: "w-1",
           turnId: "turn-w-1",
-          status: "needs_input",
+          status: "done",
           summary: "Q1",
           nextSteps: null,
         },
@@ -808,7 +1055,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           projectId: "proj-1",
           threadId: "coord-1",
           itemId: "urg-1",
-          kind: "worker_failed",
+          kind: "worker_question",
           refId: "w-1",
           refRev: 1,
           summary: "Urgent failure",

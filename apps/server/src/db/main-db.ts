@@ -4600,6 +4600,13 @@ export class MainDb {
     return row?.cnt ?? 0;
   }
 
+  listTurnTriggers(threadId: string) {
+    const rows = this.prepareRead("SELECT id, trigger_kind FROM turns WHERE thread_id = ?").all(
+      threadId,
+    ) as Pick<RawTurnRow, "id" | "trigger_kind">[];
+    return new Map(rows.map((row) => [row.id, row.trigger_kind]));
+  }
+
   listMessagesForThread(threadId: string): MessageItem[] {
     const rows = this.prepareRead(
       `SELECT * FROM messages WHERE thread_id = ? ORDER BY ordinal ASC`,

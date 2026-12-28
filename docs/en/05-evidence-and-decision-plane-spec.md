@@ -305,7 +305,7 @@ Every `Decision` requires six fields.
 ### 4.2 Deterministic batching and question consolidation (Phase 7.5)
 
 1. **Short aggregation window at stage boundaries.**
-   When a Worker reports `finish(needs_input)` and siblings are still `running` in the same project or `ExecutionPlan` stage, batch delivery to the Coordinator until all active siblings finish their turns or `15s` elapse, whichever comes first. Never delay an urgent `permission`.
+   Trusted questions, launch failures and completions that unblock or finish an ExecutionPlan wake the Coordinator within 500 ms of first arrival when idle. Only ordinary trusted completions wait for running implementation siblings, up to 10 seconds from the oldest receipt. Flush when the last sibling stops. A single Worker uses 500 ms. Later arrivals never extend either window. Preserve launch trust and report only the failure code, exit code and Worker ID. Never delay urgent permissions.
 2. **Combine duplicate questions and propagate answers atomically.**
    The Coordinator may use MCP `escalate_decision` to combine questions into one `Decision(kind: "question", blockedThreadIds: [...])`. On `ResolveDecision`, resume every affected Worker with the chosen answer in its preamble. Append to `SharedContext.decisions` only with both `full` / `local` authorization and `recordToDecisionsDoc: true`.
 

@@ -234,7 +234,7 @@ supervisor にも配信されるため、`folderName` はパスの末尾だけ�
 エンジン切り替え時・`session/resume` 失効時・異種エンジン `/fork` 時は、LLM を使わず `main.db` と Git Checkpoint Ref から以下の5セクションを決定的に合成して新セッションの初回プロンプトに渡す。
 1. Role Contract & Shared Context Snapshot（バージョン固定）
 2. Task Definition（元タスクの指示と受け入れ条件）
-3. Conversation Digest（ユーザー発話は全件逐語、アシスタント発話は直近3ターンのみ逐語＋それ以前は `checkpoint` 要約、Tool Call はツール名と対象パス履歴のみ。エンジンのトークン上限を超える長大ログは一時ファイルに書き出してパス参照にする）
+3. Conversation Digest はユーザー発話、直近3ターンの応答、過去の Checkpoint 要約とツール履歴を24,000字まで収める。超過時は直近の応答と人間の指示（Worker は `coordinator_steer` も含む）を新しい順に確保し、時系列順に表示する。背景入力は起動種別とターン範囲ごとに集計し、Coordinator と Chat のタスク定義から除外する。長大な発話は先頭と末尾を残す。`rehydration/`（0700、ファイルは0600）にスレッドごとの最新2世代と実行中の参照分を保持し、完全削除時に掃除する。
 4. Filesystem State（`git diff <base_commit>...<latest_checkpoint_ref> --stat` と現在の未コミット `git status --short`）
 5. Resume Instruction（最後の `checkpoint.nextSteps` と、中断復帰時は「まず `git status` と現在のファイル状態を確認してから続行せよ」という照合指示）
 

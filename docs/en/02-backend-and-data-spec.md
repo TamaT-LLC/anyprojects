@@ -664,7 +664,7 @@ For Git `reviewOf`, require an idle target and resolve its worktree or checkpoin
 | Coordinator state | Incoming event | Scheduler action |
 | :--- | :--- | :--- |
 | `idle` | `wakes = 0` notification such as `/btw` | Store as `pending` without starting a turn. |
-| `idle` | `wakes = 1` Worker / System notice | Debounce 500 ms and batch only trusted items when a trusted item wakes. External untrusted items go to isolated triage. The primary Coordinator receives no external pointers. Collapse consecutive matching `ref_id` notices to the latest `ref_rev`. |
+| `idle` | `wakes = 1` Worker / System notice | Debounce for 500 ms from first receipt (up to 10 seconds for ordinary Worker completions while implementation siblings run, flushing when the last stops) and batch only trusted items when a trusted item wakes. External untrusted items go to isolated triage. The primary Coordinator receives no external pointers. Collapse consecutive matching `ref_id` notices to the latest `ref_rev`. |
 | `idle` | User message | Immediately merge only `trusted` `pending` items without debounce. Keep untrusted items pending. |
 | `running` (`trigger_kind != 'user'`) | User message | Issue `session/cancel` and return all in-delivery Inbox items to `pending`. Immediately start a combined prompt with only `trusted` `pending` items and the user message last, explicitly instructing the agent to answer it first. Keep untrusted items pending. Queue without starting if the daemon enters drain while waiting. |
 | `running` (`trigger_kind == 'user'`) | User message | Queue and start immediately after completion. Also provide `[Interrupt & Send Now]` in the UI. |

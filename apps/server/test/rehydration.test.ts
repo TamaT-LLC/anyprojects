@@ -1,5 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,10 +29,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
 import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
+import { RehydrationFiles } from "../src/runtime/rehydration-files.js";
 import {
   DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS,
   DEFAULT_MAX_IDLE_SESSIONS,
   DEFAULT_WORKER_IDLE_SESSION_TTL_MS,
+  launchFailureNotice,
 } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 
@@ -3325,3 +3338,82 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
     }
   }, 15_000);
 });
+
+it.skipIf(process.platform === "win32")("実行中の退避ファイルと最新2世代を保護する", async () => {
+  const base = makeTempDir("spill-");
+  const dir = join(base, "rehydration");
+  const files = new RehydrationFiles(dir);
+  await files.save("th", "active", 1, "a");
+  for (const gen of [2, 3, 10]) {
+    await files.save("th", "other", gen, "b");
+    await files.release("th", "other");
+  }
+  expect(statSync(dir).mode & 0o777).toBe(0o700);
+  expect(statSync(files.path("th", 10)).mode & 0o777).toBe(0o600);
+  expect(readdirSync(dir).sort()).toEqual(["th-gen1.txt", "th-gen10.txt", "th-gen3.txt"]);
+  await files.release("th", "active");
+  expect(readdirSync(dir)).toHaveLength(2);
+  await files.save("th", "locked", 11, "keep");
+  await files.remove("th");
+  expect(readdirSync(dir)).toEqual(["th-gen11.txt"]);
+  await files.release("th", "locked");
+  await files.save("expired", "done", 1, "old");
+  await files.release("expired", "done");
+  await files.maintain((id) => id === "expired");
+  expect(readdirSync(dir)).toEqual([]);
+  const link = join(base, "link");
+  symlinkSync(dir, link);
+  await expect(new RehydrationFiles(link).save("th", "bad", 1, "a")).rejects.toThrow();
+});
+
+it.each([null, 7])("起動失敗は定型文で信頼状態を維持する %s", (exit) => {
+  const summary =
+    exit === null
+      ? "worktree_creation_failed workerThreadId=w"
+      : "setup_script_failed exitCode=7 workerThreadId=w";
+  for (const [worker, source, trustLevel] of [
+    ["untrusted", "trusted", "untrusted"],
+    ["trusted", "untrusted", "untrusted"],
+    ["trusted", "trusted", "trusted"],
+  ] as const) {
+    expect(launchFailureNotice("w", exit, worker, source)).toEqual({
+      kind: "worker_question",
+      wakes: true,
+      trustLevel,
+      summary,
+    });
+  }
+});
+
+it.each(["maintain", "remove"] as const)(
+  "異常終了した退避書き込みを回収する %s",
+  async (action) => {
+    const dir = makeTempDir("spill-crash-");
+    const id = "3fd61787-77c1-4b0c-8707-f850a6c6c184";
+    for (const name of [id, `th-gen3.txt.${id}.tmp`, "other.tmp"])
+      writeFileSync(join(dir, name), "secret");
+    const files = new RehydrationFiles(dir);
+    if (action === "remove") await files.remove("th");
+    else await files.maintain(() => false);
+    expect(readdirSync(dir)).toEqual(["other.tmp"]);
+  },
+);
+it.skipIf(process.platform === "win32")(
+  "旧世代の退避権限のみ補正しリンク先を保護する",
+  async () => {
+    const base = makeTempDir("spill-mode-");
+    const dir = join(base, "rehydration");
+    mkdirSync(dir);
+    const files = new RehydrationFiles(dir);
+    const outside = join(base, "outside");
+    const old = files.path("th", 1);
+    for (const path of [old, outside]) {
+      writeFileSync(path, "old");
+      chmodSync(path, 0o644);
+    }
+    symlinkSync(outside, files.path("th", 2));
+    await files.maintain(() => false);
+    expect(statSync(old).mode & 0o777).toBe(0o600);
+    expect(statSync(outside).mode & 0o777).toBe(0o644);
+  },
+);

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import type { ClientFrame, EngineId, ServerFrame } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createIsolatedGitEnv } from "../src/git/index.js";
 import { OrchestratorError } from "../src/orchestrator/state-machine.js";
@@ -1689,6 +1689,15 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
               op.turn.threadId === "aw-bad-wt" &&
               op.turn.status === "failed",
           ),
+      );
+      await vi.waitFor(() =>
+        expect(Object.values(server.commandQueue.getState().inboxItems)).toContainEqual(
+          expect.objectContaining({
+            refId: "aw-bad-wt",
+            wakes: true,
+            summary: "worktree_creation_failed workerThreadId=aw-bad-wt",
+          }),
+        ),
       );
       const ranOnMain = readLog(logPath).some((e) => e.prompt?.includes("SHOULD_NOT_RUN_ON_MAIN"));
       expect(ranOnMain).toBe(false);
