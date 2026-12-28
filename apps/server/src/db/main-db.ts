@@ -189,7 +189,9 @@ export const PRUNE_ORPHANED_BLOBS_SQL = `DELETE FROM blobs
 export const EXPIRE_TOOL_OUTPUTS_SQL = `UPDATE tool_calls SET output_blob_sha256 = NULL WHERE rowid IN (
       SELECT c.rowid FROM threads t CROSS JOIN tool_calls c INDEXED BY idx_tool_calls_retention ON c.thread_id=t.id
       WHERE c.output_blob_sha256 IS NOT NULL AND
-      ((t.status='archived' AND t.updated_at < ?) OR (t.library_status='trashed' AND t.library_changed_at <= ?))
+      ((t.status='archived' AND t.updated_at < ?) OR (t.library_status='trashed' AND t.library_changed_at <= ?)
+       OR t.project_id IN (SELECT id FROM projects WHERE library_status='trashed' AND library_changed_at <= ?)
+       OR t.arena_group_id IN (SELECT id FROM arenas WHERE library_status='trashed' AND library_changed_at <= ?))
       AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
       LIMIT ?)`;
 
@@ -1603,7 +1605,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 101 &&
+      ) === 102 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -1653,6 +1655,7 @@ export class MainDb {
           ["kind", "TEXT NOT NULL DEFAULT 'git'"],
         ]);
         const addedThreadCols = ensureColumns(this.writer, "threads", [
+          ["arena_group_id", "TEXT"],
           ...libraryEntries,
           ["repo_id", "TEXT REFERENCES project_repositories(id)"],
           ["requires_worktree", "INTEGER NOT NULL DEFAULT 0"],
@@ -7020,9 +7023,12 @@ export class MainDb {
 
   expireAgedToolOutputBlobs(now: number, limit = 500): number {
     if (this.closed || this.writer.inTransaction) return 0;
+    const trashCutoff = now - TRASH_RETENTION_MS;
     return this.prepareWrite(EXPIRE_TOOL_OUTPUTS_SQL).run(
       now - 7 * 86_400_000,
-      now - TRASH_RETENTION_MS,
+      trashCutoff,
+      trashCutoff,
+      trashCutoff,
       Math.max(1, Math.min(500, limit)),
     ).changes;
   }

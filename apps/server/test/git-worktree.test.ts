@@ -3751,3 +3751,26 @@ it("管理下の未登録残骸だけを撤去する", async () => {
   await remove(target);
   expect(existsSync(target)).toBe(false);
 });
+
+it("削除再試行先を再利用した別リポジトリの Worktree と所有元不明の .git を保護する", async () => {
+  const { repoPath } = createTempRepo();
+  const other = createTempRepo();
+  const root = makeTempDir("ap-retry-");
+  const worktreePath = join(root, "p", "worker");
+  runGitSync(["-C", other.repoPath, "worktree", "add", "--detach", worktreePath]);
+  const draft = join(worktreePath, "shared.txt");
+  writeFileSync(draft, "uncommitted");
+  const service = new GitWorktreeService();
+  const retry = () =>
+    service.removeWorktree({
+      repoPath,
+      worktreePath,
+      force: true,
+      cleanup: { root, projectId: "p", checkpointSafe: true, isIdle: () => true },
+    });
+  await expect(retry()).rejects.toThrow();
+  expect(readFileSync(draft, "utf8")).toBe("uncommitted");
+  writeFileSync(join(worktreePath, ".git"), "gitdir: missing");
+  await expect(retry()).rejects.toThrow();
+  expect(readFileSync(draft, "utf8")).toBe("uncommitted");
+});

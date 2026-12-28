@@ -369,8 +369,10 @@ it("既存 DB でも Blob の外部キー検査と期限切れ回収に索引を
         expect(deletion).toContain(`SEARCH ${table} USING COVERING INDEX ${name}`);
       expect(deletion).not.toContain(`SCAN ${table}`);
     }
-    const expiry = plan(EXPIRE_TOOL_OUTPUTS_SQL, 1, 1, 500);
+    const expiry = plan(EXPIRE_TOOL_OUTPUTS_SQL, 1, 1, 1, 1, 500);
     expect(expiry).toMatch(/SEARCH c USING (COVERING )?INDEX idx_tool_calls_retention/);
+    expect(expiry).toContain("idx_threads_retention_project");
+    expect(expiry).toContain("idx_threads_retention_arena");
     expect(expiry).not.toMatch(/SCAN (c|t|turns|tool_calls)\b/);
   } finally {
     reopened.close();
@@ -388,4 +390,45 @@ it("旧セッション移行で参照違反を検出したら旧制約ごとロ�
   );
   expect(() => new MainDb(db.dbPath)).toThrow(/foreign_key_check/);
   expect(schema()).not.toContain("'closed'");
+});
+
+it.each(["projects", "arenas"])("親 %s のゴミ箱期限と現在の所属を参照する", (parent) => {
+  const { mainDb: db, commit } = setup();
+  const sql = db.writer;
+  const sha = db.putBlob("parent", "text/plain", 1).sha256;
+  sql
+    .prepare(
+      "UPDATE tool_calls SET output_blob_sha256=?, output_summary='summary' WHERE id='completed'",
+    )
+    .run(sha);
+  if (parent === "arenas") {
+    sql.exec(`INSERT INTO arenas(id,project_id,title,prompt,base_commit,context_version,source_thread_id,source_seq,engines_json,worker_thread_ids_json,status,created_at,updated_at)
+ VALUES('a','p','arena','task','base',1,'coord',1,'[]','[]','ready',1,1);
+ UPDATE threads SET arena_group_id='a',role='worker',origin='arena'`);
+  } else sql.exec("UPDATE threads SET role='chat'");
+  const expires = 30 * 86400000 + 1;
+  const trash = () =>
+    sql.exec(`UPDATE ${parent} SET library_status='trashed',library_changed_at=1`);
+  trash();
+  expect(db.expireAgedToolOutputBlobs(expires)).toBe(0);
+  commit({ type: "CompleteTurn", ...turn });
+  expect(db.expireAgedToolOutputBlobs(expires - 1)).toBe(0);
+  sql.exec(`UPDATE ${parent} SET library_status='active'`);
+  expect(db.expireAgedToolOutputBlobs(expires)).toBe(0);
+  trash();
+  if (parent === "projects") {
+    sql.exec("UPDATE threads SET project_id=NULL");
+    expect(db.expireAgedToolOutputBlobs(expires)).toBe(0);
+    sql.exec("UPDATE threads SET project_id='p'");
+  }
+  // 完全削除時は親の変更日時を保持期間分だけ遡らせる。
+  sql.exec(`UPDATE ${parent} SET library_changed_at=0`);
+  expect(db.expireAgedToolOutputBlobs(expires - 1)).toBe(1);
+  sql.prepare("UPDATE tool_calls SET output_blob_sha256=? WHERE id='completed'").run(sha);
+  trash();
+  expect(db.expireAgedToolOutputBlobs(expires)).toBe(1);
+  expect(db.listToolCallsForThread("coord").find((c) => c.id === "completed")).toMatchObject({
+    outputSummary: "summary",
+    outputBlobSha256: null,
+  });
 });

@@ -4394,7 +4394,8 @@ export class GitWorktreeService {
       if (err.code !== "ENOENT") throw err;
       return null;
     });
-    if (marker && !marker.isFile()) throw new Error("Protected Git directory");
+    // 通常ファイルも別リポジトリの linked worktree を指し得る。
+    if (marker) throw new Error("Protected Git metadata");
     if (!guard.isIdle()) throw new Error("Worktree still active");
   }
 
