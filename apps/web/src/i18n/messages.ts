@@ -2266,6 +2266,7 @@ export const en = {
   "This project uses a private workspace. Connect a local repository to use Git and compare changes.":
     "This project uses a private workspace. Connect a local repository to use Git and compare changes.",
   Thought: "Thought",
+  "Check access to the local folder.": "Check access to the local folder.",
   "Timed out waiting for response.": "Timed out waiting for response.",
   "Timeout (ms)": "Timeout (ms)",
   "Toggle Biometric Lock": "Toggle Biometric Lock",
@@ -4909,6 +4910,7 @@ export const ja = {
   "This project uses a private workspace. Connect a local repository to use Git and compare changes.":
     "専用ワークスペースを使用中です。Git の使用や変更の比較にはローカルリポジトリを接続してください。",
   Thought: "思考過程",
+  "Check access to the local folder.": "ローカルフォルダにアクセスできるか確認してください。",
   "Timed out waiting for response.": "応答待ちがタイムアウトしました。",
   "Timeout (ms)": "タイムアウト（ミリ秒）",
   "Toggle Biometric Lock": "生体認証ロックを切り替え",

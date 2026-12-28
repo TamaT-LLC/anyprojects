@@ -46,6 +46,11 @@ export interface DaemonLifecycleOptions {
   /** Cancels every active turn cleanly (used by `ForceInterruptAndDrain`); returns the count. */
   readonly interruptActiveTurns: (reason: string) => Promise<number>;
   /** Invoked (once) after `requestShutdown`; the server runs its graceful shutdown sequence. */
+  readonly onDrainChange?: (
+    status: DaemonStatusSnapshot,
+    event: "daemon_drain_started" | "daemon_drain_cancelled",
+    reason: string,
+  ) => void;
   readonly onShutdownRequested: (force: boolean) => void;
   readonly pid?: number;
   readonly now?: () => number;
@@ -165,6 +170,7 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     }
     if (wasRunning) {
       this.drainStartedAt = this.now();
+      this.options.onDrainChange?.(this.getStatus(), "daemon_drain_started", this.drainReason);
       this.drainReadyNotified = false;
     }
     this.emit("phase");
@@ -182,6 +188,11 @@ export class DaemonLifecycle implements ControlSocketDaemonController {
     }
     this.phase = "running";
     this.options.privilegedCommands?.cancelDrain();
+    this.options.onDrainChange?.(
+      this.getStatus(),
+      "daemon_drain_cancelled",
+      this.drainReason ?? DEFAULT_DRAIN_REASON,
+    );
     this.drainReason = undefined;
     this.drainStartedAt = undefined;
     this.pendingUpdateVersion = undefined;

@@ -1,4 +1,3 @@
-import type { DesktopUpdateStatus } from "@anyprojects/contracts";
 import {
   ALL_ENGINE_IDS,
   ALL_PERMISSION_MODES,
@@ -11,6 +10,7 @@ import {
   DEFAULT_VERIFICATION_COMMAND_TIMEOUT_MS,
   DEFAULT_VERIFICATION_NETWORK_MODE,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
+  type DesktopUpdateStatus,
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
@@ -30,6 +30,7 @@ import {
   resolveSlotPin,
   type ThreadWorktreeInfo,
   type Turn,
+  updateDeferralLabel,
   type VerificationCommandSpec,
   type VerificationCommandStage,
   type VerificationNetworkMode,
@@ -38,7 +39,7 @@ import { Shield } from "lucide";
 import { createEffect, createMemo, createSignal, For, Index, on, Show, untrack } from "solid-js";
 import { getUpdateBridge } from "../desktop-bridge.js";
 import { manualUpdateGuidance, updateErrorText } from "../desktop-update.js";
-import { t as tr } from "../i18n/index.js";
+import { locale, t as tr } from "../i18n/index.js";
 import type { ModelHistory } from "../model-options.js";
 import type { ConnectionStatus, WorkspaceWsClient } from "../ws-client.js";
 import { AntigravityMcpPanel } from "./AntigravityMcpPanel.js";
@@ -1068,6 +1069,9 @@ export function SettingsTelemetrySections(props: {
                     : tr("Never")}
                 </div>
                 <Show when={manualUpdateGuidance(update())}>{(message) => <p>{message()}</p>}</Show>
+                <Show when={update().deferredReason}>
+                  {(reason) => <p>{updateDeferralLabel(reason(), locale())}</p>}
+                </Show>
                 <Show when={update().error}>
                   {(message) => (
                     <Notice tone="danger" role="alert">

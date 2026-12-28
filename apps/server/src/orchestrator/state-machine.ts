@@ -136,6 +136,7 @@ import {
   buildPlanApprovalDecision,
   buildQueuedVerificationRun,
   buildRepairExhaustedDecision,
+  buildReviewOutcome,
   buildRoutingOutcomeForRun,
   buildWorkspaceVerificationApprovalDecision,
   countReviewRejects,
@@ -5741,10 +5742,15 @@ function findLatestRoutingOutcome(
   state: OrchestratorState,
   projectId: string,
   threadId: string,
+  verificationOnly = false,
 ): RoutingOutcome | null {
   let latest: RoutingOutcome | null = null;
   for (const outcome of Object.values(state.routingOutcomes)) {
-    if (outcome.projectId !== projectId || outcome.threadId !== threadId) {
+    if (
+      (verificationOnly && outcome.source === "review") ||
+      outcome.projectId !== projectId ||
+      outcome.threadId !== threadId
+    ) {
       continue;
     }
     if (!latest || outcome.recordedAt >= latest.recordedAt) {
@@ -5788,7 +5794,9 @@ function emitAdoptedRoutingOutcomes(
       continue;
     }
     seenThreadIds.add(threadId);
-    const latest = findLatestRoutingOutcome(state, projectId, threadId);
+    const latest =
+      findLatestRoutingOutcome(state, projectId, threadId, true) ??
+      findLatestRoutingOutcome(state, projectId, threadId);
     if (!latest || latest.adopted) {
       continue;
     }
@@ -19331,15 +19339,21 @@ function decideCommand(
         createdAt,
         payload: { verdict },
       });
+      const lastReview = Object.values(state.routingOutcomes)
+        .filter((o) => o.threadId === targetThread.id && o.source === "review")
+        .sort((a, b) => (b.reviewCycle?.number ?? 0) - (a.reviewCycle?.number ?? 0))[0];
+      const reviewOutcome = buildReviewOutcome(state, targetThread, verdict, lastReview);
+      if (reviewOutcome) emitRoutingOutcomeUpdate(ctx, reviewOutcome, createdAt, events);
       // 検証後に届いた差し戻しも、対象 Worker の最新の実績へ反映する。
       if (verdict.verdict === "request_changes") {
-        const outcome = findLatestRoutingOutcome(state, command.projectId, targetThread.id);
+        const outcome = findLatestRoutingOutcome(state, command.projectId, targetThread.id, true);
         if (outcome) {
           const reviewRejectCount = countReviewRejects(
             { ...state.reviewVerdicts, [verdict.id]: verdict },
             targetThread.id,
           );
-          emitRoutingOutcomeUpdate(ctx, { ...outcome, reviewRejectCount }, createdAt, events);
+          if (reviewRejectCount !== outcome.reviewRejectCount)
+            emitRoutingOutcomeUpdate(ctx, { ...outcome, reviewRejectCount }, createdAt, events);
         }
       }
 

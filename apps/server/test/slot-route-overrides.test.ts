@@ -1213,6 +1213,7 @@ describe("実際に動いたモデルごとの実績", () => {
     worker: string,
     verdictId: string,
     verdict: "approve" | "request_changes" | "comment",
+    targetTreeHash = "tree",
   ) =>
     h.run({
       type: "RecordReviewVerdict",
@@ -1220,7 +1221,7 @@ describe("実際に動いたモデルごとの実績", () => {
       verdictId,
       reviewerThreadId: "reviewer",
       targetThreadId: worker,
-      targetTreeHash: "tree",
+      targetTreeHash,
       verdict,
       independence: "independent",
       reviewerFamily: "anthropic",
@@ -1599,28 +1600,47 @@ describe("実際に動いたモデルごとの実績", () => {
     const first = await verify(h, worker, ["gpt-5"]);
     expect(outcome(h, first)?.reviewRejectCount).toBe(1);
 
-    for (const verdict of ["approve", "comment"] as const) {
-      const { events } = await review(h, worker, verdict, verdict);
-      expect(events.map(({ eventType }) => eventType)).not.toContain("RoutingOutcomeRecorded");
-    }
+    await review(h, worker, "approve", "approve", "fixed");
+    await review(h, worker, "comment", "comment");
     const before = outcome(h, first);
-    const late = await review(h, worker, "late", "request_changes");
-    expect(late.events.map(({ eventType }) => eventType)).toEqual(
-      expect.arrayContaining(["ReviewVerdictRecorded", "RoutingOutcomeRecorded"]),
-    );
+    await review(h, worker, "late", "request_changes", "next");
     expect(outcome(h, first)).toEqual({ ...before, reviewRejectCount: 2 });
-
     const second = await verify(h, worker, ["gpt-6"]);
-    expect(outcome(h, second)).toMatchObject({ actualModel: "gpt-6", reviewRejectCount: 2 });
-    await review(h, worker, "again", "request_changes");
+    await review(h, worker, "again", "request_changes", "another");
     expect(outcome(h, second)?.reviewRejectCount).toBe(3);
     expect(outcome(h, first)?.reviewRejectCount).toBe(2);
   });
-
-  it("実績がまだない Worker への差し戻しでは、実績を作らない", async () => {
+  it("レビューだけの差し戻しと修正を同一サイクルに保存し検証率には含めない", async () => {
     const { h, worker } = await withWorker();
     await review(h, worker, "early", "request_changes");
-    expect(h.db.listRoutingOutcomes("p")).toEqual([]);
+    await review(h, worker, "duplicate", "request_changes");
+    await review(h, worker, "fixed", "approve", "fixed");
+    const id = `ro:review:${worker}:1`;
+    expect(outcome(h, id)).toMatchObject({
+      source: "review",
+      firstPassVerified: null,
+      finalVerified: null,
+      firstPassReviewed: false,
+      finalReviewVerdict: "approve",
+      reviewRejectCount: 1,
+      repairAttempts: 1,
+      targetTreeHash: "fixed",
+    });
+    expect(h.db.listRoutingOutcomes("p")).toHaveLength(1);
+    const { payload } = await h.callTool("get_routing_config");
+    const { slots } = payload["recentOutcomes"] as { slots: { slot: string }[] };
+    expect(slots.find((s) => s.slot === "implement")).toMatchObject({
+      sampleSize: 0,
+      passRate: null,
+    });
+    await verify(h, worker, ["gpt-5"]);
+    await verify(h, worker, ["gpt-6"]);
+    await review(h, worker, "next", "approve", "next");
+    expect(outcome(h, `ro:review:${worker}:2`)).toMatchObject({
+      firstPassReviewed: true,
+      reviewRejectCount: 0,
+      repairAttempts: 0,
+    });
   });
 
   it("get_routing_config がモデルごとの内訳を返す", async () => {

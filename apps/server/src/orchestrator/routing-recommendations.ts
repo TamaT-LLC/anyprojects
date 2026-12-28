@@ -210,6 +210,7 @@ function currentGenerationModel(
   let latest: RoutingOutcome | null = null;
   for (const outcome of outcomes) {
     if (
+      outcome.source !== "review" &&
       outcome.projectId === projectId &&
       outcome.slot === slot &&
       outcome.profileId === profileId &&
@@ -359,7 +360,7 @@ export function computeSlotRoutingRecommendations(
   const filterRepoId = input.repoId ?? null;
 
   const projectOutcomes = input.outcomes.filter((outcome) => {
-    if (outcome.projectId !== input.projectId) {
+    if (outcome.source === "review" || outcome.projectId !== input.projectId) {
       return false;
     }
     if (filterRepoId !== null && outcome.repoId !== filterRepoId) {
@@ -746,7 +747,7 @@ export function summarizeRecentRoutingOutcomes(
 ): RecentRoutingOutcomesSummary {
   const bySlot = new Map<string, RoutingOutcome[]>();
   for (const outcome of outcomes) {
-    if (outcome.projectId !== projectId) continue;
+    if (outcome.projectId !== projectId || outcome.source === "review") continue;
     const list = bySlot.get(outcome.slot);
     if (list) list.push(outcome);
     else bySlot.set(outcome.slot, [outcome]);

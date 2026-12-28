@@ -457,6 +457,7 @@ interface AutoUpdaterSnapshot {
 function isSameAutoUpdaterSnapshot(a: AutoUpdaterSnapshot, b: AutoUpdaterSnapshot): boolean {
   return (
     a.version === b.version &&
+    a.details.deferredReason === b.details.deferredReason &&
     a.details.bootVersion === b.details.bootVersion &&
     a.details.bootBuildId === b.details.bootBuildId &&
     a.details.autoApplyLocalBuilds === b.details.autoApplyLocalBuilds &&
@@ -473,6 +474,10 @@ export class AutoUpdater {
   private candidate: Candidate | null = null;
   private enabled = true;
   private checking = false;
+  private deferred: {
+    buildId: string;
+    reason: NonNullable<UpdateDetails["deferredReason"]>;
+  } | null = null;
   private idleBuild: string | null = null;
   private suppressed: string | null = null;
   private error: string | null = null;
@@ -580,6 +585,7 @@ export class AutoUpdater {
     const c = this.candidate;
     const manualUpdate = this.manualReason;
     return {
+      ...(this.deferred ? { deferredReason: this.deferred.reason } : {}),
       bootVersion: this.opts.boot.version,
       bootBuildId: this.opts.boot.buildId,
       autoApplyLocalBuilds: this.enabled,
@@ -612,11 +618,27 @@ export class AutoUpdater {
       return { ok: false, message: this.error };
     }
   }
+  private recordDeferral(
+    buildId: string,
+    staleDaemonOnly: boolean,
+    reason: UpdateDetails["deferredReason"],
+  ) {
+    if (reason && (this.deferred?.buildId !== buildId || this.deferred.reason !== reason)) {
+      this.opts.updateLogger?.("deferred", {
+        buildId,
+        deferredReason: reason,
+        staleDaemonOnly,
+        relaunchRequired: !staleDaemonOnly,
+      });
+    }
+    this.deferred = reason ? { buildId, reason } : null;
+  }
   async check(
     getStatus: () => Promise<DaemonStatusSnapshot>,
     github: boolean,
     manual: boolean,
     changed: () => void,
+    guard?: (relaunch: boolean) => UpdateDetails["deferredReason"],
   ) {
     // 復元に失敗した世代をローカル更新と誤認して、復旧用ステージや原因を消さない。
     if (this.checking || this.backup) return false;
@@ -660,23 +682,36 @@ export class AutoUpdater {
         if (this.candidate?.source === "github_release")
           await this.io.fs.rm(this.candidate.dir, remove);
         this.candidate = { source: "local_bundle", ...disk };
-        const idle =
-          this.enabled &&
-          status.phase === "running" &&
-          status.activeTurnCount === 0 &&
-          status.pendingPermissionCount === 0 &&
-          this.suppressed !== disk.buildId;
-        // 起動済みのビルドなら、ディスク差し替えの安定待ちは不要。
         const staleDaemonOnly =
           disk.buildId === this.opts.boot.buildId &&
           !disk.fingerprintOnly &&
           status.buildId !== disk.buildId;
-        const apply = idle && (staleDaemonOnly || this.idleBuild === disk.buildId);
-        this.idleBuild = idle ? disk.buildId : null;
-        return apply;
+        const blocked = !this.enabled
+          ? "disabled"
+          : this.suppressed === disk.buildId
+            ? "suppressed"
+            : status.phase !== "running"
+              ? "daemon_not_running"
+              : status.activeTurnCount
+                ? "active_turns"
+                : status.pendingPermissionCount
+                  ? "pending_permissions"
+                  : undefined;
+        const reason =
+          blocked ??
+          guard?.(!staleDaemonOnly) ??
+          (!staleDaemonOnly && this.idleBuild !== disk.buildId
+            ? "awaiting_second_idle"
+            : undefined);
+        this.idleBuild = blocked ? null : disk.buildId;
+        this.recordDeferral(disk.buildId, staleDaemonOnly, reason);
+        return !reason;
       }
       this.idleBuild = null;
-      if (this.candidate?.source === "local_bundle") this.candidate = null;
+      if (this.candidate?.source === "local_bundle") {
+        this.candidate = null;
+        this.deferred = null;
+      }
       if (github) {
         const next = await stageRelease(this.opts, this.io, this.candidate);
         if (this.platform !== "darwin") this.error = null;
@@ -697,6 +732,9 @@ export class AutoUpdater {
       throw e;
     } finally {
       this.checking = false;
+      if (this.candidate?.source === "github_release")
+        this.recordDeferral(this.candidate.buildId, false, guard?.(true));
+      else if (this.candidate?.source !== "local_bundle") this.deferred = null;
       notifyIfChanged();
     }
   }
@@ -875,6 +913,7 @@ export class AutoUpdater {
     this.idleBuild = null;
   }
   clearError() {
+    this.deferred = null;
     this.error = null;
   }
   failed(message?: string) {
@@ -886,6 +925,7 @@ export class AutoUpdater {
     this.error = this.candidate?.source === "manual" ? null : (message ?? null);
   }
   async completed() {
+    this.deferred = null;
     this.previousRuntime = null;
     const c = this.candidate;
     this.candidate = null;

@@ -865,14 +865,14 @@ export function countReviewRejects(
   verdicts: Readonly<Record<string, ReviewVerdict>>,
   threadId: string,
 ): number {
-  let count = 0;
+  const rejected = new Set<string>();
   for (const id in verdicts) {
     const verdict = verdicts[id];
     if (verdict?.targetThreadId === threadId && verdict.verdict === "request_changes") {
-      count += 1;
+      rejected.add(verdict.targetTreeHash);
     }
   }
-  return count;
+  return rejected.size;
 }
 
 /**
@@ -901,6 +901,74 @@ function resolveRunRoute(
     family: routing?.family ?? inferModelFamily(engine, thread.preferredModel),
     model: routing?.model ?? thread.preferredModel ?? null,
     effort: routing?.effort ?? thread.preferredEffort ?? null,
+  };
+}
+
+export function buildReviewOutcome(
+  state: Pick<EvidenceStateView, "messages" | "turns">,
+  thread: Thread,
+  verdict: ReviewVerdict,
+  last: RoutingOutcome | undefined,
+): RoutingOutcome | null {
+  if (!thread.routing || thread.role !== "worker" || verdict.verdict === "comment") return null;
+  const turns = Object.values(state.turns)
+    .filter((t) => t.threadId === thread.id)
+    .sort(
+      (a, b) =>
+        (b.ordinal ?? 0) - (a.ordinal ?? 0) ||
+        b.startedAt - a.startedAt ||
+        b.id.localeCompare(a.id),
+    );
+  const turn = turns[0];
+  const taskTurnId =
+    turns.find((t) => t.triggerKind === "user" || t.triggerKind === "coordinator_steer")?.id ??
+    null;
+  const next =
+    last?.finalReviewVerdict === "approve" &&
+    taskTurnId !== null &&
+    taskTurnId !== last.reviewCycle?.taskTurnId;
+  const prior = next ? undefined : last;
+  const cycle = prior?.reviewCycle?.number ?? (last?.reviewCycle?.number ?? 0) + 1;
+  const rejected = prior?.reviewCycle?.rejectedTrees ?? [];
+  if (
+    (verdict.verdict === "request_changes" && rejected.includes(verdict.targetTreeHash)) ||
+    (prior?.targetTreeHash === verdict.targetTreeHash &&
+      prior.finalReviewVerdict === verdict.verdict)
+  )
+    return null;
+  const route = resolveRunRoute(turn, thread);
+  const actualModel =
+    latestReplyModel(state.messages, thread.id, turn?.id ?? null, route.engine) ?? route.model;
+  const rejectedTrees =
+    verdict.verdict === "request_changes" ? [...rejected, verdict.targetTreeHash] : rejected;
+  return {
+    id: `ro:review:${thread.id}:${cycle}`,
+    source: "review",
+    projectId: thread.projectId,
+    repoId: thread.repoId ?? null,
+    threadId: thread.id,
+    slot: thread.routing.slot,
+    profileId: thread.routing.profileId,
+    engine: route.engine,
+    family: actualModel ? inferModelFamily(route.engine, actualModel) : route.family,
+    actualModel,
+    actualEffort: route.effort,
+    arenaGroupId: thread.arenaGroupId,
+    adopted: prior?.adopted ?? false,
+    recordedAt: verdict.createdAt,
+    firstPassVerified: null,
+    finalVerified: null,
+    firstPassReviewed: prior?.firstPassReviewed ?? verdict.verdict === "approve",
+    finalReviewVerdict: verdict.verdict,
+    targetTreeHash: verdict.targetTreeHash,
+    reviewRejectCount: rejectedTrees.length,
+    repairAttempts:
+      (prior?.repairAttempts ?? 0) +
+      (prior?.finalReviewVerdict === "request_changes" &&
+      prior.targetTreeHash !== verdict.targetTreeHash
+        ? 1
+        : 0),
+    reviewCycle: { number: cycle, taskTurnId, turnId: turn?.id ?? null, rejectedTrees },
   };
 }
 
@@ -934,6 +1002,7 @@ export function buildRoutingOutcomeForRun(
   const actualModel =
     latestReplyModel(state.messages, thread.id, run.turnId, engine) ?? route.model;
   return {
+    source: "verification",
     id: `ro:${run.id}`,
     projectId: thread.projectId,
     repoId: thread.repoId ?? null,

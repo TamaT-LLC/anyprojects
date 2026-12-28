@@ -201,6 +201,11 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["actual_model", "TEXT"],
       ["actual_effort", "TEXT"],
       ["review_reject_count", "INTEGER NOT NULL DEFAULT 0"],
+      ["source", "TEXT"],
+      ["first_pass_reviewed", "INTEGER"],
+      ["final_review_verdict", "TEXT"],
+      ["target_tree_hash", "TEXT"],
+      ["review_cycle_json", "TEXT"],
     ]);
 
     db.exec(PHASE7_TABLES_SQL);

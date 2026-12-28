@@ -876,6 +876,7 @@ export interface AcpExitInfo {
 }
 
 interface PendingRpcRequest {
+  lastActivityMs?: number;
   readonly method: string;
   readonly sessionId?: string;
   readonly resolve: (result: unknown) => void;
@@ -2705,6 +2706,7 @@ export class AcpSessionClient {
     if (pending.resetOnActivity && this.hasPendingUserInteractionForSession(pending.sessionId)) {
       return;
     }
+    pending.lastActivityMs = Date.now();
     pending.timer = setTimeout(pending.onTimeout, pending.timeoutMs);
   }
 
@@ -2756,6 +2758,7 @@ export class AcpSessionClient {
     this.nextRequestId += 1;
 
     return new Promise<unknown>((resolve, reject) => {
+      const startedMs = Date.now();
       const timeoutMs = options?.timeoutMs;
       const onTimeout =
         timeoutMs !== undefined && timeoutMs > 0
@@ -2766,11 +2769,12 @@ export class AcpSessionClient {
               }
               this.pendingRequests.delete(id);
               entry.onSettled?.();
+              const now = Date.now();
               reject(
                 classifyAcpError({
                   engine: this.engine,
                   message: options?.resetOnActivity
-                    ? `No response from ${this.engine} for ${timeoutMs / 1000} seconds.`
+                    ? `No response from ${this.engine} for ${timeoutMs / 1000} seconds. elapsedSinceLastActivityMs=${now - (entry.lastActivityMs ?? startedMs)} totalElapsedMs=${now - startedMs}`
                     : `ACP request "${method}" to ${this.engine} timed out after ${timeoutMs / 1000} seconds.`,
                   stderr: this.getStderr(),
                   timedOut: true,

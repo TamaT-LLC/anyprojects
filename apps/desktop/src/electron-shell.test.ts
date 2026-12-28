@@ -815,10 +815,12 @@ describe("AnyProjectsDesktopShell", () => {
       path.join(dir, "package.json"),
       JSON.stringify({ version: "2.0.0", buildId: "new" }),
     );
+    const updateLogger = vi.fn();
     const run = vi.fn(async () => ({ stdout: "", stderr: "" }));
     const auto = new AutoUpdater(
       {
         root,
+        updateLogger,
         platform: "darwin",
         dataDir: root,
         repo: "test/repo",
@@ -843,7 +845,15 @@ describe("AnyProjectsDesktopShell", () => {
       await h.shell.checkUpdates(false);
       expect(h.controlCalls).not.toContain("drain.begin:update");
       expect(h.shell.statusPayload.update.kind).toBe("available");
-      await h.shell.disconnectHost("studio");
+      await h.shell.checkUpdates(false);
+      expect(h.shell.statusPayload.update.deferredReason).toBe("active_remote_host");
+      expect(updateLogger.mock.calls.filter(([event]) => event === "deferred")).toHaveLength(1);
+      const connections = h.shell["connections"];
+      if (!connections) throw new Error("missing connections");
+      const hosts = connections.list();
+      vi.spyOn(connections, "list").mockReturnValue(
+        hosts.map((host) => ({ ...host, phase: "error" as const })),
+      );
       await h.shell.checkUpdates(false);
       expect(h.controlCalls).toContain("drain.begin:update");
       expect(run).toHaveBeenCalledWith("/usr/bin/codesign", [
@@ -856,6 +866,65 @@ describe("AnyProjectsDesktopShell", () => {
       if (process.platform === "darwin")
         expect(h.host.app.relaunch).toHaveBeenCalledWith({ execPath: process.execPath, args: [] });
       expect(h.getQuitCount()).toBe(1);
+    } finally {
+      await h.shell.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("リモート接続中も古いデーモンを更新し、ロード中や未保存の下書きを保護する", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
+    const dir = path.join(root, "Contents/Resources/app");
+    for (const name of ["server/cli.js", "desktop/main.js"]) {
+      mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      writeFileSync(path.join(dir, name), "code");
+    }
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version: "2.0.0", buildId: "new" }),
+    );
+    const run = vi.fn(async () => ({ stdout: "", stderr: "" }));
+    const auto = new AutoUpdater(
+      {
+        root,
+        platform: "darwin",
+        dataDir: root,
+        repo: "test/repo",
+        arch: "arm64",
+        boot: { version: "1.0.0", buildId: "new" },
+      },
+      { ...systemIO, run },
+    );
+    const hostStore = new DesktopHostStore({ dataDir: root });
+    hostStore.upsertHost({
+      id: "studio",
+      name: "Studio",
+      transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51200/ws" },
+    });
+    const h = createHarness({ auto, hostStore });
+    try {
+      await h.shell.start();
+      await h.shell.connectHost("studio");
+      const win = h.windows[0];
+      if (!win) throw new Error("missing window");
+      const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+      await setDraft?.({}, true);
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("unsaved_drafts");
+      await setDraft?.({}, false);
+      win.loading = true;
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
+      expect(h.appliedUpdates).toEqual([]);
+      win.loading = false;
+      const loads = win.loadedUrls.length;
+      run.mockImplementationOnce(async () => {
+        await setDraft?.({}, true);
+        return { stdout: "", stderr: "" };
+      });
+      await h.shell.checkUpdates(false);
+      expect(h.appliedUpdates).toEqual(["2.0.0"]);
+      expect(win.loadedUrls).toHaveLength(loads);
+      expect(h.host.app.relaunch).not.toHaveBeenCalled();
     } finally {
       await h.shell.dispose();
       rmSync(root, { recursive: true, force: true });

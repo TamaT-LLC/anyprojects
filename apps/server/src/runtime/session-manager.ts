@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -251,7 +259,18 @@ function getActiveMessageText(buf: ActiveMessageBuffer): string {
   return text;
 }
 
-class PausableBudgetTimer {
+class LocalFolderUnavailableError extends Error {}
+function assertLocalFolder(folder: ProjectRepository) {
+  if (!isCurrentLocalFolder(folder))
+    throw new LocalFolderUnavailableError("Local folder is unavailable or has been replaced");
+  try {
+    accessSync(folder.rootPath, constants.R_OK | constants.X_OK);
+  } catch {
+    throw new LocalFolderUnavailableError("Local folder is inaccessible");
+  }
+}
+
+export class PausableBudgetTimer {
   private readonly stallBudgetMs: number;
   private remainingMs: number;
   private hardRemainingMs: number;
@@ -264,7 +283,7 @@ class PausableBudgetTimer {
   constructor(
     budgetMs: number,
     private readonly now: () => number,
-    private readonly onExpire: () => void,
+    private readonly onExpire: (reason: "idle_90s" | "hard_cap_240s") => void,
     hardCapMs?: number,
   ) {
     this.stallBudgetMs = budgetMs;
@@ -315,28 +334,22 @@ class PausableBudgetTimer {
     this.clearTimer();
     this.startedAt = this.now();
     this.timer = setTimeout(() => {
-      this.timer = null;
-      this.hardTimer = null;
-      this.startedAt = null;
       if (this.firedOrDisposed || this.paused) {
         return;
       }
       this.firedOrDisposed = true;
       this.clearTimer();
-      this.onExpire();
+      this.onExpire("idle_90s");
     }, this.remainingMs);
     this.timer.unref();
     if (this.hardRemainingMs > 0) {
       this.hardTimer = setTimeout(() => {
-        this.timer = null;
-        this.hardTimer = null;
-        this.startedAt = null;
         if (this.firedOrDisposed || this.paused) {
           return;
         }
         this.firedOrDisposed = true;
         this.clearTimer();
-        this.onExpire();
+        this.onExpire("hard_cap_240s");
       }, this.hardRemainingMs);
       this.hardTimer.unref();
     }
@@ -6120,8 +6133,7 @@ export class SessionManager {
       const target = this.commandQueue.getRepositoryForThread(thread, state);
       const folder = target?.kind === "folder" && thread.role === "worker" ? target : undefined;
       const repo = target?.kind === "folder" ? undefined : target;
-      if (folder && !isCurrentLocalFolder(folder))
-        throw new Error("Local folder is unavailable or has been replaced");
+      if (folder) assertLocalFolder(folder);
       if (worktree && worktree.repoId !== repo?.id)
         throw new Error("Worktree belongs to a different repository");
       if (repo && !existsSync(repo.rootPath))
@@ -6401,7 +6413,7 @@ export class SessionManager {
         turnCtx.budgetTimer = new PausableBudgetTimer(
           this.coordinatorTurnBudgetMs,
           this.now,
-          () => {
+          (subReason) => {
             if (turnCtx.cancelled || turnCtx.finished || this.shuttingDown) {
               return;
             }
@@ -6415,7 +6427,7 @@ export class SessionManager {
                   threadId,
                   turnId,
                   kind: "wall_clock_exceeded",
-                  detail: `Coordinator turn ${turnId} exceeded inactivity budget (${this.coordinatorTurnBudgetMs}ms) or hard cap (${hardCapMs}ms); delegate heavy work to Workers.`,
+                  detail: `subReason=${subReason} Coordinator turn ${turnId} exceeded ${subReason === "idle_90s" ? this.coordinatorTurnBudgetMs : hardCapMs}ms; delegate heavy work to Workers.`,
                 },
               })
               .catch(() => undefined);
@@ -6810,7 +6822,12 @@ export class SessionManager {
         return;
       }
 
-      const errorKind = err instanceof AcpEngineError ? err.kind : "UnknownEngineError";
+      const errorKind =
+        err instanceof LocalFolderUnavailableError
+          ? "LocalFolderUnavailableError"
+          : err instanceof AcpEngineError
+            ? err.kind
+            : "UnknownEngineError";
       const errorDetail = err instanceof Error ? err.message : String(err);
 
       let quotaChanged = false;
@@ -10788,8 +10805,7 @@ export class SessionManager {
 
     try {
       const assigned = this.commandQueue.getRepositoryForThread(thread, state);
-      if (assigned?.kind === "folder" && !isCurrentLocalFolder(assigned))
-        throw new Error("Local folder is unavailable or has been replaced");
+      if (assigned?.kind === "folder") assertLocalFolder(assigned);
       const workspaceDir =
         (thread.role === "worker" && assigned?.kind === "folder" ? assigned.rootPath : undefined) ??
         worktree?.worktreePath ??

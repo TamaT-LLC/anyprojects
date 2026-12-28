@@ -1776,7 +1776,8 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
           f.ops.some(
             (op) =>
               op.op === "coordinator.violationRecorded" &&
-              op.violation.kind === "wall_clock_exceeded",
+              op.violation.kind === "wall_clock_exceeded" &&
+              op.violation.detail.includes("subReason=idle_90s"),
           ),
       );
       expect(budgetViolation.t).toBe("delta");
@@ -2474,7 +2475,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       await server.sessionManager.waitForTurnSettled("th-coord-to");
       expect(readJsonlLog(logPath).filter((e) => e["event"] === "session_prompt")).toHaveLength(1);
       const state = server.commandQueue.getState();
-      expect(state.turns["t-silent"]?.errorDetail).toBe(
+      expect(state.turns["t-silent"]?.errorDetail).toContain(
         "No response from claude for 0.25 seconds.",
       );
       expect(state.engineCircuits.claude?.state).not.toBe("open");
@@ -2568,7 +2569,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       const failedTurn = server.commandQueue.getState().turns["t-hang"];
       expect(failedTurn?.errorKind).toBe("TimeoutError");
       expect(isAvailabilityErrorKind(failedTurn?.errorKind)).toBe(true);
-      expect(failedTurn?.errorDetail).toBe("No response from codex for 0.25 seconds.");
+      expect(failedTurn?.errorDetail).toContain("No response from codex for 0.25 seconds.");
       expect(server.mainDb.listTurnsForThread("th-worker-to")).toContainEqual(
         expect.objectContaining({ id: "t-hang", status: "failed", errorKind: "TimeoutError" }),
       );

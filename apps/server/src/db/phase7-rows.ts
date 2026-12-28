@@ -258,6 +258,11 @@ export interface RawRoutingOutcomeRow {
   actual_model: string | null;
   actual_effort: string | null;
   review_reject_count: number;
+  source: "verification" | "review" | null;
+  first_pass_reviewed: number | null;
+  final_review_verdict: "approve" | "request_changes" | null;
+  target_tree_hash: string | null;
+  review_cycle_json: string | null;
 }
 
 export interface RawElicitationRow {
@@ -620,6 +625,10 @@ export function mapMediaArtifactRow(row: RawMediaArtifactRow): MediaArtifact {
 }
 
 export function mapRoutingOutcomeRow(row: RawRoutingOutcomeRow): RoutingOutcome {
+  const reviewCycle = parseJsonSafe<RoutingOutcome["reviewCycle"]>(
+    row.review_cycle_json,
+    undefined,
+  );
   return {
     id: row.id,
     projectId: row.project_id,
@@ -638,6 +647,11 @@ export function mapRoutingOutcomeRow(row: RawRoutingOutcomeRow): RoutingOutcome 
     actualModel: row.actual_model ?? null,
     actualEffort: row.actual_effort ?? null,
     reviewRejectCount: Number(row.review_reject_count),
+    ...(row.source ? { source: row.source } : {}),
+    ...(row.first_pass_reviewed !== null ? { firstPassReviewed: !!row.first_pass_reviewed } : {}),
+    ...(row.final_review_verdict ? { finalReviewVerdict: row.final_review_verdict } : {}),
+    ...(row.target_tree_hash ? { targetTreeHash: row.target_tree_hash } : {}),
+    ...(reviewCycle ? { reviewCycle } : {}),
   };
 }
 

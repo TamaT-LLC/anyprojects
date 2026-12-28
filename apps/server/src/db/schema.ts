@@ -241,7 +241,12 @@ CREATE TABLE IF NOT EXISTS routing_outcomes (
   recorded_at INTEGER NOT NULL,
   actual_model TEXT,
   actual_effort TEXT,
-  review_reject_count INTEGER NOT NULL DEFAULT 0
+  review_reject_count INTEGER NOT NULL DEFAULT 0,
+  source TEXT,
+  first_pass_reviewed INTEGER,
+  final_review_verdict TEXT,
+  target_tree_hash TEXT,
+  review_cycle_json TEXT
 );
 
 -- 11. Phase 8: Ephemeral Integration Trains & Non-Git Workspace Verification Runs
@@ -1002,7 +1007,8 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
                   WHERE name IN ('proof_mode', 'repro_command_ids_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('routing_outcomes')
-                  WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count')) +
+                  WHERE name IN ('actual_model', 'actual_effort', 'review_reject_count',
+                                 'source', 'first_pass_reviewed', 'final_review_verdict', 'target_tree_hash', 'review_cycle_json')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads') WHERE name='scheduled_by') + (SELECT COUNT(*) FROM pragma_table_info('coordinator_inbox') WHERE name='trigger_json') + (SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name='attention_json') + (SELECT COUNT(*) FROM pragma_table_info('turns')
                   WHERE name IN ('execution_engine', 'execution_model', 'execution_effort')) +
                  (SELECT COUNT(*) FROM sqlite_master

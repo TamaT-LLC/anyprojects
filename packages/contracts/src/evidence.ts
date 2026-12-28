@@ -492,6 +492,16 @@ export interface ExecutionPlanFourPointSummary {
 }
 
 export interface RoutingOutcome {
+  readonly source?: "verification" | "review";
+  readonly firstPassReviewed?: boolean | null;
+  readonly finalReviewVerdict?: "approve" | "request_changes" | null;
+  readonly targetTreeHash?: string | null;
+  readonly reviewCycle?: {
+    readonly number: number;
+    readonly taskTurnId: string | null;
+    readonly turnId: string | null;
+    readonly rejectedTrees: readonly string[];
+  };
   readonly id: string;
   readonly projectId: string;
   readonly repoId: string | null;

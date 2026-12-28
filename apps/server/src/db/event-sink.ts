@@ -931,8 +931,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       `INSERT INTO routing_outcomes
          (id, project_id, repo_id, thread_id, slot, profile_id, engine, family,
           first_pass_verified, repair_attempts, final_verified, adopted,
-          arena_group_id, recorded_at, actual_model, actual_effort, review_reject_count)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          arena_group_id, recorded_at, actual_model, actual_effort, review_reject_count,
+          source, first_pass_reviewed, final_review_verdict, target_tree_hash, review_cycle_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          project_id = excluded.project_id,
          repo_id = excluded.repo_id,
@@ -949,7 +950,12 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
          recorded_at = excluded.recorded_at,
          actual_model = excluded.actual_model,
          actual_effort = excluded.actual_effort,
-         review_reject_count = excluded.review_reject_count`,
+         review_reject_count = excluded.review_reject_count,
+         source = excluded.source,
+         first_pass_reviewed = excluded.first_pass_reviewed,
+         final_review_verdict = excluded.final_review_verdict,
+         target_tree_hash = excluded.target_tree_hash,
+         review_cycle_json = excluded.review_cycle_json`,
     );
     this.stmtUpsertIntegrationTrain = w.prepare(
       `INSERT INTO integration_trains
@@ -2873,6 +2879,11 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           outcome.actualModel ?? null,
           outcome.actualEffort ?? null,
           outcome.reviewRejectCount ?? 0,
+          outcome.source ?? null,
+          outcome.firstPassReviewed == null ? null : Number(outcome.firstPassReviewed),
+          outcome.finalReviewVerdict ?? null,
+          outcome.targetTreeHash ?? null,
+          outcome.reviewCycle ? JSON.stringify(outcome.reviewCycle) : null,
         );
         break;
       }

@@ -680,9 +680,36 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     const list = () => coordBridge.callTool("list_files", { repoId: "local" });
     expect((await list()).isError).toBe(false);
+    const scope = { projectId: "proj-mcp", threadId: "folder-worker" };
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateThread",
+        ...scope,
+        repoId: "local",
+        role: "worker",
+        origin: "spawned",
+        title: "Worker",
+        preferredEngine: "codex",
+      },
+    });
     renameSync(path, join(parent, "previous"));
     mkdirSync(path);
     expect((await list()).isError).toBe(true);
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...scope,
+        turnId: "folder-turn",
+        userMessageId: "folder-user",
+        text: "確認",
+      },
+    });
+    await expect
+      .poll(() => server.commandQueue.getState().turns["folder-turn"]?.errorKind)
+      .toBe("LocalFolderUnavailableError");
+    expect(server.commandQueue.getState().engineCircuits.codex?.state).not.toBe("open");
   });
 
   it("Project Chat は専用領域の編集と接続フォルダの参照を自動許可し、担当外の編集だけ確認する", async () => {

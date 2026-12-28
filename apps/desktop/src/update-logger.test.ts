@@ -24,7 +24,13 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 it("新規・既存とも 0600 にして一行ずつ追記する", () => {
   const log = createUpdateLogger(dir);
-  log("start");
+  const fields = {
+    deferredReason: "unsaved_drafts",
+    staleDaemonOnly: true,
+    relaunchRequired: false,
+  };
+  log("start", fields);
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject(fields);
   expect(statSync(file).mode & 0o777).toBe(0o600);
   chmodSync(file, 0o644);
   log("done");

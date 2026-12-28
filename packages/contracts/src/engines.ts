@@ -56,6 +56,7 @@ export type EngineErrorKind =
   | "AuthExpiredError"
   | "ProcessCrashedError"
   | "TimeoutError"
+  | "LocalFolderUnavailableError"
   | "UnknownEngineError";
 
 export interface EngineCaps {
