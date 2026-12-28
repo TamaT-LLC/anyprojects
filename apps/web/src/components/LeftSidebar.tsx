@@ -501,6 +501,7 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  unread?: ReadonlySet<string>;
   readonly spaceActive: boolean;
   readonly spaceAttention: number;
   readonly spaceBlocking?: boolean;
@@ -969,6 +970,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
   );
 
   const threadRow = (id: string) => {
+    const unread = () => props.unread?.has(id);
     const item = createMemo(() => treeItemById().get(id), undefined, {
       equals: areTreeItemsVisuallyEqual,
     });
@@ -1056,6 +1058,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
         <button
           type="button"
           data-thread-item="true"
+          data-unread={unread() ? "true" : undefined}
           data-chat-item={chat() ? "true" : undefined}
           data-engine={provider()?.id}
           draggable={canMove()}
@@ -1095,9 +1098,24 @@ export function LeftSidebar(props: LeftSidebarProps) {
           </Show>
           <span class="min-w-0 flex-1">
             <span class="flex items-center gap-1.5">
-              <span class="ap-thread-title flex-1 truncate">
+              <Show when={unread()}>
+                <span
+                  data-unread-dot="true"
+                  aria-hidden="true"
+                  class="h-2 w-2 shrink-0 rounded-full bg-(--accent-fg)"
+                />
+              </Show>
+              <span
+                class="ap-thread-title flex-1 truncate"
+                classList={{ "font-semibold text-(--fg-default)": unread() }}
+              >
                 {coordinator() ? "Coordinator" : title()}
               </span>
+              <Show when={unread() && (chat() || coordinator())}>
+                <Badge tone="accent" data-unread-badge="true">
+                  {tr("New")}
+                </Badge>
+              </Show>
               <Show when={showStatus() && !(item()?.conflictCount && status() === "completed")}>
                 <span class="inline-flex shrink-0" aria-hidden="true">
                   <Show when={reminder()} fallback={<ThreadStatusDot status={dotStatus()} />}>
@@ -1106,6 +1124,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 </span>
               </Show>
             </span>
+            <Show when={unread() && !chat() && !coordinator()}>
+              <Badge tone="accent" class="mr-1" data-unread-badge="true">
+                {tr("New")}
+              </Badge>
+            </Show>
             <Show
               when={
                 (!coordinator() || props.threadSummaries[id]?.pendingInteractiveCount) &&
@@ -1374,7 +1397,7 @@ export function LeftSidebar(props: LeftSidebarProps) {
               onClick={() => openProjectDialog()}
             >
               <Icon name={Plus} size={14} />
-              {tr("New")}
+              {tr("Create new")}
             </button>
           </div>
 
@@ -1384,6 +1407,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                 const project = () => projectById().get(projectId);
                 const isActive = () => isActiveProject(projectId);
                 const expanded = () => isProjectExpanded(projectId);
+                const unreadIds = createMemo(() =>
+                  Array.from(props.unread ?? []).filter(
+                    (id) => props.threadSummaries[id]?.projectId === projectId,
+                  ),
+                );
                 const projectItems = () => treeByProject()[projectId] ?? [];
                 const surfaceCount = createMemo(() =>
                   projectItems().reduce(
@@ -1812,7 +1840,11 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </button>
                         <button
                           type="button"
-                          class="min-w-0 flex-1 truncate py-2 text-left font-medium"
+                          class="min-w-0 flex-1 truncate py-2 text-left"
+                          classList={{
+                            "font-medium": !unreadIds().length,
+                            "font-semibold text-(--fg-default)": !!unreadIds().length,
+                          }}
                           aria-label={tr("Select project {p0}", {
                             p0: project()?.name ?? projectId,
                           })}
@@ -1823,6 +1855,28 @@ export function LeftSidebar(props: LeftSidebarProps) {
                         </button>
                       </div>
                       <div class="flex shrink-0 items-center gap-1">
+                        <Show when={(!expanded() || !isActive()) && unreadIds()[0]}>
+                          {(id) => (
+                            <button
+                              type="button"
+                              aria-label={tr("{p0} unread threads", { p0: unreadIds().length })}
+                              onClick={() => props.onSelectProjectThread(projectId, id())}
+                            >
+                              <Badge
+                                tone="accent"
+                                class="items-center gap-1"
+                                data-project-unread={projectId}
+                              >
+                                <span
+                                  data-unread-dot="true"
+                                  aria-hidden="true"
+                                  class="h-2 w-2 shrink-0 rounded-full bg-(--accent-fg)"
+                                />
+                                {unreadIds().length}
+                              </Badge>
+                            </button>
+                          )}
+                        </Show>
                         <Show when={stats().runningCount > 0}>
                           <Badge
                             tone="accent"

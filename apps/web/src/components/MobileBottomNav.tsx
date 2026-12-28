@@ -13,6 +13,8 @@ export interface MobileNavItem {
 }
 
 export interface MobileBottomNavProps {
+  otherUnread?: boolean;
+  selectedUnread?: boolean;
   readonly activeTab: MobileNavTab;
   readonly attentionCount: number;
   readonly showHostsTab?: boolean | undefined;
@@ -158,6 +160,19 @@ export function MobileBottomNav(props: MobileBottomNavProps) {
             >
               <Icon name={MOBILE_TAB_ICONS[tabId]} size={18} />
               <span>{label()}</span>
+              <Show
+                when={
+                  tabId === "projects"
+                    ? props.otherUnread
+                    : tabId === "chat" && !isCurrentTab(tabId) && props.selectedUnread
+                }
+              >
+                <span
+                  data-unread-dot="true"
+                  aria-hidden="true"
+                  class="absolute top-1 right-1 h-2 w-2 shrink-0 rounded-full bg-(--accent-fg)"
+                />
+              </Show>
               <Show when={badgeCount() > 0}>
                 <span class="ap-mobile-nav-badge" data-attention-badge="true">
                   {formatAttentionBadgeCount(badgeCount())}

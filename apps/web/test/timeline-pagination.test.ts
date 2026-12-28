@@ -1033,6 +1033,7 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
       thread,
       threads: { [thread.id]: thread },
       activeTurn: undefined,
+      divider: "m-11",
       itemIds: ["m-10", "m-11"],
       items,
       timelineVersion: 1,
@@ -1073,6 +1074,9 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     });
     cleanupMount = mounted.dispose;
 
+    expect(
+      collectNodes(mounted.root, (n) => n.props["data-unread-divider"] === "true"),
+    ).toHaveLength(1);
     // Button renders when hasMoreHistory is true
     const loadBtn = findOne(mounted.root, (n) => n.props["data-load-older-history"] === "true");
     expect(getText(loadBtn)).toContain("Load earlier history");

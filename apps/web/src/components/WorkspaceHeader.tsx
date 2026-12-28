@@ -154,6 +154,7 @@ export function WorkspaceHeader(props: {
   movingChat: boolean;
   onNewChat: () => void;
   onMoveChat: (() => void) | undefined;
+  otherUnread?: boolean;
   panels: ReturnType<typeof createWorkspacePanels>;
   projectName: string | undefined;
   projectGoal: SharedContextSection | undefined;
@@ -263,7 +264,7 @@ export function WorkspaceHeader(props: {
       </Show>
       <button
         type="button"
-        class="ap-icon"
+        class="ap-icon relative"
         hidden={props.panels.left()}
         aria-label={tr("Toggle projects")}
         aria-controls="ap-left"
@@ -272,6 +273,13 @@ export function WorkspaceHeader(props: {
         title={tr("Toggle projects")}
       >
         <Icon name={PanelLeft} size={17} />
+        <Show when={!props.panels.left() && props.otherUnread}>
+          <span
+            data-unread-dot="true"
+            aria-hidden="true"
+            class="absolute top-1 right-1 h-2 w-2 shrink-0 rounded-full bg-(--accent-fg)"
+          />
+        </Show>
       </button>
       <Show
         when={

@@ -81,6 +81,7 @@ function PreviewItem(props: { item: TimelineItem }) {
 }
 
 export function SpaceThreadDrawer(props: {
+  onView?: (id: string, away: boolean) => void;
   space: SpaceController;
   store: WorkspaceStore;
   privileged: WorkspaceWsClient["privileged"];
@@ -578,6 +579,20 @@ export function SpaceThreadDrawer(props: {
             );
             let zone!: HTMLDivElement;
             let follow = false;
+            const [position, setPosition] = createSignal<HTMLElement | undefined>(undefined, {
+              equals: false,
+            });
+            const nearBottom = (scroll: HTMLElement) =>
+              scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+            const measure = (scroll: HTMLElement) => {
+              follow = nearBottom(scroll);
+              setPosition(scroll);
+            };
+            createEffect(() => {
+              const scroll = position();
+              if (scroll && props.onView && current() && !space.syncing())
+                props.onView(tid, !nearBottom(scroll));
+            });
             let firstRender = true;
             const key = `${pid}:${tid}`;
             createEffect(() => {
@@ -585,7 +600,7 @@ export function SpaceThreadDrawer(props: {
               if (!scroll) return;
               const track = () => {
                 savedScroll = scroll.scrollTop;
-                follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+                measure(scroll);
               };
               scroll.addEventListener("scroll", track);
               onCleanup(() => scroll.removeEventListener("scroll", track));
@@ -617,7 +632,7 @@ export function SpaceThreadDrawer(props: {
                 else if (follow && !zone.childElementCount) scroll.scrollTop = scroll.scrollHeight;
                 firstRender = false;
                 savedScroll = scroll.scrollTop;
-                follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+                measure(scroll);
               });
             });
             return (

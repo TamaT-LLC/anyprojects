@@ -3374,81 +3374,19 @@ export class WsGateway {
     }
 
     if (summaryThreadIdsByProject.size > 0 || upsertedProjects.size > 0) {
-      const affectedProjectIds = new Set<string>([
-        ...summaryThreadIdsByProject.keys(),
-        ...upsertedProjects.keys(),
-      ]);
-      const recipientClients: ClientSubscriptionState[] = [];
-      const neededProjects = new Set<string>();
+      // liveThreads 外の本文は届かないため、同じ購読範囲にも完了位置を配信する。
+      const ids = Array.from(summaryThreadIdsByProject.values()).flatMap((set) => [...set]);
+      const summaries = ids.length ? this.mainDb.readThreadSummariesByIds(ids) : [];
+      const projects = [...upsertedProjects.values()];
+      if (!summaries.length && !projects.length) return;
+      const serialized = JSON.stringify({
+        t: "threadSummaries",
+        ...this.mainDb.readSpaceCatalogSummaries(),
+        summaries,
+        ...(projects.length ? { projects } : {}),
+      } satisfies ServerFrame);
       for (const client of this.subscribedClients) {
-        if (client.ws.readyState !== WebSocket.OPEN) {
-          continue;
-        }
-        let clientNeedsCrossProjectUpdate = false;
-        for (const affectedProjId of affectedProjectIds) {
-          if (client.projectId !== affectedProjId) {
-            clientNeedsCrossProjectUpdate = true;
-            neededProjects.add(affectedProjId);
-          }
-        }
-        if (clientNeedsCrossProjectUpdate) {
-          recipientClients.push(client);
-        }
-      }
-      if (recipientClients.length === 0) {
-        return;
-      }
-
-      const neededThreadIds: string[] = [];
-      for (const projId of neededProjects) {
-        const ids = summaryThreadIdsByProject.get(projId);
-        if (ids) {
-          for (const id of ids) {
-            neededThreadIds.push(id);
-          }
-        }
-      }
-      const summaries =
-        neededThreadIds.length > 0 ? this.mainDb.readThreadSummariesByIds(neededThreadIds) : [];
-      const projects = Array.from(upsertedProjects.values());
-      if (summaries.length > 0 || projects.length > 0) {
-        if (affectedProjectIds.size === 1) {
-          const onlyAffectedProjectId = affectedProjectIds.values().next().value;
-          const serializedSummaries = JSON.stringify({
-            t: "threadSummaries",
-            ...this.mainDb.readSpaceCatalogSummaries(),
-            summaries,
-            ...(projects.length > 0 ? { projects } : {}),
-          } satisfies ServerFrame);
-          for (const client of recipientClients) {
-            if (client.projectId !== onlyAffectedProjectId) {
-              this.sendSerializedFrame(client, serializedSummaries);
-            }
-          }
-        } else {
-          const serializedByExcludedProject = new Map<string, string | null>();
-          for (const client of recipientClients) {
-            const excludedProj = client.projectId;
-            let serialized = serializedByExcludedProject.get(excludedProj);
-            if (serialized === undefined) {
-              const filteredSummaries = summaries.filter((s) => s.projectId !== excludedProj);
-              const filteredProjects = projects.filter((p) => p.id !== excludedProj);
-              serialized =
-                filteredSummaries.length > 0 || filteredProjects.length > 0
-                  ? JSON.stringify({
-                      t: "threadSummaries",
-                      ...this.mainDb.readSpaceCatalogSummaries(),
-                      summaries: filteredSummaries,
-                      ...(filteredProjects.length > 0 ? { projects: filteredProjects } : {}),
-                    } satisfies ServerFrame)
-                  : null;
-              serializedByExcludedProject.set(excludedProj, serialized);
-            }
-            if (serialized !== null) {
-              this.sendSerializedFrame(client, serialized);
-            }
-          }
-        }
+        if (client.ws.readyState === WebSocket.OPEN) this.sendSerializedFrame(client, serialized);
       }
     }
   }

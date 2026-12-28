@@ -456,6 +456,10 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  unread?: boolean;
+  divider?: string | undefined;
+  onLeave?: () => void;
+  onView?: (id: string, away: boolean) => void;
   readonly registerAction?: (fn: ((action: "commands" | "compare") => void) | undefined) => void;
   readonly openSurface?: (id: string) => void;
   readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
@@ -1282,25 +1286,34 @@ export function ChatTimeline(props: ChatTimelineProps) {
           <Show
             when={background()}
             fallback={
-              <MessageCard
-                transfer={props.transfer}
-                target={attachmentTarget()}
-                item={resolved() as MessageItem}
-                isPendingAck={isPendingMessage(itemId)}
-                resolveFileReferenceUrl={props.resolveFileReferenceUrl}
-                onPreviewFile={props.onPreviewFile}
-                resolveMediaArtifact={(src) =>
-                  resolveTurnMediaArtifact(
-                    turnMediaByTurnId().get((resolved() as MessageItem).turnId),
-                    (resolved() as MessageItem).turnId,
-                    src,
-                  )
-                }
-                mediaSession={effectiveMediaSession()}
-                mediaDeliveryMode={effectiveDeliveryMode()}
-                canPromoteRule={props.canPromoteRule}
-                onPromoteRule={props.onPromoteRule}
-              />
+              <>
+                <Show when={props.divider === itemId}>
+                  <div data-unread-divider="true" class="flex items-center gap-2 py-2">
+                    <hr class="flex-1 ap-line-accent" />
+                    <Badge tone="accent">{tr("New reply")}</Badge>
+                    <hr class="flex-1 ap-line-accent" />
+                  </div>
+                </Show>
+                <MessageCard
+                  transfer={props.transfer}
+                  target={attachmentTarget()}
+                  item={resolved() as MessageItem}
+                  isPendingAck={isPendingMessage(itemId)}
+                  resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                  onPreviewFile={props.onPreviewFile}
+                  resolveMediaArtifact={(src) =>
+                    resolveTurnMediaArtifact(
+                      turnMediaByTurnId().get((resolved() as MessageItem).turnId),
+                      (resolved() as MessageItem).turnId,
+                      src,
+                    )
+                  }
+                  mediaSession={effectiveMediaSession()}
+                  mediaDeliveryMode={effectiveDeliveryMode()}
+                  canPromoteRule={props.canPromoteRule}
+                  onPromoteRule={props.onPromoteRule}
+                />
+              </>
             }
           >
             {(trigger) => <BackgroundTrigger trigger={trigger()} item={message()} />}
@@ -1890,7 +1903,19 @@ export function ChatTimeline(props: ChatTimelineProps) {
     props.onComposerFocused();
   });
 
+  onCleanup(() => props.onLeave?.());
   const activeThreadId = createMemo(() => props.thread?.id);
+  createEffect(() => {
+    const id = activeThreadId();
+    if (id && !props.historyLoading && !props.newChat) props.onView?.(id, awayFromBottom());
+    else props.onLeave?.();
+  });
+  const newBelow = () =>
+    props.unread ||
+    props.itemIds.some((id) => {
+      const m = props.items[id];
+      return m?.kind === "message" && m.role === "assistant" && m.status === "streaming";
+    });
   createEffect(
     on(
       activeThreadId,
@@ -3459,6 +3484,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
             <button
               type="button"
               class="ap-jump"
+              data-unread-jump={newBelow() ? "true" : undefined}
               onClick={() => {
                 resetTimelineWindow();
                 stickToBottom = true;
@@ -3466,7 +3492,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 snapToBottom();
               }}
             >
-              <Icon name={ChevronDown} size={15} /> {tr("Latest")}
+              <Show
+                when={newBelow()}
+                fallback={
+                  <>
+                    {tr("Latest")}
+                    <Icon name={ChevronDown} size={15} />
+                  </>
+                }
+              >
+                <Badge tone="accent" class="items-center gap-1.5">
+                  <span class="h-2 w-2 rounded-full bg-(--accent-fg)" />
+                  {tr("New reply")}
+                  <Icon name={ChevronDown} size={15} />
+                </Badge>
+              </Show>
             </button>
           </Show>
           <Show when={welcome()}>
