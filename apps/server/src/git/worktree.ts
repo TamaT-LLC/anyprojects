@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { realpathSync, statSync } from "node:fs";
 import {
   access,
@@ -1385,10 +1386,17 @@ export class GitWorktreeService {
 
       let spawnErrorMessage: string | null = null;
       child.on("error", (err) => {
+        if (child.pid === undefined) {
+          child.off("close", onClose);
+          child.stdout?.removeAllListeners("data").destroy();
+          child.stderr?.removeAllListeners("data").destroy();
+          finish({ setupOutput: err.message, setupExitCode: 1 });
+          return;
+        }
         spawnErrorMessage = err.message;
       });
 
-      child.on("close", (code) => {
+      const onClose = (code: number | null) => {
         clearTimeout(timeoutTimer);
         const stdout = Buffer.concat(stdoutChunks).toString("utf8").trimEnd();
         const stderr = Buffer.concat(stderrChunks).toString("utf8").trimEnd();
@@ -1432,7 +1440,8 @@ export class GitWorktreeService {
           setupOutput: parts.join("\n"),
           setupExitCode: typeof code === "number" ? code : 1,
         });
-      });
+      };
+      child.once("close", onClose);
     });
   }
 
@@ -1781,18 +1790,27 @@ export class GitWorktreeService {
       stdio: ["ignore", "pipe", "ignore"],
     });
     const lines = createInterface({ input: child.stdout });
-    const closed = new Promise<void>((resolve) => {
-      child.once("error", () => lines.close());
-      child.once("close", () => resolve());
+    let spawnFailure: unknown;
+    const closed = once(child, "close").catch((error: unknown) => {
+      spawnFailure = error;
+      lines.close();
     });
+    let found = false;
     try {
-      for await (const line of lines) if (line.split(" ").includes(ref)) return true;
-      return false;
+      for await (const line of lines) {
+        if (line.split(" ").includes(ref)) {
+          found = true;
+          break;
+        }
+      }
     } finally {
       lines.close();
-      if (child.exitCode === null) child.kill();
+      child.stdout.destroy();
+      if (child.pid !== undefined && child.exitCode === null) child.kill();
       await closed;
     }
+    if (spawnFailure) throw spawnFailure;
+    return found;
   }
   async resolveInspectionRevision(
     root: string,

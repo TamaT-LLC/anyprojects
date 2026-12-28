@@ -1,10 +1,50 @@
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { PassThrough } from "node:stream";
+import { expect, it, vi } from "vitest";
 import { createIsolatedGitEnv } from "./checkpoint.js";
 import { GitWorktreeService } from "./worktree.js";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return { ...original, spawn: vi.fn(original.spawn) };
+});
+
+it("Git 起動時に error だけが届いても履歴照合を終了する", async () => {
+  const stdout = new PassThrough();
+  const child = Object.assign(new ChildProcess(), { stdout });
+  const failure = new Error("spawn ENOENT");
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    queueMicrotask(() => child.emit("error", failure));
+    return child;
+  });
+  await expect(
+    new GitWorktreeService().resolveInspectionRevision(".", "a".repeat(40), [], () => false),
+  ).rejects.toBe(failure);
+  expect(stdout.destroyed).toBe(true);
+  expect(stdout.listenerCount("data")).toBe(0);
+  expect(child.listenerCount("close")).toBe(0);
+}, 1000);
+
+it("セットアップ起動時に error だけが届いても両ストリームを解放する", async () => {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(new ChildProcess(), { stdout, stderr });
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    queueMicrotask(() => child.emit("error", new Error("spawn ENOENT")));
+    return child;
+  });
+  await expect(
+    new GitWorktreeService()["runWorktreeSetupScript"](".", ".", "echo test"),
+  ).resolves.toEqual({ setupOutput: "spawn ENOENT", setupExitCode: 1 });
+  for (const stream of [stdout, stderr]) {
+    expect(stream.destroyed).toBe(true);
+    expect(stream.listenerCount("data")).toBe(0);
+  }
+  expect(child.listenerCount("close")).toBe(0);
+}, 1000);
 
 it.each([
   [false, false],
