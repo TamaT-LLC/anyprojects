@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -3383,3 +3384,36 @@ it.each([null, 7])("起動失敗は定型文で信頼状態を維持する %s", 
     });
   }
 });
+
+it.each(["maintain", "remove"] as const)(
+  "異常終了した退避書き込みを回収する %s",
+  async (action) => {
+    const dir = makeTempDir("spill-crash-");
+    const id = "3fd61787-77c1-4b0c-8707-f850a6c6c184";
+    for (const name of [id, `th-gen3.txt.${id}.tmp`, "other.tmp"])
+      writeFileSync(join(dir, name), "secret");
+    const files = new RehydrationFiles(dir);
+    if (action === "remove") await files.remove("th");
+    else await files.maintain(() => false);
+    expect(readdirSync(dir)).toEqual(["other.tmp"]);
+  },
+);
+it.skipIf(process.platform === "win32")(
+  "旧世代の退避権限のみ補正しリンク先を保護する",
+  async () => {
+    const base = makeTempDir("spill-mode-");
+    const dir = join(base, "rehydration");
+    mkdirSync(dir);
+    const files = new RehydrationFiles(dir);
+    const outside = join(base, "outside");
+    const old = files.path("th", 1);
+    for (const path of [old, outside]) {
+      writeFileSync(path, "old");
+      chmodSync(path, 0o644);
+    }
+    symlinkSync(outside, files.path("th", 2));
+    await files.maintain(() => false);
+    expect(statSync(old).mode & 0o777).toBe(0o600);
+    expect(statSync(outside).mode & 0o777).toBe(0o644);
+  },
+);

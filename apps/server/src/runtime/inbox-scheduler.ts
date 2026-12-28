@@ -98,6 +98,7 @@ export class InboxScheduler {
 
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly wakeDeadlines = new Map<string, number>();
   private readonly completionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
   private readonly priorityDirectiveByTurn = new Map<string, string>();
@@ -381,6 +382,7 @@ export class InboxScheduler {
       clearTimeout(timer);
     }
     this.completionTimers.clear();
+    this.wakeDeadlines.clear();
     for (const queue of this.queuedUserPrompts.values()) {
       for (const entry of queue) {
         entry.reject(new Error("InboxScheduler closed before queued user prompt could run"));
@@ -490,6 +492,7 @@ export class InboxScheduler {
     this.retryTimers.delete(threadId);
   }
   private clearDebounceTimer(threadId: string): void {
+    this.wakeDeadlines.delete(threadId);
     this.clearRetry(threadId);
     const existing = this.debounceTimers.get(threadId);
     if (existing !== undefined) {
@@ -684,14 +687,31 @@ export class InboxScheduler {
       (time, item) => Math.min(time, item.receivedAt ?? now),
       now,
     );
-    const delay =
+    // タイマーの種類を切り替えても、既に確定した期限を延ばさない。
+    const completionDeadline =
+      this.completionWindowMs > 0
+        ? items.reduce(
+            (deadline, i) =>
+              i.kind === "worker_finished"
+                ? Math.min(deadline, (i.receivedAt ?? now) + this.completionWindowMs)
+                : deadline,
+            Infinity,
+          )
+        : Infinity;
+    const deadline = Math.min(
+      this.wakeDeadlines.get(threadId) ?? Infinity,
       waiting && !urgent.length
-        ? 0
-        : Math.max(0, oldest + (group ? this.completionWindowMs : this.debounceMs) - now);
+        ? now
+        : oldest + (group ? this.completionWindowMs : this.debounceMs),
+      waiting || group || urgent.length ? completionDeadline : Infinity,
+    );
+    const delay = Math.max(0, deadline - now);
     this.clearDebounceTimer(threadId);
+    this.wakeDeadlines.set(threadId, deadline);
     const timers = group ? this.completionTimers : this.debounceTimers;
     const timer = setTimeout(() => {
       timers.delete(threadId);
+      this.wakeDeadlines.delete(threadId);
       void this.tryDispatchAutonomousInboxTurn(projectId, threadId).catch(() => undefined);
     }, delay);
     timer.unref();

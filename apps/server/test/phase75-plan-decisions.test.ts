@@ -616,6 +616,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     it.each([
       "single",
       "deadline",
+      "late-question",
       "last",
       "stopped",
       "questions",
@@ -730,6 +731,16 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       const received = Date.now();
       await finish(1, mode === "questions" ? "needs_input" : "done");
       expect(db.listInboxItems("coord-1")[0]?.receivedAt).toBe(received);
+      if (mode === "late-question") {
+        await vi.advanceTimersByTimeAsync(9900);
+        await finish(2, "needs_input");
+        await vi.advanceTimersByTimeAsync(99);
+        expect(turn()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(turn()?.triggerKind).toBe("inbox");
+        expect(queue.getDeliveredInboxItemsForTurn("coord-1", turn()?.id ?? "")).toHaveLength(2);
+        return;
+      }
       if (mode === "restart" || mode === "reminder") {
         await vi.advanceTimersByTimeAsync(2000);
         if (mode === "restart") {
