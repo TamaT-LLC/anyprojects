@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   appIdentifier,
@@ -94,7 +95,7 @@ export async function publishGooglePlay({
   if (!auth.ok || typeof token !== "string" || !token.trim()) {
     throw new Error(`Google OAuth 認証に失敗しました（HTTP ${auth.status}）。`);
   }
-  async function call(path, method, data, allowDraft = false) {
+  async function call(operation, path, method, data, allowDraft = false) {
     const upload = Buffer.isBuffer(data);
     const result = await request(
       fetchImpl,
@@ -112,26 +113,35 @@ export async function publishGooglePlay({
     if (result.ok) return result.body;
     if (allowDraft && result.status === 400 && /\bdraft\b/i.test(result.body?.error?.message))
       return false;
-    const operation = upload
-      ? "AAB の送信"
-      : method === "PUT"
-        ? "トラックの更新"
-        : path.endsWith(":commit")
-          ? "編集の確定"
-          : "編集の開始";
     throw new Error(`Google Play で${operation}に失敗しました（HTTP ${result.status}）。`);
   }
 
   const edits = `/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/edits`;
-  const edit = await call(edits, "POST", {});
+  const edit = await call("編集の開始", edits, "POST", {});
   if (!edit?.id) throw new Error("Google Play の編集 ID がありません。");
   const path = edits + "/" + encodeURIComponent(edit.id);
-  const uploaded = await call(`/upload${path}/bundles?uploadType=media`, "POST", bundle);
-  if (String(uploaded?.versionCode) !== String(versionCode)) {
-    throw new Error("アップロードした AAB の versionCode がリリースタグと一致しません。");
+  const { bundles = [] } = await call("AAB 一覧の取得", path + "/bundles", "GET");
+  const existing = bundles.find((entry) => String(entry.versionCode) === String(versionCode));
+  if (existing) {
+    const sha256 = createHash("sha256").update(bundle).digest("hex");
+    if (typeof existing.sha256 !== "string" || existing.sha256.toLowerCase() !== sha256) {
+      throw new Error("同じ versionCode の登録済み AAB と SHA-256 が一致しません。");
+    }
+    log("登録済み AAB の SHA-256 が一致したため、再アップロードを省略します。");
+  } else {
+    const uploaded = await call(
+      "AAB の送信",
+      `/upload${path}/bundles?uploadType=media`,
+      "POST",
+      bundle,
+    );
+    if (String(uploaded?.versionCode) !== String(versionCode)) {
+      throw new Error("アップロードした AAB の versionCode がリリースタグと一致しません。");
+    }
   }
   const update = (state, allowDraft) =>
     call(
+      "トラックの更新",
       path + "/tracks/" + track,
       "PUT",
       {
@@ -147,7 +157,8 @@ export async function publishGooglePlay({
       },
       allowDraft,
     );
-  const commit = (allowDraft) => call(path + ":commit", "POST", undefined, allowDraft);
+  const commit = (allowDraft) =>
+    call("編集の確定", path + ":commit", "POST", undefined, allowDraft);
   const allowDraft = fallbackDraft && status !== "draft";
   // Play はトラック更新時と編集確定時のどちらでもドラフトを要求し得る。
   if ((await update(status, allowDraft)) === false || (await commit(allowDraft)) === false) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -268,10 +268,35 @@ test("初回は新機能を送らず、下書きの版を変更して提出す�
   assert.equal(writes.at(-1).data.attributes.submitted, true);
 });
 
-test("提出済みでは暗号情報も含めて書き込まない", async () => {
+test("提出済みの版とビルドが一致すれば暗号情報も含めて書き込まない", async () => {
   for (const state of ["WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_SALE"]) {
-    const { run, calls } = appleMock({ versions: [storeVersion(version, state)] });
+    const { run, calls } = appleMock({
+      versions: [storeVersion(version, state)],
+      attachedBuild: { type: "builds", id: "b" },
+    });
     await run({ usesNonExemptEncryption: true });
+    assert.equal(calls.at(-1).route, "GET /v1/appStoreVersions/v/relationships/build");
+    assert.ok(calls.every((c) => c.route.startsWith("GET")));
+  }
+});
+
+test("提出済みの版が別ビルドまたは未割り当てなら書き込まず失敗する", async () => {
+  for (const state of ["WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_DISTRIBUTION"]) {
+    for (const attachedBuild of [{ type: "builds", id: "build-8" }, null]) {
+      const { run, calls } = appleMock({ versions: [storeVersion(version, state)], attachedBuild });
+      await assert.rejects(run({ usesNonExemptEncryption: true }), /提出済み.*ビルド/);
+      assert.equal(calls.at(-1).route, "GET /v1/appStoreVersions/v/relationships/build");
+      assert.ok(calls.every((c) => c.route.startsWith("GET")));
+    }
+  }
+});
+
+test("公開済みの版があれば別バージョンの下書きも輸出申告も変更しない", async () => {
+  for (const state of ["PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "METADATA_REJECTED"]) {
+    const { run, calls } = appleMock({
+      versions: [prior, storeVersion("0.6.0", state)],
+    });
+    await assert.rejects(run({ usesNonExemptEncryption: false }), /別.*下書き/);
     assert.ok(calls.every((c) => c.route.startsWith("GET")));
   }
 });
@@ -490,19 +515,22 @@ test("Google の OAuth アサーションは RS256 署名で Publisher スコー
   assert.throws(() => googleJwt({ ...account, private_key: pem(ec.privateKey) }), /秘密鍵/);
 });
 
+const playBundle = Buffer.from("PK\x03\x04example");
+const playSha256 = createHash("sha256").update(playBundle).digest("hex");
+
 function playMock(
   t,
-  { code = 9, message = "Only draft releases are allowed.", failCommit = false } = {},
+  { code = 9, bundles = [], message = "Only draft releases are allowed.", failCommit = false } = {},
 ) {
   const folder = mkdtempSync(
     join(process.env.TMPDIR ?? process.env.TEMP ?? "/tmp", "publish-test-"),
   );
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const aab = join(folder, "app.aab");
-  const bundle = Buffer.from("PK\x03\x04example");
-  writeFileSync(aab, bundle);
+  writeFileSync(aab, playBundle);
   const calls = [];
   const logs = [];
+  let rejected = false;
   const fetchImpl = async (url, { method, headers, body }) => {
     const path = new URL(url).pathname;
     if (url === "https://oauth2.googleapis.com/token") {
@@ -512,17 +540,23 @@ function playMock(
     }
     assert.ok(headers.Authorization === "Bearer ephemeral");
     assert.equal(new URL(url).origin, "https://androidpublisher.googleapis.com");
-    const upload = path.endsWith("/bundles");
+    const upload = path.startsWith("/upload/");
     calls.push({ route: method + " " + path, data: !upload && body && JSON.parse(body) });
     if (path.endsWith("/edits")) return Response.json({ id: "edit" });
+    if (method === "GET" && path.endsWith("/bundles")) {
+      assert.equal(body, undefined);
+      return Response.json({ bundles });
+    }
     if (upload) {
-      assert.deepEqual(body, bundle);
+      assert.deepEqual(body, playBundle);
       assert.equal(new URL(url).search, "?uploadType=media");
       assert.equal(headers["Content-Type"], "application/octet-stream");
       return Response.json({ versionCode: code });
     }
-    if (calls.length === (failCommit ? 4 : 3) && message)
+    if (!rejected && message && (failCommit ? path.endsWith(":commit") : method === "PUT")) {
+      rejected = true;
       return Response.json({ error: { message } }, { status: 400 });
+    }
     return Response.json({});
   };
   return {
@@ -544,14 +578,47 @@ function playMock(
   };
 }
 
+test("Google Play は内部テスト済みの同一 AAB を再送せず製品版に昇格する", async (t) => {
+  const { run, calls } = playMock(t, {
+    bundles: [
+      { versionCode: 8, sha256: "0".repeat(64) },
+      { versionCode: 9, sha256: playSha256 },
+    ],
+    message: null,
+  });
+  await run({ versionCode: "9" });
+  const path = "/androidpublisher/v3/applications/com.tamat.anyprojects.mobile/edits";
+  assert.deepEqual(
+    calls.map((c) => c.route),
+    [
+      "POST " + path,
+      "GET " + path + "/edit/bundles",
+      "PUT " + path + "/edit/tracks/production",
+      "POST " + path + "/edit:commit",
+    ],
+  );
+  assert.deepEqual(calls[2].data.releases[0].versionCodes, ["9"]);
+  assert.equal(calls[2].data.releases[0].status, "completed");
+});
+
+test("Google Play は同じ版番号の SHA-256 が不一致または不明なら一覧取得後に停止する", async (t) => {
+  for (const sha256 of ["0".repeat(64), undefined]) {
+    const { run, calls } = playMock(t, { bundles: [{ versionCode: 9, sha256 }], message: null });
+    await assert.rejects(run(), /SHA-256/);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1].route, /^GET .*\/edit\/bundles$/);
+  }
+});
+
 test("Google Play は draft 要求時のみ状態を変えて再試行し、編集を確定する", async (t) => {
-  const { run, calls, logs } = playMock(t);
+  const { run, calls, logs } = playMock(t, { bundles: [{ versionCode: 8, sha256: playSha256 }] });
   await run();
   const path = "/androidpublisher/v3/applications/com.tamat.anyprojects.mobile/edits";
   assert.deepEqual(
     calls.map((c) => c.route),
     [
       "POST " + path,
+      "GET " + path + "/edit/bundles",
       "POST /upload" + path + "/edit/bundles",
       "PUT " + path + "/edit/tracks/production",
       "PUT " + path + "/edit/tracks/production",
@@ -559,8 +626,8 @@ test("Google Play は draft 要求時のみ状態を変えて再試行し、編�
     ],
   );
   for (const [index, status] of [
-    [2, "completed"],
-    [3, "draft"],
+    [3, "completed"],
+    [4, "draft"],
   ]) {
     assert.deepEqual(calls[index].data, {
       track: "production",
@@ -591,6 +658,7 @@ test("Google Play の確定で draft を要求されたら同じ編集でトラ�
     calls.map((c) => c.route),
     [
       "POST " + path,
+      "GET " + path + "/edit/bundles",
       "POST /upload" + path + "/edit/bundles",
       "PUT " + path + "/edit/tracks/production",
       "POST " + path + "/edit:commit",
@@ -598,9 +666,9 @@ test("Google Play の確定で draft を要求されたら同じ編集でトラ�
       "POST " + path + "/edit:commit",
     ],
   );
-  const release = calls[2].data.releases[0];
+  const release = calls[3].data.releases[0];
   assert.equal(release.status, "completed");
-  assert.deepEqual(calls[4].data.releases, [{ ...release, status: "draft" }]);
+  assert.deepEqual(calls[5].data.releases, [{ ...release, status: "draft" }]);
   assert.equal(logs.filter((line) => line.includes("draft")).length, 1);
 });
 
@@ -612,7 +680,7 @@ test("Google Play の確定時も draft 指定済み・再試行無効・別エ�
   ]) {
     const { run, calls } = playMock(t, { failCommit: true, message });
     await assert.rejects(run(options), /400/);
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 5);
   }
 });
 
@@ -623,7 +691,7 @@ test("Google Play は生 JSON とファイルも受理し、別エラーや版�
     plain.run({ env: { GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64: raw } }),
     /versionCode/,
   );
-  assert.equal(plain.calls.length, 2);
+  assert.equal(plain.calls.length, 3);
   const file = playMock(t, { message: "invalid track Bearer ephemeral" });
   const serviceAccountFile = join(file.folder, "test.json");
   writeFileSync(serviceAccountFile, raw, { mode: 0o600 });
@@ -631,10 +699,10 @@ test("Google Play は生 JSON とファイルも受理し、別エラーや版�
     file.run({ env: {}, serviceAccountFile }),
     (e) => e.message.includes("400") && !e.message.includes("ephemeral"),
   );
-  assert.equal(file.calls.length, 3);
+  assert.equal(file.calls.length, 4);
   const strict = playMock(t);
   await assert.rejects(strict.run({ fallbackDraft: false }), /400/);
-  assert.equal(strict.calls.length, 3);
+  assert.equal(strict.calls.length, 4);
 });
 
 test("未署名・不正な AAB や不正な JSON は認証前に拒否する", async (t) => {

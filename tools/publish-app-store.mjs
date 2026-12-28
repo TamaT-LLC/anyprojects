@@ -285,10 +285,23 @@ export async function publishAppStore({
   });
   const current = versions.find((v) => v.attributes.versionString === version);
   if (current && [...live, "WAITING_FOR_REVIEW", "IN_REVIEW"].includes(versionState(current))) {
+    const assigned = await api.call(`/v1/appStoreVersions/${current.id}/relationships/build`);
+    if (!assigned?.data?.id || assigned.data.id !== build.id) {
+      throw new Error(
+        "提出済みの版に指定のビルドが割り当てられていません。App Store Connect で確認してください。",
+      );
+    }
     log("対象バージョンは提出済みです。変更せず終了します。");
     return;
   }
+  const hasPriorLiveVersion = versions.some((v) => live.includes(versionState(v)));
   const draft = current ?? versions.find((v) => editable.includes(versionState(v)));
+  // 初回提出の仮バージョンだけは版番号の変更を許可する。
+  if (hasPriorLiveVersion && !current && draft) {
+    throw new Error(
+      "別バージョンの下書きがあります。App Store Connect で提出対象を確認してください。",
+    );
+  }
   if (
     draft &&
     !editable.includes(versionState(draft)) &&
@@ -325,7 +338,6 @@ export async function publishAppStore({
       await api.call(`/v1/${type}/${id}`, "PATCH", { type, id, attributes });
     }
   }
-  const hasPriorLiveVersion = versions.some((v) => live.includes(versionState(v)));
   if (hasPriorLiveVersion) await localize(api, id, notes);
   else log("App Store への初回提出のため「新機能」(whatsNew) を設定しません。");
   const buildPath = `/v1/${type}/${id}/relationships/build`;
