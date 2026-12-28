@@ -284,7 +284,10 @@ describe("local Arena artifacts", () => {
     write(join(dMp4, "preview.mp4"), "0123456789abcdef");
     write(join(dMp3, "preview.mp3"), "ID3-audio-payload");
     writeFileSync(join(dGlb, "preview.glb"), Buffer.from([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0]));
-    write(join(dGltf, "preview/preview.gltf"), '{"asset":{"version":"2.0"}}');
+    write(
+      join(dGltf, "preview/preview.gltf"),
+      '{"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":4}]}',
+    );
     write(join(dGltf, "preview/mesh.bin"), "BIN!");
     write(join(dMmd, "preview.mmd"), 'flowchart TD\nA["Start"] --> B["End"]');
     write(join(dMd, "preview.md"), "# Report\n\nHello **world**.");
@@ -555,6 +558,123 @@ describe("local Arena artifacts", () => {
       expect(await fetchAsset(localGltf.url, "/bad.svg")).toMatchObject({ code: 404 });
     } finally {
       gltfLocal.close();
+    }
+  });
+
+  it("blocks project data/source files from root HTML, serves root preview.gltf sibling buffers, and honors If-Range", async () => {
+    // 1. Root HTML must block data/, models/, and non-web text formats (.csv, .sql, .yaml, .txt, .md)
+    write(join(a, "preview.html"), "<b>Root HTML</b>");
+    write(join(a, "data/customers.csv"), "id,email\n1,a@example.com");
+    write(join(a, "models/schema.sql"), "CREATE TABLE users (id INT);");
+    write(join(a, "assets/secrets.yaml"), "token: secret");
+    write(join(a, "assets/dump.sql"), "SELECT 1;");
+    write(join(a, "assets/users.csv"), "a,b\n1,2");
+    write(join(a, "assets/notes.txt"), "private notes");
+    write(join(a, "assets/app.js"), "console.log('ok')");
+    const htmlSession = new ArenaPreviewSession("req-root-html", "arena", [
+      { threadId: "a", worktreePath: a },
+    ]);
+    try {
+      const [site] = await htmlSession.start();
+      if (site?.kind !== "site") throw new Error("missing site");
+      expect(await fetchAsset(site.url, "/assets/app.js")).toMatchObject({ code: 200 });
+      for (const blocked of [
+        "/data/customers.csv",
+        "/models/schema.sql",
+        "/assets/secrets.yaml",
+        "/assets/dump.sql",
+        "/assets/users.csv",
+        "/assets/notes.txt",
+      ]) {
+        expect(await fetchAsset(site.url, blocked), blocked).toMatchObject({ code: 404 });
+      }
+    } finally {
+      htmlSession.close();
+    }
+
+    // 2. Root preview.gltf referencing sibling mesh.bin & tex.png works both locally and remotely
+    const dir = (name: string) => {
+      const p = join(temp, "project", name);
+      mkdirSync(p, { recursive: true });
+      return p;
+    };
+    const rootGltfDir = dir("root-gltf");
+    write(
+      join(rootGltfDir, "preview.gltf"),
+      JSON.stringify({
+        asset: { version: "2.0" },
+        buffers: [{ uri: "mesh.bin", byteLength: 4 }],
+        images: [{ uri: "tex.png" }],
+      }),
+    );
+    write(join(rootGltfDir, "mesh.bin"), "RBIN");
+    write(join(rootGltfDir, "tex.png"), "RPNG");
+    write(join(rootGltfDir, "unreferenced.bin"), "NOPE");
+    write(join(rootGltfDir, "bad.svg"), "<svg/>");
+
+    const [inlineRootGltf] = await buildInlineArenaPreviews([
+      { threadId: "rg", worktreePath: rootGltfDir },
+    ]);
+    expect(inlineRootGltf?.kind).toBe("model3d");
+    if (inlineRootGltf?.kind !== "model3d" || !inlineRootGltf.dataUrl) {
+      throw new Error("missing inline root gltf");
+    }
+    const parsedInline = JSON.parse(
+      Buffer.from(inlineRootGltf.dataUrl.split(",")[1] ?? "", "base64").toString("utf8"),
+    ) as { buffers: { uri: string }[]; images: { uri: string }[] };
+    expect(parsedInline.buffers[0]?.uri).toBe("data:application/octet-stream;base64,UkJJTg==");
+    expect(parsedInline.images[0]?.uri).toBe("data:image/png;base64,UlBORw==");
+
+    const rootGltfSession = new ArenaPreviewSession("req-root-gltf", "arena", [
+      { threadId: "rg", worktreePath: rootGltfDir },
+    ]);
+    try {
+      const [localRootGltf] = await rootGltfSession.start();
+      if (localRootGltf?.kind !== "model3d") throw new Error("missing local root gltf");
+      expect(await fetchAsset(localRootGltf.url, "/mesh.bin")).toMatchObject({
+        code: 200,
+        body: "RBIN",
+      });
+      expect(await fetchAsset(localRootGltf.url, "/tex.png")).toMatchObject({
+        code: 200,
+        body: "RPNG",
+      });
+      expect(await fetchAsset(localRootGltf.url, "/unreferenced.bin")).toMatchObject({ code: 404 });
+      expect(await fetchAsset(localRootGltf.url, "/bad.svg")).toMatchObject({ code: 404 });
+    } finally {
+      rootGltfSession.close();
+    }
+
+    // 3. If-Range precondition: matching strong ETag -> 206; stale/weak/date -> 200 full body
+    const mediaDir = dir("if-range-mp4");
+    write(join(mediaDir, "preview.mp4"), "0123456789abcdef");
+    const rangeSession = new ArenaPreviewSession("req-if-range", "arena", [
+      { threadId: "vid", worktreePath: mediaDir },
+    ]);
+    try {
+      const [vid] = await rangeSession.start();
+      if (vid?.kind !== "video") throw new Error("missing video");
+      const full = await fetchAsset(vid.url);
+      const etag = String(full.headers.etag ?? "");
+      expect(etag).not.toBe("");
+
+      const matched = await fetchAsset(vid.url, "/", "GET", false, {
+        range: "bytes=2-5",
+        "if-range": etag,
+      });
+      expect(matched.code).toBe(206);
+      expect(matched.body).toBe("2345");
+
+      for (const staleHeader of ['"a-stale-etag"', `W/${etag}`, "Wed, 21 Oct 2015 07:28:00 GMT"]) {
+        const fallback = await fetchAsset(vid.url, "/", "GET", false, {
+          range: "bytes=2-5",
+          "if-range": staleHeader,
+        });
+        expect(fallback.code, staleHeader).toBe(200);
+        expect(fallback.body, staleHeader).toBe("0123456789abcdef");
+      }
+    } finally {
+      rangeSession.close();
     }
   });
 });

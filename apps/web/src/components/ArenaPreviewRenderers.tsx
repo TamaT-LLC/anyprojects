@@ -19,7 +19,7 @@ import { Icon } from "./Icon.js";
 import type { createPreviewBridge } from "./isolated-html.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MermaidDiagramView } from "./MermaidDiagramView.js";
-import { Badge, Button, CodeWell, Notice } from "./ui/index.js";
+import { Badge, Button, Card, CodeWell, Notice } from "./ui/index.js";
 
 const PreviewModel3DLazy = lazy(() => import("./PreviewModel3D.js"));
 
@@ -46,10 +46,12 @@ export function parseDelimitedTable(
   maxRows = MAX_TABLE_ROWS,
   maxCols = MAX_TABLE_COLS,
 ): ParsedDelimitedTable {
-  const rawRows: string[][] = [];
+  const rawRows: { readonly cells: string[]; readonly explicit: boolean }[] = [];
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let fieldStarted = false;
+  let rowExplicit = false;
   let i = 0;
 
   while (i < text.length) {
@@ -69,36 +71,47 @@ export function parseDelimitedTable(
       i += 1;
       continue;
     }
-    if (ch === '"' && field.length === 0) {
+    if (ch === '"' && !fieldStarted) {
       inQuotes = true;
+      fieldStarted = true;
+      rowExplicit = true;
       i += 1;
       continue;
     }
     if (ch === delimiter) {
       row.push(field);
       field = "";
+      fieldStarted = false;
+      rowExplicit = true;
       i += 1;
       continue;
     }
     if (ch === "\r" || ch === "\n") {
       row.push(field);
-      field = "";
-      rawRows.push(row);
+      rawRows.push({
+        cells: row,
+        explicit: rowExplicit || row.length > 1 || field.length > 0,
+      });
       row = [];
+      field = "";
+      fieldStarted = false;
+      rowExplicit = false;
       i += ch === "\r" && text[i + 1] === "\n" ? 2 : 1;
       continue;
     }
     field += ch ?? "";
+    fieldStarted = true;
+    rowExplicit = true;
     i += 1;
   }
 
-  if (field.length > 0 || row.length > 0) {
+  if (fieldStarted || field.length > 0 || row.length > 0) {
     row.push(field);
-    rawRows.push(row);
+    rawRows.push({ cells: row, explicit: true });
   }
   while (rawRows.length > 0) {
     const last = rawRows.at(-1);
-    if (last && last.length === 1 && last[0] === "") {
+    if (last && !last.explicit && last.cells.length === 1 && last.cells[0] === "") {
       rawRows.pop();
     } else {
       break;
@@ -118,18 +131,18 @@ export function parseDelimitedTable(
 
   let totalCols = 0;
   for (const r of rawRows) {
-    if (r.length > totalCols) totalCols = r.length;
+    if (r.cells.length > totalCols) totalCols = r.cells.length;
   }
   const colCount = Math.min(totalCols, maxCols);
   const truncatedCols = totalCols > maxCols;
-  const headerSource = rawRows[0] ?? [];
+  const headerSource = rawRows[0]?.cells ?? [];
   const headers = Array.from({ length: colCount }, (_, idx) => headerSource[idx] ?? "");
   const bodySource = rawRows.slice(1);
   const totalRows = bodySource.length;
   const truncatedRows = totalRows > maxRows;
   const rows = bodySource
     .slice(0, maxRows)
-    .map((r) => Array.from({ length: colCount }, (_, idx) => r[idx] ?? ""));
+    .map((r) => Array.from({ length: colCount }, (_, idx) => r.cells[idx] ?? ""));
 
   return { headers, rows, totalRows, totalCols, truncatedRows, truncatedCols };
 }
@@ -269,9 +282,9 @@ export function PreviewImage(props: {
   const [failed, setFailed] = createSignal(false);
   const [actualSize, setActualSize] = createSignal(false);
   return (
-    <div class="ap-preview-image-wrap">
+    <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-panel">
       <Show when={!failed()}>
-        <div class="ap-preview-overlay-tools">
+        <div class="absolute top-2 right-2 z-10 flex items-center gap-1.5">
           <Button
             type="button"
             size="sm"
@@ -283,14 +296,7 @@ export function PreviewImage(props: {
           </Button>
         </div>
       </Show>
-      <div
-        class={
-          actualSize()
-            ? "ap-preview-image ap-preview-image-actual ap-scroll"
-            : "ap-preview-image ap-scroll"
-        }
-        ref={(el) => bindScrollRef(props.bridge, el)}
-      >
+      <div class="ap-preview-image ap-scroll" ref={(el) => bindScrollRef(props.bridge, el)}>
         <Show
           when={!failed()}
           fallback={
@@ -306,6 +312,10 @@ export function PreviewImage(props: {
             src={props.url}
             alt={tr("Preview image of {p0}", { p0: props.label })}
             referrerpolicy="no-referrer"
+            style={{
+              "max-width": actualSize() ? "none" : undefined,
+              margin: actualSize() ? "0" : undefined,
+            }}
             onError={() => setFailed(true)}
           />
         </Show>
@@ -321,7 +331,10 @@ export function PreviewVideo(props: {
 }) {
   const [failed, setFailed] = createSignal(false);
   return (
-    <div class="ap-preview-media" data-preview-video="true">
+    <div
+      class="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden ap-fill-well"
+      data-preview-video="true"
+    >
       <Show
         when={!failed()}
         fallback={
@@ -337,6 +350,7 @@ export function PreviewVideo(props: {
           controls
           playsinline
           preload="metadata"
+          class="h-full max-h-full w-full max-w-full object-contain"
           src={props.url}
           aria-label={tr("Video preview of {p0}", { p0: props.label })}
           onError={() => setFailed(true)}
@@ -356,7 +370,10 @@ export function PreviewAudio(props: {
 }) {
   const [failed, setFailed] = createSignal(false);
   return (
-    <div class="ap-preview-audio" data-preview-audio="true">
+    <div
+      class="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden p-5 ap-fill-panel"
+      data-preview-audio="true"
+    >
       <Show
         when={!failed()}
         fallback={
@@ -368,19 +385,24 @@ export function PreviewAudio(props: {
           </div>
         }
       >
-        <div class="ap-preview-audio-card">
-          <Icon name={Music} size={28} />
-          <strong title={props.entry}>{props.entry}</strong>
-          <audio
-            controls
-            preload="metadata"
-            src={props.url}
-            aria-label={tr("Audio preview of {p0}", { p0: props.label })}
-            onError={() => setFailed(true)}
-          >
-            <track kind="captions" />
-          </audio>
-        </div>
+        <Card class="w-full max-w-md">
+          <div class="flex flex-col items-center gap-3">
+            <Icon name={Music} size={28} />
+            <strong class="max-w-full truncate text-sm font-medium" title={props.entry}>
+              {props.entry}
+            </strong>
+            <audio
+              controls
+              preload="metadata"
+              class="w-full"
+              src={props.url}
+              aria-label={tr("Audio preview of {p0}", { p0: props.label })}
+              onError={() => setFailed(true)}
+            >
+              <track kind="captions" />
+            </audio>
+          </div>
+        </Card>
       </Show>
     </div>
   );
@@ -392,7 +414,7 @@ export function PreviewMarkdown(props: {
 }) {
   return (
     <div
-      class="ap-preview-doc ap-scroll"
+      class="ap-result ap-scroll min-h-0 flex-1"
       data-preview-markdown="true"
       ref={(el) => bindScrollRef(props.bridge, el)}
     >
@@ -414,10 +436,13 @@ export function PreviewTable(props: {
     parseDelimitedTable(props.text, props.format === "tsv" ? "\t" : ","),
   );
   return (
-    <div class="ap-preview-table-shell" data-preview-table="true">
-      <div class="ap-preview-toolbar">
+    <div
+      class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-panel"
+      data-preview-table="true"
+    >
+      <div class="flex shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 ap-line-subtle ap-fill-raised">
         <Badge>{props.format.toUpperCase()}</Badge>
-        <span class="ap-preview-meta">
+        <span class="text-xs ap-ink-muted">
           {tr("{rows} rows · {cols} columns", {
             rows: parsed().totalRows,
             cols: parsed().totalCols,
@@ -434,22 +459,33 @@ export function PreviewTable(props: {
           </Notice>
         </div>
       </Show>
-      <div class="ap-preview-table-wrap ap-scroll" ref={(el) => bindScrollRef(props.bridge, el)}>
+      <div
+        class="ap-scroll min-h-0 flex-1 overflow-auto ap-fill-well"
+        ref={(el) => bindScrollRef(props.bridge, el)}
+      >
         <Show
           when={parsed().headers.length > 0}
           fallback={<p class="ap-preview-empty">{tr("Table is empty.")}</p>}
         >
-          <table class="ap-preview-table">
+          <table class="ap-md-table w-full text-xs">
             <thead>
               <tr>
-                <For each={parsed().headers}>{(header) => <th scope="col">{header}</th>}</For>
+                <For each={parsed().headers}>
+                  {(header) => (
+                    <th scope="col" class="sticky top-0 z-10 ap-fill-raised">
+                      {header}
+                    </th>
+                  )}
+                </For>
               </tr>
             </thead>
             <tbody>
               <For each={parsed().rows}>
                 {(row) => (
                   <tr>
-                    <For each={row}>{(cell) => <td>{cell}</td>}</For>
+                    <For each={row}>
+                      {(cell) => <td class="whitespace-pre-wrap break-words">{cell}</td>}
+                    </For>
                   </tr>
                 )}
               </For>
@@ -524,10 +560,13 @@ export function PreviewData(props: {
   }
 
   return (
-    <div class="ap-preview-data-shell" data-preview-data={props.language}>
-      <div class="ap-preview-toolbar">
+    <div
+      class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-panel"
+      data-preview-data={props.language}
+    >
+      <div class="flex shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 ap-line-subtle ap-fill-raised">
         <Badge>{props.language.toUpperCase()}</Badge>
-        <div class="ap-preview-toolbar-group ml-auto">
+        <div class="ml-auto flex items-center gap-1">
           <Button
             type="button"
             size="sm"
@@ -539,7 +578,10 @@ export function PreviewData(props: {
           </Button>
         </div>
       </div>
-      <div class="ap-preview-data-body ap-scroll" ref={(el) => bindScrollRef(props.bridge, el)}>
+      <div
+        class="ap-scroll min-h-0 flex-1 overflow-auto p-3 ap-fill-panel"
+        ref={(el) => bindScrollRef(props.bridge, el)}
+      >
         <Show when={tokens()} fallback={<CodeWell>{formatted()}</CodeWell>}>
           {(highlighted) => <CodeWell>{renderHighlightedTokens(highlighted())}</CodeWell>}
         </Show>
@@ -556,7 +598,7 @@ export function PreviewModel3DHost(props: {
   return (
     <Suspense
       fallback={
-        <div class="ap-preview-model">
+        <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-well">
           <div class="ap-preview-progress" role="status">
             {tr("Loading 3D viewer…")}
           </div>

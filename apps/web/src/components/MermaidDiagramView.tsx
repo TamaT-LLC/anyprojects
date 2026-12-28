@@ -45,13 +45,17 @@ export function MermaidDiagramView(props: {
 
   return (
     <div
-      class={props.compact ? "ap-preview-diagram ap-preview-diagram-compact" : "ap-preview-diagram"}
+      class={
+        props.compact
+          ? "relative flex max-h-96 min-h-56 flex-1 flex-col overflow-hidden border-t ap-line-subtle ap-fill-panel"
+          : "relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-panel"
+      }
       data-preview-diagram="true"
     >
       <Show
         when={hasNodes()}
         fallback={
-          <div class="ap-preview-diagram-fallback ap-scroll">
+          <div class="ap-scroll flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-3 ap-fill-panel">
             <Notice tone="info">
               {tr("Showing raw Mermaid source (diagram type is not rendered graphically).")}
             </Notice>
@@ -59,9 +63,9 @@ export function MermaidDiagramView(props: {
           </div>
         }
       >
-        <div class="ap-preview-toolbar">
+        <div class="flex shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 ap-line-subtle ap-fill-raised">
           <Show when={viewMode() === "diagram"}>
-            <div class="ap-preview-toolbar-group">
+            <div class="flex items-center gap-1">
               <Button
                 type="button"
                 size="sm"
@@ -92,7 +96,7 @@ export function MermaidDiagramView(props: {
             </div>
           </Show>
           <Show when={!props.compact}>
-            <div class="ap-preview-toolbar-group ml-auto">
+            <div class="ml-auto flex items-center gap-1">
               <Button
                 type="button"
                 size="sm"
@@ -124,13 +128,13 @@ export function MermaidDiagramView(props: {
         <Show
           when={viewMode() === "diagram"}
           fallback={
-            <div class="ap-preview-diagram-fallback ap-scroll">
+            <div class="ap-scroll flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-3 ap-fill-panel">
               <CodeWell>{props.text}</CodeWell>
             </div>
           }
         >
           <div
-            class="ap-preview-diagram-canvas ap-scroll"
+            class="ap-scroll min-h-0 flex-1 cursor-grab overflow-auto p-3 active:cursor-grabbing ap-fill-well"
             role="tree"
             aria-label={graph().title || tr("Diagram")}
             ref={(el) => {
@@ -155,6 +159,7 @@ export function MermaidDiagramView(props: {
             }}
           >
             <svg
+              class="mx-auto block"
               aria-label={graph().title || tr("Diagram")}
               viewBox={`0 0 ${graph().width} ${graph().height}`}
               width={scale() ? graph().width * scale() : "100%"}

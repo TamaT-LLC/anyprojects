@@ -233,14 +233,18 @@ export default function PreviewModel3D(props: {
   });
 
   return (
-    <div class="ap-preview-model" data-preview-model="true" ref={container}>
+    <div
+      class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-well"
+      data-preview-model="true"
+      ref={container}
+    >
       <canvas
         ref={canvas}
-        class="ap-preview-model-canvas"
+        class="block h-full w-full"
         aria-label={tr("3D model preview of {p0}", { p0: props.label })}
       />
       <Show when={status() === "ready"}>
-        <div class="ap-preview-overlay-tools">
+        <div class="absolute top-2 right-2 z-10 flex items-center gap-1.5">
           <Button type="button" size="sm" onClick={() => resetCamera?.()}>
             {tr("Reset view")}
           </Button>

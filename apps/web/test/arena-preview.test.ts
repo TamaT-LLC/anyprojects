@@ -24,6 +24,7 @@ import {
   formatJsonLossless,
   parseDelimitedTable,
 } from "../src/components/ArenaPreviewRenderers.js";
+import { createPreviewBridge } from "../src/components/isolated-html.js";
 import { createModel3DLoadingManager } from "../src/components/PreviewModel3D.js";
 import {
   collectNodes,
@@ -379,6 +380,101 @@ describe("Arena preview parsers and renderers", () => {
       truncatedRows: true,
       truncatedCols: true,
     });
+    // Single-column quoted empty-string record (with and without trailing newline) must be preserved
+    expect(parseDelimitedTable('name\r\n""', ",")).toEqual({
+      headers: ["name"],
+      rows: [[""]],
+      totalRows: 1,
+      totalCols: 1,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
+    expect(parseDelimitedTable('name\r\n""\r\n', ",")).toEqual({
+      headers: ["name"],
+      rows: [[""]],
+      totalRows: 1,
+      totalCols: 1,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
+    expect(parseDelimitedTable('name\n""', "\t")).toEqual({
+      headers: ["name"],
+      rows: [[""]],
+      totalRows: 1,
+      totalCols: 1,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
+    expect(parseDelimitedTable('name\n""\n', "\t")).toEqual({
+      headers: ["name"],
+      rows: [[""]],
+      totalRows: 1,
+      totalCols: 1,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
+  });
+
+  it("syncs scroll position onto a hidden DOM preview pane once it becomes visible and disconnects observer on dispose", () => {
+    const callbacks = new Map<object, () => void>();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private target: object | undefined;
+        constructor(private readonly cb: () => void) {}
+        observe(el: object) {
+          this.target = el;
+          callbacks.set(el, this.cb);
+        }
+        disconnect() {
+          disconnect();
+          if (this.target) callbacks.delete(this.target);
+        }
+      },
+    );
+    const makeScrollEl = (visible: boolean) => {
+      const listeners = new Map<string, () => void>();
+      return {
+        clientWidth: visible ? 400 : 0,
+        clientHeight: visible ? 200 : 0,
+        scrollHeight: visible ? 1000 : 0,
+        scrollTop: 0,
+        addEventListener(type: string, fn: () => void) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type: string) {
+          listeners.delete(type);
+        },
+        triggerScroll() {
+          listeners.get("scroll")?.();
+        },
+      };
+    };
+    try {
+      const bridge = createPreviewBridge(() => true);
+      const elA = makeScrollEl(true);
+      const elB = makeScrollEl(false);
+      const handleA = bridge.bindScrollable(elA as unknown as HTMLElement);
+      const handleB = bridge.bindScrollable(elB as unknown as HTMLElement);
+
+      elA.scrollTop = 400; // 400 / (1000 - 200) = 0.5
+      elA.triggerScroll();
+      expect(elB.scrollTop).toBe(0);
+
+      // Candidate B becomes visible on narrow viewport switch
+      elB.clientWidth = 400;
+      elB.clientHeight = 200;
+      elB.scrollHeight = 1000;
+      callbacks.get(elB)?.();
+      expect(elB.scrollTop).toBe(400);
+
+      handleA.dispose();
+      handleB.dispose();
+      expect(disconnect).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("restricts 3D model resource URLs to same-origin preview assets, blob:, and safe data: URIs", () => {

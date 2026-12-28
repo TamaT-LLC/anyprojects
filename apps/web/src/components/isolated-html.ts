@@ -100,6 +100,7 @@ export function createPreviewBridge(sync: () => boolean) {
       return { show: () => {}, dispose: () => {} };
     }
     scrollables.add(element);
+    let visible = element.clientWidth > 0 && element.clientHeight > 0;
     alignElement(element);
     const onScroll = () => {
       const target = targets.get(element);
@@ -111,9 +112,21 @@ export function createPreviewBridge(sync: () => boolean) {
       broadcast(element);
     };
     element.addEventListener("scroll", onScroll, { passive: true });
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        const nowVisible = element.clientWidth > 0 && element.clientHeight > 0;
+        if (!visible && nowVisible) {
+          alignElement(element);
+        }
+        visible = nowVisible;
+      });
+      resizeObserver.observe(element);
+    }
     return {
       show: () => alignElement(element),
       dispose() {
+        resizeObserver?.disconnect();
         scrollables.delete(element);
         targets.delete(element);
         if (!frames.size && !scrollables.size) position = undefined;

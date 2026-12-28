@@ -146,8 +146,37 @@ const STREAM_CHUNK_BYTES = 64 * 1024;
 const DISALLOWED_PATH_CHARS_RE = /[\\?#:]/;
 const UNBUILT_SOURCE_SCRIPT_RE =
   /<script\b[^>]*\bsrc\s*=\s*["']?(?:\.?\/?src\/|[^"'\s>]*\.(?:tsx?|jsx|vue|svelte)\b)/i;
-const ROOT_ASSET_ALLOWED_RE =
-  /^(?:(?:assets|static|css|js|images|fonts|media|data|models)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|preview\.(?:json|wasm|glb|gltf|bin|csv|tsv|txt)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a)$)/i;
+const HTML_SUBASSET_EXTS = new Set([
+  ".css",
+  ".js",
+  ".mjs",
+  ".png",
+  ".webp",
+  ".gif",
+  ".ico",
+  ".jpg",
+  ".jpeg",
+  ".avif",
+  ".svg",
+  ".woff2",
+  ".woff",
+  ".ttf",
+  ".otf",
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".m4a",
+  ".wasm",
+  ".json",
+  ".glb",
+  ".gltf",
+  ".bin",
+]);
+const ROOT_HTML_ASSET_ALLOWED_RE =
+  /^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|preview\.(?:json|wasm|glb|gltf)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a)$)/i;
 const DOCTYPE_PREFIX_RE = /^(\s*(?:<!doctype\s+[^>]*>)?)/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
 const RANGE_HEADER_RE = /^bytes=(\d*)-(\d*)$/i;
@@ -234,6 +263,7 @@ type HttpSite =
       readonly entry: string;
       readonly kind: "model3d";
       readonly format: Model3DFormat;
+      readonly allowedAssets?: ReadonlySet<string>;
       readonly modifiedAt: number;
     };
 
@@ -358,15 +388,53 @@ function isValidGlbHeader(buf: Buffer): boolean {
   );
 }
 
-function isValidGltfJson(body: Buffer): boolean {
+function parseVerifiedGltfObject(body: Buffer): Record<string, unknown> | null {
   const text = decodeVerifiedUtf8(body);
-  if (text === null) return false;
+  if (text === null) return null;
   try {
     const parsed: unknown = JSON.parse(text);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function extractGltfLocalAssets(doc: Record<string, unknown>): ReadonlySet<string> | null {
+  const allowed = new Set<string>();
+  const sections: readonly [string, boolean][] = [
+    ["buffers", true],
+    ["images", false],
+  ];
+  for (const [key, isBuffer] of sections) {
+    const list = doc[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) return null;
+    for (const entry of list) {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const uri = (entry as Record<string, unknown>).uri;
+      if (uri === undefined) continue;
+      if (typeof uri !== "string") return null;
+      const trimmed = uri.trim();
+      if (!trimmed || /^data:/i.test(trimmed)) continue;
+      if (trimmed.startsWith("//") || GLTF_SCHEME_RE.test(trimmed)) continue;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(trimmed);
+      } catch {
+        continue;
+      }
+      const localPath = LOCAL_PATH_RE.exec(decoded)?.[1];
+      if (!localPath || !allowedPath(localPath)) continue;
+      const ext = extname(localPath).toLowerCase();
+      const mime = CONTENT_TYPES.get(ext) ?? "";
+      if (isBuffer ? ext === ".bin" : mime.startsWith("image/") && ext !== ".svg") {
+        allowed.add(localPath);
+      }
+    }
+  }
+  return allowed;
 }
 
 function buildTextPreview(
@@ -500,6 +568,15 @@ function ifNoneMatchMatches(header: string | string[] | undefined, etag: string)
   return false;
 }
 
+/** RFC 9110 §13.1.5: If-Range requires an exact strong entity-tag match to serve 206. */
+function ifRangeMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (header === undefined) return true;
+  if (typeof header !== "string") return false;
+  const trimmed = header.trim();
+  if (trimmed.length === 0) return true;
+  return trimmed === etag;
+}
+
 function parseSingleByteRange(
   header: string,
   size: number,
@@ -578,6 +655,7 @@ async function discoverSite({
             return buildTextPreview(threadId, entry, stat.mtimeMs, info, text);
           }
           if (info.kind === "model3d") {
+            let allowedAssets: ReadonlySet<string> | undefined;
             if (info.format === "glb") {
               const probeLen = Math.min(stat.size, 4);
               const probe = Buffer.allocUnsafe(probeLen);
@@ -588,12 +666,22 @@ async function discoverSite({
               }
             } else {
               const body = await readHandleExact(handle, stat.size);
-              if (!body || !isValidGltfJson(body)) {
+              const doc = body ? parseVerifiedGltfObject(body) : null;
+              const extracted = doc ? extractGltfLocalAssets(doc) : null;
+              if (!extracted) {
                 reason = "unreadable";
                 continue;
               }
+              allowedAssets = extracted;
             }
-            return { kind: "model3d", format: info.format, root, entry, modifiedAt: stat.mtimeMs };
+            return {
+              kind: "model3d",
+              format: info.format,
+              ...(allowedAssets ? { allowedAssets } : {}),
+              root,
+              entry,
+              modifiedAt: stat.mtimeMs,
+            };
           }
           const probeLen = Math.min(stat.size, DISCOVER_MEDIA_HEADER_BYTES);
           const probe = Buffer.allocUnsafe(probeLen);
@@ -671,18 +759,25 @@ async function discoverInline({
           return buildTextPreview(threadId, entry, artifact.modifiedAt, info, text);
         }
         if (info.kind === "model3d") {
+          let allowedAssets: ReadonlySet<string> | undefined;
           if (info.format === "glb") {
             if (!isValidGlbHeader(artifact.body)) {
               reason = "unreadable";
               continue;
             }
-          } else if (!isValidGltfJson(artifact.body)) {
-            reason = "unreadable";
-            continue;
+          } else {
+            const doc = parseVerifiedGltfObject(artifact.body);
+            const extracted = doc ? extractGltfLocalAssets(doc) : null;
+            if (!extracted) {
+              reason = "unreadable";
+              continue;
+            }
+            allowedAssets = extracted;
           }
           return {
             kind: "model3d",
             format: info.format,
+            ...(allowedAssets ? { allowedAssets } : {}),
             root,
             entry,
             modifiedAt: artifact.modifiedAt,
@@ -752,14 +847,18 @@ function resolveAsset(site: HttpSite, url: string): string | null {
   const canServeSiblings =
     site.kind === "site" || (site.kind === "model3d" && site.format === "gltf");
   if (!canServeSiblings || !allowedPath(path)) return null;
+  const ext = extname(path).toLowerCase();
+  const dir = dirname(site.entry);
   if (site.kind === "model3d") {
-    const ext = extname(path).toLowerCase();
     const type = CONTENT_TYPES.get(ext) ?? "";
     if (ext !== ".bin" && !(type.startsWith("image/") && ext !== ".svg")) return null;
+    if (!site.allowedAssets?.has(path)) return null;
+    return join(dir, path);
   }
-  const dir = dirname(site.entry);
-  // A root-level preview is not a license to traverse repository source.
-  if (dir === "." && !ROOT_ASSET_ALLOWED_RE.test(path)) return null;
+  // Standalone text preview formats (.sql, .yaml, .csv, .md, .txt, etc.) are never served to HTML.
+  if (!HTML_SUBASSET_EXTS.has(ext)) return null;
+  // A root-level HTML preview is not a license to traverse repository source or data files.
+  if (dir === "." && !ROOT_HTML_ASSET_ALLOWED_RE.test(path)) return null;
   return join(dir, path);
 }
 
@@ -924,7 +1023,11 @@ async function respond(req: IncomingMessage, res: ServerResponse, site: HttpSite
       return;
     }
     const rawRange = req.headers.range;
-    if (typeof rawRange === "string" && rawRange.trim().length > 0) {
+    if (
+      typeof rawRange === "string" &&
+      rawRange.trim().length > 0 &&
+      ifRangeMatches(req.headers["if-range"], etag)
+    ) {
       const range = parseSingleByteRange(rawRange, stat.size);
       if (!range) {
         res.writeHead(416, {

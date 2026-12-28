@@ -2796,6 +2796,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
           parsed.previews.every(
             (item) =>
               item.kind === "unavailable" ||
+              item.kind === "markdown" ||
+              item.kind === "diagram" ||
+              item.kind === "table" ||
+              item.kind === "data" ||
               (item.url === undefined) === (store.state.authContext.mode === "remote"),
           ) &&
           canPreview(parsed.arenaId, parsed.requestId)
