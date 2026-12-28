@@ -147,11 +147,14 @@ export async function publishGooglePlay({
       },
       allowDraft,
     );
-  if ((await update(status, fallbackDraft && status !== "draft")) === false) {
+  const commit = (allowDraft) => call(path + ":commit", "POST", undefined, allowDraft);
+  const allowDraft = fallbackDraft && status !== "draft";
+  // Play はトラック更新時と編集確定時のどちらでもドラフトを要求し得る。
+  if ((await update(status, allowDraft)) === false || (await commit(allowDraft)) === false) {
     log("Google Play がドラフトを要求したため、draft で再試行します。");
     await update("draft", false);
+    await commit(false);
   }
-  await call(path + ":commit", "POST");
   log("Google Play の編集を確定しました。");
 }
 

@@ -80,6 +80,7 @@ const draft = storeVersion("0.4.1", "PREPARE_FOR_SUBMISSION");
 function appleMock({
   versions = [prior],
   states = ["VALID"],
+  attachedBuild = null,
   submissions = [],
   included = [],
   failure,
@@ -122,6 +123,8 @@ function appleMock({
         return Response.json({ data: versions });
       case "POST /v1/appStoreVersions":
         return Response.json({ data: { id: "v" } });
+      case "GET /v1/appStoreVersions/v/relationships/build":
+        return Response.json({ data: attachedBuild });
       case "GET /v1/appStoreVersions/v/appStoreVersionLocalizations":
         return Response.json({
           data: ["ja", "en-GB", "en-AU", "fr"].map((locale) => ({
@@ -138,6 +141,36 @@ function appleMock({
           return Response.json(
             {
               errors: [
+                {
+                  code: "STATE_ERROR.ENTITY_STATE_INVALID",
+                  title: "Invalid submission",
+                  meta: {
+                    associatedErrors: {
+                      "/v1/appStoreVersions/v": [
+                        {
+                          code: "REQUIRED",
+                          title: "Export compliance",
+                          detail: "Answer encryption questions",
+                          source: { pointer: "/data/attributes/usesNonExemptEncryption" },
+                        },
+                        { code: "AGE", detail: "Complete age rating" },
+                      ],
+                      "/v1/appStoreReviewDetails/r": [
+                        {
+                          code: "PHONE",
+                          detail: "Phone required. Authorization: Bearer " + token,
+                          meta: {
+                            associatedErrors: {
+                              "/v1/apps/app": [
+                                { code: "APP", detail: "Set category", source: { pointer: token } },
+                              ],
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
                 {
                   code: "MISSING",
                   title: "Screenshots",
@@ -243,6 +276,93 @@ test("提出済みでは暗号情報も含めて書き込まない", async () =>
   }
 });
 
+test("メタデータ却下後は同じ版・ビルドと提出待ちの審査項目を再利用する", async () => {
+  const item = { type: "reviewSubmissionItems", id: "keep" };
+  const removed = { type: "reviewSubmissionItems", id: "removed" };
+  const { run, calls } = appleMock({
+    versions: [storeVersion(version, "METADATA_REJECTED")],
+    attachedBuild: { type: "builds", id: "b" },
+    submissions: [
+      { id: "old", attributes: { state: "UNRESOLVED_ISSUES" } },
+      {
+        id: "s",
+        attributes: { state: "READY_FOR_REVIEW" },
+        relationships: { items: { data: [removed, item] } },
+      },
+    ],
+    included: [
+      { ...removed, attributes: { state: "REMOVED" } },
+      {
+        ...item,
+        attributes: { state: "READY_FOR_REVIEW" },
+        relationships: { appStoreVersion: { data: { id: "v" } } },
+      },
+    ],
+  });
+  await run({ releaseType: "MANUAL" });
+  assert.ok(calls.some((c) => c.route === "GET /v1/appStoreVersions/v/relationships/build"));
+  assert.deepEqual(
+    calls.filter((c) => c.data).map((c) => c.route),
+    ["PATCH /v1/reviewSubmissions/s"],
+  );
+  assert.deepEqual(calls.at(-1).data.attributes, { submitted: true });
+});
+
+test("削除済みの審査項目は再追加し、公開方法だけの変更に版番号を含めない", async () => {
+  const item = { type: "reviewSubmissionItems", id: "i" };
+  const { run, calls } = appleMock({
+    versions: [storeVersion(version, "METADATA_REJECTED")],
+    attachedBuild: { type: "builds", id: "b" },
+    submissions: [
+      {
+        id: "s",
+        attributes: { state: "READY_FOR_REVIEW" },
+        relationships: { items: { data: [item] } },
+      },
+    ],
+    included: [
+      {
+        ...item,
+        attributes: { state: "REMOVED" },
+        relationships: { appStoreVersion: { data: { id: "v" } } },
+      },
+    ],
+  });
+  await run();
+  const writes = calls.filter((c) => c.data);
+  assert.deepEqual(
+    writes.map((c) => c.route),
+    [
+      "PATCH /v1/appStoreVersions/v",
+      "POST /v1/reviewSubmissionItems",
+      "PATCH /v1/reviewSubmissions/s",
+    ],
+  );
+  assert.deepEqual(writes[0].data.attributes, { releaseType: "AFTER_APPROVAL" });
+});
+
+test("無効なバイナリは差し替え、提出待ちでない審査は再利用しない", async () => {
+  for (const state of ["UNRESOLVED_ISSUES", "CANCELING", "COMPLETE"]) {
+    const { run, calls } = appleMock({
+      versions: [storeVersion(version, "INVALID_BINARY")],
+      attachedBuild: { type: "builds", id: "old" },
+      submissions: [{ id: "previous", attributes: { state } }],
+    });
+    await run({ releaseType: "MANUAL" });
+    const writes = calls.filter((c) => c.data);
+    assert.deepEqual(
+      writes.map((c) => c.route),
+      [
+        "PATCH /v1/appStoreVersions/v/relationships/build",
+        "POST /v1/reviewSubmissions",
+        "POST /v1/reviewSubmissionItems",
+        "PATCH /v1/reviewSubmissions/s",
+      ],
+    );
+    assert.equal(writes[0].data.id, "b");
+  }
+});
+
 test("提出待ちの同一項目を再利用し、他の審査項目があれば止める", async () => {
   for (const id of ["v", "other"]) {
     const item = { type: "reviewSubmissionItems", id: "i" };
@@ -299,6 +419,23 @@ test("409 と 422 はすべての修正箇所を通知し認証情報を伏せ�
   }
 });
 
+test("審査エラーの associatedErrors はリソース別に再帰表示し、詳細とポインターの認証情報を伏せる", async () => {
+  for (const failure of [409, 422]) {
+    await assert.rejects(
+      appleMock({ failure }).run(),
+      ({ message }) =>
+        message.includes("STATE_ERROR.ENTITY_STATE_INVALID | Invalid submission") &&
+        message.includes(
+          "/v1/appStoreVersions/v | REQUIRED | Export compliance | Answer encryption questions | /data/attributes/usesNonExemptEncryption",
+        ) &&
+        message.includes("/v1/appStoreVersions/v | AGE | Complete age rating") &&
+        message.includes("/v1/appStoreReviewDetails/r | PHONE | Phone required.") &&
+        message.includes("/v1/apps/app | APP | Set category | [redacted]") &&
+        !/Authorization|Bearer|eyJ|PRIVATE KEY/i.test(message),
+    );
+  }
+});
+
 test("ビルド不一致・失敗・処理待ち期限では書き込まない", async () => {
   for (const state of ["FAILED", "INVALID", "PROCESSING", "VALID"]) {
     const { run, calls } = appleMock({ states: [state] });
@@ -331,11 +468,11 @@ test("一時障害は計4回まで。HTTPS と同一オリジンを強制しリ�
   );
   await assert.rejects(
     run({
-      fetchImpl: async (_, opts) => {
-        throw new Error(opts.headers.Authorization);
+      fetchImpl: async () => {
+        throw new Error("Authorization: Bearer test-placeholder");
       },
     }),
-    (e) => !/Bearer|eyJ/.test(e.message),
+    (e) => !/Authorization|Bearer|test-placeholder/.test(e.message),
   );
 });
 
@@ -353,7 +490,10 @@ test("Google の OAuth アサーションは RS256 署名で Publisher スコー
   assert.throws(() => googleJwt({ ...account, private_key: pem(ec.privateKey) }), /秘密鍵/);
 });
 
-function playMock(t, { code = 9, message = "Only draft releases are allowed." } = {}) {
+function playMock(
+  t,
+  { code = 9, message = "Only draft releases are allowed.", failCommit = false } = {},
+) {
   const folder = mkdtempSync(
     join(process.env.TMPDIR ?? process.env.TEMP ?? "/tmp", "publish-test-"),
   );
@@ -381,7 +521,7 @@ function playMock(t, { code = 9, message = "Only draft releases are allowed." } 
       assert.equal(headers["Content-Type"], "application/octet-stream");
       return Response.json({ versionCode: code });
     }
-    if (calls.length === 3 && message)
+    if (calls.length === (failCommit ? 4 : 3) && message)
       return Response.json({ error: { message } }, { status: 400 });
     return Response.json({});
   };
@@ -438,6 +578,42 @@ test("Google Play は draft 要求時のみ状態を変えて再試行し、編�
     });
   }
   assert.ok(logs.some((line) => line.includes("draft")));
+});
+
+test("Google Play の確定で draft を要求されたら同じ編集でトラック更新と確定をやり直す", async (t) => {
+  const { run, calls, logs } = playMock(t, {
+    failCommit: true,
+    message: "Only releases with status draft may be created on draft app",
+  });
+  await run();
+  const path = "/androidpublisher/v3/applications/com.tamat.anyprojects.mobile/edits";
+  assert.deepEqual(
+    calls.map((c) => c.route),
+    [
+      "POST " + path,
+      "POST /upload" + path + "/edit/bundles",
+      "PUT " + path + "/edit/tracks/production",
+      "POST " + path + "/edit:commit",
+      "PUT " + path + "/edit/tracks/production",
+      "POST " + path + "/edit:commit",
+    ],
+  );
+  const release = calls[2].data.releases[0];
+  assert.equal(release.status, "completed");
+  assert.deepEqual(calls[4].data.releases, [{ ...release, status: "draft" }]);
+  assert.equal(logs.filter((line) => line.includes("draft")).length, 1);
+});
+
+test("Google Play の確定時も draft 指定済み・再試行無効・別エラーでは再試行しない", async (t) => {
+  for (const [options, message] of [
+    [{ status: "draft" }, "Only draft releases are allowed."],
+    [{ fallbackDraft: false }, "Only draft releases are allowed."],
+    [{}, "Invalid track"],
+  ]) {
+    const { run, calls } = playMock(t, { failCommit: true, message });
+    await assert.rejects(run(options), /400/);
+    assert.equal(calls.length, 4);
+  }
 });
 
 test("Google Play は生 JSON とファイルも受理し、別エラーや版不一致で確定しない", async (t) => {

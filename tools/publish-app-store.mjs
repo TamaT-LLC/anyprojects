@@ -16,7 +16,13 @@ const live = [
   "PROCESSING_FOR_APP_STORE",
   "PREORDER_READY_FOR_SALE",
 ];
-const editable = ["PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED"];
+const editable = [
+  "PREPARE_FOR_SUBMISSION",
+  "DEVELOPER_REJECTED",
+  "REJECTED",
+  "METADATA_REJECTED",
+  "INVALID_BINARY",
+];
 
 function versionState({ attributes }) {
   const state = attributes.appStoreState ?? attributes.appVersionState;
@@ -56,15 +62,17 @@ function appleError(status, body, env, jwt, submitting) {
       .replace(/[\r\n]+/g, " ");
   }
   const lines = [`App Store Connect HTTP ${status}`];
-  for (const error of Array.isArray(body?.errors) ? body.errors : []) {
-    lines.push(
-      "  " +
-        [error?.code, error?.title, error?.detail, error?.source?.pointer]
-          .map(clean)
-          .filter(Boolean)
-          .join(" | "),
-    );
+  function appendErrors(errors, resource) {
+    if (!Array.isArray(errors)) return;
+    for (const error of errors) {
+      const fields = [resource, error?.code, error?.title, error?.detail, error?.source?.pointer];
+      lines.push("  " + fields.map(clean).filter(Boolean).join(" | "));
+      for (const [path, nested] of Object.entries(error?.meta?.associatedErrors ?? {})) {
+        appendErrors(nested, path);
+      }
+    }
   }
+  appendErrors(body?.errors);
   if (submitting && [409, 422].includes(status)) {
     lines.push(
       "バージョン、ビルド、設定済みの言語情報は App Store Connect に保存済みです。上記の項目を修正して再提出してください。",
@@ -203,7 +211,10 @@ async function submit(api, appId, versionId) {
     );
     if (
       !items ||
-      items.some((item) => !item?.relationships?.appStoreVersion?.data) ||
+      items.some(
+        (item) =>
+          item?.attributes?.state !== "REMOVED" && !item?.relationships?.appStoreVersion?.data,
+      ) ||
       submission.relationships.items.meta?.paging?.total > items.length
     ) {
       items = (
@@ -212,6 +223,7 @@ async function submit(api, appId, versionId) {
         })
       ).data;
     }
+    items = items.filter((item) => item.attributes?.state !== "REMOVED");
     // 別の提出物を巻き込んで送信しない。
     if (items.some((item) => item.relationships?.appStoreVersion?.data?.id !== versionId)) {
       throw new Error("別の審査項目を含むため、App Store Connect で提出内容を確認してください。");
@@ -296,26 +308,30 @@ export async function publishAppStore({
   }
 
   const type = "appStoreVersions";
-  const attributes = { versionString: version, releaseType };
   let id = draft?.id;
   if (!draft) {
     id = (
       await api.call("/v1/" + type, "POST", {
         type,
-        attributes: { platform: "IOS", ...attributes },
+        attributes: { platform: "IOS", versionString: version, releaseType },
         relationships: { app: relationship("apps", appId) },
       })
     ).data.id;
-  } else if (!current || draft.attributes.releaseType !== releaseType) {
-    await api.call(`/v1/${type}/${id}`, "PATCH", { type, id, attributes });
+  } else {
+    const attributes = {};
+    if (draft.attributes.versionString !== version) attributes.versionString = version;
+    if (draft.attributes.releaseType !== releaseType) attributes.releaseType = releaseType;
+    if (Object.keys(attributes).length) {
+      await api.call(`/v1/${type}/${id}`, "PATCH", { type, id, attributes });
+    }
   }
   const hasPriorLiveVersion = versions.some((v) => live.includes(versionState(v)));
   if (hasPriorLiveVersion) await localize(api, id, notes);
   else log("App Store への初回提出のため「新機能」(whatsNew) を設定しません。");
-  await api.call(`/v1/${type}/${id}/relationships/build`, "PATCH", {
-    type: "builds",
-    id: build.id,
-  });
+  const buildPath = `/v1/${type}/${id}/relationships/build`;
+  if (!draft || (await api.call(buildPath)).data?.id !== build.id) {
+    await api.call(buildPath, "PATCH", { type: "builds", id: build.id });
+  }
   if (submitForReview) await submit(api, appId, id);
   log(submitForReview ? "App Review に提出しました。" : "バージョンとビルドを保存しました。");
 }
