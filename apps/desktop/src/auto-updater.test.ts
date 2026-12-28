@@ -137,6 +137,19 @@ describe("desktop updates", () => {
     expect(await fs.readdir(path.join(opts.dataDir, "updates", next.version))).toEqual([]);
   });
 
+  it("手動適用の GitHub リリースは接続中も延期理由を付けない", async () => {
+    const { check, auto } = await fixture();
+    await check();
+    await auto.check(
+      async () => makeStatus({ buildId: boot.buildId }),
+      false,
+      false,
+      () => {},
+      () => "active_remote_host",
+    );
+    expect(auto.details.source).toBe("github_release");
+    expect(auto.details.deferredReason).toBeUndefined();
+  });
   it("アプリの rename 拒否は手動更新に切り替えない", async () => {
     const { check, auto, io } = await fixture();
     await check();
@@ -799,15 +812,20 @@ it("notifies changed() only when update status meaningfully changes across idle 
   expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
   expect(changed).toHaveBeenCalledTimes(1);
 
-  // Subsequent local poll while the same local candidate is unchanged does not re-fire changed().
+  // 延期理由の変更だけを通知し、同じ理由のポーリングは通知しない。
   await auto.setEnabled(false);
   expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
-  expect(changed).toHaveBeenCalledTimes(1);
+  expect(auto.details.deferredReason).toBe("disabled");
+  await auto.check(currentStatus, false, false, changed);
+  expect(changed).toHaveBeenCalledTimes(2);
 
+  await auto.setEnabled(true);
+  expect(auto.details.deferredReason).toBeUndefined();
   // Reverting disk bundle back to boot clears candidate and fires changed() once.
   await bundle(root, boot);
   expect(await auto.check(currentStatus, false, false, changed)).toBe(false);
-  expect(changed).toHaveBeenCalledTimes(2);
+  expect(changed).toHaveBeenCalledTimes(3);
+  expect(auto.details.deferredReason).toBeUndefined();
 
   // GitHub check transitions checking false -> true -> false, notifying on both transitions.
   changed.mockClear();

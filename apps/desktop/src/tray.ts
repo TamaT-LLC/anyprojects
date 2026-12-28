@@ -6,6 +6,7 @@ import {
   describeDesktopHostTransport,
   LOCAL_DESKTOP_HOST_ID,
   type UiLocale,
+  updateDeferralLabel,
 } from "@anyprojects/contracts";
 import type { DesktopUpdateStatus as TrayUpdateState } from "./preload.js";
 
@@ -534,6 +535,15 @@ function daemonItems(state: TrayState, locale: UiLocale = "en"): TrayMenuItem[] 
             id: "update.version",
             label: `v${update.bootVersion} · ${update.bootBuildId}`,
           },
+          ...(update.deferredReason
+            ? [
+                {
+                  kind: "status" as const,
+                  id: "update.deferred",
+                  label: updateDeferralLabel(update.deferredReason, locale),
+                },
+              ]
+            : []),
           ...(update.error
             ? [{ kind: "status" as const, id: "update.error", label: update.error.slice(0, 120) }]
             : []),

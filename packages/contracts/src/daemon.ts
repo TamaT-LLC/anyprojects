@@ -513,6 +513,16 @@ export function parseControlSocketServerMessage(line: string): ControlSocketServ
 export type ManualUpdate = "apt" | "readonly" | "signature" | "translocated" | "rollback_failed";
 
 export interface UpdateDetails {
+  readonly deferredReason?:
+    | "disabled"
+    | "suppressed"
+    | "daemon_not_running"
+    | "active_turns"
+    | "pending_permissions"
+    | "awaiting_second_idle"
+    | "active_remote_host"
+    | "unsaved_drafts"
+    | "draft_check_failed";
   readonly manualUpdate?: ManualUpdate;
   readonly source?: "local_bundle" | "github_release";
   readonly buildId?: string;
@@ -522,6 +532,23 @@ export interface UpdateDetails {
   readonly lastCheckedAt?: number | null;
   readonly error?: string | null;
   readonly autoApplyLocalBuilds?: boolean;
+}
+export function updateDeferralLabel(
+  reason: NonNullable<UpdateDetails["deferredReason"]>,
+  locale: "en" | "ja",
+) {
+  const labels = {
+    disabled: ["Automatic updates disabled", "自動更新はオフです"],
+    suppressed: ["Previous update failed", "前回の更新に失敗しました"],
+    daemon_not_running: ["Waiting for daemon", "デーモンの起動待ちです"],
+    active_turns: ["Waiting for turns to finish", "ターンの終了待ちです"],
+    pending_permissions: ["Waiting for permissions", "承認待ちです"],
+    awaiting_second_idle: ["Confirming idle state", "アイドル状態を確認中です"],
+    active_remote_host: ["Remote connection active", "リモート接続中です"],
+    unsaved_drafts: ["Unsaved drafts", "未保存の下書きがあります"],
+    draft_check_failed: ["Could not check drafts", "下書きを確認できませんでした"],
+  } as const;
+  return labels[reason][locale === "ja" ? 1 : 0];
 }
 export type DesktopUpdateStatus = UpdateDetails &
   (

@@ -33,6 +33,7 @@ export async function resolveReviewTarget(
     return target;
   };
   const target = settled();
+  const reviewTargetTurnId = queue.getLatestTurnForThread(id)?.id ?? null;
   const wt = queue.getState().worktrees[id];
   const ref = target.latestCheckpointRef;
   const checkpoint = ref ? await git.resolveCommit(repo.rootPath, ref) : null;
@@ -54,9 +55,12 @@ export async function resolveReviewTarget(
         : snapshot.commitSha;
   }
   const tree = sha ? await git.resolveTreeHash(repo.rootPath, sha) : null;
-  if (settled().latestCheckpointRef !== ref)
+  if (
+    settled().latestCheckpointRef !== ref ||
+    (queue.getLatestTurnForThread(id)?.id ?? null) !== reviewTargetTurnId
+  )
     throw new ActiveReviewTargetError("INVALID_STATE", "Review target changed during snapshot");
   if (!isGitOid(sha) || !isGitOid(tree))
     throw new OrchestratorError("INVALID_STATE", "Missing or changed review snapshot");
-  return { reviewTargetSha: sha, reviewTargetTreeHash: tree };
+  return { reviewTargetSha: sha, reviewTargetTreeHash: tree, reviewTargetTurnId };
 }

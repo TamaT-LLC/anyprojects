@@ -324,10 +324,15 @@ function createHarness(
   const appliedUpdates: string[] = [];
   const updater = new DrainSafeUpdateCoordinator({
     control,
+    ...(options.auto ? { validateUpdate: options.auto.validate.bind(options.auto) } : {}),
     service: {
       waitForExit: async () => true,
       restart: async () => {
-        currentStatus = makeStatus({ version: "2.0.0", wsPort: 43125 });
+        currentStatus = makeStatus({
+          version: "2.0.0",
+          wsPort: 43125,
+          ...(options.auto?.details.buildId ? { buildId: options.auto.details.buildId } : {}),
+        });
       },
     },
     applyUpdate: async (version) => {
@@ -584,12 +589,14 @@ describe("AnyProjectsDesktopShell", () => {
       boot: { version: "2.0.0", buildId: "same" },
     });
     vi.spyOn(auto, "initialize").mockResolvedValue(undefined);
+    vi.spyOn(auto, "validate").mockResolvedValue(undefined);
     vi.spyOn(auto, "apply").mockResolvedValue(undefined);
     vi.spyOn(auto, "completed").mockResolvedValue(undefined);
     vi.spyOn(auto, "details", "get").mockReturnValue({ ...auto.details, buildId: "same" });
     const h = createHarness({ auto });
     try {
       await h.shell.start();
+      await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState)?.({}, false);
       h.shell.setAvailableUpdate("2.0.0");
       expect(await h.shell.runUpdate()).toMatchObject({ outcome: "completed" });
       expect(h.windows[0]?.loadedUrls).toHaveLength(2);
@@ -804,7 +811,94 @@ describe("AnyProjectsDesktopShell", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it("drains and relaunches only after two idle checks", async () => {
+  it.each(["auto", "manual"] as const)(
+    "延期解除後はデーモンを再停止せず再起動する (%s)",
+    async (mode) => {
+      const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
+      const dir = path.join(root, "Contents/Resources/app");
+      for (const name of ["server/cli.js", "desktop/main.js"]) {
+        mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        writeFileSync(path.join(dir, name), "code");
+      }
+      writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({ version: "2.0.0", buildId: "new" }),
+      );
+      const updateLogger = vi.fn();
+      const run = vi.fn(async () => ({ stdout: "", stderr: "" }));
+      const auto = new AutoUpdater(
+        {
+          root,
+          updateLogger,
+          platform: "darwin",
+          dataDir: root,
+          repo: "test/repo",
+          arch: "arm64",
+          boot: { version: "1.0.0", buildId: "old" },
+        },
+        { ...systemIO, run },
+      );
+      const hostStore = new DesktopHostStore({ dataDir: root });
+      hostStore.upsertHost({
+        id: "studio",
+        name: "Studio",
+        transport: { kind: "ws", wsUrl: "ws://127.0.0.1:51200/ws" },
+      });
+      const h = createHarness({ auto, hostStore });
+      try {
+        await h.shell.start();
+        await h.shell.connectHost("studio");
+        await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.checkForUpdates)?.({});
+        expect(h.shell.statusPayload.update.kind).toBe("available");
+        expect(h.appliedUpdates).toEqual([]);
+        await h.shell.checkUpdates(false);
+        expect(h.controlCalls).not.toContain("drain.begin:update");
+        expect(h.shell.statusPayload.update.kind).toBe("available");
+        await h.shell.checkUpdates(false);
+        expect(h.shell.statusPayload.update.deferredReason).toBe("active_remote_host");
+        expect(updateLogger.mock.calls.filter(([event]) => event === "deferred")).toHaveLength(1);
+        const connections = h.shell["connections"];
+        if (!connections) throw new Error("missing connections");
+        const hosts = connections.list();
+        vi.spyOn(connections, "list").mockReturnValue(
+          hosts.map((host) => ({ ...host, phase: "error" as const })),
+        );
+        const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+        await setDraft?.({}, false);
+        const shutdown = h.control.shutdown.bind(h.control);
+        vi.spyOn(h.control, "shutdown").mockImplementation(async (params) => {
+          await setDraft?.({}, true);
+          return shutdown(params);
+        });
+        await h.shell.checkUpdates(false);
+        expect(h.host.app.relaunch).not.toHaveBeenCalled();
+        expect(auto.details.deferredReason).toBe("unsaved_drafts");
+        await setDraft?.({}, false);
+        if (mode === "manual") await h.shell.runUpdate();
+        else await h.shell.checkUpdates(false);
+        expect(h.controlCalls.filter((call) => call === "shutdown")).toHaveLength(1);
+        expect(h.controlCalls.filter((call) => call === "drain.begin:update")).toHaveLength(1);
+        expect(h.appliedUpdates).toEqual(["2.0.0"]);
+        expect(run).toHaveBeenCalledWith("/usr/bin/codesign", [
+          "--verify",
+          "--deep",
+          "--strict",
+          root,
+        ]);
+        expect(h.host.app.relaunch).toHaveBeenCalledOnce();
+        if (process.platform === "darwin")
+          expect(h.host.app.relaunch).toHaveBeenCalledWith({
+            execPath: process.execPath,
+            args: [],
+          });
+        expect(h.getQuitCount()).toBe(1);
+      } finally {
+        await h.shell.dispose();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+  it("リモート接続中も古いデーモンを更新し、ロード中や未保存の下書きを保護する", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ap-shell-"));
     const dir = path.join(root, "Contents/Resources/app");
     for (const name of ["server/cli.js", "desktop/main.js"]) {
@@ -823,7 +917,7 @@ describe("AnyProjectsDesktopShell", () => {
         dataDir: root,
         repo: "test/repo",
         arch: "arm64",
-        boot: { version: "1.0.0", buildId: "old" },
+        boot: { version: "1.0.0", buildId: "new" },
       },
       { ...systemIO, run },
     );
@@ -837,25 +931,35 @@ describe("AnyProjectsDesktopShell", () => {
     try {
       await h.shell.start();
       await h.shell.connectHost("studio");
-      await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.checkForUpdates)?.({});
-      expect(h.shell.statusPayload.update.kind).toBe("available");
+      const win = h.windows[0];
+      if (!win) throw new Error("missing window");
+      const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
       expect(h.appliedUpdates).toEqual([]);
+      await setDraft?.({}, true);
       await h.shell.checkUpdates(false);
-      expect(h.controlCalls).not.toContain("drain.begin:update");
-      expect(h.shell.statusPayload.update.kind).toBe("available");
-      await h.shell.disconnectHost("studio");
+      expect(auto.details.deferredReason).toBe("unsaved_drafts");
+      await setDraft?.({}, false);
+      win.loading = true;
       await h.shell.checkUpdates(false);
-      expect(h.controlCalls).toContain("drain.begin:update");
-      expect(run).toHaveBeenCalledWith("/usr/bin/codesign", [
-        "--verify",
-        "--deep",
-        "--strict",
-        root,
-      ]);
-      expect(h.host.app.relaunch).toHaveBeenCalledOnce();
-      if (process.platform === "darwin")
-        expect(h.host.app.relaunch).toHaveBeenCalledWith({ execPath: process.execPath, args: [] });
-      expect(h.getQuitCount()).toBe(1);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
+      expect(h.appliedUpdates).toEqual([]);
+      win.loading = false;
+      win.events.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      expect(await setDraft?.({ sender: {} }, false)).toMatchObject({ ok: false });
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
+      await setDraft?.({ sender: win.webContents }, false);
+      const loads = win.loadedUrls.length;
+      run.mockImplementationOnce(async () => {
+        await setDraft?.({}, true);
+        return { stdout: "", stderr: "" };
+      });
+      await h.shell.checkUpdates(false);
+      expect(h.appliedUpdates).toEqual(["2.0.0"]);
+      expect(win.loadedUrls).toHaveLength(loads);
+      expect(h.host.app.relaunch).not.toHaveBeenCalled();
     } finally {
       await h.shell.dispose();
       rmSync(root, { recursive: true, force: true });

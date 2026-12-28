@@ -62,18 +62,26 @@ const caller = { projectId: "p", threadId: "worker" };
 const allowed = () => true;
 const canary = `  試験🌱${randomUUID()}  `;
 const hash = createHash("sha256").update(canary).digest("hex");
-it("v19 を再構築せず v27 に上げ、再起動後も 96 要素を満たす", () => {
+it("v19 を再構築せず v27 に上げ、再起動後も 101 要素を満たす", () => {
   const file = join(temp(), "main.db");
   const old = new MainDb(file);
   old.writer.exec(
     "ALTER TABLE threads DROP COLUMN scheduled_by; ALTER TABLE turns DROP COLUMN attention_json; ALTER TABLE coordinator_inbox DROP COLUMN trigger_json; ALTER TABLE project_repositories DROP COLUMN shared_write; ALTER TABLE threads DROP COLUMN additional_write_repo_ids_json; ALTER TABLE tool_calls DROP COLUMN failure_attribution_json; ALTER TABLE messages DROP COLUMN model; DROP TABLE privileged_commands; DROP TABLE avatar_slots; DROP TABLE avatar_assets; PRAGMA user_version=19; CREATE TABLE sentinel(a); INSERT INTO sentinel VALUES(1)",
   );
+  for (const column of [
+    "source",
+    "first_pass_reviewed",
+    "final_review_verdict",
+    "target_tree_hash",
+    "review_cycle_json",
+  ])
+    old.writer.exec(`ALTER TABLE routing_outcomes DROP COLUMN ${column}`);
   expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 86 });
   old.close();
   for (let i = 0; i < 2; i++) {
     const db = new MainDb(file);
     expect(db.writer.pragma("user_version", { simple: true })).toBe(27);
-    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 96 });
+    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 101 });
     expect(db.writer.prepare("SELECT * FROM sentinel").get()).toEqual({ a: 1 });
     expect(
       db.writer

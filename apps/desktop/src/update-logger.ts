@@ -15,6 +15,9 @@ import path from "node:path";
 const maxBytes = 1024 * 1024;
 const home = homedir();
 const fields = [
+  "deferredReason",
+  "relaunchRequired",
+  "staleDaemonOnly",
   "fromVersion",
   "fromBuildId",
   "version",

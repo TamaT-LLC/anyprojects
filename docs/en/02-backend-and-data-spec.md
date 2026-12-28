@@ -82,6 +82,12 @@ On archive revoke the MCP token and dispose of the ACP session regardless of Wor
 
 ---
 
+### 1.5 Updates and operational logs
+
+Automatic local updates wait for ready or connecting remote hosts only when Electron must relaunch. For a stale daemon alone, check local drafts before starting and again before reloading. Keep the renderer intact if drafts are unsaved or their state is unknown. Show the deferral reason in the tray and settings. Log deferrals only when the candidate or reason changes.
+
+Write startup, drain start and cancellation, and shutdown start and completion to stdout and `logs/daemon.jsonl` (0600, 5 MiB, two older generations). Record the signal or `control.sock` request as the shutdown reason. A missing or replaced local folder raises `LocalFolderUnavailableError` without penalizing the engine. ACP timeout details include milliseconds since last activity and total elapsed milliseconds. Coordinator `wall_clock_exceeded` distinguishes `idle_90s` from `hard_cap_240s`.
+
 ## 2. Pure Orchestrator and three-tier persistence
 
 ### 2.1 Single command queue and Pure Orchestrator
@@ -613,7 +619,8 @@ DB v24 also adds the route that ran each turn to `turns`: `execution_engine`, `e
 * `family` is derived from `actual_model`. For example, `claude-opus-5-6` running on Antigravity is recorded as `anthropic`. When the model is unknown, derive it from `engine`.
 * `engine` and `actual_effort` come from the turn's `execution_engine` and `execution_effort`. Switching engines during verification still records the engine that did the work.
 * When the turn has no recorded route, `engine` is the thread's current engine, and the model and effort come from routing, then from the thread. The routing values are not used if the routing engine differs from the current one.
-* `review_reject_count` counts `request_changes` verdicts against the Worker. A `request_changes` verdict that arrives after the verification result emits `RoutingOutcomeRecorded` again with the same ID and updates the Worker's latest row.
+* `review_reject_count` counts distinct rejected trees. Later rejections also update the latest verification row.
+* A `source=review` row stores the first result, final verdict and target tree per Worker and cycle. Repairs and re-reviews update the same row. A new instruction after approval starts the next cycle. Both verification results remain `NULL`. Verification rates and recommendations use verification rows, including legacy records. Archiving alone creates no outcome.
 
 The outcome score loses 0.08 per rejection, up to three. When a profile has outcomes from several models, recommendations use only those of the model that last ran on the profile's own engine. Outcomes handed over to another engine count neither as samples nor toward the latest model, even when the same model ran there. Outcomes with the same timestamp are ordered by descending ID. Right after the model behind the current profile changes, no recommendation is made until enough samples accumulate.
 

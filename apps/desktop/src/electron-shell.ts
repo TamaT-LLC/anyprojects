@@ -375,6 +375,7 @@ function isSameDesktopUpdateStatus(a: TrayUpdateState, b: TrayUpdateState): bool
     a.kind !== b.kind ||
     a.source !== b.source ||
     a.buildId !== b.buildId ||
+    a.deferredReason !== b.deferredReason ||
     a.bootBuildId !== b.bootBuildId ||
     a.bootVersion !== b.bootVersion ||
     a.checking !== b.checking ||
@@ -427,7 +428,7 @@ export class AnyProjectsDesktopShell {
   private updateTimer?: NodeJS.Timeout;
   private hiddenWindowUnloadTimer: NodeJS.Timeout | undefined;
   private readonly hiddenWindowUnloadMs: number | null;
-  private hasUnsavedRendererDrafts = false;
+  private hasUnsavedRendererDrafts: boolean | undefined;
   private readonly pendingWindowMessages = new Map<string, unknown>();
   private waitingForWindowLoad: BrowserWindowLike | null = null;
   private stopped = false;
@@ -675,12 +676,15 @@ export class AnyProjectsDesktopShell {
     };
     window.webContents.on?.("destroyed", clearAttention);
     window.webContents.on?.("did-start-navigation", (details) => {
-      if (details.isMainFrame && !details.isSameDocument) clearAttention();
+      if (this.window === window && details.isMainFrame && !details.isSameDocument) {
+        this.hasUnsavedRendererDrafts = undefined;
+        clearAttention();
+      }
     });
     this.loadedRendererUrl = null;
     this.lastBroadcastWindow = null;
     this.lastBroadcastStatus = null;
-    this.hasUnsavedRendererDrafts = false;
+    this.hasUnsavedRendererDrafts = undefined;
     this.clearPendingWindowMessages();
     this.loadRenderer(window, rendererUrl);
     if (hidden) window.hide();
@@ -692,6 +696,7 @@ export class AnyProjectsDesktopShell {
 
   private loadRenderer(window: BrowserWindowLike, rendererUrl: string): void {
     if (this.loadedRendererUrl === rendererUrl) return;
+    this.hasUnsavedRendererDrafts = undefined;
     this.loadedRendererUrl = rendererUrl;
     window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
@@ -711,7 +716,7 @@ export class AnyProjectsDesktopShell {
       this.stopped ||
       this.quitting ||
       this.hasUnsavedRendererDrafts ||
-      this.hasRemoteConnections() ||
+      this.hasActiveRemoteConnections() ||
       this.hiddenWindowUnloadMs === null ||
       typeof targetWindow.destroy !== "function"
     ) {
@@ -722,7 +727,7 @@ export class AnyProjectsDesktopShell {
       if (
         this.stopped ||
         this.quitting ||
-        this.hasRemoteConnections() ||
+        this.hasActiveRemoteConnections() ||
         this.hasUnsavedRendererDrafts
       ) {
         return;
@@ -737,7 +742,7 @@ export class AnyProjectsDesktopShell {
       this.loadedRendererUrl = null;
       this.lastBroadcastWindow = null;
       this.lastBroadcastStatus = null;
-      this.hasUnsavedRendererDrafts = false;
+      this.hasUnsavedRendererDrafts = undefined;
       this.clearPendingWindowMessages();
       targetWindow.destroy?.();
       this.logger.info("unloaded idle hidden window to reclaim memory");
@@ -800,10 +805,14 @@ export class AnyProjectsDesktopShell {
         github,
         manual,
         () => this.setAvailableUpdate(auto.version),
+        (relaunch) => this.updateGuard(relaunch),
       );
       if (
         apply &&
-        !this.hasRemoteConnections() &&
+        !this.updateGuard(
+          auto.details.source === "github_release" ||
+            auto.details.bootBuildId !== auto.details.buildId,
+        ) &&
         !this.stopped &&
         this.isLocalControlActive() &&
         auto.details.autoApplyLocalBuilds
@@ -870,6 +879,20 @@ export class AnyProjectsDesktopShell {
       this.setUpdateState({ kind: "none" });
       this.logger.info(`updated daemon to v${version}`);
       if (relaunch) {
+        // ドレイン中に接続や入力が始まった場合もウィンドウを維持する。
+        const reason = idleOnly || result.relaunchOnly ? this.updateGuard(true) : undefined;
+        if (reason && details?.buildId) {
+          this.applyStatus(result.status);
+          this.wakeReconnect?.();
+          await auto.check(
+            () => Promise.resolve(result.status),
+            false,
+            false,
+            () => this.setAvailableUpdate(auto.version),
+            () => reason,
+          );
+          return result;
+        }
         const image =
           process.platform === "win32"
             ? auto?.windowsExecutable
@@ -882,10 +905,19 @@ export class AnyProjectsDesktopShell {
         else this.options.host.app.relaunch?.();
         await this.quitUi();
       } else if (auto) {
-        this.loadedRendererUrl = null;
         this.applyStatus(result.status);
         const window = this.window;
-        if (window && !window.isDestroyed() && this.isLocalDisplayed()) {
+        const reason = this.updateGuard(false);
+        if (reason && details?.buildId) {
+          updateLogger?.("renderer-reload-skipped", {
+            buildId: details.buildId,
+            deferredReason: reason,
+            staleDaemonOnly: true,
+            relaunchRequired: false,
+          });
+        }
+        if (window && !window.isDestroyed() && this.isLocalDisplayed() && !reason) {
+          this.loadedRendererUrl = null;
           this.loadRenderer(window, this.options.resolveRendererUrl(result.status));
         }
       }
@@ -1121,7 +1153,7 @@ export class AnyProjectsDesktopShell {
       const selected = await this.selectHost(selectedHostId);
       if (
         !this.stopped &&
-        this.hasRemoteConnections() &&
+        (this.connections?.list().length ?? 0) > 0 &&
         (!this.window || this.window.isDestroyed())
       )
         this.openWindow(true);
@@ -1324,7 +1356,7 @@ export class AnyProjectsDesktopShell {
   private hostsChanged(): void {
     if (this.stopped) return;
     this.hostSnapshotSeq++;
-    if (this.hasRemoteConnections()) this.clearHiddenWindowUnloadTimer();
+    if (this.hasActiveRemoteConnections()) this.clearHiddenWindowUnloadTimer();
     else if (
       this.window &&
       !this.window.isDestroyed() &&
@@ -1355,8 +1387,23 @@ export class AnyProjectsDesktopShell {
     this.hostsChanged();
   }
 
-  private hasRemoteConnections(): boolean {
-    return (this.connections?.list().length ?? 0) > 0;
+  private updateGuard(relaunch: boolean) {
+    if (relaunch && this.hasActiveRemoteConnections()) return "active_remote_host";
+    if (!this.window || this.window.isDestroyed() || (!relaunch && !this.isLocalDisplayed()))
+      return;
+    if (this.hasUnsavedRendererDrafts === undefined) return "draft_check_failed";
+    if (this.hasUnsavedRendererDrafts) return "unsaved_drafts";
+    try {
+      if (this.window.webContents.isLoading?.()) return "draft_check_failed";
+    } catch {
+      return "draft_check_failed";
+    }
+    return;
+  }
+  private hasActiveRemoteConnections(): boolean {
+    return (
+      this.connections?.list().some((c) => c.phase === "ready" || c.phase === "connecting") ?? false
+    );
   }
 
   private multipleConnected(): boolean {
@@ -1532,7 +1579,16 @@ export class AnyProjectsDesktopShell {
     );
     ipcMain.handle(
       DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
-      (_, hasUnsaved): DesktopActionResult => {
+      (event, hasUnsaved): DesktopActionResult => {
+        if (
+          !this.window ||
+          this.window.isDestroyed() ||
+          (event &&
+            typeof event === "object" &&
+            "sender" in event &&
+            event.sender !== this.window.webContents)
+        )
+          return { ok: false, message: "Inactive renderer" };
         if (typeof hasUnsaved !== "boolean") {
           return { ok: false, message: "Invalid draft state" };
         }

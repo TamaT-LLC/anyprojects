@@ -5,7 +5,9 @@ import { join } from "node:path";
 import {
   DEFAULT_HIGH_RISK_GLOBS,
   findMatchingHighRiskGlob,
+  isAvailabilityErrorKind,
   resolveWorkerRoute,
+  retryFailureKind,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
@@ -235,6 +237,20 @@ describe("Deterministic worker routing policy & resolveWorkerRoute()", () => {
       expect(availRetry.routing.slot).toBe("implement");
     }
 
+    expect(isAvailabilityErrorKind("LocalFolderUnavailableError")).toBe(false);
+    for (const heldSlot of ["implement", "implement_hard"] as const) {
+      expect(
+        resolveWorkerRoute({
+          role: "implement",
+          defaultWorkerEngine: "codex",
+          retryOf: {
+            threadId: "folder",
+            heldSlot,
+            failureKind: retryFailureKind("LocalFolderUnavailableError"),
+          },
+        }),
+      ).toMatchObject({ ok: true, routing: { slot: heldSlot } });
+    }
     const exhausted = resolveWorkerRoute({
       role: "implement",
       defaultWorkerEngine: "codex",
@@ -297,6 +313,7 @@ describe("Deterministic worker routing policy & resolveWorkerRoute()", () => {
 describe("MCP spawn_worker deterministic routing integration & event replay", () => {
   it.each([
     { errorKind: "UnknownEngineError", slot: "implement_hard", reason: "retry_quality_escalation" },
+    { errorKind: "LocalFolderUnavailableError", slot: "implement", reason: "workClass:standard" },
     { errorKind: "TimeoutError", slot: "implement", reason: "workClass:standard" },
   ])("routes spawn_worker, separates reviewers and retries $errorKind", async (scenario) => {
     const baseDir = makeTempDir("anyprojects-routing-");

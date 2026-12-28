@@ -2788,7 +2788,18 @@ describe("AcpSessionClient", () => {
       expect(err).toMatchObject({
         kind: "TimeoutError",
         timedOut: true,
-        message: "No response from antigravity for 0.5 seconds.",
+        message: expect.stringMatching(
+          /No response from antigravity for 0\.5 seconds\. elapsedSinceLastActivityMs=\d+ totalElapsedMs=\d+/,
+        ),
+      });
+      stdin.removeAllListeners("data");
+      const fixed = client
+        .newSession({ cwd: process.cwd(), timeoutMs: 500 })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await fixed).toMatchObject({
+        kind: "TimeoutError",
+        message: expect.stringContaining("elapsedSinceLastActivityMs=500 totalElapsedMs=500"),
       });
     } finally {
       vi.useRealTimers();
@@ -2991,7 +3002,10 @@ describe("AcpSessionClient", () => {
       await vi.advanceTimersByTimeAsync(1);
       const err = await promptPromise;
       expect(err).toBeInstanceOf(TimeoutError);
-      expect(err).toMatchObject({ timedOut: true });
+      expect(err).toMatchObject({
+        timedOut: true,
+        message: expect.stringMatching(/elapsedSinceLastActivityMs=500 totalElapsedMs=\d{4,}/),
+      });
     } finally {
       vi.useRealTimers();
     }

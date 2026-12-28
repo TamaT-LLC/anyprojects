@@ -3236,9 +3236,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div class="min-w-0">
                     <p class="font-medium">
-                      {props.activeTurn?.errorKind === "TimeoutError"
-                        ? tr("Timed out waiting for response.")
-                        : tr("Couldn’t get a response. Try again or switch engines.")}
+                      {props.activeTurn?.errorKind === "LocalFolderUnavailableError"
+                        ? tr("Check access to the local folder.")
+                        : props.activeTurn?.errorKind === "TimeoutError"
+                          ? tr("Timed out waiting for response.")
+                          : tr("Couldn’t get a response. Try again or switch engines.")}
                     </p>
                     <Show when={props.activeTurn?.errorDetail}>
                       {(detail) => (

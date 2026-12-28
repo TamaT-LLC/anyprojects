@@ -118,7 +118,7 @@ async function main(): Promise<void> {
 
     const onSignal = (signal: NodeJS.Signals) => {
       process.stdout.write(`[anyprojects] received ${signal}, shutting down...\n`);
-      void handle.shutdown().finally(() => {
+      void handle.shutdown(signal).finally(() => {
         process.exit(0);
       });
     };

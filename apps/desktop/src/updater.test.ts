@@ -382,7 +382,7 @@ describe("DrainSafeUpdateCoordinator", () => {
   it.each(["update", "quit"])(
     "先行起動が複数あれば全件の終了を待ってから %s に進む",
     async (mode) => {
-      const validateUpdate = vi.fn(async () => {});
+      const validateUpdate = vi.fn(async () => undefined);
       const { coordinator, daemon } = createScenario({ validateUpdate });
       daemon.activeTurnCount = 0;
       let release!: () => void;

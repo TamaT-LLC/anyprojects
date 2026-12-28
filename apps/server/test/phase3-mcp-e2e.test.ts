@@ -680,9 +680,36 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     const list = () => coordBridge.callTool("list_files", { repoId: "local" });
     expect((await list()).isError).toBe(false);
+    const scope = { projectId: "proj-mcp", threadId: "folder-worker" };
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateThread",
+        ...scope,
+        repoId: "local",
+        role: "worker",
+        origin: "spawned",
+        title: "Worker",
+        preferredEngine: "codex",
+      },
+    });
     renameSync(path, join(parent, "previous"));
     mkdirSync(path);
     expect((await list()).isError).toBe(true);
+    await server.commandQueue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...scope,
+        turnId: "folder-turn",
+        userMessageId: "folder-user",
+        text: "確認",
+      },
+    });
+    await expect
+      .poll(() => server.commandQueue.getState().turns["folder-turn"]?.errorKind)
+      .toBe("LocalFolderUnavailableError");
+    expect(server.commandQueue.getState().engineCircuits.codex?.state).not.toBe("open");
   });
 
   it("Project Chat は専用領域の編集と接続フォルダの参照を自動許可し、担当外の編集だけ確認する", async () => {
@@ -1823,6 +1850,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       expect(await resolveReviewTarget(q, service, { ...repo, rootPath: dir }, target.id)).toEqual({
         reviewTargetSha: target.latestCheckpointRef,
         reviewTargetTreeHash: git("rev-parse", "HEAD^{tree}"),
+        reviewTargetTurnId: null,
       });
     } finally {
       spy.mockRestore();
@@ -1987,6 +2015,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const review = await spawnWorker("inspect", author);
     const route = () => q.getState().threads[review]?.routing;
     expect(q.getState().threads[review]?.status).toBe("queued");
+    expect(route()?.reviewTargetTurnId).toBe(q.getLatestTurnForThread(author)?.id);
     const first = route()?.reviewTargetSha;
     expect(first).toMatch(/^[a-f0-9]{40}$/);
     const wt = q.getState().worktrees[author];
@@ -2053,6 +2082,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await vi.waitFor(() => expect(route()?.reviewTargetSha).not.toBe(first), { timeout: 10000 });
     const updated = q.getState().worktrees[review];
     expect(updated?.baseCommit).toBe(route()?.reviewTargetSha);
+    expect(route()?.reviewTargetTurnId).toBe(q.getLatestTurnForThread(author)?.id);
     if (!updated) throw new Error("レビュー作業ツリーなし");
     expect(readFileSync(join(updated.worktreePath, "review-change.txt"), "utf8")).toBe(
       "final tree",

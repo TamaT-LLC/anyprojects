@@ -80,6 +80,7 @@ import { createCommandCatalog, withSessionCommands } from "./runtime/command-cat
 import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
+import { logLifecycle } from "./runtime/daemon-log.js";
 import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
 import { engineHome, probeResolvedQuota } from "./runtime/engine-launch.js";
@@ -361,7 +362,7 @@ export interface AnyProjectsServerHandle {
   readonly controlSocketServer: ControlSocketServer;
   readonly subscriptionRunner: SubscriptionRunner;
   /** Runs docs/02 §1.4 Graceful Shutdown sequence cleanly and releases server.lock. */
-  shutdown(): Promise<void>;
+  shutdown(reason?: string): Promise<void>;
   /**
    * Simulates an abrupt daemon crash (drops listeners, kills shims, closes DBs and lock
    * WITHOUT cancelling turns, clearing journal, or writing the clean-shutdown marker).
@@ -506,6 +507,7 @@ export async function startAnyProjectsServer(
     subscriptionRunner: null,
     unwirePhase5: null,
   };
+  let shutdownReason = "server";
   let shutdownImpl: (() => Promise<void>) | null = null;
   let pendingShutdownRequested = false;
   const startedAt = Date.now();
@@ -962,7 +964,11 @@ export async function startAnyProjectsServer(
           isSafeMode: () => safeMode.active,
           interruptActiveTurns: (reason): Promise<number> =>
             sessionManager.interruptAllActiveTurns(reason),
-          onShutdownRequested: () => {
+          onDrainChange: (status, event, reason) =>
+            logLifecycle(dataDir, epoch, status, event, `control.sock: ${reason}`),
+          onShutdownRequested: (force) => {
+            shutdownReason =
+              `control.sock: ${force ? "force shutdown" : "shutdown"} ${daemonLifecycle.getStatus().drainReason ?? ""}`.trimEnd();
             if (shutdownImpl) {
               void shutdownImpl().catch(() => undefined);
             } else {
@@ -1487,8 +1493,14 @@ export async function startAnyProjectsServer(
     };
 
     // 制御ソケットと呼び出し元からの同時終了では、後続の要求もロック解放まで待つ。
-    const shutdown = (): Promise<void> => {
-      stopPromise ??= stop("shutdown");
+    const shutdown = (reason = shutdownReason): Promise<void> => {
+      if (!stopPromise) {
+        const status = finalDaemonLifecycle.getStatus();
+        logLifecycle(dataDir, epoch, status, "daemon_shutdown", reason, "started");
+        stopPromise = stop("shutdown").then(() =>
+          logLifecycle(dataDir, epoch, status, "daemon_shutdown", reason, "completed"),
+        );
+      }
       return stopPromise;
     };
     shutdownImpl = shutdown;
@@ -1499,7 +1511,10 @@ export async function startAnyProjectsServer(
       await endpoints?.publish();
     }
 
-    if (!stopPromise) adapterUpdater?.start();
+    if (!stopPromise) {
+      logLifecycle(dataDir, epoch, finalDaemonLifecycle.getStatus(), "daemon_started", "startup");
+      adapterUpdater?.start();
+    }
     const simulateCrashForTest = (): Promise<void> => {
       stopPromise ??= stop("crash");
       return stopPromise;

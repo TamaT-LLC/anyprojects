@@ -131,6 +131,7 @@ export interface WorkerRoutingMetadata {
   readonly workClassReason?: string | null;
   readonly reviewTargetSha?: string;
   readonly reviewTargetTreeHash?: string;
+  readonly reviewTargetTurnId?: string | null;
   readonly reviewOfThreadId?: string | null;
   readonly reviewAuthorFamilies?: readonly ModelFamily[];
   readonly retryOfThreadId?: string | null;
@@ -503,6 +504,14 @@ export function inferModelFamily(engine: EngineId, model?: string | null): Model
     case "grok":
       return "xai";
   }
+}
+
+export function retryFailureKind(
+  errorKind: string | null | undefined,
+): RetryLineageInfo["failureKind"] {
+  // フォルダの復旧はモデルの品質やエンジンの稼働状態とは無関係。
+  if (errorKind === "LocalFolderUnavailableError") return "none";
+  return isAvailabilityErrorKind(errorKind) ? "availability" : "quality";
 }
 
 export function isAvailabilityErrorKind(errorKind: string | null | undefined): boolean {

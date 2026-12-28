@@ -85,6 +85,13 @@ function setup(update: DesktopUpdateStatus, language: UiLocale = "en") {
   };
 }
 
+it("延期理由を表示し、解消したら消す", () => {
+  const { settings, setUpdate } = setup({ ...available, deferredReason: "unsaved_drafts" }, "ja");
+  expect(getText(settings)).toContain("未保存の下書きがあります");
+  setUpdate(available);
+  expect(getText(settings)).not.toContain("未保存の下書きがあります");
+});
+
 it.each(["ja", "en"] as const)(
   "移動先と再起動の案内をバナーと設定に表示し、適用ボタンは出さない (%s)",
   (language) => {
