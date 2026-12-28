@@ -1,0 +1,198 @@
+name: Store Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.5.0)"
+        required: true
+        type: string
+        default: "v0.5.0"
+      target:
+        description: 送信先
+        type: choice
+        options: [both, ios, android]
+        default: both
+      ios_submit_for_review:
+        description: App Review に提出する
+        type: boolean
+        default: true
+      ios_release_type:
+        description: iOS の公開方法
+        type: choice
+        options: [AFTER_APPROVAL, MANUAL]
+        default: AFTER_APPROVAL
+      ios_uses_non_exempt_encryption:
+        description: 非免除暗号の使用（unset は変更しない）
+        type: choice
+        options: [unset, "false", "true"]
+        default: unset
+      android_track:
+        description: Google Play トラック
+        type: choice
+        options: [production, internal, beta, alpha]
+        default: production
+      android_release_status:
+        description: Google Play 公開状態
+        type: choice
+        options: [completed, draft]
+        default: completed
+
+permissions: {}
+concurrency:
+  group: store-publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-store-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      ios_build_number: ${{ steps.meta.outputs.ios_build_number }}
+      android_version_code: ${{ steps.meta.outputs.android_version_code }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: タグと提出キットを照合
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::タグには vX.Y.Z を指定してください。"
+            exit 1
+          fi
+          VERSION="${INPUT_TAG#v}"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper \
+            GIT_CONFIG_VALUE_0='!gh auth git-credential' \
+            git fetch --no-tags origin "refs/tags/${INPUT_TAG}:refs/tags/${INPUT_TAG}"
+          git show "${INPUT_TAG}:apps/mobile/ios/App/App.xcodeproj/project.pbxproj" > "$RUNNER_TEMP/ios-project"
+          git show "${INPUT_TAG}:apps/mobile/android/app/build.gradle" > "$RUNNER_TEMP/android-project"
+          MARKETING_VERSION=$(awk '$1=="MARKETING_VERSION" {sub(/;$/, "", $3); print $3}' "$RUNNER_TEMP/ios-project" | sort -u)
+          CURRENT_PROJECT_VERSION=$(awk '$1=="CURRENT_PROJECT_VERSION" {sub(/;$/, "", $3); print $3}' "$RUNNER_TEMP/ios-project" | sort -u)
+          VERSION_NAME=$(awk '$1=="versionName" {gsub(/"/, "", $2); print $2}' "$RUNNER_TEMP/android-project" | sort -u)
+          VERSION_CODE=$(awk '$1=="versionCode" {print $2}' "$RUNNER_TEMP/android-project" | sort -u)
+          if [[ "$MARKETING_VERSION" != "$VERSION" || "$VERSION_NAME" != "$VERSION" ||
+                ! "$CURRENT_PROJECT_VERSION" =~ ^[1-9][0-9]*$ || ! "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::タグとモバイルのバージョンまたはビルド番号を確認してください。"
+            exit 1
+          fi
+          node tools/store-release-notes.mjs "$VERSION"
+          {
+            echo "tag=$INPUT_TAG"
+            echo "version=$VERSION"
+            echo "ios_build_number=$CURRENT_PROJECT_VERSION"
+            echo "android_version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+  publish-ios:
+    needs: resolve-store-release
+    if: inputs.target == 'both' || inputs.target == 'ios'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: App Store Connect に送信
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-store-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.resolve-store-release.outputs.ios_build_number }}
+          INPUT_SUBMIT: ${{ inputs.ios_submit_for_review }}
+          INPUT_RELEASE_TYPE: ${{ inputs.ios_release_type }}
+          INPUT_ENCRYPTION: ${{ inputs.ios_uses_non_exempt_encryption }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_API_KEY_BASE64" || -z "$APPLE_API_KEY_ID" || -z "$APPLE_API_ISSUER_ID" ]]; then
+            echo "::error::APPLE_API_KEY_BASE64、APPLE_API_KEY_ID、APPLE_API_ISSUER_ID を設定してください。"
+            exit 1
+          fi
+          args=(--version "$VERSION" --build-number "$BUILD_NUMBER" --release-type "$INPUT_RELEASE_TYPE")
+          if [[ "$INPUT_ENCRYPTION" != unset ]]; then
+            args+=("--uses-non-exempt-encryption=$INPUT_ENCRYPTION")
+          fi
+          if [[ "$INPUT_SUBMIT" == true ]]; then args+=(--submit-for-review); fi
+          node tools/publish-app-store.mjs "${args[@]}"
+
+  publish-android:
+    needs: resolve-store-release
+    if: inputs.target == 'both' || inputs.target == 'android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve-store-release.outputs.version }}
+    steps:
+      - name: Google Play の認証設定を確認
+        id: account
+        shell: bash
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64" ]]; then
+            if [[ "$INPUT_TARGET" == "both" ]]; then
+              echo "::notice::GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 が未設定のため Google Play への自動送信をスキップします（GitHub Release の AnyProjects-${VERSION}-android.aab を Play Console に手動アップロードできます）。"
+              exit 0
+            fi
+            echo "::error::Google Play への送信には GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 が必要です。"
+            exit 1
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: steps.account.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: steps.account.outputs.configured == 'true'
+        with:
+          node-version: 24
+      - name: 署名済み AAB を取得して照合
+        if: steps.account.outputs.configured == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-store-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          AAB="AnyProjects-${VERSION}-android.aab"
+          gh release download "${TAG}" --pattern "$AAB" --pattern SHA256SUMS.txt
+          grep -E "^[0-9a-fA-F]{64}  ${AAB//./[.]}$" SHA256SUMS.txt > "$RUNNER_TEMP/aab.sha256"
+          test "$(wc -l < "$RUNNER_TEMP/aab.sha256")" -eq 1
+          sha256sum -c "$RUNNER_TEMP/aab.sha256"
+      - name: Google Play に送信
+        if: steps.account.outputs.configured == 'true'
+        shell: bash
+        env:
+          VERSION_CODE: ${{ needs.resolve-store-release.outputs.android_version_code }}
+          INPUT_TRACK: ${{ inputs.android_track }}
+          INPUT_STATUS: ${{ inputs.android_release_status }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          node tools/publish-google-play.mjs --fallback-draft \
+            --aab "AnyProjects-${VERSION}-android.aab" --version "$VERSION" --version-code "$VERSION_CODE" \
+            --track "$INPUT_TRACK" --status "$INPUT_STATUS"

@@ -2,13 +2,13 @@
 
 # AnyProjects モバイル版のストア申請
 
-[日英の提出キット](./store/play-store-and-app-store.md)に掲載文、審査メモ、データ申告の記入例があります。GitHub Pages 公開後、[プライバシーポリシー](https://tamat-llc.github.io/anyprojects/privacy/)と[サポート](https://tamat-llc.github.io/anyprojects/support/)をログインなしで開けることを確認してください。
+[日英の提出キット](./store/play-store-and-app-store.md)に掲載文、審査メモ、データ申告の記入例があります。GitHub Pages 公開後、[プライバシーポリシー](https://tamat-llc.github.io/anyprojects/privacy/)と[サポート](https://tamat-llc.github.io/anyprojects/support/)をログインなしで開けることを確認してください。各ページで English を選び、英語版も確認してください。
 
 ## 審査用の操作手順
 
 Google Play の「アプリのアクセス権」と App Store Connect の「App Review に関する情報」のメモ欄に、次の手順を記入します。英語の申請には[英語版の記入例](./en/07-mobile-store-release-guide.md)を使えます。
 
-> Mac、アカウント、カメラ、ネット接続は不要です。初回画面か「ホスト」で「デモワークスペースを試す」（Try Demo Workspace）を選びます。acme-shop の受信トレイでテストを承認または拒否し、チャットで Coordinator に質問してください。返信とテスト結果はシミュレーションです。「作業」で Tasks と Context を確認できます。「ホスト」で「デモを終了」を選ぶとデモの内容が消えます。
+> 初回画面か「ホスト」で「デモワークスペースを試す」を選びます。アカウント、デスクトップ、カメラ、ネット接続は不要です。「プロジェクト」→ acme-shop の Coordinator に質問します。再び「プロジェクト」を開き、「Cart quantity limit」→「作業」→「証拠」→「src/cart.ts」で差分を確認します。「受信トレイ」を開き、「要対応」の「Run pnpm test cart? (simulation)」で「Approve」か「Deny」を選びます。「チャット」で結果を確認できます。返信とテストはシミュレーションです。「ホスト」→「デモを終了」で戻ります。
 
 実機で接続する場合は Mac の Remote Access で接続経路を有効にして QR を発行します。スマートフォンで読み取るか「ペアリングリンクまたはコードを貼り付け」に `anyprojects://pair?...` または QR の JSON を入力します。審査メモに実際のチケットを載せないでください。
 
@@ -38,7 +38,7 @@ Apple Developer で明示的な App ID `com.tamat.anyprojects.mobile` に Push N
 
 ### Xcode での検証
 
-Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。初版は 0.1.0（1）です。再提出時はビルド番号を増やします。
+Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。v0.5.0 のビルド番号は 9 です。再提出時はビルド番号を増やします。
 
 `build-ios` と `upload-ios-testflight` は GitHub-hosted の `xcode-27` ランナーで動きます。`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。安定版が見つからない場合や、どちらかが 27 未満の場合は、アーカイブ前に失敗します。App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とします（ITMS-90725）。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
 
@@ -57,6 +57,13 @@ GitHub Actions の Secrets に `IOS_CERTIFICATE_BASE64`（p12）、`IOS_CERTIFIC
 ### アップロードと審査
 
 App Store Connect で同じ Bundle ID のアプリを作成します。自動送信を使わない場合は、署名済み IPA を Transporter で[アップロード](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)するか、`apps/mobile/ios/App/App.xcworkspace` を開いて Archive し、Organizer から配信します。暗号化の輸出コンプライアンスに回答し、TestFlight でデモと実機接続を確認してください。バージョンにビルドを割り当て、画像、説明、サポート URL、プライバシー情報、審査メモを入力して提出します。
+
+## Store Publish による手動送信
+
+GitHub Actions で **Store Publish**（`.github/workflows/store-publish.yml`、`workflow_dispatch`）を `main` から実行します。リリースタグ（例 `v0.5.0`）と対象（`both`、`ios`、`android`）を選び、`docs/store/play-store-and-app-store.md` のリリースノートがタグと一致するか確認します。既定では App Review に提出して承認後に自動公開し、Google Play は製品版トラックに `completed` で送信します。
+
+- **iOS** — `tools/publish-app-store.mjs` は既存の Secrets `APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID` で App Store Connect のバージョンを作成・更新し、更新時のみ提出キットから `ja` と `en-US` の「新機能」を設定して、処理済みの TestFlight ビルドを割り当てます。保存だけなら `ios_submit_for_review` をオフにし、承認後に手動公開する場合は `MANUAL` を選びます。`ios_uses_non_exempt_encryption` が `unset` なら輸出申告は変更しません。
+- **Android** — サービスアカウントの JSON を Base64 に変換し、`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64` に設定します。GitHub Release から `AnyProjects-<version>-android.aab` を取得し、`SHA256SUMS.txt` と SHA-256 を照合してから、`tools/publish-google-play.mjs` で指定のトラックと状態に送信します。Play がドラフトを要求した場合は Play Console で保存済みのドラフトを確認します。Secret 未設定時は `both` なら Android をスキップし、`android` なら失敗します。署名済み AAB の手動アップロードも引き続き利用できます。
 
 ## データの申告
 

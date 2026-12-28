@@ -1,4 +1,4 @@
-# AnyProjects モバイルストア提出キット v0.2.0
+# AnyProjects モバイルストア提出キット v0.5.0（ビルド 9）
 
 対象は `com.tamat.anyprojects.mobile`（iOS・Android 共通）、運営は TamaT, LLC。日英の原稿は枠内だけを貼り付ける。文字数は空白・改行込み、末尾改行を除く。申告表はリポジトリの構成を基にした入力案で、最終バイナリと運用の確認事項は末尾にまとめた。
 
@@ -71,19 +71,20 @@ Coordinator に状況を聞き、各 Worker が何を進めているかを確認
 実際の作業には、起動中の AnyProjects デスクトップ、接続可能なネットワーク、デスクトップ側で設定した対応エージェントが必要です。指示を送るには Full 権限が必要です。
 ```
 
-### Play リリースノート / Apple 新機能（103/500 文字）
+### Play リリースノート / Apple 新機能（174/500 文字）
 
 ```text
-v0.2.0
-・オフラインで会話やテスト実行の承認を体験できます。
-・Tasks と Shared Context で進捗と目標を確認できます。
-・変更したファイルを開き、追加・削除された行を確認できます。
+v0.5.0
+・Space の 2D フロアで、各部屋の様子や Coordinator と Worker の作業状況をひと目で確認できます。
+・未読の返信に目印が付き、エージェントの新しい返信にすぐ移動できます。
+・「要対応」と「証拠」の表示を整理し、依頼の内容やコードの差分を確認しやすくしました。
+・動作の安定性とパフォーマンスを改善しました。
 ```
 
-### Play App access / Apple App Review Notes（234/500 文字）
+### Play App access / Apple App Review Notes（297/500 文字）
 
 ```text
-初回画面または「ホスト」で「デモワークスペースを試す」を選択してください。アカウント、Mac などのデスクトップ、カメラ、インターネットは不要です。「プロジェクト」で acme-shop を開き、Coordinator に質問します。「Cart quantity limit」を選び、「作業」→「変更」→「src/cart.ts」で差分を表示します。「受信トレイ」でテストを承認または拒否してください。デモはシミュレーションです。「ホスト」→「デモを終了」で戻ります。
+初回画面か「ホスト」で「デモワークスペースを試す」を選びます。アカウント、デスクトップ、カメラ、ネット接続は不要です。「プロジェクト」→ acme-shop の Coordinator に質問します。再び「プロジェクト」を開き、「Cart quantity limit」→「作業」→「証拠」→「src/cart.ts」で差分を確認します。「受信トレイ」を開き、「要対応」の「Run pnpm test cart? (simulation)」で「Approve」か「Deny」を選びます。「チャット」で結果を確認できます。返信とテストはシミュレーションです。「ホスト」→「デモを終了」で戻ります。
 ```
 
 ## en-US
@@ -134,19 +135,20 @@ Choose Try Demo Workspace to explore a sample shop project without an account or
 Live work requires a running AnyProjects desktop, a reachable network and a supported agent configured on the desktop. Sending prompts requires Full access.
 ```
 
-### Play リリースノート / Apple 新機能（182/500 文字）
+### Play リリースノート / Apple 新機能（324/500 文字）
 
 ```text
-v0.2.0
-• Try chat and test approvals in an offline workspace.
-• Follow progress in Tasks and review goals in Shared Context.
-• Open a changed file to inspect added and removed lines.
+v0.5.0
+• See rooms and check what the Coordinator and Workers are doing at a glance in the 2D floor view in Space.
+• Spot unread replies and jump straight to new messages from your agents.
+• Review requests and code changes more easily in the streamlined Decisions and Evidence views.
+• Improved reliability and performance.
 ```
 
-### Play App access / Apple App Review Notes（358/500 文字）
+### Play App access / Apple App Review Notes（444/500 文字）
 
 ```text
-Tap Try Demo Workspace on first launch or in Hosts. No account, Mac, other desktop, camera or internet is needed. In Projects, open acme-shop and message the Coordinator. Select Cart quantity limit, then Work > Changes > src/cart.ts to see a diff. In Inbox, approve or deny the test. Demo actions are simulated. Choose Hosts > Exit Demo to return to pairing.
+Tap Try Demo Workspace on first launch or in Hosts. No account, desktop, camera or internet is needed. In Projects, tap Coordinator under acme-shop and ask a question. Return to Projects and tap Cart quantity limit > Work > Evidence > src/cart.ts to inspect the diff. Open Inbox. In Decisions, tap Approve or Deny for “Run pnpm test cart? (simulation)”. Check the result in Chat. Replies and tests are simulated. Tap Hosts > Exit Demo to leave.
 ```
 
 ## 審査で確認できる範囲
@@ -243,6 +245,6 @@ node tools/capture-store-screenshots.mjs release/store-assets release/store-asse
 
 - [ ] Pages の Source を GitHub Actions にし、main への反映後に上記 HTTPS URL をログインなしで確認。後から有効にした場合は Store website を main で実行。公開先の事業者名・連絡先を確認する。「ホスト」下部のポリシーリンクから日英それぞれのページを開けることを確認する。
 - [ ] 署名済み AAB と IPA で通知、ペアリング、権限の拒否、デモ、鍵削除を確認。実機と掲載画像の相違、Play の SDK 一覧、iOS の APNs 本番 entitlement、プライバシー集計、ストア側の年齢・暗号・データ申告を確認する。
-- [ ] バージョン 0.2.0、ビルド番号 3 の重複がないか確認。送信前に権限と輸出申告を確認する。
+- [ ] バージョン 0.5.0、ビルド番号 9 の重複がないか確認。送信前に権限と輸出申告を確認する。
 - [ ] [TestFlight の自動送信条件](../07-mobile-store-release-guide.md#testflight-への自動送信)を確認。`IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA と API キー設定が揃うと、`upload-ios-testflight` は非ドラフト指定時に自動送信する。ドラフト指定時は手動実行で `upload_testflight=true` を選んだ場合だけ送信する。`publish-release` とは独立しており、macOS の公証状況に伴うドラフト化は送信条件に影響しない。
 - [ ] Xcode の Validate App、Play の事前チェック、[Apple 入力制限](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information/) を確認する。アイコンを再生成したときは全 18 枚を再度 `sips -g hasAlpha` で点検する。
