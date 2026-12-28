@@ -2521,6 +2521,32 @@ export async function startHarnessServer(options = {}) {
     safeSend(ws, reply);
   }
   function threadSummary(thread) {
+    const replies = new Set(
+      Object.values(state.items)
+        .filter(
+          (m) =>
+            m.threadId === thread.id &&
+            m.role === "assistant" &&
+            m.status === "complete" &&
+            m.text.trim(),
+        )
+        .map((m) => m.turnId),
+    );
+    const latest =
+      thread.status === "archived" || thread.id.startsWith("triage:")
+        ? null
+        : Object.values(state.turns)
+            .filter(
+              (t) =>
+                t.threadId === thread.id &&
+                replies.has(t.id) &&
+                t.status === "completed" &&
+                (thread.role === "chat" ||
+                  (thread.role === "worker"
+                    ? t.triggerKind === "user"
+                    : t.disposition !== "silent")),
+            )
+            .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))[0];
     const pendingInteractive =
       thread.status === "archived" || isHidden(thread)
         ? []
@@ -2528,6 +2554,8 @@ export async function startHarnessServer(options = {}) {
             Object.values(state.items).filter((item) => item.threadId === thread.id),
           );
     return {
+      latestReplyAt: latest?.endedAt ?? latest?.startedAt ?? null,
+      latestReplyTurnId: latest?.id ?? null,
       library: thread.library,
       repoId: thread.repoId ?? null,
       arenaGroupId: thread.arenaGroupId ?? null,
@@ -2917,6 +2945,7 @@ export async function startHarnessServer(options = {}) {
       if (!byProject.has(scope)) byProject.set(scope, []);
       byProject.get(scope).push(op);
       if (op.op === "project.upserted") projects.push(op.project);
+      if (op.op === "turn.upserted") changedThreads.add(op.turn.threadId);
       if (op.op === "thread.upserted") changedThreads.add(op.thread.id);
       if (op.op === "privilegedCommand.upserted") changedThreads.add(op.command.threadId);
       if (op.op === "permission.upserted") changedThreads.add(op.permission.threadId);

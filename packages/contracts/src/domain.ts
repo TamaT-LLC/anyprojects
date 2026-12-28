@@ -432,6 +432,8 @@ export function newConversation(
 }
 
 export interface ProjectThreadSummary {
+  readonly latestReplyAt?: number | null;
+  readonly latestReplyTurnId?: string | null;
   readonly repoId?: string | null;
   readonly additionalWriteRepoIds?: readonly string[];
   readonly arenaGroupId?: string | null;

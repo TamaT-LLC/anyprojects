@@ -286,6 +286,23 @@ function selectPreferredWorktrees(
   return worktrees;
 }
 
+function latestReplySql(th: string): string {
+  return `CASE WHEN ${th}.status <> 'archived' AND substr(${th}.id, 1, 7) <> 'triage:' THEN (
+    SELECT json_object('latestReplyAt', COALESCE(tu.ended_at, tu.started_at), 'latestReplyTurnId', tu.id)
+    FROM turns tu
+    WHERE tu.thread_id = ${th}.id AND tu.status = 'completed'
+      AND (${th}.role = 'chat'
+        OR (${th}.role = 'coordinator' AND COALESCE(json_extract(tu.attention_json, '$.disposition'), '') <> 'silent')
+        OR (${th}.role = 'worker' AND tu.trigger_kind = 'user'))
+      AND EXISTS (
+        SELECT 1 FROM messages m WHERE m.turn_id = tu.id
+          AND m.role = 'assistant' AND m.status = 'complete'
+          AND trim(m.text, char(9,10,11,12,13,32,12288)) <> ''
+      )
+    ORDER BY COALESCE(tu.ended_at, tu.started_at) DESC, tu.rowid DESC LIMIT 1
+  ) END AS latest_reply`;
+}
+
 function buildInterruptedByRestartSql(threadAlias: string): string {
   const col = threadAlias ? `${threadAlias}.` : "";
   return `CASE WHEN ${col}status = 'idle' AND EXISTS (
@@ -614,6 +631,7 @@ interface RawThreadSummaryRow extends LibraryRow {
   remind_at: number | null;
   conflict_thread_ids_json: string;
   updated_at: number;
+  latest_reply: string | null;
   interrupted_by_restart?: number;
 }
 
@@ -1784,13 +1802,13 @@ export class MainDb {
                    'idx_messages_streaming_thread',
                    'idx_messages_user_thread_ord',
                    'idx_tool_calls_running_thread',
-                   'idx_turns_thread_latest'
+                   'idx_turns_thread_latest','idx_messages_reply','idx_turns_reply'
                  )`,
             )
             .get() as { cnt: number } | undefined
         )?.cnt ?? 0,
       );
-      if (existingBoundedIndexes < 4) {
+      if (existingBoundedIndexes < 6) {
         this.writer.exec(`
           CREATE INDEX IF NOT EXISTS idx_messages_streaming_thread
             ON messages(thread_id) WHERE status = 'streaming';
@@ -1798,6 +1816,8 @@ export class MainDb {
             ON messages(thread_id, ordinal, id) WHERE role = 'user';
           CREATE INDEX IF NOT EXISTS idx_tool_calls_running_thread
             ON tool_calls(thread_id) WHERE status = 'running';
+          CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(turn_id) WHERE role='assistant' AND status='complete';
+          CREATE INDEX IF NOT EXISTS idx_turns_reply ON turns(thread_id, COALESCE(ended_at,started_at)) WHERE status='completed';
           CREATE INDEX IF NOT EXISTS idx_turns_thread_latest
             ON turns(thread_id, COALESCE(ordinal, -1), started_at);
         `);
@@ -4001,6 +4021,7 @@ export class MainDb {
         ...(surfaces.has(row.id) ? { pendingInteractive: surfaces.get(row.id) ?? [] } : {}),
         pendingElicitationCount: pendingElicitationCounts.get(row.id) ?? 0,
         conflictCount: countConflictIds(row.conflict_thread_ids_json),
+        ...(row.latest_reply ? JSON.parse(row.latest_reply) : {}),
         ...(row.interrupted_by_restart === 1 ? { interruptedByRestart: true } : {}),
         updatedAt: row.updated_at,
       });
@@ -4021,7 +4042,7 @@ export class MainDb {
             `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=threads.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                     read_only, remind_at, conflict_thread_ids_json, updated_at,
                     library_status, library_changed_at, library_version,
-                    ${buildInterruptedByRestartSql("threads")}
+                    ${buildInterruptedByRestartSql("threads")}, ${latestReplySql("threads")}
              FROM threads
              WHERE library_status = 'active'
              ORDER BY created_at ASC`,
@@ -4030,7 +4051,7 @@ export class MainDb {
             `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                     th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                     th.library_status, th.library_changed_at, th.library_version,
-                    ${buildInterruptedByRestartSql("th")}
+                    ${buildInterruptedByRestartSql("th")}, ${latestReplySql("th")}
              FROM threads th
              ${VISIBLE_THREAD_JOIN}
              WHERE ${VISIBLE_THREAD_WHERE}
@@ -4103,7 +4124,7 @@ export class MainDb {
         `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
-                ${buildInterruptedByRestartSql("th")}
+                ${buildInterruptedByRestartSql("th")}, ${latestReplySql("th")}
          FROM threads th
          ${VISIBLE_THREAD_JOIN}
          WHERE th.id = ? AND ${VISIBLE_THREAD_WHERE}`,
@@ -4138,7 +4159,7 @@ export class MainDb {
         `SELECT th.id, th.project_id, th.role, th.origin, th.title, th.preferred_engine, th.status, th.repo_id, th.additional_write_repo_ids_json, th.arena_group_id, th.preferred_model, th.routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                 th.read_only, th.remind_at, th.conflict_thread_ids_json, th.updated_at,
                 th.library_status, th.library_changed_at, th.library_version,
-                ${buildInterruptedByRestartSql("th")}
+                ${buildInterruptedByRestartSql("th")}, ${latestReplySql("th")}
          FROM threads th
          ${VISIBLE_THREAD_JOIN}
          WHERE th.id IN (SELECT value FROM json_each(?)) AND ${VISIBLE_THREAD_WHERE}

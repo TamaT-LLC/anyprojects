@@ -117,6 +117,7 @@ import { isLiveTurn } from "./running-turn.js";
 import { releaseSharedShikiResources } from "./shiki-client.js";
 import { createSpaceController } from "./space/controller.js";
 import type { createWorkspaceStore } from "./store.js";
+import { createUnreadReplies } from "./unread-replies.js";
 import {
   onboardingDisabledReason,
   type StartVerificationOnboarding,
@@ -501,6 +502,12 @@ function Workspace(props: {
   const desktopHostsSnapshot = pool?.snapshot ?? legacySnapshot;
   let composerAction: ((action: "compare" | "commands") => void) | undefined;
   const panels = createWorkspacePanels();
+  const replies = createUnreadReplies(store.state, props.runtime.hostId);
+  const sendPrompt = (input: Parameters<typeof wsClient.sendPrompt>[0]) => {
+    const result = wsClient.sendPrompt(input);
+    if (result.sent) replies.read(input.threadId, true);
+    return result;
+  };
   const [reviewProposals, setReviewProposals] = createSignal(false);
   const [verificationRequestId, setVerificationRequestId] = createSignal(0);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
@@ -1439,7 +1446,7 @@ function Workspace(props: {
     )
       return;
     const text = verificationPrompt(repositoryName(repo, repositories()), catalog, layer);
-    if (wsClient?.sendPrompt({ projectId: repo.projectId, threadId: coordinator.id, text }).sent)
+    if (sendPrompt({ projectId: repo.projectId, threadId: coordinator.id, text }).sent)
       handleSelectThread(coordinator.id);
   };
 
@@ -1710,10 +1717,7 @@ function Workspace(props: {
     if (!projectId || !threadId) {
       return false;
     }
-    return (
-      wsClient?.sendPrompt({ projectId, threadId, text, ...(attachments ? { attachments } : {}) })
-        .sent ?? false
-    );
+    return sendPrompt({ projectId, threadId, text, ...(attachments ? { attachments } : {}) }).sent;
   };
 
   const handleCancelTurn = (turnId: string) => {
@@ -2509,6 +2513,7 @@ function Workspace(props: {
               )}
             </Show>
             <LeftSidebar
+              unread={replies.unread()}
               spaceActive={space.open()}
               spaceAttention={space.attention()}
               spaceBlocking={space.queue().some((item) => item.priority < 3)}
@@ -2623,6 +2628,7 @@ function Workspace(props: {
               data-arena-status={space.open() ? undefined : selectedArena()?.status}
             >
               <WorkspaceHeader
+                otherUnread={replies.others()}
                 space={space}
                 focusedProjectName={store.state.projects[space.targetProjectId() ?? ""]?.name}
                 onFocusInSpace={() => {
@@ -2684,6 +2690,19 @@ function Workspace(props: {
                 <Match when={!selectedArena()}>
                   <div class="ap-chat-stage">
                     <ChatTimeline
+                      unread={replies.selected()}
+                      divider={replies.divider()}
+                      onView={(id, away) =>
+                        replies.view(
+                          id,
+                          panels.overlay() ||
+                            mobileHostsOpen() ||
+                            space.open() ||
+                            !!selectedArena() ||
+                            store.state.composingChat,
+                          away,
+                        )
+                      }
                       registerAction={(fn) => {
                         composerAction = fn;
                       }}
@@ -2942,7 +2961,7 @@ function Workspace(props: {
                   canSendPrompt={canSendSpacePrompt}
                   onSendPrompt={(projectId, threadId, text) =>
                     canSendSpacePrompt(projectId, threadId) &&
-                    (wsClient?.sendPrompt({ projectId, threadId, text }).sent ?? false)
+                    sendPrompt({ projectId, threadId, text }).sent
                   }
                   onCancelTurn={(projectId, threadId, turnId) => {
                     const turn = store.state.turns[turnId];
@@ -3132,7 +3151,7 @@ function Workspace(props: {
                   const coord = coordinatorThread();
                   if (
                     coord &&
-                    wsClient?.sendPrompt({
+                    sendPrompt({
                       projectId: store.state.projectId,
                       threadId: coord.id,
                       text: tr(
@@ -3217,6 +3236,8 @@ function Workspace(props: {
           </div>
 
           <MobileBottomNav
+            otherUnread={replies.others()}
+            selectedUnread={replies.selected()}
             activeTab={activeMobileNavTab()}
             attentionCount={activity().blockingAttention || activity().advisoryAttention}
             showHostsTab={mobileBridge !== null}
@@ -3432,9 +3453,7 @@ function Workspace(props: {
     </AttachmentHttpContext.Provider>
   );
   return (
-    <ResumeContext.Provider
-      value={createResumeActions(store, isWorkspaceCurrent, (input) => wsClient?.sendPrompt(input))}
-    >
+    <ResumeContext.Provider value={createResumeActions(store, isWorkspaceCurrent, sendPrompt)}>
       {workspace()}
     </ResumeContext.Provider>
   );

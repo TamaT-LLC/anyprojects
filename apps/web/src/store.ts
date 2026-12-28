@@ -1524,6 +1524,12 @@ export function createWorkspaceStore(
           ? null
           : (previous?.worktreeBranch ?? null);
     return {
+      ...(previous?.latestReplyAt != null
+        ? {
+            latestReplyAt: previous.latestReplyAt,
+            latestReplyTurnId: previous.latestReplyTurnId ?? null,
+          }
+        : {}),
       id: thread.id,
       projectId: thread.projectId,
       ...(thread.library ? { library: thread.library } : {}),

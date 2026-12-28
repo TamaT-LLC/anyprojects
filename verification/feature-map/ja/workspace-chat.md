@@ -4,6 +4,7 @@
 
 ## 機能の詳細
 
+- 未読行は `[data-unread]`、折りたたんだプロジェクトの未読件数は `[data-project-unread]` で確認する。件数を押すと最初の未読スレッドが開く。履歴を遡っているときは `[data-unread-jump]` で下端へ移動できる。最初の新着を示す `[data-unread-divider]` は送信またはスレッド切り替えまで残る。
 - 初回起動時または「新規チャット」を選んだ後に `main [data-welcome="true"] textarea[aria-label="Message"]` へ入力できる。最初の送信で履歴が作成される。選択中の会話は `main[data-thread-id]` で識別する。
 - 「新規プロジェクト」は名前だけで作成できる。フォルダごとに「リポジトリを追加」と「このフォルダを追加」を使い、「メインに設定」で Git リポジトリまたはローカルフォルダを既定にする。Worker はローカルフォルダを直接編集し、証拠タブにはパスとマニフェストの検証結果を表示する。例文は下書きに入る。目標を保存して「この目標を計画」で並行作業を依頼できる。
 - 全メッセージに `data-message-id`、`data-message-role`、`data-message-status` が付く。同じターン内で連続して完了したツールは展開可能な1行にまとめる。失敗、実行中、キャンセルのツールは個別に残す。権限があれば実行中に「ターンの停止」を使える。中断した空のメッセージは表示しない。中断、失敗、空のまま完了したターンには `button[data-turn-resume-button]` または `button[data-turn-retry-button]` のある復旧用バナーをその場に表示する。完了した Worker は `button[data-archive-worker]` で個別に、`button[data-cleanup-completed-workers]` でまとめてアーカイブできる。再起動で中断した待機中のスレッドには `"Interrupted"` を表示し、`"Idle"` とは区別する。発言を特定する属性は `[data-message-id]`。

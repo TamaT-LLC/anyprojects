@@ -921,6 +921,7 @@ import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/Le
       threadsById: Object.fromEntries([coord, ...archivedWorkers].map((t) => [t.id, t])),
       threadSummaries: {},
       arenas: [pastArena],
+      unread: new Set(["t-coord"]),
       selectedThreadId: "t-coord",
       selectedArenaId: null,
       visible: true,
@@ -951,6 +952,12 @@ import { LeftSidebar } from ${JSON.stringify(resolve(webRoot, "src/components/Le
 
     try {
       const nodes = mounted.nodes();
+      expect(
+        nodes.some(
+          (n) => n.props["data-unread"] === "true" && n.props["data-thread-id"] === "t-coord",
+        ),
+      ).toBe(true);
+      expect(nodes.some((n) => n.props["data-unread-badge"] === "true")).toBe(true);
       const workerToggle = nodes.find((n) => n.props["data-new-worker-toggle"] === "true");
       expect(workerToggle).toBeDefined();
       expect(mounted.textOf(workerToggle)).toBe("");

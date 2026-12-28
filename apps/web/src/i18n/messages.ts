@@ -1976,6 +1976,9 @@ export const en = {
   "Network mode": "Network mode",
   Never: "Never",
   New: "New",
+  "Create new": "New",
+  "New reply": "New reply",
+  "{p0} unread threads": "{p0} unread threads",
   "New chat": "New chat",
   "New chat in {p0}": "New chat in {p0}",
   "New local AnyProjects.app build detected on disk":
@@ -4615,7 +4618,10 @@ export const ja = {
   "Network Mode": "ネットワークモード",
   "Network mode": "ネットワークモード",
   Never: "未確認",
-  New: "新規",
+  New: "新着",
+  "Create new": "新規",
+  "New reply": "新着の返信",
+  "{p0} unread threads": "未読スレッド {p0} 件",
   "New chat": "新規チャット",
   "New chat in {p0}": "{p0} で新規チャット",
   "New local AnyProjects.app build detected on disk":

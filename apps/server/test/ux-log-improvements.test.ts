@@ -913,6 +913,84 @@ describe("UX log-driven improvements (server)", () => {
     }
   });
 
+  it("人間向けの完了返信だけを全件・単件・複数件のサマリーに含める", () => {
+    const dir = makeTempDir("anyp-reply-");
+    const db = new MainDb(join(dir, "main.db"));
+    try {
+      const sink = new EventSink(db);
+      let seq = 0;
+      const ctx = () => ({ commandId: `c-${++seq}`, nextId: () => `i-${++seq}`, now: 4000 + seq });
+      let state = createEmptyOrchestratorState();
+
+      const commit = (cmd: Parameters<typeof decide>[1]) => {
+        const c = ctx();
+        const res = decide(state, cmd, c);
+        sink.commit({
+          commandId: c.commandId,
+          commandType: cmd.type,
+          projectId: "p1",
+          events: res.events,
+          outboxEffects: res.outboxEffects,
+          now: c.now,
+        });
+        for (const ev of res.events) state = applyEventToState(state, ev);
+      };
+
+      commit({
+        type: "CreateProject",
+        projectId: "p1",
+        repoId: "r1",
+        primaryThreadId: "coord",
+        name: "P1",
+        rootPath: dir,
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      commit({
+        type: "CreateThread",
+        projectId: "p1",
+        repoId: "r1",
+        threadId: "w1",
+        role: "worker",
+        origin: "spawned",
+        title: "W1",
+        preferredEngine: "claude",
+        createWorktree: false,
+      });
+      commit({
+        type: "SendPrompt",
+        projectId: "p1",
+        threadId: "w1",
+        turnId: "t1",
+        userMessageId: "u1",
+        text: "work",
+      });
+
+      db.writer.exec(`UPDATE turns SET status='completed', ended_at=7000 WHERE id='t1';
+ INSERT INTO messages(id,thread_id,turn_id,role,status,text,ordinal,created_at) VALUES ('m','w1','t1','assistant','complete','ok',2,6500);`);
+      const reply = { latestReplyAt: 7000, latestReplyTurnId: "t1" };
+      expect(db.readAllThreadSummaries().w1).toMatchObject(reply);
+      expect(db.readThreadSummariesByIds(["w1"])[0]).toMatchObject(reply);
+      expect(db.readThreadSummariesByIds(["w1", "coord"]).find((s) => s.id === "w1")).toMatchObject(
+        reply,
+      );
+      db.writer.exec("UPDATE messages SET text='   ' WHERE id='m'");
+      expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
+      db.writer.exec(
+        "UPDATE messages SET text='ok' WHERE id='m';UPDATE turns SET trigger_kind='coordinator_steer' WHERE id='t1'",
+      );
+      expect(db.readAllThreadSummaries().w1?.latestReplyAt).toBeUndefined();
+      db.writer.exec(
+        `UPDATE turns SET thread_id='coord',trigger_kind='inbox',attention_json='{"disposition":"silent"}' WHERE id='t1';UPDATE messages SET thread_id='coord' WHERE turn_id='t1'`,
+      );
+      expect(db.readAllThreadSummaries().coord?.latestReplyAt).toBeUndefined();
+      db.writer.exec(`UPDATE turns SET attention_json='{"disposition":"briefing"}' WHERE id='t1'`);
+      expect(db.readAllThreadSummaries().coord).toMatchObject(reply);
+    } finally {
+      db.close();
+    }
+  });
   it("exposes interruptedByRestart in MainDb thread summaries for idle threads interrupted by graceful_shutdown", () => {
     const dir = makeTempDir("anyp-restart-flag-");
     const db = new MainDb(join(dir, "main.db"));

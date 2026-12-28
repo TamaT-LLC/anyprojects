@@ -940,6 +940,8 @@ CREATE INDEX IF NOT EXISTS idx_outbox_active_worktree_project
     AND effect_type IN ('CREATE_WORKTREE', 'REMOVE_WORKTREE', 'RUN_MERGE_TREE');
 CREATE INDEX IF NOT EXISTS idx_turns_thread_started
   ON turns(thread_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(turn_id) WHERE role='assistant' AND status='complete';
+CREATE INDEX IF NOT EXISTS idx_turns_reply ON turns(thread_id, COALESCE(ended_at,started_at)) WHERE status='completed';
 CREATE INDEX IF NOT EXISTS idx_turns_thread_latest
   ON turns(thread_id, COALESCE(ordinal, -1), started_at);
 CREATE INDEX IF NOT EXISTS idx_turns_engine_session
