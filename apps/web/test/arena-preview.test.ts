@@ -15,9 +15,15 @@ import {
   previewGeometry,
   previewUnavailableMessage,
   recordedChecks,
+  resolveSafeModel3DResourceUrl,
   scrollRatio,
 } from "../src/arena-preview.js";
-import { formatDataPreview, parseDelimitedTable } from "../src/components/ArenaPreviewRenderers.js";
+import {
+  formatDataPreview,
+  formatJsonLossless,
+  parseDelimitedTable,
+} from "../src/components/ArenaPreviewRenderers.js";
+import { createModel3DLoadingManager } from "../src/components/PreviewModel3D.js";
 import {
   collectNodes,
   getText,
@@ -374,12 +380,66 @@ describe("Arena preview parsers and renderers", () => {
     });
   });
 
-  it("pretty-prints valid JSON and preserves invalid JSON or other data formats", () => {
+  it("restricts 3D model resource URLs to same-origin preview assets, blob:, and safe data: URIs", () => {
+    const entryLocal = `http://${"a".repeat(32)}.localhost:43123/`;
+    const otherLocal = `http://${"b".repeat(32)}.localhost:43123/mesh.bin`;
+    const entryData = "data:model/gltf-binary;base64,Z2xURg==";
+
+    expect(resolveSafeModel3DResourceUrl("blob:http://127.0.0.1:5173/abc-123", entryLocal)).toBe(
+      "blob:http://127.0.0.1:5173/abc-123",
+    );
+    expect(resolveSafeModel3DResourceUrl("data:image/png;base64,YQ==", entryLocal)).toBe(
+      "data:image/png;base64,YQ==",
+    );
+    expect(
+      resolveSafeModel3DResourceUrl("data:application/octet-stream;base64,YQ==", entryData),
+    ).toBe("data:application/octet-stream;base64,YQ==");
+    expect(
+      resolveSafeModel3DResourceUrl("data:application/gltf-buffer;base64,YQ==", entryData),
+    ).toBe("data:application/gltf-buffer;base64,YQ==");
+    expect(resolveSafeModel3DResourceUrl(entryData, entryData)).toBe(entryData);
+    expect(resolveSafeModel3DResourceUrl(`${entryLocal}mesh.bin`, entryLocal)).toBe(
+      `${entryLocal}mesh.bin`,
+    );
+    expect(resolveSafeModel3DResourceUrl("mesh.bin", entryLocal)).toBe(`${entryLocal}mesh.bin`);
+
+    for (const blocked of [
+      "https://evil.test/model.bin",
+      "//evil.test/model.bin",
+      "http://127.0.0.1:43120/ws",
+      "http://localhost:43120/secret",
+      otherLocal,
+      "file:///etc/passwd",
+      "data:image/svg+xml;base64,PHN2Zy8+",
+      "data:text/html;base64,PHNjcmlwdD4=",
+    ]) {
+      expect(resolveSafeModel3DResourceUrl(blocked, entryLocal), blocked).toBe(null);
+      expect(resolveSafeModel3DResourceUrl(blocked, entryData), blocked).toBe(null);
+    }
+    expect(resolveSafeModel3DResourceUrl("mesh.bin", entryData)).toBe(null);
+
+    const { manager, hasBlockedResource } = createModel3DLoadingManager(entryLocal);
+    expect(hasBlockedResource()).toBe(false);
+    expect(manager.resolveURL(`${entryLocal}mesh.bin`)).toBe(`${entryLocal}mesh.bin`);
+    expect(hasBlockedResource()).toBe(false);
+    expect(() => manager.resolveURL("https://evil.test/exfil.png")).toThrow(
+      "External 3D model resource blocked",
+    );
+    expect(hasBlockedResource()).toBe(true);
+  });
+
+  it("pretty-prints valid JSON losslessly with depth bounds and preserves 64-bit ints & duplicate keys", () => {
     expect(formatDataPreview("json", '{"a":1,"b":[2]}')).toBe(
       '{\n  "a": 1,\n  "b": [\n    2\n  ]\n}',
     );
     expect(formatDataPreview("json", "{not-json")).toBe("{not-json");
     expect(formatDataPreview("yaml", "a: 1\nb: 2")).toBe("a: 1\nb: 2");
+    expect(formatJsonLossless('{"id":9007199254740993,"price":1.00}')).toBe(
+      '{\n  "id": 9007199254740993,\n  "price": 1.00\n}',
+    );
+    expect(formatJsonLossless('{"k":1,"k":2}')).toBe('{\n  "k": 1,\n  "k": 2\n}');
+    const deep = "[".repeat(1000) + "]".repeat(1000);
+    expect(formatJsonLossless(deep)).toBe(deep);
   });
 
   it("renders multi-format previews and MCP artifact fallbacks directly in SolidJS DOM without iframes", async () => {

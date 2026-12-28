@@ -2,8 +2,33 @@ import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { resolveSafeModel3DResourceUrl } from "../arena-preview.js";
 import { t as tr } from "../i18n/index.js";
 import { Button } from "./ui/index.js";
+
+export { resolveSafeModel3DResourceUrl };
+
+export interface Model3DLoadingManagerResult {
+  readonly manager: THREE.LoadingManager;
+  readonly hasBlockedResource: () => boolean;
+}
+
+export function createModel3DLoadingManager(entrySourceUrl: string): Model3DLoadingManagerResult {
+  let blocked = false;
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => {
+    const safe = resolveSafeModel3DResourceUrl(url, entrySourceUrl);
+    if (safe === null) {
+      blocked = true;
+      throw new Error("External 3D model resource blocked");
+    }
+    return safe;
+  });
+  return {
+    manager,
+    hasBlockedResource: () => blocked,
+  };
+}
 
 const TEXTURE_KEYS = [
   "map",
@@ -136,54 +161,59 @@ export default function PreviewModel3D(props: {
     });
     resize.observe(container);
 
-    const loader = new GLTFLoader();
-    loader.load(
-      props.url,
-      (gltf) => {
-        if (disposed) {
-          disposeObjectTree(gltf.scene);
-          return;
-        }
-        const root = gltf.scene;
-        const box = new THREE.Box3().setFromObject(root);
-        const size = box.getSize(new THREE.Vector3());
-        const center = box.getCenter(new THREE.Vector3());
-        root.position.set(-center.x, -box.min.y, -center.z);
-        scene.add(root);
-        loadedModel = root;
-        applyWireframe(root, wireframe());
+    const { manager } = createModel3DLoadingManager(props.url);
+    const loader = new GLTFLoader(manager);
+    try {
+      loader.load(
+        props.url,
+        (gltf) => {
+          if (disposed) {
+            disposeObjectTree(gltf.scene);
+            return;
+          }
+          const root = gltf.scene;
+          const box = new THREE.Box3().setFromObject(root);
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+          root.position.set(-center.x, -box.min.y, -center.z);
+          scene.add(root);
+          loadedModel = root;
+          applyWireframe(root, wireframe());
 
-        const sphere = new THREE.Box3().setFromObject(root).getBoundingSphere(new THREE.Sphere());
-        const radius = Math.max(sphere.radius, 0.25);
-        const gridSize = Math.max(4, Math.ceil(radius * 4));
-        grid.scale.setScalar(gridSize / 10);
+          const sphere = new THREE.Box3().setFromObject(root).getBoundingSphere(new THREE.Sphere());
+          const radius = Math.max(sphere.radius, 0.25);
+          const gridSize = Math.max(4, Math.ceil(radius * 4));
+          grid.scale.setScalar(gridSize / 10);
 
-        const fovRad = (camera.fov * Math.PI) / 180;
-        const dist = (radius / Math.sin(fovRad / 2)) * 1.15;
-        camera.near = Math.max(0.01, radius / 100);
-        camera.far = Math.max(100, dist * 10);
-        camera.updateProjectionMatrix();
+          const fovRad = (camera.fov * Math.PI) / 180;
+          const dist = (radius / Math.sin(fovRad / 2)) * 1.15;
+          camera.near = Math.max(0.01, radius / 100);
+          camera.far = Math.max(100, dist * 10);
+          camera.updateProjectionMatrix();
 
-        initialTarget.set(0, Math.max(size.y * 0.45, 0.1), 0);
-        initialPos.set(
-          initialTarget.x + dist * 0.65,
-          initialTarget.y + dist * 0.42,
-          initialTarget.z + dist * 0.72,
-        );
-        camera.position.copy(initialPos);
-        controls.target.copy(initialTarget);
-        controls.maxDistance = dist * 4;
-        controls.minDistance = radius * 0.25;
-        controls.update();
+          initialTarget.set(0, Math.max(size.y * 0.45, 0.1), 0);
+          initialPos.set(
+            initialTarget.x + dist * 0.65,
+            initialTarget.y + dist * 0.42,
+            initialTarget.z + dist * 0.72,
+          );
+          camera.position.copy(initialPos);
+          controls.target.copy(initialTarget);
+          controls.maxDistance = dist * 4;
+          controls.minDistance = radius * 0.25;
+          controls.update();
 
-        setStatus("ready");
-        draw();
-      },
-      undefined,
-      () => {
-        if (!disposed) setStatus("error");
-      },
-    );
+          setStatus("ready");
+          draw();
+        },
+        undefined,
+        () => {
+          if (!disposed) setStatus("error");
+        },
+      );
+    } catch {
+      if (!disposed) setStatus("error");
+    }
 
     onCleanup(() => {
       disposed = true;

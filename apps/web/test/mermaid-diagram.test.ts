@@ -58,6 +58,7 @@ it("終端への矢印とラベルを残す", () => {
 
 it("辺上にインライン定義されたノードとラベルを展開する", () => {
   const g = parseDiagram('flowchart LR\nA["Input"] -->|"parse"| B["Parse"]\nB --> C["Render"]');
+  expect(g.complete).toBe(true);
   expect(g.nodes.map((n) => [n.id, n.label])).toEqual([
     ["A", "Input"],
     ["B", "Parse"],
@@ -65,4 +66,32 @@ it("辺上にインライン定義されたノードとラベルを展開する"
   ]);
   expect(g.edges).toHaveLength(2);
   expect(g.edges[0]?.label).toBe("parse");
+});
+
+it("ひし形ノード、無向リンク、連結エッジを完全解析し、未対応構文では complete: false を返す", () => {
+  const g = parseDiagram(
+    "flowchart TD\nA[Start] --> B{Decision} -->|yes| C(Done)\nB --- D([Alt])\nD -.- E((End))",
+  );
+  expect(g.complete).toBe(true);
+  expect(g.unparsedLines).toBe(0);
+  expect(g.nodes.find((n) => n.id === "B")).toMatchObject({ label: "Decision", shape: "{" });
+  expect(g.edges.map((e) => [e.from, e.style, e.to, e.label])).toEqual([
+    ["A", "-->", "B", ""],
+    ["B", "-->", "C", "yes"],
+    ["B", "---", "D", ""],
+    ["D", "-.-", "E", ""],
+  ]);
+
+  const seq = parseDiagram("sequenceDiagram\nAlice->>Bob: Hello");
+  expect(seq.complete).toBe(false);
+  expect(seq.nodes).toHaveLength(0);
+
+  const partial = parseDiagram("flowchart TD\nA --> B\nunknownDirective foo bar");
+  expect(partial.complete).toBe(false);
+  expect(partial.unparsedLines).toBe(1);
+  expect(partial.nodes).toHaveLength(2);
+
+  // Verify bundled TLA+ and Lean charts remain complete: true
+  expect(load("tla/turn-outbox-recovery/out/chart.mmd").complete).toBe(true);
+  expect(load("lean/out/turn-contract/proof.mmd").complete).toBe(true);
 });

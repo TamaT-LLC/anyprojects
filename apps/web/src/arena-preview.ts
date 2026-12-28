@@ -31,6 +31,58 @@ export function isLocalPreviewConnection(
 }
 
 const PREVIEW_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:[1-9]\d{0,4}\/$/;
+const PREVIEW_ORIGIN_URL_RE = /^http:\/\/[0-9a-f]{32}\.localhost:([1-9]\d{0,4})(?:\/|$)/i;
+const SAFE_MODEL3D_DATA_RE =
+  /^data:(?:application\/(?:octet-stream|gltf-buffer)|image\/(?:png|jpeg|jpg|webp|gif|avif))(?:;[^,]*)?,/i;
+const MODEL3D_ENTRY_DATA_RE = /^data:model\/gltf(?:-binary|\+json);base64,[a-z0-9+/=]+$/i;
+const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+function validPreviewOriginUrl(url: string): URL | null {
+  const match = PREVIEW_ORIGIN_URL_RE.exec(url);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.username || parsed.password ? null : parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Restricts Three.js GLTFLoader sub-resource requests so untrusted .gltf/.glb
+ * models cannot trigger external, LAN, loopback-daemon, file:, or SVG/HTML fetches.
+ */
+export function resolveSafeModel3DResourceUrl(
+  resourceUrl: string,
+  entrySourceUrl: string,
+): string | null {
+  const trimmed = resourceUrl.trim();
+  if (!trimmed) return null;
+  if (/^blob:/i.test(trimmed)) return trimmed;
+  if (trimmed === entrySourceUrl && MODEL3D_ENTRY_DATA_RE.test(trimmed)) return trimmed;
+  if (SAFE_MODEL3D_DATA_RE.test(trimmed)) return trimmed;
+  if (/^data:/i.test(trimmed)) return null;
+  if (/^data:/i.test(entrySourceUrl.trim())) return null;
+
+  const entryUrl = validPreviewOriginUrl(entrySourceUrl.trim());
+  if (!entryUrl) return null;
+  if (trimmed.startsWith("//")) return null;
+  if (SCHEME_PREFIX_RE.test(trimmed)) {
+    const candidate = validPreviewOriginUrl(trimmed);
+    return candidate && candidate.origin === entryUrl.origin ? candidate.href : null;
+  }
+  try {
+    const resolved = new URL(trimmed, entryUrl);
+    if (resolved.origin !== entryUrl.origin || resolved.username || resolved.password) {
+      return null;
+    }
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
 // 親 CSP の frame-src では IPv6 リテラルを表現できないため、手入力でも許可しない。
 const LOCAL_APP_URL_RE = /^https?:\/\/(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1):\d+(?:\/|$)/i;
 const EXEC_TOOL_KIND_RE = /^(exec|execute|shell|bash|terminal|run_command)$/i;
@@ -62,7 +114,7 @@ function validPreviewUrl(url: unknown): boolean {
 function validUtf8Text(value: unknown, maxBytes: number): boolean {
   return (
     typeof value === "string" &&
-    value.length > 0 &&
+    value.trim().length > 0 &&
     value.length <= maxBytes &&
     !value.includes("\0") &&
     new TextEncoder().encode(value).length <= maxBytes

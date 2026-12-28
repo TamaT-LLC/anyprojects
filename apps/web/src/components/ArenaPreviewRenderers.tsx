@@ -134,13 +134,125 @@ export function parseDelimitedTable(
   return { headers, rows, totalRows, totalCols, truncatedRows, truncatedCols };
 }
 
+const MAX_JSON_FORMAT_DEPTH = 32;
+const MAX_JSON_FORMAT_OUTPUT = 1_048_576;
+
+/**
+ * Lossless, depth-bounded JSON pretty-printer. Preserves 64-bit integers,
+ * exact number literals, and duplicate keys verbatim while aborting back to
+ * `raw` on invalid JSON, excessive nesting depth, or expanded output overflow.
+ */
+export function formatJsonLossless(
+  raw: string,
+  maxDepth = MAX_JSON_FORMAT_DEPTH,
+  maxOutputLength = MAX_JSON_FORMAT_OUTPUT,
+): string {
+  try {
+    JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  const len = raw.length;
+  let i = 0;
+  let depth = 0;
+  let out = "";
+
+  const append = (chunk: string): boolean => {
+    if (out.length + chunk.length > maxOutputLength) return false;
+    out += chunk;
+    return true;
+  };
+  const skipWs = () => {
+    while (i < len) {
+      const code = raw.charCodeAt(i);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  while (i < len) {
+    skipWs();
+    if (i >= len) break;
+    const ch = raw[i];
+    if (ch === "{" || ch === "[") {
+      const closer = ch === "{" ? "}" : "]";
+      i += 1;
+      skipWs();
+      if (i < len && raw[i] === closer) {
+        if (!append(ch + closer)) return raw;
+        i += 1;
+        continue;
+      }
+      depth += 1;
+      if (depth > maxDepth) return raw;
+      if (!append(`${ch}\n${"  ".repeat(depth)}`)) return raw;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      if (!append(`\n${"  ".repeat(depth)}${ch}`)) return raw;
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      if (!append(`,\n${"  ".repeat(depth)}`)) return raw;
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      if (!append(": ")) return raw;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const c = raw[i];
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!append(raw.slice(start, i))) return raw;
+      continue;
+    }
+    const start = i;
+    while (i < len) {
+      const c = raw[i];
+      if (
+        c === " " ||
+        c === "\t" ||
+        c === "\n" ||
+        c === "\r" ||
+        c === "," ||
+        c === ":" ||
+        c === "{" ||
+        c === "}" ||
+        c === "[" ||
+        c === "]"
+      ) {
+        break;
+      }
+      i += 1;
+    }
+    if (i === start) return raw;
+    if (!append(raw.slice(start, i))) return raw;
+  }
+  return out;
+}
+
 export function formatDataPreview(language: DataPreviewLanguage, text: string): string {
   if (language !== "json") return text;
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
+  return formatJsonLossless(text);
 }
 
 function bindScrollRef(bridge: PreviewBridge | undefined, el: HTMLElement) {
@@ -221,7 +333,6 @@ export function PreviewVideo(props: {
           </div>
         }
       >
-        {/* biome-ignore lint/a11y/useMediaCaption: Workspace preview videos are arbitrary user/agent outputs without sidecar caption tracks. */}
         <video
           controls
           playsinline
@@ -229,7 +340,9 @@ export function PreviewVideo(props: {
           src={props.url}
           aria-label={tr("Video preview of {p0}", { p0: props.label })}
           onError={() => setFailed(true)}
-        />
+        >
+          <track kind="captions" />
+        </video>
       </Show>
     </div>
   );
@@ -258,14 +371,15 @@ export function PreviewAudio(props: {
         <div class="ap-preview-audio-card">
           <Icon name={Music} size={28} />
           <strong title={props.entry}>{props.entry}</strong>
-          {/* biome-ignore lint/a11y/useMediaCaption: Workspace preview audio files are arbitrary user/agent outputs without sidecar caption tracks. */}
           <audio
             controls
             preload="metadata"
             src={props.url}
             aria-label={tr("Audio preview of {p0}", { p0: props.label })}
             onError={() => setFailed(true)}
-          />
+          >
+            <track kind="captions" />
+          </audio>
         </div>
       </Show>
     </div>

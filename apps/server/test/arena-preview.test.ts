@@ -447,4 +447,114 @@ describe("local Arena artifacts", () => {
       localBad.close();
     }
   });
+
+  it("skips BOM-only empty text previews and sanitizes/inlines .gltf URIs safely", async () => {
+    const dir = (name: string) => {
+      const p = join(temp, "project", name);
+      mkdirSync(p, { recursive: true });
+      return p;
+    };
+    // 3-byte UTF-8 BOM only: must never emit text: "" or break sibling candidates
+    const bomOnly = dir("bom-only");
+    const bomFallback = dir("bom-fallback");
+    writeFileSync(join(bomOnly, "preview.md"), Buffer.from([0xef, 0xbb, 0xbf]));
+    writeFileSync(join(bomFallback, "preview.md"), Buffer.from([0xef, 0xbb, 0xbf]));
+    write(join(bomFallback, "preview.json"), '{"ok":true}');
+
+    const bomCandidates = [
+      { threadId: "bom-only", worktreePath: bomOnly },
+      { threadId: "bom-fallback", worktreePath: bomFallback },
+    ];
+    expect(await buildInlineArenaPreviews(bomCandidates)).toMatchObject([
+      { threadId: "bom-only", kind: "unavailable", reason: "unreadable" },
+      { threadId: "bom-fallback", kind: "data", language: "json", entry: "preview.json" },
+    ]);
+    const bomSession = new ArenaPreviewSession("req-bom", "arena", bomCandidates);
+    try {
+      expect(await bomSession.start()).toMatchObject([
+        { threadId: "bom-only", kind: "unavailable", reason: "unreadable" },
+        { threadId: "bom-fallback", kind: "data", language: "json", entry: "preview.json" },
+      ]);
+      expect(bomSession.port).toBe(null);
+    } finally {
+      bomSession.close();
+    }
+
+    // Inline .gltf: inlines local .bin and raster .png, blocks external/traversal/SVG URIs
+    const gltfOk = dir("gltf-ok");
+    write(
+      join(gltfOk, "preview/preview.gltf"),
+      JSON.stringify({
+        asset: { version: "2.0" },
+        buffers: [{ uri: "mesh.bin", byteLength: 4 }],
+        images: [{ uri: "tex.png" }],
+      }),
+    );
+    write(join(gltfOk, "preview/mesh.bin"), "BIN!");
+    write(join(gltfOk, "preview/tex.png"), "PNG!");
+    write(join(gltfOk, "preview/bad.svg"), "<svg/>");
+
+    const gltfExt = dir("gltf-ext");
+    write(
+      join(gltfExt, "preview/preview.gltf"),
+      JSON.stringify({
+        asset: { version: "2.0" },
+        buffers: [{ uri: "https://evil.test/steal.bin" }],
+      }),
+    );
+    const gltfSvgData = dir("gltf-svg-data");
+    write(
+      join(gltfSvgData, "preview/preview.gltf"),
+      JSON.stringify({
+        asset: { version: "2.0" },
+        images: [{ uri: "data:image/svg+xml;base64,PHN2Zy8+" }],
+      }),
+    );
+    const gltfTraversal = dir("gltf-traversal");
+    write(join(gltfTraversal, "secret.bin"), "SECRET");
+    write(
+      join(gltfTraversal, "preview/preview.gltf"),
+      JSON.stringify({
+        asset: { version: "2.0" },
+        buffers: [{ uri: "../secret.bin" }],
+      }),
+    );
+
+    const [okRes, extRes, svgDataRes, travRes] = await buildInlineArenaPreviews([
+      { threadId: "ok", worktreePath: gltfOk },
+      { threadId: "ext", worktreePath: gltfExt },
+      { threadId: "svg", worktreePath: gltfSvgData },
+      { threadId: "trav", worktreePath: gltfTraversal },
+    ]);
+    expect(okRes?.kind).toBe("model3d");
+    if (okRes?.kind !== "model3d" || !okRes.dataUrl) throw new Error("missing inlined gltf");
+    const decodedGltf = JSON.parse(
+      Buffer.from(okRes.dataUrl.split(",")[1] ?? "", "base64").toString("utf8"),
+    ) as { buffers: { uri: string }[]; images: { uri: string }[] };
+    expect(decodedGltf.buffers[0]?.uri).toBe("data:application/octet-stream;base64,QklOIQ==");
+    expect(decodedGltf.images[0]?.uri).toBe("data:image/png;base64,UE5HIQ==");
+    expect(extRes).toEqual({ threadId: "ext", kind: "unavailable", reason: "unreadable" });
+    expect(svgDataRes).toEqual({ threadId: "svg", kind: "unavailable", reason: "unreadable" });
+    expect(travRes).toEqual({ threadId: "trav", kind: "unavailable", reason: "unreadable" });
+
+    // Local .gltf server also blocks sibling .svg textures while allowing .bin and .png
+    const gltfLocal = new ArenaPreviewSession("req-gltf-local", "arena", [
+      { threadId: "ok", worktreePath: gltfOk },
+    ]);
+    try {
+      const [localGltf] = await gltfLocal.start();
+      if (localGltf?.kind !== "model3d") throw new Error("missing local gltf");
+      expect(await fetchAsset(localGltf.url, "/mesh.bin")).toMatchObject({
+        code: 200,
+        body: "BIN!",
+      });
+      expect(await fetchAsset(localGltf.url, "/tex.png")).toMatchObject({
+        code: 200,
+        body: "PNG!",
+      });
+      expect(await fetchAsset(localGltf.url, "/bad.svg")).toMatchObject({ code: 404 });
+    } finally {
+      gltfLocal.close();
+    }
+  });
 });

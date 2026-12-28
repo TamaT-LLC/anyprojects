@@ -112,6 +112,15 @@ export function MermaidDiagramView(props: {
             </div>
           </Show>
         </div>
+        <Show when={!graph().complete && viewMode() === "diagram"}>
+          <div class="px-3 pt-2">
+            <Notice tone="caution">
+              {tr(
+                "Some Mermaid statements are unsupported in this view. Switch to Source to inspect the full diagram.",
+              )}
+            </Notice>
+          </div>
+        </Show>
         <Show
           when={viewMode() === "diagram"}
           fallback={
@@ -167,6 +176,9 @@ export function MermaidDiagramView(props: {
               <For each={graph().edges}>
                 {(e) => {
                   const lit = () => focus() === e.from || focus() === e.to;
+                  const undirected = e.style === "---" || e.style === "===" || e.style === "-.-";
+                  const thick = e.style === "==>" || e.style === "===";
+                  const dashed = e.style === "-.->" || e.style === "-.-";
                   return (
                     <g opacity={focus() && !lit() ? 0.15 : 1}>
                       <title>{e.label}</title>
@@ -174,9 +186,9 @@ export function MermaidDiagramView(props: {
                         fill="none"
                         d={e.d}
                         stroke={lit() ? "var(--accent-fg)" : "var(--fg-subtle)"}
-                        stroke-width={lit() || e.style === "==>" ? 3 : 1.5}
-                        stroke-dasharray={e.style === "-.->" ? "6 5" : undefined}
-                        marker-end={`url(#${marker})`}
+                        stroke-width={lit() || thick ? 3 : 1.5}
+                        stroke-dasharray={dashed ? "6 5" : undefined}
+                        marker-end={undirected ? undefined : `url(#${marker})`}
                       />
                       <Show when={e.label && (lit() || graph().edges.length < 22)}>
                         <text
@@ -222,7 +234,7 @@ export function MermaidDiagramView(props: {
                       fill="var(--bg-raised)"
                     >
                       <Show
-                        when={n.shape === "{{"}
+                        when={n.shape === "{{" || n.shape === "{"}
                         fallback={
                           <rect
                             x={-n.w / 2}
@@ -233,9 +245,18 @@ export function MermaidDiagramView(props: {
                           />
                         }
                       >
-                        <polygon
-                          points={`${-n.w / 2},0 ${-n.w / 2 + 14},${-n.h / 2} ${n.w / 2 - 14},${-n.h / 2} ${n.w / 2},0 ${n.w / 2 - 14},${n.h / 2} ${-n.w / 2 + 14},${n.h / 2}`}
-                        />
+                        <Show
+                          when={n.shape === "{"}
+                          fallback={
+                            <polygon
+                              points={`${-n.w / 2},0 ${-n.w / 2 + 14},${-n.h / 2} ${n.w / 2 - 14},${-n.h / 2} ${n.w / 2},0 ${n.w / 2 - 14},${n.h / 2} ${-n.w / 2 + 14},${n.h / 2}`}
+                            />
+                          }
+                        >
+                          <polygon
+                            points={`0,${-n.h / 2} ${n.w / 2},0 0,${n.h / 2} ${-n.w / 2},0`}
+                          />
+                        </Show>
                       </Show>
                       <For each={n.lines}>
                         {(line, i) => (

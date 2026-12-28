@@ -571,7 +571,7 @@ async function discoverSite({
               continue;
             }
             const text = decodeVerifiedUtf8(body);
-            if (text === null) {
+            if (text === null || text.trim().length === 0) {
               reason = "unreadable";
               continue;
             }
@@ -664,7 +664,7 @@ async function discoverInline({
         }
         if (isTextClassification(info)) {
           const text = decodeVerifiedUtf8(artifact.body);
-          if (text === null) {
+          if (text === null || text.trim().length === 0) {
             reason = "unreadable";
             continue;
           }
@@ -755,7 +755,7 @@ function resolveAsset(site: HttpSite, url: string): string | null {
   if (site.kind === "model3d") {
     const ext = extname(path).toLowerCase();
     const type = CONTENT_TYPES.get(ext) ?? "";
-    if (ext !== ".bin" && !type.startsWith("image/")) return null;
+    if (ext !== ".bin" && !(type.startsWith("image/") && ext !== ".svg")) return null;
   }
   const dir = dirname(site.entry);
   // A root-level preview is not a license to traverse repository source.
@@ -1191,6 +1191,91 @@ async function inlineDocument(
   return parts.join("");
 }
 
+const GLTF_SAFE_BUFFER_DATA_RE = /^data:application\/(?:octet-stream|gltf-buffer)(?:;[^,]*)?,/i;
+const GLTF_SAFE_IMAGE_DATA_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|avif)(?:;[^,]*)?,/i;
+const GLTF_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+async function inlineGltfDocument(
+  site: Extract<HttpSite, { kind: "model3d" }>,
+  body: Buffer,
+  cancelled: () => boolean,
+): Promise<
+  | { readonly ok: true; readonly body: Buffer }
+  | { readonly ok: false; readonly reason: "unreadable" | "too-large" }
+> {
+  const text = decodeVerifiedUtf8(body);
+  if (text === null) return { ok: false, reason: "unreadable" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "unreadable" };
+  }
+  const doc = parsed as Record<string, unknown>;
+  let totalBytes = body.byteLength;
+  const sections: readonly [string, RegExp, boolean][] = [
+    ["buffers", GLTF_SAFE_BUFFER_DATA_RE, true],
+    ["images", GLTF_SAFE_IMAGE_DATA_RE, false],
+  ];
+  for (const [key, safeDataRe, isBuffer] of sections) {
+    const list = doc[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) return { ok: false, reason: "unreadable" };
+    for (const entry of list) {
+      if (cancelled()) return { ok: false, reason: "unreadable" };
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const item = entry as Record<string, unknown>;
+      if (item.uri === undefined) continue;
+      if (typeof item.uri !== "string") return { ok: false, reason: "unreadable" };
+      const uri = item.uri.trim();
+      if (!uri) return { ok: false, reason: "unreadable" };
+      if (/^data:/i.test(uri)) {
+        if (!safeDataRe.test(uri)) return { ok: false, reason: "unreadable" };
+        continue;
+      }
+      if (uri.startsWith("//") || GLTF_SCHEME_RE.test(uri)) {
+        return { ok: false, reason: "unreadable" };
+      }
+      let decodedUri: string;
+      try {
+        decodedUri = decodeURIComponent(uri);
+      } catch {
+        return { ok: false, reason: "unreadable" };
+      }
+      const localPath = LOCAL_PATH_RE.exec(decodedUri)?.[1];
+      if (!localPath) return { ok: false, reason: "unreadable" };
+      let file: string | null;
+      try {
+        file = resolveAsset(site, `/${localPath}`);
+      } catch {
+        return { ok: false, reason: "unreadable" };
+      }
+      if (!file) return { ok: false, reason: "unreadable" };
+      const ext = extname(file).toLowerCase();
+      const mime = CONTENT_TYPES.get(ext);
+      if (isBuffer) {
+        if (ext !== ".bin" || !mime) return { ok: false, reason: "unreadable" };
+      } else if (!mime?.startsWith("image/") || ext === ".svg") {
+        return { ok: false, reason: "unreadable" };
+      }
+      const read = await readArtifact(site.root, file, INLINE_LIMIT);
+      if (!read.ok) {
+        return { ok: false, reason: read.tooLarge ? "too-large" : "unreadable" };
+      }
+      const encoded = dataUrl(mime, read.body);
+      totalBytes += Buffer.byteLength(encoded, "utf8");
+      if (totalBytes > INLINE_LIMIT) return { ok: false, reason: "too-large" };
+      item.uri = encoded;
+    }
+  }
+  const serialized = Buffer.from(JSON.stringify(doc), "utf8");
+  if (serialized.byteLength > INLINE_LIMIT) return { ok: false, reason: "too-large" };
+  return { ok: true, body: serialized };
+}
+
 let inlineInFlight = 0;
 export async function buildInlineArenaPreviews(
   candidates: readonly Candidate[],
@@ -1246,12 +1331,21 @@ async function collectInlinePreviews(
           }
           result = { ...meta, kind: "site", srcdoc: payload };
         } else if (discovered.kind === "model3d") {
+          let payloadBody = body;
+          if (discovered.format === "gltf") {
+            const inlined = await inlineGltfDocument(discovered, body, cancelled);
+            if (!inlined.ok) {
+              results.push({ threadId, kind: "unavailable", reason: inlined.reason });
+              continue;
+            }
+            payloadBody = inlined.body;
+          }
           const mime = discovered.format === "glb" ? "model/gltf-binary" : "model/gltf+json";
           result = {
             ...meta,
             kind: "model3d",
             format: discovered.format,
-            dataUrl: dataUrl(mime, body),
+            dataUrl: dataUrl(mime, payloadBody),
           };
         } else {
           const mime =

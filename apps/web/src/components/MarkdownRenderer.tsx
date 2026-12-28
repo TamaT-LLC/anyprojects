@@ -781,9 +781,11 @@ function CodeBlockView(props: {
     const lang = props.lang.trim().toLowerCase();
     return !isStreamingOpen() && (lang === "mermaid" || lang === "mmd");
   });
-  const canRenderMermaid = createMemo(
-    () => isMermaid() && parseDiagram(props.code).nodes.length > 0,
-  );
+  const canRenderMermaid = createMemo(() => {
+    if (!isMermaid()) return false;
+    const diagram = parseDiagram(props.code);
+    return diagram.complete && diagram.nodes.length > 0;
+  });
   const [mermaidMode, setMermaidMode] = createSignal<"diagram" | "source">("diagram");
   createEffect(
     on(

@@ -899,6 +899,8 @@ export const en = {
   "3D model preview of {p0}": "3D model preview of {p0}",
   "Showing raw Mermaid source (diagram type is not rendered graphically).":
     "Showing raw Mermaid source (diagram type is not rendered graphically).",
+  "Some Mermaid statements are unsupported in this view. Switch to Source to inspect the full diagram.":
+    "Some Mermaid statements are unsupported in this view. Switch to Source to inspect the full diagram.",
   "{rows} rows · {cols} columns": "{rows} rows · {cols} columns",
   "Showing the first {rows} rows and {cols} columns.":
     "Showing the first {rows} rows and {cols} columns.",
@@ -3569,6 +3571,8 @@ export const ja = {
   "3D model preview of {p0}": "{p0} の 3D モデルプレビュー",
   "Showing raw Mermaid source (diagram type is not rendered graphically).":
     "Mermaid のソースをそのまま表示しています（この図種はグラフィック描画に未対応です）。",
+  "Some Mermaid statements are unsupported in this view. Switch to Source to inspect the full diagram.":
+    "一部の Mermaid 構文はこの表示では描画されません。全体を確認するには「ソース」に切り替えてください。",
   "{rows} rows · {cols} columns": "{rows} 行 · {cols} 列",
   "Showing the first {rows} rows and {cols} columns.":
     "先頭 {rows} 行・{cols} 列を表示しています。",
