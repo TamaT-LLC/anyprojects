@@ -596,6 +596,7 @@ describe("AnyProjectsDesktopShell", () => {
     const h = createHarness({ auto });
     try {
       await h.shell.start();
+      await h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState)?.({}, false);
       h.shell.setAvailableUpdate("2.0.0");
       expect(await h.shell.runUpdate()).toMatchObject({ outcome: "completed" });
       expect(h.windows[0]?.loadedUrls).toHaveLength(2);
@@ -863,6 +864,7 @@ describe("AnyProjectsDesktopShell", () => {
           hosts.map((host) => ({ ...host, phase: "error" as const })),
         );
         const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+        await setDraft?.({}, false);
         const shutdown = h.control.shutdown.bind(h.control);
         vi.spyOn(h.control, "shutdown").mockImplementation(async (params) => {
           await setDraft?.({}, true);
@@ -932,6 +934,9 @@ describe("AnyProjectsDesktopShell", () => {
       const win = h.windows[0];
       if (!win) throw new Error("missing window");
       const setDraft = h.ipcHandlers.get(DESKTOP_IPC_CHANNELS.setUnsavedDraftState);
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
+      expect(h.appliedUpdates).toEqual([]);
       await setDraft?.({}, true);
       await h.shell.checkUpdates(false);
       expect(auto.details.deferredReason).toBe("unsaved_drafts");
@@ -941,6 +946,11 @@ describe("AnyProjectsDesktopShell", () => {
       expect(auto.details.deferredReason).toBe("draft_check_failed");
       expect(h.appliedUpdates).toEqual([]);
       win.loading = false;
+      win.events.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      expect(await setDraft?.({ sender: {} }, false)).toMatchObject({ ok: false });
+      await h.shell.checkUpdates(false);
+      expect(auto.details.deferredReason).toBe("draft_check_failed");
+      await setDraft?.({ sender: win.webContents }, false);
       const loads = win.loadedUrls.length;
       run.mockImplementationOnce(async () => {
         await setDraft?.({}, true);

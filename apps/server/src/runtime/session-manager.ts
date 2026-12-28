@@ -4477,7 +4477,12 @@ export class SessionManager {
           command: {
             type: "RecordWorktreeCreated",
             projectId: request.projectId,
-            ...(pin ? { reviewTargetTreeHash: pin.reviewTargetTreeHash } : {}),
+            ...(pin
+              ? {
+                  reviewTargetTreeHash: pin.reviewTargetTreeHash,
+                  reviewTargetTurnId: pin.reviewTargetTurnId,
+                }
+              : {}),
             worktree,
           },
         });

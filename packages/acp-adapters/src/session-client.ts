@@ -2770,12 +2770,13 @@ export class AcpSessionClient {
               this.pendingRequests.delete(id);
               entry.onSettled?.();
               const now = Date.now();
+              const reason = options?.resetOnActivity
+                ? `No response from ${this.engine} for ${timeoutMs / 1000} seconds.`
+                : `ACP request "${method}" to ${this.engine} timed out after ${timeoutMs / 1000} seconds.`;
               reject(
                 classifyAcpError({
                   engine: this.engine,
-                  message: options?.resetOnActivity
-                    ? `No response from ${this.engine} for ${timeoutMs / 1000} seconds. elapsedSinceLastActivityMs=${now - (entry.lastActivityMs ?? startedMs)} totalElapsedMs=${now - startedMs}`
-                    : `ACP request "${method}" to ${this.engine} timed out after ${timeoutMs / 1000} seconds.`,
+                  message: `${reason} elapsedSinceLastActivityMs=${now - (entry.lastActivityMs ?? startedMs)} totalElapsedMs=${now - startedMs}`,
                   stderr: this.getStderr(),
                   timedOut: true,
                 }),

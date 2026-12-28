@@ -428,7 +428,7 @@ export class AnyProjectsDesktopShell {
   private updateTimer?: NodeJS.Timeout;
   private hiddenWindowUnloadTimer: NodeJS.Timeout | undefined;
   private readonly hiddenWindowUnloadMs: number | null;
-  private hasUnsavedRendererDrafts = false;
+  private hasUnsavedRendererDrafts: boolean | undefined;
   private readonly pendingWindowMessages = new Map<string, unknown>();
   private waitingForWindowLoad: BrowserWindowLike | null = null;
   private stopped = false;
@@ -676,12 +676,15 @@ export class AnyProjectsDesktopShell {
     };
     window.webContents.on?.("destroyed", clearAttention);
     window.webContents.on?.("did-start-navigation", (details) => {
-      if (details.isMainFrame && !details.isSameDocument) clearAttention();
+      if (this.window === window && details.isMainFrame && !details.isSameDocument) {
+        this.hasUnsavedRendererDrafts = undefined;
+        clearAttention();
+      }
     });
     this.loadedRendererUrl = null;
     this.lastBroadcastWindow = null;
     this.lastBroadcastStatus = null;
-    this.hasUnsavedRendererDrafts = false;
+    this.hasUnsavedRendererDrafts = undefined;
     this.clearPendingWindowMessages();
     this.loadRenderer(window, rendererUrl);
     if (hidden) window.hide();
@@ -693,6 +696,7 @@ export class AnyProjectsDesktopShell {
 
   private loadRenderer(window: BrowserWindowLike, rendererUrl: string): void {
     if (this.loadedRendererUrl === rendererUrl) return;
+    this.hasUnsavedRendererDrafts = undefined;
     this.loadedRendererUrl = rendererUrl;
     window.loadURL(rendererUrl).catch((error: unknown) => {
       this.logger.error(`failed to load renderer: ${describeError(error)}`);
@@ -738,7 +742,7 @@ export class AnyProjectsDesktopShell {
       this.loadedRendererUrl = null;
       this.lastBroadcastWindow = null;
       this.lastBroadcastStatus = null;
-      this.hasUnsavedRendererDrafts = false;
+      this.hasUnsavedRendererDrafts = undefined;
       this.clearPendingWindowMessages();
       targetWindow.destroy?.();
       this.logger.info("unloaded idle hidden window to reclaim memory");
@@ -1387,6 +1391,7 @@ export class AnyProjectsDesktopShell {
     if (relaunch && this.hasActiveRemoteConnections()) return "active_remote_host";
     if (!this.window || this.window.isDestroyed() || (!relaunch && !this.isLocalDisplayed()))
       return;
+    if (this.hasUnsavedRendererDrafts === undefined) return "draft_check_failed";
     if (this.hasUnsavedRendererDrafts) return "unsaved_drafts";
     try {
       if (this.window.webContents.isLoading?.()) return "draft_check_failed";
@@ -1574,7 +1579,16 @@ export class AnyProjectsDesktopShell {
     );
     ipcMain.handle(
       DESKTOP_IPC_CHANNELS.setUnsavedDraftState,
-      (_, hasUnsaved): DesktopActionResult => {
+      (event, hasUnsaved): DesktopActionResult => {
+        if (
+          !this.window ||
+          this.window.isDestroyed() ||
+          (event &&
+            typeof event === "object" &&
+            "sender" in event &&
+            event.sender !== this.window.webContents)
+        )
+          return { ok: false, message: "Inactive renderer" };
         if (typeof hasUnsaved !== "boolean") {
           return { ok: false, message: "Invalid draft state" };
         }

@@ -467,6 +467,7 @@ export interface ExpirePendingPermissionsCommand {
 
 export interface RecordWorktreeCreatedCommand {
   readonly reviewTargetTreeHash?: string;
+  readonly reviewTargetTurnId?: string | null;
   readonly type: "RecordWorktreeCreated";
   readonly projectId: string;
   readonly worktree: ThreadWorktreeInfo;

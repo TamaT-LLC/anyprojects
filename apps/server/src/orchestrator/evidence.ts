@@ -905,7 +905,7 @@ function resolveRunRoute(
 }
 
 export function buildReviewOutcome(
-  state: Pick<EvidenceStateView, "messages" | "turns">,
+  state: Pick<EvidenceStateView, "messages" | "turns" | "threads" | "verificationRuns">,
   thread: Thread,
   verdict: ReviewVerdict,
   last: RoutingOutcome | undefined,
@@ -919,10 +919,31 @@ export function buildReviewOutcome(
         b.startedAt - a.startedAt ||
         b.id.localeCompare(a.id),
     );
-  const turn = turns[0];
+  const reviewer = state.threads[verdict.reviewerThreadId]?.routing;
+  const pinned =
+    reviewer?.reviewOfThreadId === thread.id &&
+    reviewer.reviewTargetTreeHash === verdict.targetTreeHash
+      ? reviewer.reviewTargetTurnId
+      : undefined;
+  // 旧形式や検証起点のレビューでは、同じツリーを検証したターンを使う。
+  const targetId =
+    pinned !== undefined
+      ? pinned
+      : Object.values(state.verificationRuns)
+          .filter(
+            (run) =>
+              run.threadId === thread.id &&
+              run.turnId &&
+              (run.headTreeHash === verdict.targetTreeHash ||
+                run.mergedTreeHash === verdict.targetTreeHash),
+          )
+          .sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))[0]?.turnId;
+  const index = targetId === undefined ? 0 : turns.findIndex((t) => t.id === targetId);
+  const turn = turns[index];
   const taskTurnId =
-    turns.find((t) => t.triggerKind === "user" || t.triggerKind === "coordinator_steer")?.id ??
-    null;
+    (index < 0 ? [] : turns.slice(index)).find(
+      (t) => t.triggerKind === "user" || t.triggerKind === "coordinator_steer",
+    )?.id ?? null;
   const next =
     last?.finalReviewVerdict === "approve" &&
     last.targetTreeHash !== verdict.targetTreeHash &&
@@ -932,16 +953,18 @@ export function buildReviewOutcome(
   const cycle = prior?.reviewCycle?.number ?? (last?.reviewCycle?.number ?? 0) + 1;
   const rejected = prior?.reviewCycle?.rejectedTrees ?? [];
   if (
-    (verdict.verdict === "request_changes" && rejected.includes(verdict.targetTreeHash)) ||
-    (prior?.targetTreeHash === verdict.targetTreeHash &&
-      prior.finalReviewVerdict === verdict.verdict)
+    prior?.targetTreeHash === verdict.targetTreeHash &&
+    prior.finalReviewVerdict === verdict.verdict
   )
     return null;
   const route = resolveRunRoute(turn, thread);
   const actualModel =
-    latestReplyModel(state.messages, thread.id, turn?.id ?? null, route.engine) ?? route.model;
+    (turn ? latestReplyModel(state.messages, thread.id, turn.id, route.engine) : null) ??
+    route.model;
   const rejectedTrees =
-    verdict.verdict === "request_changes" ? [...rejected, verdict.targetTreeHash] : rejected;
+    verdict.verdict === "request_changes" && !rejected.includes(verdict.targetTreeHash)
+      ? [...rejected, verdict.targetTreeHash]
+      : rejected;
   return {
     id: `ro:review:${thread.id}:${cycle}`,
     source: "review",

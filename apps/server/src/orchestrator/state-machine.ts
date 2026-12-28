@@ -11094,6 +11094,7 @@ function decideCommand(
               ...thread.routing,
               reviewTargetSha: command.worktree.baseCommit,
               reviewTargetTreeHash: command.reviewTargetTreeHash,
+              reviewTargetTurnId: command.reviewTargetTurnId ?? null,
             },
           },
         });

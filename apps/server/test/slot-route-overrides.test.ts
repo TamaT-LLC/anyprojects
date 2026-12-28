@@ -24,7 +24,7 @@ import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
-import { buildRoutingOutcomeForRun } from "../src/orchestrator/evidence.js";
+import { buildReviewOutcome, buildRoutingOutcomeForRun } from "../src/orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../src/orchestrator/routing-recommendations.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 
@@ -1609,6 +1609,62 @@ describe("実際に動いたモデルごとの実績", () => {
     await review(h, worker, "again", "request_changes", "another");
     expect(outcome(h, second)?.reviewRejectCount).toBe(3);
     expect(outcome(h, first)?.reviewRejectCount).toBe(2);
+  });
+  it("同一ツリーの再差し戻しは件数を増やさず最終判定を更新する", async () => {
+    const { h, worker } = await withWorker();
+    await review(h, worker, "reject", "request_changes");
+    await review(h, worker, "ok", "approve");
+    await review(h, worker, "again", "request_changes");
+    expect(outcome(h, `ro:review:${worker}:1`)).toMatchObject({
+      finalReviewVerdict: "request_changes",
+      reviewRejectCount: 1,
+    });
+  });
+  it("検証なしでもレビュー開始時に固定したターンを使う", async () => {
+    const { h, worker } = await withWorker();
+    const runId = await complete(h, worker, ["gpt-5"]);
+    await complete(h, worker, ["gpt-6"]);
+    await review(h, worker, "pin", "approve", "snapshot");
+    const state = h.queue.getState();
+    const author = state.threads[worker],
+      reviewer = state.threads["reviewer"],
+      verdict = state.reviewVerdicts["pin"],
+      turnId = state.verificationRuns[runId]?.turnId;
+    if (!author?.routing || !reviewer || !verdict || !turnId)
+      throw new Error("レビューの準備に失敗");
+    const pinned = {
+      ...reviewer,
+      routing: {
+        ...author.routing,
+        reviewOfThreadId: worker,
+        reviewTargetTreeHash: "snapshot",
+        reviewTargetTurnId: turnId,
+      },
+    };
+    expect(
+      buildReviewOutcome(
+        { ...state, threads: { ...state.threads, reviewer: pinned }, verificationRuns: {} },
+        author,
+        verdict,
+        undefined,
+      ),
+    ).toMatchObject({ actualModel: "gpt-5", reviewCycle: { turnId } });
+  });
+  it("次のターン後に到着した承認を対象ツリーのモデルとサイクルに帰属させる", async () => {
+    const { h, worker } = await withWorker();
+    const first = await verify(h, worker, ["gpt-5"]);
+    const second = await complete(h, worker, ["gpt-6"]);
+    await review(h, worker, "first", "approve", "head");
+    await review(h, worker, "second", "approve", "next");
+    const runs = h.queue.getState().verificationRuns;
+    expect(outcome(h, `ro:review:${worker}:1`)).toMatchObject({
+      actualModel: "gpt-5",
+      reviewCycle: { turnId: runs[first.slice(3)]?.turnId },
+    });
+    expect(outcome(h, `ro:review:${worker}:2`)).toMatchObject({
+      actualModel: "gpt-6",
+      reviewCycle: { turnId: runs[second]?.turnId },
+    });
   });
   it("レビューだけの差し戻しと修正を同一サイクルに保存し検証率には含めない", async () => {
     const { h, worker } = await withWorker();

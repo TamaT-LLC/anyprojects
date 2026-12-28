@@ -131,6 +131,7 @@ export interface WorkerRoutingMetadata {
   readonly workClassReason?: string | null;
   readonly reviewTargetSha?: string;
   readonly reviewTargetTreeHash?: string;
+  readonly reviewTargetTurnId?: string | null;
   readonly reviewOfThreadId?: string | null;
   readonly reviewAuthorFamilies?: readonly ModelFamily[];
   readonly retryOfThreadId?: string | null;

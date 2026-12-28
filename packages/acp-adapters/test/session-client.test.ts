@@ -2792,6 +2792,15 @@ describe("AcpSessionClient", () => {
           /No response from antigravity for 0\.5 seconds\. elapsedSinceLastActivityMs=\d+ totalElapsedMs=\d+/,
         ),
       });
+      stdin.removeAllListeners("data");
+      const fixed = client
+        .newSession({ cwd: process.cwd(), timeoutMs: 500 })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await fixed).toMatchObject({
+        kind: "TimeoutError",
+        message: expect.stringContaining("elapsedSinceLastActivityMs=500 totalElapsedMs=500"),
+      });
     } finally {
       vi.useRealTimers();
     }

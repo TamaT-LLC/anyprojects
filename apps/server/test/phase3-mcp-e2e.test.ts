@@ -1850,6 +1850,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       expect(await resolveReviewTarget(q, service, { ...repo, rootPath: dir }, target.id)).toEqual({
         reviewTargetSha: target.latestCheckpointRef,
         reviewTargetTreeHash: git("rev-parse", "HEAD^{tree}"),
+        reviewTargetTurnId: null,
       });
     } finally {
       spy.mockRestore();
@@ -2014,6 +2015,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     const review = await spawnWorker("inspect", author);
     const route = () => q.getState().threads[review]?.routing;
     expect(q.getState().threads[review]?.status).toBe("queued");
+    expect(route()?.reviewTargetTurnId).toBe(q.getLatestTurnForThread(author)?.id);
     const first = route()?.reviewTargetSha;
     expect(first).toMatch(/^[a-f0-9]{40}$/);
     const wt = q.getState().worktrees[author];
@@ -2080,6 +2082,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await vi.waitFor(() => expect(route()?.reviewTargetSha).not.toBe(first), { timeout: 10000 });
     const updated = q.getState().worktrees[review];
     expect(updated?.baseCommit).toBe(route()?.reviewTargetSha);
+    expect(route()?.reviewTargetTurnId).toBe(q.getLatestTurnForThread(author)?.id);
     if (!updated) throw new Error("レビュー作業ツリーなし");
     expect(readFileSync(join(updated.worktreePath, "review-change.txt"), "utf8")).toBe(
       "final tree",
