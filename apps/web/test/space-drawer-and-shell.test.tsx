@@ -85,7 +85,7 @@ const [drafts,setDrafts]=createSignal({});
           createComponent(Show,{get when(){return drawer()},get children(){
             const interrupted=id=>store.state.threads[id]?.role==="worker"&&store.state.threads[id]?.status==="idle"&&store.state.threadSummaries[id]?.interruptedByRestart;
 return createComponent(ResumeContext.Provider,{value:{interrupted,canResume:interrupted,onResumeInterruptedThread:id=>calls.push(["resume",id])},get children(){
-return createComponent(SpaceThreadDrawer,{space,store,privileged:ws.privileged,onResolvePermission,
+return createComponent(SpaceThreadDrawer,{space,store,onView:(id,away)=>globalThis.testSpaceView?.(id,away),privileged:ws.privileged,onResolvePermission,
 getDraft:id=>drafts()[id]??"",setDraft:(id,value)=>setDrafts(d=>({...d,[id]:value})),hasAttachments:()=>false,
 canSendPrompt:()=>true,onSendPrompt:(...args)=>!!calls.push(["send",...args]),onCancelTurn:(...args)=>calls.push(["stop",...args]),
 onOpenCompare:id=>space.leaveForDetail(()=>store.selectArena(id),id),onOpenFull:()=>space.leaveForDetail(()=>store.selectArena(null))})}});
@@ -126,7 +126,10 @@ onOpenCompare:id=>space.leaveForDetail(()=>store.selectArena(id),id),onOpenFull:
           if (id === "\0icon") return "export const Icon=()=>null";
           if (id === `\0${entry}`) return source;
           return id === `\0${renderer}`
-            ? universalRendererSource.replace('kind: "element"', 'showModal(){},kind: "element"')
+            ? universalRendererSource.replace(
+                'kind: "element"',
+                'showModal(){},closest(){return globalThis.testSpaceScroll},kind: "element"',
+              )
             : null;
         },
       },
@@ -435,6 +438,42 @@ it.each([
   },
 );
 
+it("Spaceの過去ログ閲覧中に新着が届いても下端に戻るまで既読にしない", async () => {
+  const scroll = Object.assign(new EventTarget(), {
+    scrollTop: 0,
+    scrollHeight: 800,
+    clientHeight: 300,
+  });
+  const view = vi.fn();
+  Object.assign(scroll, { style: { removeProperty: vi.fn() } });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("getComputedStyle", () => ({ paddingTop: "0px", paddingBottom: "0px" }));
+  vi.stubGlobal("testSpaceScroll", scroll);
+  vi.stubGlobal("testSpaceView", view);
+  const { by, agent, store } = setup();
+  click(by("data-focus-in-space"));
+  agent("a");
+  await Promise.resolve();
+  scroll.scrollTop = 100;
+  scroll.dispatchEvent(new Event("scroll"));
+  expect(view).toHaveBeenLastCalledWith("a", true);
+  view.mockClear();
+  scroll.scrollHeight = 1000;
+  const summary = store.state.threadSummaries.a;
+  if (!summary) throw new Error("サマリーがありません");
+  store.applyThreadSummaries([{ ...summary, latestReplyAt: 20, latestReplyTurnId: "turn" }]);
+  await Promise.resolve();
+  expect(view).not.toHaveBeenCalledWith("a", false);
+  scroll.scrollTop = 700;
+  scroll.dispatchEvent(new Event("scroll"));
+  expect(view).toHaveBeenLastCalledWith("a", false);
+});
 it("Focus in Space、Host 別の Live / Eco、フロアの決裁禁止と全画面への復帰", () => {
   const values = new Map<string, string>();
   vi.stubGlobal("sessionStorage", {

@@ -744,18 +744,6 @@
   min-height: 34px;
   font-weight: 400;
 }
-[data-unread-divider]::before,
-[data-unread-divider]::after {
-  content: "";
-  flex: 1;
-  border-top: 1px solid var(--accent-border);
-}
-.ap-jump[data-unread-jump] {
-  color: var(--accent-fg);
-  border: 1px solid var(--accent-border);
-  background: var(--accent-surface);
-  gap: 0.375rem;
-}
 .ap-jump {
   display: flex;
   margin: 0 auto 8px;

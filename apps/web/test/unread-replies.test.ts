@@ -17,14 +17,74 @@ describe("返信の未読境界", () => {
       {
         baselineAt: 0,
         readByThread: Object.fromEntries(
-          Array.from({ length: 500 }, (_, i) => [`t${i}`, { at: i + 1, turnId: null }]),
+          Array.from({ length: 500 }, (_, i) => [`t${i}`, { at: i + 120, turnId: null }]),
         ),
       },
       "new",
       { at: 501, turnId: null },
+      new Map([["unseen", { at: 110, turnId: "other" }]]),
     );
+    expect(isUnread(reads, "unseen", { at: 110, turnId: "other" })).toBe(true);
     expect(Object.keys(reads.readByThread)).toHaveLength(500);
     expect(isUnread(reads, "t0", { at: 1, turnId: "old" })).toBe(false);
+  });
+  it("同じホストの別タブで既読をマージし、遮蔽解除と保存イベントを反映する", () => {
+    const win = new EventTarget();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { visibilityState: "visible", hasFocus: () => true }),
+    );
+    const data = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => data.get(k),
+      setItem: (k: string, v: string) => data.set(k, v),
+    });
+    const [at, reply] = createSignal(0);
+    const [covered, cover] = createSignal(true);
+    const state = {
+      epoch: "e",
+      selectedThreadId: "a",
+      timeline: {},
+      threadSummaries: Object.fromEntries(
+        ["a", "b", "c"].map((id) => [
+          id,
+          {
+            id,
+            role: "chat",
+            get latestReplyAt() {
+              return at();
+            },
+            latestReplyTurnId: id,
+          },
+        ]),
+      ),
+    } as unknown as WorkspaceStoreState;
+    const open = () =>
+      createRoot((dispose) => ({ dispose, r: createUnreadReplies(state, () => "h", covered) }));
+    const first = open(),
+      second = open();
+    try {
+      reply(10);
+      first.r.view("a", false, false);
+      first.r.drawer("b", false);
+      expect(first.r.unread().size).toBe(3);
+      cover(false);
+      first.r.view("a", false, false);
+      second.r.drawer("b", false);
+      const reload = open();
+      try {
+        expect([...reload.r.unread()]).toEqual(["c"]);
+      } finally {
+        reload.dispose();
+      }
+      win.dispatchEvent(Object.assign(new Event("storage"), { key: "anyprojects.unread.v2:h" }));
+      expect([...first.r.unread()]).toEqual(["c"]);
+    } finally {
+      first.dispose();
+      second.dispose();
+      vi.unstubAllGlobals();
+    }
   });
   it.each(["@chats", "project"])(
     "%s で非選択返信を受信し、窓外の既読・ライブ表示・Space・タイトルを同期する",
@@ -90,7 +150,9 @@ describe("返信の未読境界", () => {
         expect(r.selected()).toBe(false);
         select("a");
         complete(3);
-        r.drawer("b");
+        r.drawer("b", true);
+        expect(r.others()).toBe(true);
+        r.drawer("b", false);
         expect(r.others()).toBe(false);
         complete(4);
         expect(r.others()).toBe(true);

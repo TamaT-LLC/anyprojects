@@ -502,7 +502,17 @@ function Workspace(props: {
   const desktopHostsSnapshot = pool?.snapshot ?? legacySnapshot;
   let composerAction: ((action: "compare" | "commands") => void) | undefined;
   const panels = createWorkspacePanels();
-  const replies = createUnreadReplies(store.state, props.runtime.hostId);
+  const replies = createUnreadReplies(
+    store.state,
+    props.runtime.hostId,
+    () =>
+      !!pendingAuthGate() ||
+      mobileHostsOpen() ||
+      desktopHostsOpen() ||
+      tourOpen() ||
+      !!moveSource() ||
+      !!(canPreviewFile() && previewTarget()),
+  );
   const sendPrompt = (input: Parameters<typeof wsClient.sendPrompt>[0]) => {
     const result = wsClient.sendPrompt(input);
     if (result.sent) replies.read(input.threadId, true);
@@ -2697,7 +2707,6 @@ function Workspace(props: {
                         replies.view(
                           id,
                           panels.overlay() ||
-                            mobileHostsOpen() ||
                             space.open() ||
                             !!selectedArena() ||
                             store.state.composingChat,
@@ -2943,9 +2952,9 @@ function Workspace(props: {
               spaceActive={space.open()}
               spaceThreadDrawer={() => (
                 <SpaceThreadDrawer
-                  onView={(id) => {
+                  onView={(id, away) => {
                     if (space.open() && panels.right() && rightTab() === "thread")
-                      replies.drawer(id);
+                      replies.drawer(id, away);
                   }}
                   space={space}
                   store={store}

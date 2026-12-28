@@ -1289,7 +1289,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <>
                 <Show when={props.divider === itemId}>
                   <div data-unread-divider="true" class="flex items-center gap-2 py-2">
+                    <hr class="flex-1 ap-line-accent" />
                     <Badge tone="accent">{tr("New reply")}</Badge>
+                    <hr class="flex-1 ap-line-accent" />
                   </div>
                 </Show>
                 <MessageCard
@@ -3490,11 +3492,21 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 snapToBottom();
               }}
             >
-              <Show when={newBelow()} fallback={tr("Latest")}>
-                <span class="h-2 w-2 rounded-full bg-(--accent-fg)" />
-                {tr("New reply")}
+              <Show
+                when={newBelow()}
+                fallback={
+                  <>
+                    {tr("Latest")}
+                    <Icon name={ChevronDown} size={15} />
+                  </>
+                }
+              >
+                <Badge tone="accent" class="items-center gap-1.5">
+                  <span class="h-2 w-2 rounded-full bg-(--accent-fg)" />
+                  {tr("New reply")}
+                  <Icon name={ChevronDown} size={15} />
+                </Badge>
               </Show>
-              <Icon name={ChevronDown} size={15} />
             </button>
           </Show>
           <Show when={welcome()}>

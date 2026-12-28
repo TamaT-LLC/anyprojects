@@ -8,6 +8,8 @@ export interface Reply {
 }
 interface Reads {
   baselineAt: number;
+  evictedThrough?: number;
+  pending?: Record<string, number>;
   readByThread: Record<string, Reply>;
 }
 export function eligible(
@@ -33,13 +35,35 @@ export function eligible(
 }
 export function isUnread(reads: Reads, id: string, r: Reply) {
   const prev = reads.readByThread[id];
-  return r.at > (prev?.at ?? reads.baselineAt) && (!prev?.turnId || r.turnId !== prev.turnId);
+  const threshold = prev?.at ?? reads.pending?.[id] ?? reads.evictedThrough ?? reads.baselineAt;
+  return r.at > threshold && (!prev?.turnId || r.turnId !== prev.turnId);
 }
-export function remember(reads: Reads, id: string, r: Reply): Reads {
+export function remember(
+  reads: Reads,
+  id: string,
+  r: Reply,
+  latest: ReadonlyMap<string, Reply> = new Map(),
+): Reads {
   const entries = Object.entries(reads.readByThread).filter(([key]) => key !== id);
-  let baselineAt = reads.baselineAt;
-  while (entries.length >= 500) baselineAt = Math.max(baselineAt, entries.shift()?.[1].at ?? 0);
-  return { baselineAt, readByThread: { ...Object.fromEntries(entries), [id]: r } };
+  let evictedThrough = reads.evictedThrough ?? reads.baselineAt;
+  const pending = { ...reads.pending };
+  delete pending[id];
+  while (entries.length >= 500) {
+    const removed = entries.shift();
+    if (!removed) break;
+    evictedThrough = Math.max(evictedThrough, removed[1].at);
+    // 退避の境界を跨ぐ未読だけは元の判定位置を維持する。
+    for (const [key, reply] of latest) {
+      if (key !== id && reply.at <= evictedThrough && isUnread(reads, key, reply))
+        pending[key] = reads.readByThread[key]?.at ?? reads.pending?.[key] ?? reads.baselineAt;
+    }
+  }
+  return {
+    ...reads,
+    evictedThrough,
+    pending,
+    readByThread: { ...Object.fromEntries(entries), [id]: r },
+  };
 }
 function save(key: string, reads: Reads) {
   try {
@@ -48,7 +72,7 @@ function save(key: string, reads: Reads) {
     /* 保存不可でもメモリで継続 */
   }
 }
-export function initialize(key: string, replies: Iterable<Reply>): Reads {
+function loadReads(key: string): Reads | undefined {
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? "null");
     if (
@@ -63,6 +87,11 @@ export function initialize(key: string, replies: Iterable<Reply>): Reads {
   } catch {
     /* 初回と同じ扱い */
   }
+  return undefined;
+}
+export function initialize(key: string, replies: Iterable<Reply>): Reads {
+  const saved = loadReads(key);
+  if (saved) return saved;
   let baselineAt = 0;
   for (const r of replies) baselineAt = Math.max(baselineAt, r.at);
   const reads = { baselineAt, readByThread: {} };
@@ -72,7 +101,11 @@ export function initialize(key: string, replies: Iterable<Reply>): Reads {
 export function canRead(focused: boolean, visible: boolean, covered: boolean, away: boolean) {
   return focused && visible && !covered && !away;
 }
-export function createUnreadReplies(state: WorkspaceStoreState, host: () => string | null) {
+export function createUnreadReplies(
+  state: WorkspaceStoreState,
+  host: () => string | null,
+  obscured: () => boolean = () => false,
+) {
   const latest = createMemo(() => {
     const result = new Map<string, Reply>();
     for (const s of Object.values(state.threadSummaries)) {
@@ -101,11 +134,22 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
     const key = `anyprojects.unread.v2:${host() ?? "local"}`;
     if (!ready()) return;
     const [reads, set] = createSignal(untrack(() => initialize(key, latest().values())));
+    const sync = (event: StorageEvent) => {
+      if (event.key !== key) return;
+      const saved = loadReads(key);
+      if (saved) set(saved);
+    };
+    window.addEventListener("storage", sync);
+    onCleanup(() => window.removeEventListener("storage", sync));
     return {
       reads,
-      write(next: Reads) {
-        set(next);
+      write(id: string, reply: Reply) {
+        // 同じホストの別タブが保存した他スレッドの位置を引き継ぐ。
+        const base = loadReads(key) ?? reads();
+        const prev = base.readByThread[id];
+        const next = remember(base, id, prev && prev.at > reply.at ? prev : reply, latest());
         save(key, next);
+        set(next);
       },
     };
   });
@@ -140,7 +184,7 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
     if (sent || unread().has(id)) {
       const previous = s.reads().readByThread[id];
       const boundary = previous && previous.at > (reply?.at ?? 0) ? previous : reply;
-      s.write(remember(s.reads(), id, boundary ?? { at: s.reads().baselineAt, turnId: null }));
+      s.write(id, boundary ?? { at: s.reads().baselineAt, turnId: null });
     }
   }
   let watching: string | undefined;
@@ -151,12 +195,12 @@ export function createUnreadReplies(state: WorkspaceStoreState, host: () => stri
     return canRead(
       focused() && document.hasFocus(),
       document.visibilityState === "visible",
-      covered,
+      covered || obscured(),
       away,
     );
   }
-  function drawer(id: string) {
-    if (visible(false, false) && unread().has(id)) read(id);
+  function drawer(id: string, away: boolean) {
+    if (visible(false, away) && unread().has(id)) read(id);
   }
   function view(id: string, covered: boolean, away: boolean) {
     const s = session();
