@@ -414,7 +414,7 @@ export function PreviewMarkdown(props: {
 }) {
   return (
     <div
-      class="ap-result ap-scroll min-h-0 flex-1"
+      class="ap-scroll min-h-0 flex-1 overflow-auto p-5 ap-fill-panel ap-ink-default"
       data-preview-markdown="true"
       ref={(el) => bindScrollRef(props.bridge, el)}
     >
@@ -467,12 +467,15 @@ export function PreviewTable(props: {
           when={parsed().headers.length > 0}
           fallback={<p class="ap-preview-empty">{tr("Table is empty.")}</p>}
         >
-          <table class="ap-md-table w-full text-xs">
+          <table class="w-full border-separate border-spacing-0 text-left text-xs leading-relaxed tabular-nums ap-ink-default">
             <thead>
               <tr>
                 <For each={parsed().headers}>
                   {(header) => (
-                    <th scope="col" class="sticky top-0 z-10 ap-fill-raised">
+                    <th
+                      scope="col"
+                      class="sticky top-0 z-10 whitespace-nowrap border-b border-r px-3 py-2 text-left font-semibold align-bottom last:border-r-0 ap-fill-raised ap-line-subtle ap-ink-default"
+                    >
                       {header}
                     </th>
                   )}
@@ -481,10 +484,14 @@ export function PreviewTable(props: {
             </thead>
             <tbody>
               <For each={parsed().rows}>
-                {(row) => (
-                  <tr>
+                {(row, rowIndex) => (
+                  <tr class={rowIndex() % 2 === 1 ? "ap-fill-well" : "ap-fill-panel"}>
                     <For each={row}>
-                      {(cell) => <td class="whitespace-pre-wrap break-words">{cell}</td>}
+                      {(cell) => (
+                        <td class="max-w-md border-b border-r px-3 py-2 align-top whitespace-pre-wrap break-words last:border-r-0 ap-line-subtle ap-ink-default">
+                          {cell}
+                        </td>
+                      )}
                     </For>
                   </tr>
                 )}

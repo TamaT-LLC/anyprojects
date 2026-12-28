@@ -268,7 +268,7 @@ export function ArenaPreview(props: {
             </Match>
             <Match when={item.kind === "artifacts"}>
               <div
-                class="ap-result ap-scroll flex min-h-0 flex-1 flex-col gap-3"
+                class="ap-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-5 ap-fill-panel ap-ink-default"
                 data-preview-artifacts="true"
                 ref={(el) => {
                   const handle = props.bridge.bindScrollable(el);
