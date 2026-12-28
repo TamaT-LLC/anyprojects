@@ -1292,7 +1292,6 @@ function Workspace(props: {
     const ctx = store.state.authContext;
     return (
       !!store.state.projectId &&
-      store.state.projectId !== CHAT_SCOPE &&
       mobileActiveHostId() !== DEMO_HOST_ID &&
       (ctx.mode === "local"
         ? mobileBridge === null
@@ -2908,6 +2907,8 @@ function Workspace(props: {
                           handleBatchResolvePermissions(ids, "approved");
                         }}
                         repositories={repositories()}
+                        pulls={Object.values(store.state.prs).flat()}
+                        onPreviewFile={canPreviewFile() ? setPreviewTarget : undefined}
                         arena={arena()}
                         requestHtmlArtifact={wsClient.requestHtmlArtifact}
                         threads={store.state.threads}

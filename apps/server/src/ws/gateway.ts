@@ -3878,9 +3878,7 @@ export class WsGateway {
           client.subscribed &&
           client.projectId === projectId &&
           action.projectId === projectId &&
-          projectId !== CHAT_SCOPE &&
-          current &&
-          !isHidden(current) &&
+          (projectId === CHAT_SCOPE || (Boolean(current) && !isHidden(current))) &&
           (ctx.mode === "local" ? client.deliveryTransport === "local" : canReadRemote())
         );
       };
@@ -5986,7 +5984,6 @@ export class WsGateway {
     return (
       client.subscribed &&
       client.projectId === projectId &&
-      projectId !== CHAT_SCOPE &&
       (ctx.mode === "local"
         ? client.deliveryTransport === "local"
         : client.deliveryTransport === "e2ee" &&

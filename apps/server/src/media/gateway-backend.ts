@@ -207,11 +207,10 @@ export function createMediaGatewayBackend(deps: MediaGatewayBackendDeps): MediaG
         const state = getState();
         if (
           (authContext.mode !== "local" && authContext.scope !== "full") ||
-          !Object.hasOwn(state.projects, target.projectId) ||
-          target.projectId === CHAT_SCOPE
+          (target.projectId !== CHAT_SCOPE && !Object.hasOwn(state.projects, target.projectId))
         )
           return forbidden;
-        if (isHidden(state.projects[target.projectId]))
+        if (target.projectId !== CHAT_SCOPE && isHidden(state.projects[target.projectId]))
           return { ok: false, code: "HIDDEN", message: "Project is hidden" };
         const result = await readProjectFile(
           state,

@@ -115,6 +115,23 @@ describe("Arena preview boundaries", () => {
         dataUrl: "data:audio/mpeg;base64,YQ==",
       }),
     ).toBe(true);
+    for (const [entry, mime] of [
+      ["preview.flac", "audio/flac"],
+      ["preview.opus", "audio/ogg"],
+      ["preview.aac", "audio/aac"],
+      ["preview.aiff", "audio/aiff"],
+      ["preview.weba", "audio/webm"],
+    ] as const) {
+      expect(
+        isPreviewResult({
+          ...sample,
+          kind: "audio",
+          entry,
+          url: undefined,
+          dataUrl: `data:${mime};base64,YQ==`,
+        }),
+      ).toBe(true);
+    }
     expect(
       isPreviewResult({
         ...sample,
@@ -835,6 +852,14 @@ describe("Arena preview parsers and renderers", () => {
               availability: "available",
             } satisfies MediaArtifact,
           ],
+        },
+      },
+      {
+        result: { threadId: "a", kind: "unavailable", reason: "missing" },
+        expectTag: "h2",
+        expectText: "Chat reply",
+        extra: {
+          chatOutput: "# Candidate Answer\n\nHere is the detailed analysis.",
         },
       },
     ];

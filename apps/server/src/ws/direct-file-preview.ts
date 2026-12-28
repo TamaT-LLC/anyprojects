@@ -3,6 +3,7 @@ import type { BigIntStats } from "node:fs";
 import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import {
+  CHAT_SCOPE,
   type FilePreviewAction,
   type FilePreviewResult,
   isHidden,
@@ -80,7 +81,7 @@ async function resolveTarget(
     const coordinator = slot.startsWith("coordinator-ro-");
     const tree = trees.find((t) => rootName(t.worktreePath) === managed + slot);
     if (coordinator || !(await exists(path))) {
-      const owner = state.threads[slot];
+      const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
       const repoId = coordinator
         ? slot.slice("coordinator-ro-".length)
         : (tree?.repoId ?? (owner?.projectId === projectId ? owner.repoId : undefined));
@@ -97,6 +98,60 @@ async function resolveTarget(
       return { root: rootName(root), relativePath, threadId };
     }
     if (!tree || isHidden(state.threads[tree.threadId])) return missing;
+  }
+  const workspaces = dataDir && `${normalizeDrivePath(join(dataDir, "workspaces", projectId))}/`;
+  if (workspaces && path.startsWith(workspaces)) {
+    const [slot, ...parts] = path.slice(workspaces.length).split("/");
+    if (!slot || !parts.length) return missing;
+    const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+    if (!owner || owner.projectId !== projectId || isHidden(owner)) return missing;
+    return {
+      root: rootName(join(dataDir, "workspaces", projectId, slot)),
+      relativePath: parts.join("/"),
+      threadId: slot,
+    };
+  }
+  const chats = dataDir && `${normalizeDrivePath(join(dataDir, "chats"))}/`;
+  if (chats && path.startsWith(chats)) {
+    const [slot, sub, ...parts] = path.slice(chats.length).split("/");
+    if (!slot || sub !== "workspace" || !parts.length) return missing;
+    const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+    if (owner?.role !== "chat" || owner.projectId !== projectId || isHidden(owner)) return missing;
+    return {
+      root: rootName(join(dataDir, "chats", slot, "workspace")),
+      relativePath: parts.join("/"),
+      threadId: slot,
+    };
+  }
+  const projectWorkspaces =
+    dataDir &&
+    projectId !== CHAT_SCOPE &&
+    `${normalizeDrivePath(join(dataDir, "projects", projectId))}/`;
+  if (projectWorkspaces && path.startsWith(projectWorkspaces)) {
+    const [bucket, ...rest] = path.slice(projectWorkspaces.length).split("/");
+    if (bucket === "workspace" && rest.length > 0) {
+      const coordinator = Object.values(state.threads).find(
+        (t) => t.projectId === projectId && t.role === "coordinator" && !isHidden(t),
+      );
+      if (!coordinator) return missing;
+      return {
+        root: rootName(join(dataDir, "projects", projectId, "workspace")),
+        relativePath: rest.join("/"),
+        threadId: coordinator.id,
+      };
+    }
+    if (bucket === "workers") {
+      const [slot, ...parts] = rest;
+      if (!slot || !parts.length) return missing;
+      const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+      if (!owner || owner.projectId !== projectId || isHidden(owner)) return missing;
+      return {
+        root: rootName(join(dataDir, "projects", projectId, "workers", slot)),
+        relativePath: parts.join("/"),
+        threadId: slot,
+      };
+    }
+    return missing;
   }
   const roots = [
     ...trees
@@ -173,7 +228,11 @@ export async function readDirectFilePreview(
       artifact: result.artifact,
       target: { kind: "project_file", projectId: action.projectId, path: action.path },
     };
-  if (result.kind === "unavailable" && result.reason === "outside_project") {
+  if (
+    result.kind === "unavailable" &&
+    result.reason === "outside_project" &&
+    action.projectId !== CHAT_SCOPE
+  ) {
     const artifact = db?.findAvailableProjectMedia(action.projectId, basename(action.path));
     if (artifact)
       return { kind: "media", artifact, target: { kind: "artifact", artifactId: artifact.id } };

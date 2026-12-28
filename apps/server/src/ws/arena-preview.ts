@@ -46,12 +46,24 @@ const ENTRY_POINTS = [
   // 4. Audio
   "preview.mp3",
   "preview.wav",
+  "preview.flac",
   "preview.ogg",
+  "preview.opus",
   "preview.m4a",
+  "preview.aac",
+  "preview.aiff",
+  "preview.aif",
+  "preview.weba",
   "preview/preview.mp3",
   "preview/preview.wav",
+  "preview/preview.flac",
   "preview/preview.ogg",
+  "preview/preview.opus",
   "preview/preview.m4a",
+  "preview/preview.aac",
+  "preview/preview.aiff",
+  "preview/preview.aif",
+  "preview/preview.weba",
   // 5. 3D Models
   "preview.glb",
   "preview.gltf",
@@ -111,8 +123,15 @@ const CONTENT_TYPES = new Map(
     ".mov": "video/quicktime",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
+    ".flac": "audio/flac",
     ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
     ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+    ".aifc": "audio/aiff",
+    ".weba": "audio/webm",
     ".glb": "model/gltf-binary",
     ".gltf": "model/gltf+json",
     ".bin": "application/octet-stream",
@@ -134,7 +153,7 @@ const CONTENT_TYPES = new Map(
 
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
-const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 const MAX_MODEL3D_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
 const MAX_DIAGRAM_PREVIEW_BYTES = 256 * 1024;
@@ -167,8 +186,15 @@ const HTML_SUBASSET_EXTS = new Set([
   ".mov",
   ".mp3",
   ".wav",
+  ".flac",
   ".ogg",
+  ".opus",
   ".m4a",
+  ".aac",
+  ".aif",
+  ".aiff",
+  ".aifc",
+  ".weba",
   ".wasm",
   ".json",
   ".glb",
@@ -176,12 +202,27 @@ const HTML_SUBASSET_EXTS = new Set([
   ".bin",
 ]);
 const ROOT_HTML_ASSET_ALLOWED_RE =
-  /^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|preview\.(?:json|wasm|glb|gltf)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a)$)/i;
+  /^(?:(?:assets|static|css|js|images|fonts|media)\/|(?:styles?|main|index|app|script|preview)\.(?:css|m?js)$|preview\.(?:json|wasm|glb|gltf)$|[^/]+\.(?:png|webp|gif|ico|jpe?g|avif|svg|mp4|webm|mov|mp3|wav|flac|ogg|opus|m4a|aac|aiff?|aifc|weba)$)/i;
 const DOCTYPE_PREFIX_RE = /^(\s*(?:<!doctype\s+[^>]*>)?)/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
 const RANGE_HEADER_RE = /^bytes=(\d*)-(\d*)$/i;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
-const MEDIA_STREAM_EXTS = new Set([".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".m4a"]);
+const MEDIA_STREAM_EXTS = new Set([
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".mp3",
+  ".wav",
+  ".flac",
+  ".ogg",
+  ".opus",
+  ".m4a",
+  ".aac",
+  ".aif",
+  ".aiff",
+  ".aifc",
+  ".weba",
+]);
 let listening = 0;
 
 interface Candidate {
@@ -289,8 +330,15 @@ function classifyEntry(entry: string): EntryClassification {
       return { kind: "video" };
     case ".mp3":
     case ".wav":
+    case ".flac":
     case ".ogg":
+    case ".opus":
     case ".m4a":
+    case ".aac":
+    case ".aif":
+    case ".aiff":
+    case ".aifc":
+    case ".weba":
       return { kind: "audio" };
     case ".glb":
       return { kind: "model3d", format: "glb" };

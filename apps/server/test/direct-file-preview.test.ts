@@ -2,6 +2,7 @@ import { type FileHandle, mkdir, mkdtemp, open, rm, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CHAT_SCOPE,
   isFilePreviewAction,
   isFilePreviewResult,
   MAX_DIRECT_FILE_PREVIEW_BYTES,
@@ -9,6 +10,7 @@ import {
   type Turn,
 } from "@anyprojects/contracts";
 import { expect, it, vi } from "vitest";
+import { detectVerifiedMediaMime } from "../src/media/magic-mime.js";
 import { readDirectFilePreview, readProjectFile } from "../src/ws/direct-file-preview.js";
 
 it("プロジェクト境界、機密ファイル、UTF-8、行ウィンドウ、過去リンクを検証する", async () => {
@@ -314,5 +316,192 @@ it("非 Git フォルダではアーカイブ・ゴミ箱を含む書き込み W
     }
   } finally {
     await rm(rootPath, { recursive: true, force: true });
+  }
+});
+
+it("拡張音声フォーマットのマジックバイト検証と非 Git ワークスペース・@chats のプレビュー境界を検証する", async () => {
+  // Magic-byte verification for studio & web audio formats
+  const flacHeader = Buffer.from("fLaC\x00\x00\x00\x22");
+  const opusHeader = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+  // MPEG-4 ADTS sync: 0xFF 0xF1 (ID=0, layer=00, protection=1), profile+44.1kHz(idx=4)+ch, frameLen=16
+  const adtsHeader = Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x02, 0x00, 0xfc]);
+  const adifHeader = Buffer.from("ADIF\x00\x00\x00\x00");
+  const aiffHeader = Buffer.from("FORM\x00\x00\x00\x10AIFF");
+  const aifcHeader = Buffer.from("FORM\x00\x00\x00\x10AIFC");
+  const rf64WavHeader = Buffer.from("RF64\xff\xff\xff\xffWAVEfmt ", "latin1");
+  const webmAudioHeader = Buffer.from([
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
+  ]);
+  const mp2Header = Buffer.from([0xff, 0xfd, 0x90, 0x00]); // MPEG-1 Layer II sync
+
+  expect(detectVerifiedMediaMime(flacHeader, "stem.flac")?.mimeType).toBe("audio/flac");
+  expect(detectVerifiedMediaMime(opusHeader, "voice.opus")?.mimeType).toBe("audio/ogg");
+  expect(detectVerifiedMediaMime(adtsHeader, "track.aac")?.mimeType).toBe("audio/aac");
+  expect(detectVerifiedMediaMime(adifHeader, "track.aac")?.mimeType).toBe("audio/aac");
+  expect(detectVerifiedMediaMime(aiffHeader, "master.aiff")?.mimeType).toBe("audio/aiff");
+  expect(detectVerifiedMediaMime(aifcHeader, "master.aifc")?.mimeType).toBe("audio/aiff");
+  expect(detectVerifiedMediaMime(rf64WavHeader, "long.wav")?.mimeType).toBe("audio/wav");
+  expect(detectVerifiedMediaMime(webmAudioHeader, "clip.weba")?.mimeType).toBe("audio/webm");
+  expect(detectVerifiedMediaMime(webmAudioHeader, "clip.webm")?.mimeType).toBe("video/webm");
+  expect(detectVerifiedMediaMime(mp2Header, "broadcast.mp3")?.mimeType).toBe("audio/mpeg");
+  // Extension mismatch & invalid ADTS frame length / sample rate rejected
+  expect(detectVerifiedMediaMime(flacHeader, "fake.wav")).toBeNull();
+  expect(
+    detectVerifiedMediaMime(Buffer.from([0xff, 0xf1, 0x3c, 0x80, 0x02, 0x00, 0xfc]), "bad.aac"),
+  ).toBeNull();
+  expect(
+    detectVerifiedMediaMime(Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x00, 0x60, 0xfc]), "short.aac"),
+  ).toBeNull();
+
+  // Workspace & @chats resolution with untrusted propagation and fail-closed checks
+  const data = await mkdtemp(join(tmpdir(), "preview-workspaces-"));
+  try {
+    const wsActive = join(data, "workspaces", "p1", "w-active");
+    const wsUntrusted = join(data, "workspaces", "p1", "w-untrusted");
+    const wsHidden = join(data, "workspaces", "p1", "w-hidden");
+    const wsOther = join(data, "workspaces", "p1", "w-other");
+    const chatWs = join(data, "chats", "chat-1", "workspace");
+    await mkdir(wsActive, { recursive: true });
+    await mkdir(wsUntrusted, { recursive: true });
+    await mkdir(wsHidden, { recursive: true });
+    await mkdir(wsOther, { recursive: true });
+    await mkdir(chatWs, { recursive: true });
+
+    await writeFile(join(wsActive, "mix.flac"), flacHeader);
+    await writeFile(join(wsUntrusted, "mix.flac"), flacHeader);
+    await writeFile(join(wsHidden, "mix.flac"), flacHeader);
+    await writeFile(join(wsOther, "mix.flac"), flacHeader);
+    await writeFile(join(chatWs, "voice.opus"), opusHeader);
+
+    const baseThread = (id: string, overrides: Partial<Thread> = {}): Thread => ({
+      id,
+      projectId: "p1",
+      repoId: null,
+      role: "worker",
+      origin: "arena",
+      title: id,
+      status: "completed",
+      arenaGroupId: null,
+      parentThreadId: null,
+      forkFromSeq: null,
+      preferredEngine: "codex",
+      preferredModel: null,
+      preferredEffort: null,
+      remindAt: null,
+      finishSummary: null,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 2,
+      ...overrides,
+    });
+
+    const untrustedTurn: Turn = {
+      id: "t-untrusted",
+      threadId: "w-untrusted",
+      engineSessionId: null,
+      triggerKind: "subscription",
+      trustLevel: "untrusted",
+      status: "completed",
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: null,
+      errorDetail: null,
+      startedAt: 1,
+      endedAt: 2,
+    };
+
+    const state = {
+      repositories: {},
+      worktrees: {},
+      threads: {
+        "w-active": baseThread("w-active"),
+        "w-untrusted": baseThread("w-untrusted"),
+        "w-hidden": baseThread("w-hidden", {
+          library: { status: "archived", version: 1, changedAt: 5 },
+        }),
+        "w-other": baseThread("w-other", { projectId: "p2" }),
+        "chat-1": baseThread("chat-1", {
+          projectId: CHAT_SCOPE,
+          role: "chat",
+          origin: "primary",
+        }),
+      },
+      turns: { "t-untrusted": untrustedTurn },
+    };
+
+    const activeRes = await readDirectFilePreview(
+      state,
+      { kind: "open", projectId: "p1", path: join(wsActive, "mix.flac") },
+      data,
+    );
+    expect(activeRes).toMatchObject({
+      kind: "media",
+      artifact: {
+        kind: "audio",
+        mimeType: "audio/flac",
+        threadId: "w-active",
+        trustLevel: "trusted",
+        relativePath: "mix.flac",
+      },
+    });
+    expect(isFilePreviewResult(activeRes)).toBe(true);
+
+    const untrustedRes = await readDirectFilePreview(
+      state,
+      { kind: "open", projectId: "p1", path: join(wsUntrusted, "mix.flac") },
+      data,
+    );
+    expect(untrustedRes).toMatchObject({
+      kind: "media",
+      artifact: {
+        kind: "audio",
+        mimeType: "audio/flac",
+        threadId: "w-untrusted",
+        trustLevel: "untrusted",
+      },
+    });
+
+    // Fail-closed for hidden, other-project, and non-existent workspace slots
+    for (const slot of ["w-hidden", "w-other", "w-missing"]) {
+      expect(
+        await readDirectFilePreview(
+          state,
+          { kind: "open", projectId: "p1", path: join(data, "workspaces", "p1", slot, "mix.flac") },
+          data,
+        ),
+      ).toEqual({ kind: "unavailable", reason: "not_found" });
+    }
+
+    // @chats workspace resolution
+    const chatRes = await readDirectFilePreview(
+      state,
+      { kind: "open", projectId: CHAT_SCOPE, path: join(chatWs, "voice.opus") },
+      data,
+    );
+    expect(chatRes).toMatchObject({
+      kind: "media",
+      artifact: {
+        kind: "audio",
+        mimeType: "audio/ogg",
+        projectId: CHAT_SCOPE,
+        threadId: "chat-1",
+        trustLevel: "trusted",
+      },
+    });
+    expect(isFilePreviewResult(chatRes)).toBe(true);
+    expect(
+      await readDirectFilePreview(
+        state,
+        { kind: "open", projectId: "p1", path: join(chatWs, "voice.opus") },
+        data,
+      ),
+    ).toEqual({ kind: "unavailable", reason: "not_found" });
+  } finally {
+    await rm(data, { recursive: true, force: true });
   }
 });

@@ -12,6 +12,7 @@ import {
   type PreviewSource,
   previewUnavailableMessage,
 } from "../arena-preview.js";
+import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
 import { tParts, t as tr } from "../i18n/index.js";
 import type { MediaSessionManager } from "../media-session.js";
 import {
@@ -28,6 +29,7 @@ import { HtmlArtifactCard } from "./HtmlArtifactCard.js";
 import { Icon } from "./Icon.js";
 import { ArenaPreviewFrame } from "./IsolatedHtmlFrame.js";
 import type { createPreviewBridge } from "./isolated-html.js";
+import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery } from "./MediaGallery.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 import { Button } from "./ui/index.js";
@@ -44,6 +46,7 @@ function previewCaptionText(
   attached: string | undefined,
   source: PreviewSource | undefined,
   primaryArtifactLabel: string | undefined,
+  hasChatOutput: boolean,
   old: boolean,
 ): string {
   if (attached) return tr("Attached · {p0}", { p0: attached });
@@ -51,6 +54,7 @@ function previewCaptionText(
     return `${old ? tr("Predates this run · ") : ""}${previewKindLabel(source.kind)} · ${source.entry}`;
   }
   if (primaryArtifactLabel) return tr("Artifact · {p0}", { p0: primaryArtifactLabel });
+  if (hasChatOutput) return tr("Chat reply");
   return tr("Already running an app?");
 }
 
@@ -92,6 +96,10 @@ export function ArenaPreview(props: {
   reserved: readonly string[];
   mediaArtifacts?: readonly MediaArtifact[] | undefined;
   htmlArtifacts?: readonly HtmlArtifactSummary[] | undefined;
+  chatOutput?: string | undefined;
+  latestTurnId?: string | undefined;
+  onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
+  resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   requestHtmlArtifact?: ((item: HtmlArtifactSummary) => Promise<string>) | undefined;
   mediaSession?: MediaSessionManager | undefined;
   mediaDeliveryMode?: MediaDeliveryMode | undefined;
@@ -110,6 +118,7 @@ export function ArenaPreview(props: {
   const hasMcpArtifacts = createMemo(
     () => mediaArtifacts().length > 0 || htmlArtifacts().length > 0,
   );
+  const hasChatOutput = createMemo(() => (props.chatOutput?.trim().length ?? 0) > 0);
   const primaryArtifactLabel = createMemo(() => {
     const firstHtml = htmlArtifacts()[0];
     if (firstHtml) return firstHtml.title;
@@ -126,6 +135,9 @@ export function ArenaPreview(props: {
     if (hasMcpArtifacts()) {
       return { kind: "artifacts" as const };
     }
+    if (hasChatOutput()) {
+      return { kind: "chat" as const };
+    }
     return undefined;
   });
 
@@ -133,7 +145,12 @@ export function ArenaPreview(props: {
     return (
       <div class="ap-preview">
         <Show
-          when={props.attached ?? source()?.entry ?? primaryArtifactLabel()}
+          when={
+            props.attached ??
+            source()?.entry ??
+            primaryArtifactLabel() ??
+            (hasChatOutput() ? tr("Chat reply") : undefined)
+          }
           fallback={
             <span>
               {props.loading
@@ -251,7 +268,14 @@ export function ArenaPreview(props: {
               )}
             </Match>
             <Match when={item.kind === "markdown" && item}>
-              {(doc) => <PreviewMarkdown text={doc().text} bridge={props.bridge} />}
+              {(doc) => (
+                <PreviewMarkdown
+                  text={doc().text}
+                  bridge={props.bridge}
+                  onPreviewFile={props.onPreviewFile}
+                  resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                />
+              )}
             </Match>
             <Match when={item.kind === "diagram" && item}>
               {(diag) => <PreviewDiagram text={diag().text} />}
@@ -293,6 +317,26 @@ export function ArenaPreview(props: {
                 </Show>
               </div>
             </Match>
+            <Match when={item.kind === "chat"}>
+              <div
+                class="ap-scroll min-h-0 flex-1 overflow-auto p-5 ap-fill-panel ap-ink-default"
+                data-preview-chat-output="true"
+                ref={(el) => {
+                  const handle = props.bridge.bindScrollable(el);
+                  onCleanup(() => handle.dispose());
+                }}
+              >
+                <MarkdownRenderer
+                  text={props.chatOutput ?? ""}
+                  turnId={props.latestTurnId}
+                  onPreviewFile={props.onPreviewFile}
+                  resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+                  mediaArtifacts={mediaArtifacts()}
+                  mediaSession={props.mediaSession}
+                  mediaDeliveryMode={props.mediaDeliveryMode}
+                />
+              </div>
+            </Match>
           </Switch>
         )}
       </Show>
@@ -303,9 +347,20 @@ export function ArenaPreview(props: {
             <div class="ap-preview-caption">
               <span
                 style={{ color: old() ? "var(--privileged-fg)" : undefined }}
-                title={props.attached ?? source()?.entry ?? primaryArtifactLabel()}
+                title={
+                  props.attached ??
+                  source()?.entry ??
+                  primaryArtifactLabel() ??
+                  (hasChatOutput() ? tr("Chat reply") : undefined)
+                }
               >
-                {previewCaptionText(props.attached, source(), primaryArtifactLabel(), old())}
+                {previewCaptionText(
+                  props.attached,
+                  source(),
+                  primaryArtifactLabel(),
+                  hasChatOutput(),
+                  old(),
+                )}
               </span>
               <Show
                 when={props.attached}

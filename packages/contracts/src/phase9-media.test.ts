@@ -53,7 +53,7 @@ import {
 describe("Phase 9 Media Artifact contracts", () => {
   it("exposes exact quota, size, chunk, and glob constants", () => {
     expect(MAX_IMAGE_ARTIFACT_BYTES).toBe(15 * 1024 * 1024);
-    expect(MAX_AUDIO_ARTIFACT_BYTES).toBe(30 * 1024 * 1024);
+    expect(MAX_AUDIO_ARTIFACT_BYTES).toBe(100 * 1024 * 1024);
     expect(MAX_VIDEO_ARTIFACT_BYTES).toBe(100 * 1024 * 1024);
     expect(MAX_IMAGE_PIXELS).toBe(64_000_000);
     expect(MAX_ARTIFACTS_PER_SOURCE).toBe(20);
@@ -73,7 +73,7 @@ describe("Phase 9 Media Artifact contracts", () => {
   });
 
   it("classifies allowed MIME types, excludes SVG in v1, and maps per-kind byte limits", () => {
-    expect(ALLOWED_MEDIA_MIME_TYPES).toHaveLength(12);
+    expect(ALLOWED_MEDIA_MIME_TYPES).toHaveLength(16);
     expect(ALLOWED_MEDIA_MIME_TYPES).not.toContain("image/svg+xml");
 
     expect(classifyMediaMimeType("image/png")).toBe("image");
@@ -90,6 +90,10 @@ describe("Phase 9 Media Artifact contracts", () => {
     expect(classifyMediaMimeType("audio/wav")).toBe("audio");
     expect(classifyMediaMimeType("audio/ogg")).toBe("audio");
     expect(classifyMediaMimeType("audio/mp4")).toBe("audio");
+    expect(classifyMediaMimeType("audio/flac")).toBe("audio");
+    expect(classifyMediaMimeType("audio/aac")).toBe("audio");
+    expect(classifyMediaMimeType("audio/aiff")).toBe("audio");
+    expect(classifyMediaMimeType("audio/webm")).toBe("audio");
 
     expect(classifyMediaMimeType("image/svg+xml")).toBeNull();
     expect(classifyMediaMimeType("application/octet-stream")).toBeNull();
