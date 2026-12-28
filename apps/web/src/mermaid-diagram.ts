@@ -65,17 +65,23 @@ interface Link {
   style: string;
 }
 
+const MAX_DIAGRAM_NODES = 500;
+const MAX_DIAGRAM_EDGES = 2000;
+
 const UNSUPPORTED_HEADER_RE =
   /^(?:sequenceDiagram|classDiagram(?:-v2)?|erDiagram|gantt|pie|xychart-beta|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|sankey-beta|block-beta|packet-beta|kanban|architecture-beta|radar-beta|treemap-beta)\b/i;
 const FLOWCHART_HEADER_RE = /^(?:flowchart|graph)(?:\s+(TB|TD|BT|RL|LR))?$/i;
 const STATE_HEADER_RE = /^stateDiagram(?:-v2)?$/i;
 const DIRECTION_RE = /^direction\s+(TB|TD|BT|RL|LR)$/i;
 const IGNORED_DIRECTIVE_RE = /^(?:classDef|style|linkStyle|click)\b|^acc(?:Title|Descr)\s*:/i;
+const INLINE_CLASS_RE = /^:::(\w+)/;
+const EDGE_OP_GLOBAL_RE = /-->|==>|-\.->|---|===|-\.-/;
 
 interface ParsedEndpoint {
   readonly id: string;
   readonly shape?: string | undefined;
   readonly rawLabel?: string | undefined;
+  readonly className?: string | undefined;
   readonly nextIndex: number;
 }
 
@@ -97,24 +103,34 @@ function matchEndpointAt(line: string, start: number): ParsedEndpoint | null {
   const idMatch = /^(\w+)/.exec(line.slice(idx));
   if (!idMatch) return null;
   const id = idMatch[1] ?? "";
-  const pos = idx + id.length;
+  let pos = idx + id.length;
+  let shape: string | undefined;
+  let rawLabel: string | undefined;
   let afterWs = pos;
   while (afterWs < line.length && (line[afterWs] === " " || line[afterWs] === "\t")) {
     afterWs += 1;
   }
   const rest = line.slice(afterWs);
-  for (const [shape, re] of ENDPOINT_PATTERNS) {
+  for (const [candidateShape, re] of ENDPOINT_PATTERNS) {
     const m = re.exec(rest);
     if (m) {
-      return {
-        id,
-        shape,
-        rawLabel: m[1] ?? m[2] ?? "",
-        nextIndex: afterWs + m[0].length,
-      };
+      shape = candidateShape;
+      rawLabel = m[1] ?? m[2] ?? "";
+      pos = afterWs + m[0].length;
+      break;
     }
   }
-  return { id, nextIndex: pos };
+  let className: string | undefined;
+  if (line.startsWith(":::", pos)) {
+    const clsMatch = INLINE_CLASS_RE.exec(line.slice(pos));
+    if (!clsMatch) return null;
+    className = clsMatch[1];
+    pos += clsMatch[0].length;
+    if (line.startsWith("::", pos)) return null;
+  } else if (line.startsWith("::", pos)) {
+    return null;
+  }
+  return { id, shape, rawLabel, className, nextIndex: pos };
 }
 
 const EDGE_OP_RE = /^\s*(-->|==>|-\.->|---|===|-\.-)(?:\s*\|(?:"([^"]*)"|([^|]*))\|)?\s*/;
@@ -127,18 +143,24 @@ interface ParsedChain {
     readonly style: string;
     readonly label: string;
   }[];
+  readonly truncated: boolean;
 }
 
-function parseEdgeChain(line: string): ParsedChain | null {
+function parseEdgeChain(line: string, maxEdges: number): ParsedChain | null {
   const first = matchEndpointAt(line, 0);
   if (!first) return null;
   const endpoints: ParsedEndpoint[] = [first];
   const edges: { from: string; to: string; style: string; label: string }[] = [];
   let cursor = first.nextIndex;
   let prevId = first.id;
+  let truncated = false;
   while (cursor < line.length) {
     const opMatch = EDGE_OP_RE.exec(line.slice(cursor));
     if (!opMatch) break;
+    if (edges.length >= maxEdges) {
+      truncated = true;
+      break;
+    }
     const style = opMatch[1] ?? "";
     const edgeLabel = decodeLabel(opMatch[2] ?? opMatch[3] ?? "");
     const next = matchEndpointAt(line, cursor + opMatch[0].length);
@@ -148,17 +170,19 @@ function parseEdgeChain(line: string): ParsedChain | null {
     prevId = next.id;
     cursor = next.nextIndex;
   }
-  if (edges.length === 0) return null;
-  const tail = line.slice(cursor).trim();
-  if (tail.length > 0) {
-    const colonLabel = /^:\s*(.*)$/.exec(tail);
-    if (!colonLabel) return null;
-    const last = edges.at(-1);
-    if (last && !last.label) {
-      last.label = decodeLabel(colonLabel[1] ?? "");
+  if (edges.length === 0) return truncated ? { endpoints, edges, truncated } : null;
+  if (!truncated) {
+    const tail = line.slice(cursor).trim();
+    if (tail.length > 0) {
+      const colonLabel = /^:(?!:)\s*(.*)$/.exec(tail);
+      if (!colonLabel) return null;
+      const last = edges.at(-1);
+      if (last && !last.label) {
+        last.label = decodeLabel(colonLabel[1] ?? "");
+      }
     }
   }
-  return { endpoints, edges };
+  return { endpoints, edges, truncated };
 }
 
 export function parseDiagram(source: string) {
@@ -172,9 +196,14 @@ export function parseDiagram(source: string) {
     unsupportedHeader = false,
     truncated = false;
   const title = decodeLabel(source.match(/^---\r?\ntitle: "([^\n]+)"/)?.[1] ?? "");
-  const registerNode = (id: string, label: string, shape: string, overwrite = true) => {
-    if (!id || id === "title" || id === "[*]") return;
-    if (!overwrite && nodes.has(id)) return;
+  const registerNode = (id: string, label: string, shape: string, overwrite = true): boolean => {
+    if (!id || id === "title" || id === "[*]") return true;
+    const isExisting = group !== "Legend" && nodes.has(id);
+    if (!overwrite && isExisting) return true;
+    if (!isExisting && nodes.size + legend.length >= MAX_DIAGRAM_NODES) {
+      truncated = true;
+      return false;
+    }
     const clipped = label.slice(0, 4096);
     const box = {
       id,
@@ -198,14 +227,20 @@ export function parseDiagram(source: string) {
     }
     if (group === "Legend") legend.push(box);
     else nodes.set(id, box);
+    return true;
   };
-  const registerEndpoint = (ep: ParsedEndpoint) => {
-    if (ep.id === "[*]") return;
+  const registerEndpoint = (ep: ParsedEndpoint): boolean => {
+    if (ep.id === "[*]") return true;
+    let ok = true;
     if (ep.shape !== undefined && ep.rawLabel !== undefined) {
-      registerNode(ep.id, decodeLabel(ep.rawLabel), ep.shape, true);
+      ok = registerNode(ep.id, decodeLabel(ep.rawLabel), ep.shape, true);
     } else if (!nodes.has(ep.id) && group !== "Legend") {
-      registerNode(ep.id, ep.id, "[", false);
+      ok = registerNode(ep.id, ep.id, "[", false);
     }
+    if (ok && ep.className) {
+      classes.set(ep.id, ep.className);
+    }
+    return ok;
   };
 
   const lines = source.split(/\r?\n/);
@@ -232,7 +267,7 @@ export function parseDiagram(source: string) {
       unsupportedHeader = true;
       break;
     }
-    if (nodes.size + legend.length >= 500 || edges.length >= 2000) {
+    if (nodes.size + legend.length >= MAX_DIAGRAM_NODES || edges.length >= MAX_DIAGRAM_EDGES) {
       truncated = true;
       break;
     }
@@ -271,25 +306,45 @@ export function parseDiagram(source: string) {
       for (const id of cls[1]?.split(",") ?? []) classes.set(id, cls[2] ?? "");
       continue;
     }
-    const chain = parseEdgeChain(line);
+    const chain = parseEdgeChain(line, MAX_DIAGRAM_EDGES - edges.length);
     if (chain) {
-      for (const ep of chain.endpoints) registerEndpoint(ep);
-      for (const edge of chain.edges) edges.push(edge);
+      if (chain.truncated) truncated = true;
+      const firstEp = chain.endpoints[0];
+      if (!firstEp || !registerEndpoint(firstEp)) {
+        if (truncated) break;
+        continue;
+      }
+      for (let eIdx = 0; eIdx < chain.edges.length; eIdx += 1) {
+        const edge = chain.edges[eIdx];
+        const targetEp = chain.endpoints[eIdx + 1];
+        if (!edge || !targetEp) break;
+        if (edges.length >= MAX_DIAGRAM_EDGES) {
+          truncated = true;
+          break;
+        }
+        if (!registerEndpoint(targetEp)) {
+          break;
+        }
+        edges.push(edge);
+      }
+      if (truncated) break;
       continue;
     }
     const standalone = matchEndpointAt(line, 0);
     if (
       standalone &&
-      standalone.shape !== undefined &&
-      standalone.rawLabel !== undefined &&
-      line.slice(standalone.nextIndex).trim().length === 0
+      line.slice(standalone.nextIndex).trim().length === 0 &&
+      ((standalone.shape !== undefined && standalone.rawLabel !== undefined) ||
+        standalone.className !== undefined)
     ) {
-      registerNode(standalone.id, decodeLabel(standalone.rawLabel), standalone.shape, true);
+      registerEndpoint(standalone);
+      if (truncated) break;
       continue;
     }
-    const state = /^(\w+):\s*(.*)$/.exec(line);
+    const state = !EDGE_OP_GLOBAL_RE.test(line) ? /^(\w+):(?!:)\s*(.*)$/.exec(line) : null;
     if (state?.[1] && state[1] !== "title") {
       registerNode(state[1], decodeLabel(state[2] ?? ""), "(", true);
+      if (truncated) break;
       continue;
     }
     unparsedLines += 1;
@@ -319,20 +374,31 @@ export function parseDiagram(source: string) {
     if (!b) continue;
     if (e.from === "[*]") roots.add(b);
     if (!a) continue;
-    incoming.set(b.id, [...(incoming.get(b.id) ?? []), a]);
-    outgoing.set(a.id, [...(outgoing.get(a.id) ?? []), b]);
+    let inc = incoming.get(b.id);
+    if (!inc) {
+      inc = [];
+      incoming.set(b.id, inc);
+    }
+    inc.push(a);
+    let out = outgoing.get(a.id);
+    if (!out) {
+      out = [];
+      outgoing.set(a.id, out);
+    }
+    out.push(b);
   }
   const rows: NodeBox[][] = [];
   for (const n of nodes.values()) if (!incoming.has(n.id)) roots.add(n);
   const queue = [...roots];
   for (const n of queue) n.rank = 0;
+  let head = 0;
   for (const seed of [...queue, ...nodes.values()]) {
     if (seed.rank < 0) {
       seed.rank = 0;
       queue.push(seed);
     }
-    while (queue.length) {
-      const n = queue.shift();
+    while (head < queue.length) {
+      const n = queue[head++];
       if (!n) break;
       const row = rows[n.rank] ?? [];
       rows[n.rank] = row;

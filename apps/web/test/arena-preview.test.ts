@@ -5,6 +5,7 @@ import type {
   MediaArtifact,
   ToolCallItem,
 } from "@anyprojects/contracts";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
@@ -426,6 +427,102 @@ describe("Arena preview parsers and renderers", () => {
       "External 3D model resource blocked",
     );
     expect(hasBlockedResource()).toBe(true);
+  });
+
+  it("blocks external buffer and texture fetches inside real GLTFLoader.parse for both .gltf and .glb", async () => {
+    const entryLocal = `http://${"a".repeat(32)}.localhost:43123/`;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    });
+    const imgSrcSetter = vi.fn();
+    vi.stubGlobal("self", globalThis);
+    vi.stubGlobal("createImageBitmap", vi.fn());
+    vi.stubGlobal("document", {
+      createElementNS: () => ({
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        set src(value: string) {
+          imgSrcSetter(value);
+        },
+      }),
+    });
+    const buildGlbWithJson = (doc: object) => {
+      let jsonBuf = Buffer.from(JSON.stringify(doc), "utf8");
+      const pad = (4 - (jsonBuf.length % 4)) % 4;
+      if (pad) jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(pad, 0x20)]);
+      const total = 12 + 8 + jsonBuf.length;
+      const out = Buffer.alloc(total);
+      out.write("glTF", 0, "ascii");
+      out.writeUInt32LE(2, 4);
+      out.writeUInt32LE(total, 8);
+      out.writeUInt32LE(jsonBuf.length, 12);
+      out.writeUInt32LE(0x4e4f534a, 16);
+      jsonBuf.copy(out, 20);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    try {
+      const gltfWithExternalBuffer = JSON.stringify({
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ uri: "https://evil.example/buf.bin", byteLength: 36 }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [0, 0, 0],
+            max: [1, 1, 1],
+          },
+        ],
+      });
+      const glbWithExternalTexture = buildGlbWithJson({
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: {}, material: 0 }] }],
+        materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+        textures: [{ source: 0 }],
+        images: [{ uri: "https://evil.example/tex.png" }],
+      });
+
+      // 1. External buffer via FileLoader in .gltf
+      const run1 = createModel3DLoadingManager(entryLocal);
+      const loader1 = new GLTFLoader(run1.manager);
+      await expect(loader1.parseAsync(gltfWithExternalBuffer, entryLocal)).rejects.toThrow(
+        "External 3D model resource blocked",
+      );
+      expect(run1.hasBlockedResource()).toBe(true);
+
+      // 2. External texture via ImageBitmapLoader in .glb (GLTFLoader catches texture errors,
+      //    so verify URL modifier blocked it before fetch() and flipped hasBlockedResource)
+      const run2 = createModel3DLoadingManager(entryLocal);
+      const loader2 = new GLTFLoader(run2.manager);
+      await loader2.parseAsync(glbWithExternalTexture, entryLocal).catch(() => undefined);
+      expect(run2.hasBlockedResource()).toBe(true);
+
+      // 3. External texture via TextureLoader/ImageLoader fallback in .glb
+      vi.stubGlobal("createImageBitmap", undefined);
+      const run3 = createModel3DLoadingManager(entryLocal);
+      const loader3 = new GLTFLoader(run3.manager);
+      await loader3.parseAsync(glbWithExternalTexture, entryLocal).catch(() => undefined);
+      expect(run3.hasBlockedResource()).toBe(true);
+
+      const evilCalls = fetchSpy.mock.calls.filter(([input]) =>
+        String(input).includes("evil.example"),
+      );
+      expect(evilCalls).toHaveLength(0);
+      expect(imgSrcSetter).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("pretty-prints valid JSON losslessly with depth bounds and preserves 64-bit ints & duplicate keys", () => {

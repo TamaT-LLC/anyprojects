@@ -161,14 +161,15 @@ export default function PreviewModel3D(props: {
     });
     resize.observe(container);
 
-    const { manager } = createModel3DLoadingManager(props.url);
+    const { manager, hasBlockedResource } = createModel3DLoadingManager(props.url);
     const loader = new GLTFLoader(manager);
     try {
       loader.load(
         props.url,
         (gltf) => {
-          if (disposed) {
+          if (disposed || hasBlockedResource()) {
             disposeObjectTree(gltf.scene);
+            if (!disposed) setStatus("error");
             return;
           }
           const root = gltf.scene;
