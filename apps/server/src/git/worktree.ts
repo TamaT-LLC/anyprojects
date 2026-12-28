@@ -13,7 +13,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { createInterface } from "node:readline";
 import type {
   DiffFileEntry,
   DiffFileStatus,
@@ -25,6 +26,7 @@ import type {
 } from "@anyprojects/contracts";
 import { isUnsafeWindowsPath, projectRootConflict } from "@anyprojects/contracts";
 import { childEnv, systemTool } from "../runtime/windows-tools.js";
+import { isSecretRepositoryPath } from "../security/secret-paths.js";
 import {
   BASE_COMMIT_MARKER,
   type CleanupThreadVerificationRefsOptions,
@@ -1760,17 +1762,46 @@ export class GitWorktreeService {
     return checkpoints.cleanupThreadVerificationRefs(options);
   }
 
-  async readRepositoryBlob(
+  private async reachableRevision(root: string, ref: string) {
+    const args = [
+      "--no-replace-objects",
+      "log",
+      "--format=%H %T",
+      "--no-notes",
+      "--no-show-signature",
+      "--branches",
+      "--tags",
+      "--remotes=origin/*",
+      "HEAD",
+    ];
+    const child = spawn(gitExecutable(), gitArgs(args), {
+      cwd: root,
+      env: createIsolatedGitEnv(),
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = createInterface({ input: child.stdout });
+    const closed = new Promise<void>((resolve) => {
+      child.once("error", () => lines.close());
+      child.once("close", () => resolve());
+    });
+    try {
+      for await (const line of lines) if (line.split(" ").includes(ref)) return true;
+      return false;
+    } finally {
+      lines.close();
+      if (child.exitCode === null) child.kill();
+      await closed;
+    }
+  }
+  async resolveInspectionRevision(
     root: string,
-    path: string,
     ref: string,
     pins: readonly string[],
     ownsCheckpoint: (id: string) => boolean,
   ) {
     const denied = () => new Error("Repository revision or file is not allowed");
     if (!/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(ref) || ref.includes("..")) throw denied();
-    const git = async (args: string[]) =>
-      (await this.runGit(root, ["--no-replace-objects", ...args], false, false)).stdout;
     const checkpoint = /^refs\/anyprojects\/checkpoints\/([^/]+)\/.+$/.exec(ref);
     if (checkpoint && !ownsCheckpoint(checkpoint[1] ?? "")) throw denied();
     const raw = HEX_COMMIT_SHA_RE.test(ref);
@@ -1778,18 +1809,7 @@ export class GitWorktreeService {
     if (raw) {
       if (pins.includes(ref)) oid = ref;
       else {
-        // 判定対象の SHA を直接照会せず、公開された履歴から commit / tree を選ぶ。
-        const history = await git([
-          "log",
-          "--format=%H %T",
-          "--no-notes",
-          "--no-show-signature",
-          "--branches",
-          "--tags",
-          "--remotes=origin/*",
-          "HEAD",
-        ]);
-        if (history.split(/\s+/).includes(ref)) oid = ref;
+        if (await this.reachableRevision(root, ref)) oid = ref;
       }
     } else {
       const names =
@@ -1815,6 +1835,19 @@ export class GitWorktreeService {
       }
     }
     if (!oid) throw denied();
+    return oid;
+  }
+  async readRepositoryBlob(
+    root: string,
+    path: string,
+    ref: string,
+    pins: readonly string[],
+    ownsCheckpoint: (id: string) => boolean,
+  ) {
+    const oid = await this.resolveInspectionRevision(root, ref, pins, ownsCheckpoint);
+    const denied = () => new Error("Repository file is not allowed");
+    const git = async (args: string[]) =>
+      (await this.runGit(root, ["--no-replace-objects", ...args], false, false)).stdout;
     const entry = await git(["--literal-pathspecs", "ls-tree", "-z", oid, "--", path]);
     const blob = /^100(?:644|755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t/.exec(entry)?.[1];
     if (
@@ -2375,15 +2408,12 @@ export class GitWorktreeService {
           true,
         );
         if (insideRes.exitCode === 0 && insideRes.stdout.trim() === "true") {
-          const [repoCommonDir, existingCommonDir] = await Promise.all([
-            this.resolveGitCommonDirRealpath(repoPath),
-            this.resolveGitCommonDirRealpath(worktreePath),
-          ]);
-          if (existingCommonDir !== repoCommonDir) {
-            throw new Error(
-              `Existing worktree at ${worktreePath} belongs to repository ${existingCommonDir}, not ${repoCommonDir}`,
-            );
-          }
+          await this.verifyDetachedLocation(
+            repoPath,
+            options.worktreesRoot,
+            options.projectId,
+            worktreePath,
+          );
           const headRefRes = await this.runGit(
             worktreePath,
             ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -2423,10 +2453,6 @@ export class GitWorktreeService {
               "BISECT_LOG",
             ];
             if (
-              (await lstat(worktreePath)).isSymbolicLink() ||
-              !(await lstat(join(worktreePath, ".git"))).isFile() ||
-              (await realpath((await readFile(join(gitDir, "gitdir"), "utf8")).trim())) !==
-                (await realpath(join(worktreePath, ".git"))) ||
               (await Promise.all(markers.map((name) => pathExists(join(gitDir, name))))).some(
                 Boolean,
               ) ||
@@ -2439,7 +2465,7 @@ export class GitWorktreeService {
               "core.hooksPath=/dev/null",
               "checkout",
               "--detach",
-              "--force",
+              "--no-overwrite-ignore",
               baseCommit,
             ]);
           } else if (fromCommitArg && fromCommitArg.length > 0 && currentHead !== baseCommit) {
@@ -2480,6 +2506,49 @@ export class GitWorktreeService {
    * `<worktreesRoot>/<projectId>/coordinator-ro` (docs/03 §3.1 Layer 2).
    * Idempotent if the worktree already exists.
    */
+  async verifyCoordinatorIsolation(
+    repo: ProjectRepository,
+    root: string,
+    projectId: string,
+    path: string,
+  ) {
+    const expected = resolve(root, projectId, `coordinator-ro-${repo.id}`);
+    if (resolve(path) !== expected) throw new Error("Unexpected Coordinator directory");
+    const key = await this.resolveLockKey(repo.rootPath, repo.id);
+    await this.semaphores.runExclusive(key, async () => {
+      await this.verifyDetachedLocation(repo.rootPath, root, projectId, path);
+      const symbolic = await this.runGit(path, ["symbolic-ref", "-q", "HEAD"], true);
+      if (
+        symbolic.execFailed ||
+        symbolic.exitCode !== 1 ||
+        !(await this.resolveCommit(path, "HEAD"))
+      )
+        throw new Error("Coordinator requires a detached commit");
+    });
+  }
+  private async verifyDetachedLocation(
+    repoPath: string,
+    root: string,
+    project: string,
+    path: string,
+  ) {
+    const gitDir = await this.resolveWorktreeGitDir(path);
+    const marker = join(path, ".git");
+    const common = await this.resolveGitCommonDirRealpath(repoPath);
+    const actual = await this.resolveGitCommonDirRealpath(path);
+    if (common !== actual)
+      throw new Error(
+        `Existing worktree at ${path} belongs to repository ${actual}, not ${common}`,
+      );
+    if (
+      (await realpath(path)) !== join(await realpath(root), project, basename(path)) ||
+      !(await lstat(marker)).isFile() ||
+      dirname(await realpath(gitDir)) !== join(common, "worktrees") ||
+      (await realpath((await readFile(join(gitDir, "gitdir"), "utf8")).trim())) !==
+        (await realpath(marker))
+    )
+      throw new Error("Invalid detached worktree ownership");
+  }
   async createCoordinatorReadOnlyWorktree(
     options: CreateCoordinatorReadOnlyWorktreeOptions,
   ): Promise<CoordinatorWorktreeCreationResult> {
@@ -3807,7 +3876,14 @@ export class GitWorktreeService {
    * then verifies the worktree is clean. Refuses unless target is a detached linked worktree
    * (never the main checkout).
    */
-  async inspectAndRevertDirtyWorktree(worktreePath: string): Promise<DirtyWorktreeCheckResult> {
+  async existingUntrackedPaths(path: string) {
+    const result = await this.runGit(path, ["ls-files", "--others", "-z"], false, false);
+    return result.stdout.split("\0").filter(Boolean);
+  }
+  async inspectAndRevertDirtyWorktree(
+    worktreePath: string,
+    existing: readonly string[] = [],
+  ): Promise<DirtyWorktreeCheckResult> {
     const resolvedPath = resolve(worktreePath);
     const lockKey = await this.resolveLockKey(resolvedPath);
     return this.semaphores.runExclusive(lockKey, async () => {
@@ -3872,9 +3948,12 @@ export class GitWorktreeService {
         }
       }
 
+      const preserve = existing.length
+        ? ["--", ...existing.map((path) => `:(exclude,literal)${path}`)]
+        : [];
       const statusRes = await this.runGit(
         resolvedPath,
-        ["status", "--porcelain", "--untracked-files=normal"],
+        ["status", "--porcelain", "--untracked-files=normal", ...preserve],
         true,
         false,
       );
@@ -3894,10 +3973,10 @@ export class GitWorktreeService {
         .filter((p) => p.length > 0);
 
       const resetRes = await this.runGit(resolvedPath, ["reset", "--hard", "HEAD"], true);
-      const cleanRes = await this.runGit(resolvedPath, ["clean", "-fd"], true);
+      const cleanRes = await this.runGit(resolvedPath, ["clean", "-fd", ...preserve], true);
       const afterStatusRes = await this.runGit(
         resolvedPath,
-        ["status", "--porcelain", "--untracked-files=normal"],
+        ["status", "--porcelain", "--untracked-files=normal", ...preserve],
         true,
         false,
       );
@@ -4005,7 +4084,7 @@ export class GitWorktreeService {
       const verify = (type: "commit" | "tree") =>
         this.runGit(
           repoPath,
-          ["rev-parse", "--verify", "--end-of-options", `${ref}^{${type}}`],
+          ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${ref}^{${type}}`],
           true,
         );
       const commit = await verify("commit");
@@ -4028,14 +4107,32 @@ export class GitWorktreeService {
     const baseSha = baseVerify.stdout.trim();
     const targetSha = targetVerify.stdout.trim();
 
-    const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    const diffArgs = [
+      "--no-replace-objects",
+      "diff",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--ignore-submodules=all",
+    ];
     if (options.statOnly === true) {
       diffArgs.push("--stat");
     }
-    diffArgs.push(baseSha, targetSha);
-    if (safePath !== null) {
-      diffArgs.push("--", safePath);
-    }
+    if (safePath && isSecretRepositoryPath(safePath)) throw new Error("Protected diff path");
+    const range = [baseSha, targetSha, "--", ...(safePath ? [`:(literal)${safePath}`] : [])];
+    const names = await this.runGit(
+      repoPath,
+      [...diffArgs.filter((arg) => arg !== "--stat"), "--name-only", "-z", ...range],
+      false,
+      false,
+    );
+    if (names.stdout.includes("\uFFFD")) throw new Error("Unsupported diff filename");
+    const excluded = names.stdout
+      .split("\0")
+      .filter(isSecretRepositoryPath)
+      .map((path) => `:(exclude,literal)${path}`);
+    diffArgs.push(...range, ...excluded);
     const maxBytes = Math.min(262_144, Math.max(1024, Math.floor(options.maxBytes ?? 65_536)));
     const diffRes = await this.runGitStreamCapped(repoPath, diffArgs, maxBytes, 15_000);
     if (!diffRes.truncated && diffRes.exitCode !== 0) {

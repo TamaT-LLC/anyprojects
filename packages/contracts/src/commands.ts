@@ -202,6 +202,10 @@ export interface SendPromptCommand {
   readonly trustLevel?: TrustLevel;
   readonly promoteTaskId?: string;
   readonly promoteQueued?: boolean;
+  readonly reviewGeneration?: {
+    readonly turnId: string | null;
+    readonly checkpoint: string | null;
+  };
 }
 
 export interface UpdateThreadPermissionModeCommand {

@@ -4851,6 +4851,14 @@ export class SessionManager {
             request.trustLevel ??
             (request.reason === "untrusted_approval" ? "untrusted" : "trusted"),
           promoteQueued: true,
+          ...(targetId && repo && repo.kind !== "folder"
+            ? {
+                reviewGeneration: {
+                  turnId: findLatestTurnForThread(state, targetId)?.id ?? null,
+                  checkpoint: state.threads[targetId]?.latestCheckpointRef ?? null,
+                },
+              }
+            : {}),
           ...(hasTask ? { promoteTaskId: request.taskId } : {}),
         },
         beforeCommitHook: () => {
@@ -5938,6 +5946,7 @@ export class SessionManager {
     let initialSnapshot: string | undefined;
     let dispatchedEngine: EngineId | null = null;
     let coordinatorWorktreePath: string | null = null;
+    let existingUntracked: readonly string[] = [];
 
     const requeueDeferredInbox = async (): Promise<boolean> => {
       // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
@@ -6175,6 +6184,12 @@ export class SessionManager {
             basename(worktree.worktreePath) !== `coordinator-ro-${repo.id}`
           )
             throw error;
+          await this.gitWorktree.verifyCoordinatorIsolation(
+            repo,
+            this.worktreesRoot,
+            projectId,
+            worktree.worktreePath,
+          );
         }
       }
 
@@ -6188,6 +6203,7 @@ export class SessionManager {
         folder?.rootPath ??
         (await ensureWorkspace(this.dataDir, thread));
       if (thread.role === "coordinator" && repo && worktree && cwd === worktree.worktreePath) {
+        existingUntracked = await this.gitWorktree.existingUntrackedPaths(cwd);
         coordinatorWorktreePath = cwd;
       }
 
@@ -6506,6 +6522,7 @@ export class SessionManager {
           threadId,
           turnId,
           coordinatorWorktreePath,
+          existingUntracked,
         );
       }
 
@@ -6779,6 +6796,7 @@ export class SessionManager {
           threadId,
           turnId,
           coordinatorWorktreePath,
+          existingUntracked,
         );
       }
 
@@ -6905,9 +6923,10 @@ export class SessionManager {
     threadId: string,
     turnId: string,
     cwd: string,
+    existingUntracked: readonly string[],
   ): Promise<void> {
     try {
-      const check = await this.gitWorktree.inspectAndRevertDirtyWorktree(cwd);
+      const check = await this.gitWorktree.inspectAndRevertDirtyWorktree(cwd, existingUntracked);
       if (check.dirty) {
         const detail = check.reverted
           ? `Coordinator left dirty changes in read-only worktree (${check.dirtyPaths.join(", ")}); changes were reverted via git reset --hard HEAD && git clean -fd.`

@@ -1587,8 +1587,29 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     if (!after) throw new Error("作業ツリーなし");
     expect(readFileSync(join(after.worktreePath, "README.md"), "utf8")).toBe("advanced");
+    writeFileSync(join(repoPath, "cache.tmp"), "tracked");
+    execFileSync("git", ["-C", repoPath, "add", "cache.tmp"]);
+    execFileSync("git", ["-C", repoPath, "commit", "-m", "collision"]);
+    expect((await turn())?.baseCommit).toBe(after.baseCommit);
+    expect(readFileSync(join(after.worktreePath, "cache.tmp"), "utf8")).toBe("ignored");
     execFileSync("git", ["-C", repoPath, "branch", "-m", "other"]);
     expect((await turn())?.baseCommit).toBe(after.baseCommit);
+    execFileSync("git", ["-C", after.worktreePath, "switch", "-c", "attached"]);
+    const invalid = randomUUID();
+    await q.enqueue({
+      source: "external",
+      command: {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: invalid,
+        userMessageId: randomUUID(),
+        text: "invalid",
+      },
+    });
+    await vi.waitFor(() => expect(q.getState().turns[invalid]?.status).toBe("failed"), {
+      timeout: 5000,
+    });
   });
   it.each([
     "coordinator",
@@ -1683,6 +1704,70 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       for (const name of ["request_privileged_command", "get_privileged_command_result"])
         expect(names).not.toContain(name);
   });
+  it("調査境界で秘密ファイルの検索と列挙を拒否する", async () => {
+    const { server, coordBridge } = await setupProject();
+    const { rootPath, checkoutIdentity } = await resolveLocalFolderRoot(makeTempDir("protected-"));
+    await server.commandQueue.enqueueClientCommand(
+      randomUUID(),
+      {
+        type: "AttachRepository",
+        projectId: "proj-mcp",
+        repoId: "folder",
+        rootPath,
+        kind: "folder",
+      },
+      undefined,
+      checkoutIdentity,
+    );
+    writeFileSync(join(rootPath, ".env"), "dummy-value");
+    const args = { repoId: "folder", includeHidden: true };
+    const search = { ...args, query: "dummy" };
+    expect((await coordBridge.callTool("search_files", { ...search, path: ".env" })).isError).toBe(
+      true,
+    );
+    expect((await coordBridge.callTool("search_files", search)).payload.matches).toEqual([]);
+    expect((await coordBridge.callTool("list_files", args)).payload.files).toEqual([]);
+  });
+  it("調査境界で Workspace の Git 既定参照を拒否する", async () => {
+    const { coordBridge, udsMcpServer, sockPath } = await setupProject();
+    const worker = await coordBridge.callTool("spawn_worker", {
+      taskTitle: "workspace",
+      prompt: "STAY_RUNNING",
+      workspace: true,
+      role: "explore",
+    });
+    const grant = udsMcpServer.issueCapabilityToken({
+      threadId: String(worker.payload.workerThreadId),
+      projectId: "proj-mcp",
+      role: "worker",
+      workerIntentRole: "explore",
+    });
+    const bridge = McpStdioClient.spawn(sockPath, grant.token);
+    expect(
+      (await bridge.callTool("read_repo_file", { path: "README.md", ref: "main" })).isError,
+    ).toBe(true);
+    expect((await bridge.callTool("git_summary")).isError).toBe(true);
+  });
+  it("調査境界で別 Project の差分と秘密パスを除外する", async () => {
+    const { repoPath, coordBridge } = await setupProject();
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repoPath, ...args], { encoding: "utf8" }).trim();
+    const baseRef = git("rev-parse", "HEAD"),
+      foreign = "refs/anyprojects/checkpoints/foreign/x";
+    git("update-ref", foreign, baseRef);
+    writeFileSync(join(repoPath, ".env"), "dummy-value");
+    writeFileSync(join(repoPath, "public"), "visible");
+    git("add", "-f", ".");
+    git("commit", "-m", "update");
+    for (const args of [
+      { baseRef: foreign, targetRef: "main" },
+      { baseRef, targetRef: foreign },
+    ])
+      expect((await coordBridge.callTool("git_diff", args)).isError).toBe(true);
+    const diff = await coordBridge.callTool("git_diff", { baseRef, targetRef: "main" });
+    expect(diff.payload.diff).toContain("visible");
+    expect(diff.payload.diff).not.toContain("dummy-value");
+  });
   it("秘密ファイルと通常のソース名を区別する", () => {
     expect(isSecretRepositoryPath("apps/server/src/security/secret-paths.ts")).toBe(false);
     for (const path of [
@@ -1710,6 +1795,14 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "init");
     const service = new GitWorktreeService();
     expect(await service.resolveTreeHash(dir, "HEAD")).toHaveLength(64);
+    for (const revision of [git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")]) {
+      expect(await service.resolveInspectionRevision(dir, revision, [], () => false)).toBe(
+        revision,
+      );
+    }
+    await expect(
+      service.resolveInspectionRevision(dir, "a".repeat(64), [], () => false),
+    ).rejects.toThrow("not allowed");
     const { server } = await setupProject();
     const q = server.commandQueue;
     const state = q.getState();
@@ -1920,17 +2013,50 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await server.sessionManager["tryPromoteQueuedWorkers"](projectId);
     expect(q.getState().threads[review]?.status).toBe("queued");
     writeFileSync(join(wt.worktreePath, "review-change.txt"), "new tree");
+    const enqueue = q.enqueue.bind(q);
+    let injected = false;
+    const spy = vi.spyOn(q, "enqueue").mockImplementation(async (input) => {
+      const cmd = input.command;
+      if (!injected && cmd.type === "SendPrompt" && cmd.threadId === review && cmd.promoteQueued) {
+        injected = true;
+        await enqueue({
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            threadId: author,
+            projectId,
+            turnId: randomUUID(),
+            userMessageId: randomUUID(),
+            text: "STAY_RUNNING",
+          },
+        });
+      }
+      return enqueue(input);
+    });
     await q.enqueueClientCommand("stop-author", {
       type: "CancelTurn",
       projectId,
       threadId: author,
     });
     await q.enqueueClientCommand("stop", { type: "CancelTurn", projectId, threadId: busy });
+    await vi.waitFor(
+      () => expect(injected && q.getActiveTurnForThread(author)?.status).toBe("streaming"),
+      { timeout: 10000 },
+    );
+    spy.mockRestore();
+    expect(q.getState().threads[review]?.status).toBe("queued");
+    writeFileSync(join(wt.worktreePath, "review-change.txt"), "final tree");
+    await q.enqueueClientCommand("stop-again", { type: "CancelTurn", projectId, threadId: author });
+    await vi.waitFor(() => expect(q.getState().threads[review]?.status).not.toBe("queued"), {
+      timeout: 10000,
+    });
     await vi.waitFor(() => expect(route()?.reviewTargetSha).not.toBe(first), { timeout: 10000 });
     const updated = q.getState().worktrees[review];
     expect(updated?.baseCommit).toBe(route()?.reviewTargetSha);
     if (!updated) throw new Error("レビュー作業ツリーなし");
-    expect(readFileSync(join(updated.worktreePath, "review-change.txt"), "utf8")).toBe("new tree");
+    expect(readFileSync(join(updated.worktreePath, "review-change.txt"), "utf8")).toBe(
+      "final tree",
+    );
   });
   it("レビュー対象の最新チェックポイントを暗黙に選び、tree SHA で同じ差分を再取得できる", async () => {
     const { repoPath, server, sockPath, udsMcpServer, coordBridge } = await setupProject();

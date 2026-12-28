@@ -8744,6 +8744,20 @@ function decideCommand(
       }
 
       if (command.promoteTaskId || command.promoteQueued) {
+        const reviewId = thread.routing?.slot === "review" ? thread.routing.reviewOfThreadId : null;
+        if (reviewId && thread.requiresDetachedWorktree) {
+          const target = state.threads[reviewId];
+          const generation = command.reviewGeneration;
+          if (
+            !target ||
+            !generation ||
+            ["running", "queued", "awaiting_permission"].includes(target.status) ||
+            getOrchestratorStateIndex(state).activeTurnIdsByThread.get(reviewId)?.size ||
+            generation.turnId !== (findLatestTurnForThread(state, reviewId)?.id ?? null) ||
+            generation.checkpoint !== (target.latestCheckpointRef ?? null)
+          )
+            throw new OrchestratorError("THREAD_BUSY", "Review target changed before promotion");
+        }
         if (
           thread.status !== "queued" &&
           thread.status !== "awaiting_permission" &&

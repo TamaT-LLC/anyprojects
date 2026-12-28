@@ -257,10 +257,6 @@ function optionalBoundedInt(
   return val;
 }
 
-function hasProtectedSegment(relativePath: string): boolean {
-  return relativePath.split("/").some((part) => part === ".git" || isControlKeyName(part));
-}
-
 function hasHiddenSegment(relativePath: string): boolean {
   return relativePath.split("/").some((segment) => segment.startsWith("."));
 }
@@ -2628,7 +2624,10 @@ export class UdsMcpServer {
   }
 
   private inspectionRepo(grant: CapabilityTokenGrant, requested?: string) {
-    const id = requested ?? this.commandQueue.getState().threads[grant.threadId]?.repoId;
+    const caller = this.commandQueue.getState().threads[grant.threadId];
+    if (requested === undefined && caller?.role === "worker")
+      return this.commandQueue.getRepositoryForThread(caller);
+    const id = requested ?? caller?.repoId;
     if (id == null) return this.commandQueue.getPrimaryRepositoryForProject(grant.projectId);
     const repo = this.commandQueue.selectRepository(grant.projectId, id);
     if (!repo) throw new OrchestratorError("NOT_FOUND", "Unknown repository");
@@ -2727,18 +2726,38 @@ export class UdsMcpServer {
     }
 
     const callerWorktree = state.worktrees[grant.threadId];
-    const diffRepoPath =
-      effectiveTargetRef === undefined &&
-      callerWorktree &&
-      callerWorktree.repoId === repo.id &&
-      existsSync(callerWorktree.worktreePath)
-        ? callerWorktree.worktreePath
-        : repo.rootPath;
-
+    const own =
+      callerWorktree?.repoId === repo.id &&
+      existsSync(callerWorktree.worktreePath) &&
+      (await realpath(callerWorktree.worktreePath)) !== (await realpath(repo.rootPath))
+        ? callerWorktree
+        : null;
+    const routing = callerThread?.repoId === repo.id ? callerThread.routing : undefined;
+    const resolveRef = async (ref: string) => {
+      if (ref === "HEAD") {
+        const head =
+          routing?.reviewTargetSha ??
+          (own ? await this.gitWorktree.resolveCommit(own.worktreePath, "HEAD") : null) ??
+          (repo.defaultBaseBranch !== "HEAD"
+            ? await this.gitWorktree.resolveBranchStartCommit(repo.rootPath, repo.defaultBaseBranch)
+            : null);
+        if (!head) throw new Error("No assigned HEAD or base branch");
+        return head;
+      }
+      return this.gitWorktree.resolveInspectionRevision(
+        repo.rootPath,
+        ref,
+        [routing?.reviewTargetSha, routing?.reviewTargetTreeHash, own?.baseCommit].filter(
+          (v): v is string => !!v,
+        ),
+        (id) => state.threads[id]?.projectId === grant.projectId,
+      );
+    };
+    const diffRepoPath = repo.rootPath;
     const result = await this.gitWorktree.getGitDiff({
       repoPath: diffRepoPath,
-      baseRef,
-      ...(effectiveTargetRef !== undefined ? { targetRef: effectiveTargetRef } : {}),
+      baseRef: await resolveRef(baseRef),
+      targetRef: await resolveRef(effectiveTargetRef ?? "HEAD"),
       ...(pathFilter !== undefined ? { path: pathFilter } : {}),
       ...(statOnly !== undefined ? { statOnly } : {}),
       maxBytes,
@@ -2822,10 +2841,8 @@ export class UdsMcpServer {
       );
     }
 
-    if (normalizedSubpath.split("/").includes(".git")) {
-      throw new OrchestratorError("FORBIDDEN", `Refusing .git metadata path: ${normalizedSubpath}`);
-    }
-
+    if (isSecretRepositoryPath(normalizedSubpath))
+      throw new OrchestratorError("FORBIDDEN", SECRET_PATH_DENIAL);
     const candidate = join(realRoot, normalizedSubpath);
     if (!isPathStrictlyInside(candidate, realRoot)) {
       throw new OrchestratorError("FORBIDDEN", `Path escapes root directory: ${normalizedSubpath}`);
@@ -3051,7 +3068,7 @@ export class UdsMcpServer {
       const fullRel = target.normalizedSubpath
         ? `${target.normalizedSubpath}/${entry.relativePath}`
         : entry.relativePath;
-      if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+      if (isSecretRepositoryPath(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
         continue;
       }
       if (files.length >= maxEntries) {
@@ -3122,7 +3139,7 @@ export class UdsMcpServer {
         const fullRel = target.normalizedSubpath
           ? `${target.normalizedSubpath}/${entry.relativePath}`
           : entry.relativePath;
-        if (hasProtectedSegment(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
+        if (isSecretRepositoryPath(fullRel) || (!includeHidden && hasHiddenSegment(fullRel))) {
           continue;
         }
         candidateRelPaths.push(fullRel);
