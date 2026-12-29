@@ -376,13 +376,13 @@ Distinguish failures and interruptions from audits waiting for fixes. If the cur
 
 #### Swarm automatic returns and stop conditions (`INV-PLN-003`)
 
-On each independent `request_changes`, record the rejected `headTreeHash` in this loop’s `rejectedHeadTreeHashes[]`. Decrement `reviewRepairRemaining` by one only when starting another return. The assigned Worker fixes the issue, machine verification runs again, and independent review follows. If any of the following conditions holds, immediately set the affected work to `blocked` and issue exactly one `Decision(kind: "repair_exhausted")`.
+On each independent `request_changes`, record the rejected `headTreeHash` in this loop’s `rejectedHeadTreeHashes[]`. Decrement `reviewRepairRemaining` by one only when reserving another return. The assigned Worker fixes the issue, machine verification runs again, and independent review follows. If any of the following conditions holds, immediately set the affected work to `blocked` and issue exactly one `Decision(kind: "repair_exhausted")`.
 
 1. The corrected `headTreeHash` matches any entry in `rejectedHeadTreeHashes[]`, including an identical resubmission or an `A -> B -> A` cycle.
 2. The thread or turn becomes `untrusted`, a change matches `verificationSurfaceGlobs` (`INV-EVD-004`), or the Worker alters a test locked by an upstream node.
 3. No independent reviewer from a different model family is available (`NO_INDEPENDENT_REVIEWER` or `independence !== "independent"`).
 4. Another return is needed and `reviewRepairRemaining === 0`.
-5. A daemon restart or human stop causes `TurnInterrupted`, a `TurnFailed` is unrecoverable, or the plan has `hold === true` at a turn or verification completion boundary. Never automatically resend an interrupted turn.
+5. A daemon restart or human interruption causes `TurnInterrupted`, or a `TurnFailed` is unrecoverable. Never automatically resend an interrupted turn. A plan hold does not trigger this stop condition.
 
 Carry forward an existing independent `approve` only when the local `baseSha` alone advances, the shard’s `headTreeHash` stays unchanged, and both `git merge-tree` and all verification commands pass against the new `baseSha`. This avoids repeated LLM audits across up to six shards while requiring fresh evidence for the new merged tree at adoption.
 
@@ -390,7 +390,8 @@ Carry forward an existing independent `approve` only when the local `baseSha` al
 
 * Record intermediate completions and returns only in the plan and evidence event history. Keep them out of `coordinator_inbox` and suppress OS/Push notifications and intermediate per-shard `adopt` decisions. Issue the terminal notification and corresponding `Decision` in the same `decide()` only when integration completes or execution stops.
 * Once every shard has both an independent `approve` and a `full_adoptable` pass, pin the checkpoints and automatically run `merge-tree` and machine verification at each `IntegrationTrain` step. Do not add an integration-level LLM audit. Issue one final human `adopt` decision only after all steps pass.
-* Provide one `hold` toggle (“Stop at the next boundary”) per plan. Let work in progress finish and stop new automatic launches at the next turn or verification completion. Show progress such as “Approved 3/6 · Returns 1/2” in `WorkRequestStrip` and the review history for each round in `EvidenceCard`.
+* Local and E2EE `full` clients can set a plan hold with `SetExecutionPlanHold`. Let active turns, verification runs and integration trains finish and record their results. Defer new nodes, repair turns and both manual fan-in and automatic integration queues.
+* When no stop condition applies, reserve one return even during a hold. Keep the parent `ready`, the generated audit `pending` and the plan `running`. The request stays `running` while work drains, then becomes `waiting_on_user` (`held`) if no other decision needs attention. A running plan prevents request closure. Setting `hold: false` reevaluates waiting nodes and automatic integration after all audits pass in the same `decide()`.
 
 ---
 

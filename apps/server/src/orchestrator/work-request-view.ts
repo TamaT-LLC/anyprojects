@@ -4,6 +4,7 @@ import {
   getGithubPrOneShotWatch,
   type Permission,
   parseGithubPrWatchRun,
+  summarizeExecutionPlan,
   type WorkRequest,
   type WorkRequestReason,
   type WorkRequestView,
@@ -16,6 +17,7 @@ type Facts = Pick<
   OrchestratorState,
   | "threads"
   | "turns"
+  | "executionPlans"
   | "executionPlanNodes"
   | "verificationRuns"
   | "integrationTrains"
@@ -92,11 +94,31 @@ export function deriveWorkRequestView(
   activeTurns = indexActiveTurns(state),
 ): WorkRequestView {
   const closeBlockers: string[] = [];
+  const plans = request.planIds
+    .map((id) => state.executionPlans[id])
+    .filter((p) => p !== undefined)
+    .filter((p) => p.projectId === request.projectId)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const plan =
+    plans.find((p) => p.status === "running" && p.hold) ??
+    plans.find((p) => p.status === "running") ??
+    plans[0];
+  let active = false,
+    verification = false;
   const view = (
     derivedStatus: WorkRequestView["derivedStatus"],
     reason: WorkRequestReason,
   ): WorkRequestView => ({
     ...request,
+    ...(plan
+      ? {
+          planSummary: summarizeExecutionPlan(
+            plan,
+            state.executionPlanNodes[plan.id] ?? [],
+            active || verification,
+          ),
+        }
+      : {}),
     derivedStatus,
     subStatus: reason,
     statusReason: reason,
@@ -137,8 +159,6 @@ export function deriveWorkRequestView(
     decision = false,
     compare = false,
     stalled = false,
-    active = false,
-    verification = false,
     queued = false,
     reminded = false,
     watch = false;
@@ -177,6 +197,7 @@ export function deriveWorkRequestView(
       active ||= arena.status === "running";
     }
   }
+  for (const p of plans) if (p.status === "running") closeBlockers.push(`plan:${p.id}:running`);
   for (const id of request.planIds) {
     for (const node of state.executionPlanNodes[id] ?? []) {
       if (node.status === "running" || node.status === "verifying") {
@@ -302,9 +323,12 @@ export function deriveWorkRequestView(
       d.blockingScope.blockedNodeIds.length > 0 ||
       d.kind === "question";
   }
+  const held = plan?.status === "running" && plan.hold;
+  if (held && (active || verification)) return view("running", active ? "worker" : "verification");
   if (approval) return view("waiting_on_user", "approval");
   if (compare) return view("waiting_on_user", "compare");
   if (decision) return view("waiting_on_user", "decision");
+  if (held) return view("waiting_on_user", "held");
   if (request.waits.some((w) => w.kind === "await_reply")) return view("waiting_on_user", "reply");
   if (
     stalled ||
@@ -353,6 +377,7 @@ export function workRequestChanges(
     before.decisions === after.decisions &&
     before.elicitations === after.elicitations &&
     before.arenas === after.arenas &&
+    before.executionPlans === after.executionPlans &&
     before.executionPlanNodes === after.executionPlanNodes &&
     before.verificationRuns === after.verificationRuns &&
     before.integrationTrains === after.integrationTrains &&
@@ -369,6 +394,7 @@ export function workRequestChanges(
       return (
         !prev ||
         prev.revision !== view.revision ||
+        JSON.stringify(prev.planSummary) !== JSON.stringify(view.planSummary) ||
         prev.derivedStatus !== view.derivedStatus ||
         prev.subStatus !== view.subStatus ||
         prev.closedSinceLastUserPrompt !== view.closedSinceLastUserPrompt ||

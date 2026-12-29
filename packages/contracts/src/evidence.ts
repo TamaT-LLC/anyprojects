@@ -349,6 +349,7 @@ export interface PermissionEnvelope {
 }
 
 export interface ExecutionPlan {
+  readonly hold?: boolean;
   readonly id: string;
   readonly projectId: string;
   readonly coordinatorThreadId: string;
@@ -385,6 +386,30 @@ export interface ExecutionPlanNode {
   readonly verifiedRunId: string | null;
   readonly proofMode?: ProofMode;
   readonly reproCommandIds?: readonly string[];
+}
+
+export function summarizeExecutionPlan(
+  plan: ExecutionPlan,
+  nodes: readonly ExecutionPlanNode[],
+  inFlight: boolean,
+) {
+  const audits = nodes.filter((n) => n.synthesizedForNodeId != null && n.status !== "cancelled");
+  const hold = plan.hold === true;
+  return {
+    planId: plan.id,
+    status: plan.status,
+    hold,
+    draining: hold && plan.status === "running" && inFlight,
+    approvedShards: audits.filter((n) => n.status === "verified").length,
+    totalShards: audits.length,
+    usedReviewRounds: Math.max(
+      0,
+      ...audits.map(
+        (n) => (n.maxReviewRounds ?? 0) - (n.reviewRepairRemaining ?? n.maxReviewRounds ?? 0),
+      ),
+    ),
+    maxReviewRounds: Math.max(0, ...audits.map((n) => n.maxReviewRounds ?? 0)),
+  } as const;
 }
 
 export interface ExecutionPlanPendingPatchNode {

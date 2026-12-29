@@ -213,6 +213,13 @@ export interface UpdateWorkRequestsCommand {
   readonly updates: readonly WorkRequestUpdate[];
 }
 
+export interface SetExecutionPlanHoldCommand {
+  readonly type: "SetExecutionPlanHold";
+  readonly projectId: string;
+  readonly planId: string;
+  readonly hold: boolean;
+}
+
 export interface CloseWorkRequestCommand {
   readonly type: "CloseWorkRequest";
   readonly projectId: string;
@@ -1441,6 +1448,7 @@ export type Command =
   | RecordToolCallStartedCommand
   | RecordToolCallUpdatedCommand
   | RecordToolCallCompletedCommand
+  | SetExecutionPlanHoldCommand
   | CloseWorkRequestCommand
   | ReopenWorkRequestCommand
   | UpdateWorkRequestsCommand
@@ -1726,6 +1734,7 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly arenaGroupId: string;
     }
+  | SetExecutionPlanHoldCommand
   | CloseWorkRequestCommand
   | ReopenWorkRequestCommand
   | Omit<ArchiveWorkersCommand, "trustLevel">

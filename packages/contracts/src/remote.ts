@@ -105,6 +105,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateThread: "full",
   SendPrompt: "full",
   ClearQueuedThreadPrompt: "full",
+  SetExecutionPlanHold: "full",
   CloseWorkRequest: "full",
   ReopenWorkRequest: "full",
   RecordBackgroundTurnFeedback: "full",
@@ -359,6 +360,11 @@ export function isClientFrameAllowedForAuthContext(
     case "requestPickRepositoryDirectories":
       return context.mode === "local";
     case "command":
+      // WS クライアントの事前検査はスコープのみ。ゲートウェイでは必ず実際の transport を渡す。
+      if (frame.payload.type === "SetExecutionPlanHold" && transport !== undefined)
+        return context.mode === "local"
+          ? transport === "local"
+          : context.scope === "full" && transport === "e2ee";
       return isCommandAllowedForAuthContext(frame.payload.type, context);
   }
 }

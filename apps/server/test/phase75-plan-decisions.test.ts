@@ -9,7 +9,10 @@ import {
   type DecisionOption,
   EMPTY_TEST_DELTA_SUMMARY,
   type ExecutionPlanNodeInput,
+  isClientFrameAllowedForAuthContext,
+  isCommandAllowedForRemoteScope,
   type OutboxEffect,
+  summarizeExecutionPlan,
   type VerificationCommandSpec,
 } from "@anyprojects/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -26,6 +29,11 @@ import {
   type OrchestratorState,
   runStartupRecovery,
 } from "../src/orchestrator/index.js";
+import { getStateIndex } from "../src/orchestrator/state-machine/state-index.js";
+import {
+  deriveWorkRequestView,
+  workRequestChanges,
+} from "../src/orchestrator/work-request-view.js";
 import {
   composeCrossRepoContractBarrierPreamble,
   composeDecisionAnswerPrompt,
@@ -1569,6 +1577,12 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       expect(runVerifEffect.payload.proofMode).toBe("red_green");
       expect(runVerifEffect.payload.reproCommandIds).toEqual(["cmd-contract"]);
 
+      const setHold = (hold: boolean) =>
+        queue.enqueue({
+          source: "external",
+          command: { type: "SetExecutionPlanHold", projectId: "proj-1", planId, hold },
+        });
+      expect((await setHold(true)).outboxEffects).toHaveLength(0);
       const contractPassRes = await queue.enqueue({
         source: "runtime",
         command: {
@@ -1594,12 +1608,14 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       expect(contractNodeAfter?.status).toBe("verified");
       expect(contractNodeAfter?.lockedTestPaths).toEqual(["tests/contract/a.test.ts"]);
 
+      expect(contractPassRes.outboxEffects).toHaveLength(0);
+      const resumed = await setHold(false);
       const implStartTurn = must(
-        findOutboxEffects(contractPassRes.outboxEffects, "START_TURN")[0],
+        findOutboxEffects(resumed.outboxEffects, "START_TURN")[0],
         "implStartTurn",
       );
       const implCreateWt = must(
-        findOutboxEffects(contractPassRes.outboxEffects, "CREATE_WORKTREE")[0],
+        findOutboxEffects(resumed.outboxEffects, "CREATE_WORKTREE")[0],
         "implCreateWt",
       );
       expect(implCreateWt.payload.fromCommit).toBe("sha-contract-01");
@@ -4337,12 +4353,21 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     ];
     for (const column of columns)
       old.writer.exec(`ALTER TABLE execution_plan_nodes DROP COLUMN ${column}`);
+    old.writer.exec("ALTER TABLE execution_plans DROP COLUMN hold");
     const before = pages(old);
     old.close();
     for (let i = 0; i < 2; i++) {
       const db = new MainDb(file);
       try {
         expect(pages(db)).toEqual(before);
+        expect(
+          db.writer
+            .prepare(
+              "SELECT dflt_value FROM pragma_table_info('execution_plans') WHERE name='hold'",
+            )
+            .pluck()
+            .get(),
+        ).toBe("0");
         expect(
           db.writer
             .prepare("SELECT name FROM pragma_table_info('execution_plan_nodes')")
@@ -4597,7 +4622,144 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     ]);
   });
 
-  function autoTrainFixture() {
+  function holdPlan(t: AuditFixture, hold: boolean) {
+    return t.step({ type: "SetExecutionPlanHold", projectId: t.projectId, planId: t.planId, hold });
+  }
+
+  function planView(t: AuditFixture) {
+    return deriveWorkRequestView(t.state, {
+      projectId: t.projectId,
+      id: "request",
+      title: "依頼",
+      planIds: [t.planId],
+      threadIds: [],
+      arenaIds: [],
+      originTurnId: null,
+      originMessageId: null,
+      waits: [],
+      closure: null,
+      next: null,
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+  }
+
+  it("Plan の保留だけが変わっても進行中の依頼に差分を配信する", () => {
+    const t = setupRunningAudit(false, [], {});
+    const plan = must(t.state.executionPlans[t.planId], "Plan");
+    const before = { ...t.state, workRequests: { request: planView(t) } };
+    const after = {
+      ...before,
+      executionPlans: { ...before.executionPlans, [t.planId]: { ...plan, hold: true } },
+    };
+    expect(workRequestChanges(before, after, t.projectId, getStateIndex)).toMatchObject([
+      {
+        op: "workRequest.upserted",
+        workRequest: { derivedStatus: "running", planSummary: { hold: true, draining: true } },
+      },
+    ]);
+  });
+
+  it("保留は supervisor に許可せず、終了した Plan は解除だけを許可する", () => {
+    expect(isCommandAllowedForRemoteScope("SetExecutionPlanHold", "supervisor")).toBe(false);
+    expect(isCommandAllowedForRemoteScope("SetExecutionPlanHold", "full")).toBe(true);
+    const frame = {
+      t: "command",
+      commandId: "c",
+      payload: { type: "SetExecutionPlanHold", projectId: "p", planId: "plan", hold: true },
+    } as const;
+    const full = { mode: "remote", scope: "full", deviceId: "d", deviceName: "d" } as const;
+    expect(isClientFrameAllowedForAuthContext(frame, full, "direct_remote")).toBe(false);
+    expect(isClientFrameAllowedForAuthContext(frame, full, "e2ee")).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext(frame, { ...full, scope: "supervisor" }, "e2ee"),
+    ).toBe(false);
+    const t = setupRunningAudit(false, [], {});
+    holdPlan(t, true);
+    t.review(t.threadId, "old", "approve");
+    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+    expect(() => holdPlan(t, true)).toThrow(expect.objectContaining({ code: "INVALID_STATE" }));
+    expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+    expect(holdPlan(t, false).events).toHaveLength(0);
+  });
+
+  it("保留中の差し戻しは燃料を一度だけ予約し、再読込後も同じ Worker で修正と再監査を再開できる", () => {
+    const t = setupRunningAudit(false, [], {});
+    expect(holdPlan(t, true).outboxEffects).toHaveLength(0);
+    expect(holdPlan(t, true).events).toHaveLength(0);
+    expect(planView(t)).toMatchObject({
+      derivedStatus: "running",
+      planSummary: { draining: true },
+    });
+    expect(reject(t, "old").outboxEffects).toHaveLength(0);
+    t.reload();
+    expect(t.audit()).toMatchObject({ status: "pending", reviewRepairRemaining: 1 });
+    expect(planView(t)).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      statusReason: "held",
+      canClose: false,
+      planSummary: {
+        hold: true,
+        draining: false,
+        status: "running",
+        approvedShards: 0,
+        totalShards: 1,
+        usedReviewRounds: 1,
+        maxReviewRounds: 2,
+      },
+    });
+    const repair = onlyStart(holdPlan(t, false));
+    expect(repair.threadId).toBe(t.targetThreadId);
+    const verifying = t.complete(repair, "cp-next");
+    holdPlan(t, true);
+    expect(planView(t).planSummary?.draining).toBe(true);
+    expect(t.pass(verifying, "next").outboxEffects).toHaveLength(0);
+    expect(planView(t).statusReason).toBe("held");
+    const next = onlyStart(holdPlan(t, false));
+    expect(t.audit()).toMatchObject({
+      status: "running",
+      assignedThreadId: next.threadId,
+      reviewRepairRemaining: 1,
+    });
+  });
+
+  it("保留中も上限を超えた差し戻しは停止し、集計は取消分を除いた最大値を使う", () => {
+    const t = setupRunningAudit(false, [], {});
+    const audit = must(t.audit(), "監査");
+    const plan = must(t.state.executionPlans[t.planId], "Plan");
+    expect(
+      summarizeExecutionPlan(
+        plan,
+        [
+          ...Array.from({ length: 6 }, (_, i) => ({
+            ...audit,
+            nodeId: String(i),
+            status: i < 3 ? ("verified" as const) : ("pending" as const),
+            reviewRepairRemaining: 1,
+          })),
+          { ...audit, status: "cancelled", maxReviewRounds: 3, reviewRepairRemaining: 0 },
+        ],
+        false,
+      ),
+    ).toMatchObject({ approvedShards: 3, totalShards: 6, usedReviewRounds: 1, maxReviewRounds: 2 });
+    Object.assign(audit, { reviewRepairRemaining: 0 });
+    holdPlan(t, true);
+    t.review(t.threadId, "old", "request_changes");
+    halt(t, "review_repair_exhausted");
+  });
+
+  it("全監査合格後の保留解除で自動統合を一度だけ起動し、統合中の保留で取り消さない", () => {
+    const { t, train, passTrain } = autoTrainFixture(true);
+    expect(holdPlan(t, false).events).toHaveLength(0);
+    expect(holdPlan(t, true).outboxEffects).toHaveLength(0);
+    expect(planView(t).planSummary?.draining).toBe(true);
+    passTrain(train);
+    expect(t.state.integrationTrains[train.id]?.status).toBe("passed");
+    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+  });
+
+  function autoTrainFixture(holdBeforeVerdict = false) {
     const t = setupRunningAudit(false, ["b"], {});
     const { projectId, planId, step } = t;
     const first = t.review(t.threadId, "old", "approve");
@@ -4617,6 +4779,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       });
       if (restoreCompleted)
         Object.assign(must(t.state.executionPlans[planId], "旧 Plan"), { status: "completed" });
+      if (holdBeforeVerdict) holdPlan(t, true);
       const accepted = step({
         type: "RecordReviewVerdict",
         projectId,
@@ -4636,9 +4799,18 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         threadId: reviewer.threadId,
         turnId: reviewer.turnId,
       });
-      expect(accepted.outboxEffects.map((e) => e.effectType)).toEqual(["RUN_INTEGRATION_TRAIN"]);
+      if (holdBeforeVerdict) {
+        expect(accepted.outboxEffects).toHaveLength(0);
+        expect(Object.values(t.state.integrationTrains)).toHaveLength(0);
+        expect(planView(t)).toMatchObject({
+          statusReason: "held",
+          planSummary: { approvedShards: 2, totalShards: 2 },
+        });
+      }
+      const started = holdBeforeVerdict ? holdPlan(t, false) : accepted;
+      expect(started.outboxEffects.map((e) => e.effectType)).toEqual(["RUN_INTEGRATION_TRAIN"]);
       const effect = must(
-        findOutboxEffects(accepted.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+        findOutboxEffects(started.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
         "自動統合",
       );
       return must(t.state.integrationTrains[effect.payload.trainId], "自動統合");
@@ -5560,6 +5732,27 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       expect(t.state.executionPlans[planId]?.status).toBe("completed");
     },
   );
+
+  it("手動 fan-in の保留解除で統合し、実行中に再保留すると合格済みの統合結果から監査を再開する", () => {
+    const t = setupRunningAudit(true);
+    const { projectId, threadId, turnId } = t;
+    t.review(threadId, "old", "request_changes");
+    t.step({ type: "CompleteTurn", projectId, threadId, turnId });
+    const fix = onlyStart(t.send(t.targetThreadId));
+    const run = t.complete(fix, "cp-new");
+    holdPlan(t, true);
+    expect(t.pass(run, "new").outboxEffects).toHaveLength(0);
+    expect(t.audit()?.status).toBe("pending");
+    const train = holdPlan(t, false);
+    expect(t.audit()?.status).toBe("verifying");
+    holdPlan(t, true);
+    expect(t.integrate(train, "new").outboxEffects).toHaveLength(0);
+    expect(t.audit()?.status).toBe("ready");
+    t.reload();
+    const resumed = holdPlan(t, false);
+    expect(findOutboxEffects(resumed.outboxEffects, "RUN_INTEGRATION_TRAIN")).toHaveLength(0);
+    expect(onlyStart(resumed).threadId).toBe(t.audit()?.assignedThreadId);
+  });
 
   it("fan-in は最後に検証した親が未修正でも、別の親の修正を含めて一度だけ再統合する", () => {
     const t = setupRunningAudit(true);

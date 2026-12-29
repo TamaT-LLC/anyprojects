@@ -513,6 +513,30 @@ export function EvidenceCard(props: EvidenceCardProps) {
               </Show>
             </div>
             <p class="text-xs leading-snug text-(--fg-default)">{v().summary}</p>
+            <Show when={props.evidence.verdictHistory?.length > 1}>
+              <ol data-evidence-review-rounds class="min-w-0 space-y-1 text-xs">
+                <For each={props.evidence.verdictHistory}>
+                  {(round, i) => (
+                    <li class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-1">
+                        <span>{tr("Round {p0}", { p0: i() + 1 })}</span>
+                        <Badge tone={verdictTone(round.verdict)}>
+                          {round.verdict === "request_changes"
+                            ? tr("Request Changes (round)")
+                            : formatVerdictLabel(round.verdict)}
+                        </Badge>
+                        <span>
+                          {round.reviewerFamily} · {shortEvidenceHash(round.targetTreeHash)}
+                        </span>
+                      </div>
+                      <p class="truncate" title={round.summary}>
+                        {round.summary}
+                      </p>
+                    </li>
+                  )}
+                </For>
+              </ol>
+            </Show>
             <Show when={v().findings.length > 0}>
               <details data-review-findings="" class="space-y-2 text-xs">
                 <summary class="cursor-pointer font-mono text-(--fg-muted)">

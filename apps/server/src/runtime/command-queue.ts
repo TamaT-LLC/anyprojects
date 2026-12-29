@@ -337,6 +337,13 @@ export function normalizeClientCommand(
       };
     }
 
+    case "SetExecutionPlanHold":
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        planId: payload.planId,
+        hold: payload.hold,
+      };
     case "CloseWorkRequest":
     case "ReopenWorkRequest":
       return {

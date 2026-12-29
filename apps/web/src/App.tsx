@@ -128,6 +128,7 @@ import {
   type StartVerificationOnboarding,
   verificationPrompt,
 } from "./verification-onboarding.js";
+import { PlanControlContext } from "./work-requests.js";
 
 export {
   buildDesktopHostUiSessionKey,
@@ -1315,6 +1316,10 @@ function Workspace(props: {
       .sort((a, b) => a.createdAt - b.createdAt);
   });
   const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
+  const canControlPlan = () =>
+    isWorkspaceCurrent() &&
+    store.isCommandAllowed("SetExecutionPlanHold") &&
+    (store.state.authContext.mode === "local" || store.state.mediaDeliveryMode === "e2ee_chunk");
   const canPreviewFile = createMemo(() => {
     const ctx = store.state.authContext;
     return (
@@ -3673,7 +3678,22 @@ function Workspace(props: {
   );
   return (
     <ResumeContext.Provider value={createResumeActions(store, isWorkspaceCurrent, sendPrompt)}>
-      {workspace()}
+      <PlanControlContext.Provider
+        value={{
+          get canManage() {
+            return canControlPlan();
+          },
+          summaryFor: (planId) =>
+            Object.values(store.state.workRequests).find((r) => r.planSummary?.planId === planId)
+              ?.planSummary,
+          setHold: (projectId, planId, hold) => {
+            if (canControlPlan())
+              wsClient.sendCommand({ type: "SetExecutionPlanHold", projectId, planId, hold });
+          },
+        }}
+      >
+        {workspace()}
+      </PlanControlContext.Provider>
     </ResumeContext.Provider>
   );
 }

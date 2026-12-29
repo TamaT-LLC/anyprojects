@@ -51,6 +51,10 @@ Use the gear for `#tab-context`, `#tab-tasks`, `#tab-subs`, `#tab-settings` and 
   2. Choose `[data-privileged-action="allow-once"]` or `[data-privileged-action="deny"]`. Both are disabled for supervisors and direct remote connections. The stub simulates execution and issues at most five requests including the seed.
   3. Enter a test value in `input[data-privileged-secret]` only for `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]`. Choose `submit` or `cancel` via `data-privileged-action`, check the terminal `data-privileged-status` and close with `dismiss`.
 
+- Scenario 4 — Hold and resume a plan
+  1. Check `[data-request-swarm-progress]` in the request strip or expanded list. Select `[data-request-plan-hold]` and check “Stopping at next boundary” while work drains.
+  2. Resume the same plan from `[data-execution-plan-card]`. Check that both controls update. In Evidence, select Worker — Verify Streaming and check the ordered reviews in `[data-evidence-review-rounds]`.
+
 ### Invariants & Gotchas
 
 - **Bombadil properties**: `privilegedCommandControlsValid`, `exercisesPrivilegedCommand`, `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.

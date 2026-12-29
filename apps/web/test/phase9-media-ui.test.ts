@@ -22,7 +22,7 @@ import {
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ThreadEvidenceState } from "../src/evidence.js";
+import { deriveThreadEvidenceState, type ThreadEvidenceState } from "../src/evidence.js";
 import type { createHostRuntime } from "../src/host-runtime.js";
 import { parseInlineMarkdown, resolveTurnMediaArtifact } from "../src/markdown.js";
 import {
@@ -365,6 +365,16 @@ async function buildPhase9UiHarness() {
     }
 
     import { ChatTimeline } from ${JSON.stringify(chatTimelinePath)};
+    import { PlanControlContext } from ${JSON.stringify(resolve(webRoot, "src/work-requests.ts"))};
+    import { WorkRequestStrip } from ${JSON.stringify(resolve(webRoot, "src/components/WorkRequestStrip.tsx"))};
+    export function mountStrip(request, setHold) {
+      const root = createElement("div");
+      const dispose = render(() => createComponent(PlanControlContext.Provider, {
+        value: { canManage: true, setHold },
+        get children() { return createComponent(WorkRequestStrip, {requests: [request], actions: { canManage: true, prs: {} }}); }
+      }), root);
+      return {root,dispose};
+    }
     import { EvidenceCard } from ${JSON.stringify(evidenceCardPath)};
     import { DiffViewer } from ${JSON.stringify(diffViewerPath)};
 
@@ -531,6 +541,10 @@ async function buildPhase9UiHarness() {
       setState: (p: Record<string, unknown>) => void;
       dispose: () => void;
     };
+    readonly mountStrip: (
+      request: object,
+      setHold: (projectId: string, planId: string, hold: boolean) => void,
+    ) => { root: TestNode; dispose: () => void };
     readonly mountEvidenceCard: (props: Record<string, unknown>) => {
       root: TestNode;
       setState: (p: Record<string, unknown>) => void;
@@ -553,6 +567,95 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
     } else {
       globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
+
+  it("依頼行から保留と再開を送り、対象 Worker の判定を日時・ID 順に表示する", async () => {
+    const harness = await buildPhase9UiHarness();
+    vi.stubGlobal("window", { matchMedia: () => new EventTarget() });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      const setHold = vi.fn();
+      for (const hold of [false, true]) {
+        const strip = harness.mountStrip(
+          {
+            id: "request",
+            projectId: "p",
+            title: "Work",
+            threadIds: [],
+            arenaIds: [],
+            waits: [],
+            closeBlockers: ["plan:plan:running"],
+            derivedStatus: "running",
+            subStatus: "worker",
+            planSummary: {
+              planId: "plan",
+              status: "running",
+              hold,
+              draining: hold,
+              approvedShards: 3,
+              totalShards: 6,
+              usedReviewRounds: 1,
+              maxReviewRounds: 2,
+            },
+          },
+          setHold,
+        );
+        expect(collectText(strip.root)).toContain("Approved 3/6 · Rounds 1/2");
+        const button = collectNodes(
+          strip.root,
+          (n) => n.props["data-request-plan-hold"] === "plan",
+        )[0];
+        if (!button) throw new Error("保留ボタンがありません");
+        invokePropOrEvent(button, "onClick");
+        expect(setHold).toHaveBeenLastCalledWith("p", "plan", !hold);
+        strip.dispose();
+      }
+      const approved = {
+        id: "b",
+        projectId: "proj-1",
+        repoId: "repo-1",
+        reviewerThreadId: "review",
+        targetThreadId: "th-1",
+        targetTreeHash: "abcd123456",
+        verdict: "approve",
+        independence: "independent",
+        reviewerFamily: "anthropic",
+        summary: "OK",
+        findings: [],
+        createdAt: 2,
+      } as const;
+      const evidence = deriveThreadEvidenceState({
+        thread: makeSnapshot().threads["th-1"],
+        repository: undefined,
+        verificationSpec: undefined,
+        runs: [],
+        verdicts: [
+          approved,
+          { ...approved, id: "a", verdict: "request_changes", summary: "Fix" },
+          { ...approved, id: "other", targetThreadId: "th-2" },
+          { ...approved, id: "z", createdAt: 1, verdict: "comment" },
+        ],
+      });
+      expect(evidence.verdictHistory.map((v) => v.id)).toEqual(["z", "a", "b"]);
+      const card = harness.mountEvidenceCard({ evidence, isConnected: true });
+      const history = collectNodes(
+        card.root,
+        (n) => n.props["data-evidence-review-rounds"] !== undefined,
+      )[0];
+      if (!history) throw new Error("レビュー履歴がありません");
+      expect(collectText(history)).toMatch(
+        /Round 1.*Round 2.*Request Changes.*anthropic.*abcd1234.*Fix.*Round 3.*Approve/s,
+      );
+      card.dispose();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
@@ -1915,6 +2018,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       hasConfiguredSpec: true,
       latestRun: failedRun,
       latestWorkspaceRun: null,
+      verdictHistory: [],
       latestVerdict: null,
       verdictMatchesLatestTree: false,
       isStale: false,

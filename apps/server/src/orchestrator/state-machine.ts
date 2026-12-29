@@ -2,6 +2,7 @@ import {
   type Command,
   type DomainEvent,
   isHidden,
+  type OutboxEffect,
   parseGithubPrWatchRun,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "./errors.js";
@@ -143,6 +144,7 @@ import {
   decideRecordWorktreeRemoved,
   decideUpdateConflicts,
 } from "./state-machine/decide-worktrees.js";
+import { launchReadyPlanNodes, maybeFinalizePlan } from "./state-machine/plan-execution.js";
 import { getStateIndex } from "./state-machine/state-index.js";
 import { inboxSubscriptionId } from "./state-machine/subscriptions.js";
 import { decideThreadDelivery, settleThreadDelivery } from "./state-machine/thread-delivery.js";
@@ -540,6 +542,47 @@ function decideCommand(
       return decideRecordCrossRepoRepoAdopted(state, command, ctx);
     case "RecordWorkspaceVerificationResult":
       return decideRecordWorkspaceVerificationResult(state, command, ctx);
+    case "SetExecutionPlanHold": {
+      const { projectId, planId, hold } = command;
+      const plan = state.executionPlans[planId];
+      if (!plan || plan.projectId !== projectId)
+        throw new OrchestratorError("NOT_FOUND", "Plan not found.");
+      if (hold && (plan.status === "completed" || plan.status === "cancelled"))
+        throw new OrchestratorError("INVALID_STATE", "Cannot hold a finished plan.");
+      if ((plan.hold ?? false) === hold) return finalizeDecision(state, [], []);
+      // 実行制御だけを更新し、承認待ちの構成パッチの基準 revision は変えない。
+      const events: DomainEvent[] = [
+        {
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "plan",
+          aggregateId: planId,
+          eventType: "ExecutionPlanPatched",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            plan: { ...plan, hold, updatedAt: ctx.now },
+            nodes: state.executionPlanNodes[planId] ?? [],
+            reason: hold ? "hold" : "resume",
+          },
+        },
+      ];
+      const effects: OutboxEffect[] = [];
+      if (!hold && plan.status === "running") {
+        const resumed = launchReadyPlanNodes(
+          applyEventsToState(state, events),
+          ctx,
+          projectId,
+          planId,
+          events,
+          effects,
+        );
+        maybeFinalizePlan(resumed, ctx, projectId, planId, events, effects);
+      }
+      return finalizeDecision(state, events, effects);
+    }
     case "SubmitExecutionPlan":
       return decideSubmitExecutionPlan(state, command, ctx);
     case "ProposePlanPatch":

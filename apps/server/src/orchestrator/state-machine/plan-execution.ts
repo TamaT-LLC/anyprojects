@@ -330,6 +330,15 @@ export function spawnPlanNodeWorker(
     readonly train?: IntegrationTrain;
   } = {},
 ): OrchestratorState {
+  // 再検証と fan-in 完了から直接呼ばれる経路でも、再開に必要な状態を残す。
+  if (plan.hold)
+    return markPlanNodeReady(
+      workingState,
+      ctx,
+      plan,
+      { ...node, assignedThreadId: null, verifiedRunId: null },
+      events,
+    );
   const project = workingState.projects[projectId];
   const repo = workingState.repositories[node.repoId];
   if (!project || !repo) {
@@ -771,6 +780,25 @@ export function queuePlanIntegrationTrain(
 ): OrchestratorState {
   const nodes = workingState.executionPlanNodes[plan.id] ?? [];
   const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  if (plan.hold) {
+    if (!auditNode) return workingState;
+    const reopen =
+      (plan.status === "completed" || plan.status === "blocked") &&
+      !hasOtherPlanBlocker(workingState, auditNode);
+    const reset = reviewNodeUpdate(
+      ctx,
+      projectId,
+      {
+        ...auditNode,
+        status: "pending",
+        assignedThreadId: null,
+        verifiedRunId: null,
+      },
+      reopen ? "running" : undefined,
+    );
+    events.push(reset);
+    return applyEventsToState(workingState, [reset]);
+  }
   // 自動統合では監査ノードを追加せず、同じ深さでは定義順を保つ。
   const depth = (n: ExecutionPlanNode): number => {
     const parent = n.dependsOn[0] && nodeById.get(n.dependsOn[0]);
@@ -1018,7 +1046,14 @@ export function launchReviewRepair(
   const thread = parent.assignedThreadId && state.threads[parent.assignedThreadId];
   const run = parent.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
   const plan = state.executionPlans[parent.planId];
-  if (!thread || !run || !audit || audit.status !== "pending" || plan?.status !== "running")
+  if (
+    !thread ||
+    !run ||
+    !audit ||
+    audit.status !== "pending" ||
+    plan?.status !== "running" ||
+    plan.hold
+  )
     return state;
   const verdict = Object.values(state.reviewVerdicts).find(
     (v) =>
@@ -1080,6 +1115,7 @@ export function launchReadyPlanNodes(
   const plan = workingState.executionPlans[planId];
   if (
     !plan ||
+    plan.hold ||
     plan.projectId !== projectId ||
     plan.status === "cancelled" ||
     plan.status === "completed" ||

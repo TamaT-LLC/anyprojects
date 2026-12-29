@@ -371,13 +371,13 @@ macOS の `request_privileged_command` は毎回人が判断する。`Permission
 
 #### Swarm 拡張の自動差し戻しと停止条件（`INV-PLN-003`）
 
-独立監査が `request_changes` を返すたびに、却下した `headTreeHash` を当該ループの `rejectedHeadTreeHashes[]` に記録する。次の差し戻しを開始できる場合だけ `reviewRepairRemaining` を1減らし、担当 Worker の修正、機械再検証、独立再監査の順に進める。次のいずれかに該当したら直ちに当該処理を `blocked` にし、`Decision(kind: "repair_exhausted")` を1件だけ発行する。
+独立監査が `request_changes` を返すたびに、却下した `headTreeHash` を当該ループの `rejectedHeadTreeHashes[]` に記録する。次の差し戻しを予約できる場合だけ `reviewRepairRemaining` を1減らし、担当 Worker の修正、機械再検証、独立再監査の順に進める。次のいずれかに該当したら直ちに当該処理を `blocked` にし、`Decision(kind: "repair_exhausted")` を1件だけ発行する。
 
 1. 修正後の `headTreeHash` が `rejectedHeadTreeHashes[]` のいずれかと一致する。同じツリーの再提出と `A -> B -> A` の振動を含む。
 2. スレッドまたはターンが `untrusted` になった、`verificationSurfaceGlobs` に一致する変更があった（`INV-EVD-004`）、または先行ノードがロックしたテストを改変した。
 3. 異なるモデルファミリーの独立レビュアーを確保できない（`NO_INDEPENDENT_REVIEWER` または `independence !== "independent"`）。
 4. 差し戻しが必要な時点で `reviewRepairRemaining === 0` である。
-5. デーモン再起動や人間による停止で `TurnInterrupted` が発生した、回復不能な `TurnFailed` が発生した、またはターン・検証完了の境界で Plan の `hold === true` を検出した。中断したターンは自動再送しない。
+5. デーモン再起動や人間による中断で `TurnInterrupted` が発生した、または回復不能な `TurnFailed` が発生した。中断したターンは自動再送しない。Plan の保留はこの停止条件に含めない。
 
 ローカル `baseSha` だけが進み、シャードの `headTreeHash` が不変で、新しい `baseSha` での `git merge-tree` と検証コマンドがすべて合格した場合に限り、既存の独立 `approve` を引き継ぐ。最大6シャードの LLM 再監査を避けつつ、採用には新しい合成ツリーの検証結果を使う。
 
@@ -385,7 +385,8 @@ macOS の `request_privileged_command` は毎回人が判断する。`Permission
 
 * 自動処理中の中間完了や差し戻しは Plan と Evidence のイベント履歴にだけ記録する。`coordinator_inbox` に積まず、OS/Push 通知とシャード別の中間 `adopt` を抑止する。統合完了または停止時に限り、同じ `decide()` 内で終端通知と該当する `Decision` を発行する。
 * 全シャードが独立 `approve` と `full_adoptable` 合格の両方を得たら、チェックポイント群を固定し、`IntegrationTrain` で1段ずつ `merge-tree` と機械検証を自動実行する。統合用の LLM 監査は追加しない。全段合格後に人間向けの最終 `adopt` を1件だけ発行する。
-* Plan ごとに `hold`（「次の区切りで止める」）を1つ設ける。実行中の処理は中断せず、次のターンまたは検証の完了時に新しい自動起動を止める。`WorkRequestStrip` に「承認 3/6 · 差し戻し 1/2」のように進捗を示し、`EvidenceCard` に各往復の履歴を表示する。
+* ローカルまたは E2EE の `full` 接続から `SetExecutionPlanHold` で Plan を保留できる。実行中のターン、検証、`IntegrationTrain` は最後まで処理し、結果を記録する。保留中は新規ノードの起動、修正ターンの送信、手動・自動の統合キューへの追加を待つ。
+* 停止条件に該当しない差し戻しは、保留中も1回分を予約し、親を `ready`、合成監査を `pending`、Plan を `running` に保つ。処理中は依頼も `running` とし、静止して他の判断待ちがなければ `waiting_on_user`（`held`）にする。稼働中の Plan がある依頼は閉じられない。`hold: false` で待機ノードの起動と全監査合格後の自動統合を同じ `decide()` 内で再評価する。
 
 ---
 

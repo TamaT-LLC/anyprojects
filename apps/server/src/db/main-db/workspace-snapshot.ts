@@ -643,6 +643,7 @@ export function readWorkspaceSnapshotImpl(
         arenas,
         decisions,
         subscriptions,
+        executionPlans,
         executionPlanNodes,
         verificationRuns,
         inboxItems,

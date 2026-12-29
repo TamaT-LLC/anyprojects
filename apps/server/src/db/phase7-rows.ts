@@ -140,6 +140,7 @@ export interface RawDecisionRow {
 }
 
 export interface RawExecutionPlanRow {
+  hold?: number;
   id: string;
   project_id: string;
   coordinator_thread_id: string;
@@ -502,6 +503,7 @@ export function mapExecutionPlanRow(row: RawExecutionPlanRow): ExecutionPlan {
     goal: row.goal,
     template: row.template as ExecutionPlanTemplate,
     status: row.status as ExecutionPlanStatus,
+    hold: row.hold === 1,
     permissionEnvelope,
     revision: Number(row.revision),
     ...(planVersion !== undefined ? { planVersion } : {}),

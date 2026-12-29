@@ -259,6 +259,8 @@ function isCommandAllowedForHarnessAuth(type, authContext) {
   if (!authContext || authContext.mode === "local") {
     return true;
   }
+  // このスタブはリモートに direct_http のみを提供する。
+  if (type === "SetExecutionPlanHold") return false;
   const access = REMOTE_COMMAND_ACCESS[type];
   if (access === "supervisor") return true;
   if (access === "full") return authContext.scope === "full";
@@ -905,7 +907,17 @@ function createInitialState(origin) {
     originMessageId: originMessage.id,
     latestReportMessageId: welcomeMessage.id,
     threadIds: [workerThread.id],
-    planIds: [],
+    planIds: [DEFAULT_FIXTURE.seedExecutionPlanId],
+    planSummary: {
+      planId: DEFAULT_FIXTURE.seedExecutionPlanId,
+      status: "running",
+      hold: false,
+      draining: false,
+      approvedShards: 0,
+      totalShards: 1,
+      usedReviewRounds: 1,
+      maxReviewRounds: 2,
+    },
     arenaIds: [],
     waits: [],
     next: null,
@@ -923,6 +935,8 @@ function createInitialState(origin) {
   const completed = {
     ...request,
     id: "request-done",
+    planIds: [],
+    planSummary: undefined,
     title: "Prepare the release notes",
     originMessageId: null,
     threadIds: [],
@@ -1512,6 +1526,16 @@ function createInitialState(origin) {
     },
   };
 
+  reviewVerdicts["verdict-worker-00"] = {
+    ...reviewVerdicts["verdict-worker-01"],
+    id: "verdict-worker-00",
+    targetTreeHash: "abcde1234567",
+    verdict: "request_changes",
+    findings: [],
+    summary: "Cover empty tokens.",
+    createdAt: now - 32_000,
+  };
+
   const decisions = {
     [DEFAULT_FIXTURE.seedDecisionQuestionId]: {
       id: DEFAULT_FIXTURE.seedDecisionQuestionId,
@@ -2031,6 +2055,9 @@ function createInitialState(origin) {
         {
           planId: DEFAULT_FIXTURE.seedExecutionPlanId,
           nodeId: "node-audit",
+          synthesizedForNodeId: "node-implement",
+          maxReviewRounds: 2,
+          reviewRepairRemaining: 1,
           stage: "audit",
           title: "Audit security & diff",
           prompt: "Audit token validator merged tree",
@@ -3778,6 +3805,50 @@ export async function startHarnessServer(options = {}) {
         };
         counters.chats_moved += 1;
         return refreshWorkspace(ws, commandId);
+      }
+      case "SetExecutionPlanHold": {
+        const plan = state.executionPlans[payload.planId];
+        if (!plan || plan.projectId !== payload.projectId || typeof payload.hold !== "boolean")
+          return rejectRepository("Invalid plan hold");
+        if (payload.hold && ["completed", "cancelled"].includes(plan.status))
+          return safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "Finished plan",
+          });
+        plan.hold = payload.hold;
+        const nodes = state.executionPlanNodes[plan.id];
+        const ops = [{ op: "plan.upserted", plan, nodes }];
+        for (const row of Object.values(state.workRequests)) {
+          if (row.planSummary?.planId !== plan.id) continue;
+          const draining =
+            plan.hold && nodes.some((n) => n.status === "running" || n.status === "verifying");
+          Object.assign(row.planSummary, { hold: plan.hold, draining });
+          if (draining)
+            Object.assign(row, {
+              derivedStatus: "running",
+              statusReason: "worker",
+              subStatus: "worker",
+            });
+          else if (row.closeBlockers.some((key) => key.startsWith("permission:")))
+            Object.assign(row, {
+              derivedStatus: "waiting_on_user",
+              statusReason: "approval",
+              subStatus: "approval",
+            });
+          else {
+            const reason = plan.hold ? "held" : "next_step";
+            Object.assign(row, {
+              derivedStatus: plan.hold ? "waiting_on_user" : "waiting",
+              statusReason: reason,
+              subStatus: reason,
+            });
+          }
+          ops.push({ op: "workRequest.upserted", workRequest: row });
+        }
+        const seq = broadcastDelta(ops);
+        return safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
       }
       case "CloseWorkRequest":
       case "ReopenWorkRequest": {

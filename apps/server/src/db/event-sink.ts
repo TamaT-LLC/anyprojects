@@ -899,9 +899,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     this.stmtUpsertExecutionPlan = w.prepare(
       `INSERT OR REPLACE INTO execution_plans
          (id, project_id, coordinator_thread_id, title, goal, template, status,
-          permission_envelope_json, revision, plan_version, linked_pr_urls_json,
+          permission_envelope_json, revision, plan_version, linked_pr_urls_json, hold,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateExecutionPlanApproved = w.prepare(
       `UPDATE execution_plans
@@ -3170,6 +3170,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       plan.revision,
       plan.planVersion ?? 1,
       plan.linkedPrUrlsByRepoId ? JSON.stringify(plan.linkedPrUrlsByRepoId) : null,
+      plan.hold ? 1 : 0,
       plan.createdAt,
       plan.updatedAt,
     );
