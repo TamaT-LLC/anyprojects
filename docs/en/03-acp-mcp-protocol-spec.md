@@ -131,6 +131,14 @@ Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base
 
 The `role` of `spawn_worker` is `implement` (default), `review`, `explore` or `chore`. Use `chore` for light errands that run commands, such as `gh` lookups, log checks and cleanup. It is not read-only and follows the same tools and permission rules as implementation Workers. It always resolves to the `chore` slot (`slotReason: "role:chore"`) and is never promoted to `implement_hard`, even when `targetPaths` match a high-risk path or the task is a retry. Only `implement` accepts a `workClass` other than `standard`. Every preset tries `chore-grok-fast`, `chore-codex-low`, `chore-claude-low` and `chore-agy` in that order.
 
+To use Claude Fable, pass one of the following IDs as `profile` to `spawn_worker`, or pin a slot to `engine: "claude"`, `model: "fable"` and the corresponding `effort`. When a pin omits `profileId`, the slot and `effort` determine the ID in the table. Presets do not select Fable automatically.
+
+| Slot | `high` | `max` |
+| --- | --- | --- |
+| `implement`, `implement_hard` | `impl-claude-fable-high` | `impl-claude-fable-max` |
+| `visual` | `visual-claude-fable-high` | `visual-claude-fable-max` |
+| `review` | `review-claude-fable-high` | No built-in ID |
+
 With `role: "implement"`, give a one-line `workClassReason` when setting `workClass` to `high_repair_cost`, `visual` or `perf`.
 
 * Use `visual` for UI and layout work. The `balanced` and `speed` presets prefer Codex (high), while `quality` prefers Claude (max). A default Worker engine of Codex or Claude takes precedence. Presets use `visual-agy` only when both are unavailable. Saved pins remain valid.

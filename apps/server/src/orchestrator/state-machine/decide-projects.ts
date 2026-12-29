@@ -1160,7 +1160,7 @@ export function decideUpdateProjectSettings(
           `Invalid slotRouteOverrides for ${slot}: ${parsed.error}`,
         );
       }
-      const route = toSlotRouteOverride({ ...parsed.value, updatedAt: ctx.now }, ctx.now);
+      const route = toSlotRouteOverride({ ...parsed.value, updatedAt: ctx.now }, ctx.now, slot);
       mergedRoutes[slot] = route;
       const mirrored = mirroredSlotProfileId(route);
       if (mirrored) mergedOverrides[slot] = mirrored;

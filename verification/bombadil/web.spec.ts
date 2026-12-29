@@ -8,6 +8,7 @@ import {
   scroll,
 } from "@antithesishq/bombadil/browser/defaults/actions";
 
+import { type FiledChat, firstChatStep } from "./first-chat.mts";
 import { inspectSpace, spaceControls, spaceStep } from "./space-view.ts";
 
 export {
@@ -33,7 +34,7 @@ type PageSnapshot = {
   readonly projectChat: boolean;
   readonly canFileChat: boolean;
   readonly filedChatMatches: boolean;
-  readonly startingFirstChat: boolean;
+  readonly firstChatStep: ReturnType<typeof firstChatStep>;
   readonly chatRowsUnique: boolean;
   readonly libraryActionsValid: boolean;
   readonly accessiblePanels: boolean;
@@ -138,15 +139,7 @@ const UNSAFE_HREF_RE = /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i;
 const NAN_OR_UNDEFINED_RE = /(?:^|[\s:(])(?:NaN|undefined)(?:$|[\s),.!?;:])/;
 
 // 追加ボタンを押す直前の ID を保持し、別チャットを開いただけでは成立させない。
-const filedChats = new WeakMap<
-  Document,
-  {
-    threadId: string;
-    projectId: string;
-    userId: string;
-    assistantId: string;
-  }
->();
+const filedChats = new WeakMap<Document, FiledChat>();
 
 const pageSnapshot = extract<PageSnapshot>((state) => {
   const doc = state.document;
@@ -786,7 +779,12 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     projectChat,
     canFileChat,
     filedChatMatches,
-    startingFirstChat: !hasActiveProject && !filed && (composingChat || soloChat),
+    firstChatStep: firstChatStep(filed, {
+      hasActiveProject,
+      composingChat,
+      soloChat,
+      filedChatMatches,
+    }),
     chatRowsUnique,
     libraryActionsValid,
     accessiblePanels,
@@ -1617,6 +1615,7 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
   );
   const projectId = targets.length === 1 ? targets[0]?.getAttribute("data-project-node") : null;
   if (
+    !filedChats.has(doc) &&
     projectId &&
     threadId &&
     userId &&
@@ -1625,7 +1624,7 @@ const fileChat = registerCustomAction("fileChat", async (doc) => {
       'button:is([aria-label="Add to project"],[aria-label="プロジェクトに追加"])',
     )
   )
-    filedChats.set(doc, { threadId, projectId, userId, assistantId });
+    filedChats.set(doc, { threadId, projectId, userId, assistantId, confirmed: false });
   submit.click();
 });
 
@@ -2005,7 +2004,8 @@ const explorationActions = weighted([
 
 export const workspaceActions = actions(() => {
   const page = pageSnapshot.current;
-  if (page.startingFirstChat) return firstChatActions.generate();
+  if (page.firstChatStep === "start") return firstChatActions.generate();
+  if (page.firstChatStep === "wait") return ["Wait"];
   if (page.isConnected && !page.space.returned && (page.filedChatMatches || page.hasSpaceView))
     return spaceStep(page.space.next).generate();
   return explorationActions.generate();

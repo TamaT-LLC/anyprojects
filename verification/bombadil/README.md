@@ -25,6 +25,7 @@ English | [日本語](./README.ja.md)
 3. **Pure-ESM temporal specification (`web.spec.ts`)**
    - Typechecked via dedicated `verification/bombadil/tsconfig.json` (`lib: ["ES2023", "DOM", "DOM.Iterable"]`, `types: []` — zero Node.js APIs allowed in `boa_engine`).
    - Includes `[1, "Wait"]` at the tail of `weighted([...])` to prevent `Error: no actions available` during initial mount or reload.
+   - After submitting the first chat move, the harness issues only `Wait` until the destination view matches the project, chat, user message and assistant message IDs. Once it observes a match, switching threads does not restart the wait.
 
 ## Live language switching (Stages 1 and 2)
 
