@@ -566,7 +566,10 @@
       }
     },
     {
-      "includes": ["apps/server/src/orchestrator/state-machine.ts"],
+      "includes": [
+        "apps/server/src/orchestrator/state-machine.ts",
+        "apps/server/src/orchestrator/state-machine/**"
+      ],
       "linter": {
         "rules": {
           "style": {
