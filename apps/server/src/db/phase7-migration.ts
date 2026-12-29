@@ -195,6 +195,10 @@ export function migratePhase7Schema(db: Database.Database): void {
     ensureColumnsIdempotent(db, "execution_plan_nodes", [
       ["proof_mode", "TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green'))"],
       ["repro_command_ids_json", "TEXT"],
+      ["synthesized_for_node_id", "TEXT"],
+      ["max_review_rounds", "INTEGER"],
+      ["review_repair_remaining", "INTEGER"],
+      ["rejected_head_tree_hashes_json", "TEXT NOT NULL DEFAULT '[]'"],
     ]);
     // v24: 実際に動いたモデルごとに実績を分ける。既存の行は「不明・差し戻し 0 回」のまま残す。
     ensureColumnsIdempotent(db, "routing_outcomes", [

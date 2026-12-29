@@ -52,6 +52,13 @@ import {
   retainAuditSteer,
 } from "./plan-recovery.js";
 import {
+  carriedApproval,
+  generatedAudit,
+  hasManualFanIn,
+  reviewSafetyFailure,
+  stopReview,
+} from "./review-baton.js";
+import {
   findRoutingRecommendationTarget,
   isStaleRoutingRecommendation,
   pendingRoutingRecommendations,
@@ -283,6 +290,31 @@ export function decideRecordVerificationResult(
   const effectiveTrust = resolveThreadTrustLevel(state, thread.id, recordedRun.turnId);
   const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
 
+  const generated = generatedAudit(state, planNode);
+  if (planNode && generated && planNode.assignedThreadId === thread.id) {
+    if (
+      generated.status === "blocked" &&
+      findPendingDecisionBySourceRef(
+        state,
+        "repair_exhausted",
+        `${generated.planId}:${generated.nodeId}`,
+      )
+    ) {
+      return finalizeDecision(state, events, outboxEffects);
+    }
+    const failure =
+      reviewSafetyFailure(state, recordedRun) ??
+      (recordedRun.adoptable &&
+      (!recordedRun.headTreeHash ||
+        generated.rejectedHeadTreeHashes?.includes(recordedRun.headTreeHash))
+        ? "review_no_progress"
+        : null);
+    if (failure) {
+      stopReview(state, ctx, planNode, generated, recordedRun, failure, events);
+      return finalizeDecision(state, events, outboxEffects);
+    }
+  }
+
   if (recordedRun.status === "passed") {
     // Supersede any stale thread-level repair_exhausted decisions once verification passes,
     // while keeping integration-train repair_exhausted decisions intact until the train re-queues or settles.
@@ -298,6 +330,8 @@ export function decideRecordVerificationResult(
     }
     const alreadyAdopted = isThreadAdopted(state, command.projectId, thread, recordedRun);
     let queuedAutoReverify = false;
+    const observedBaseSha =
+      command.currentLocalBaseSha ?? state.repoBaseShaByRepoId[recordedRun.repoId];
     if (recordedRun.adoptable) {
       const assignedTask = findAssignedTask(state, command.projectId, thread.id);
       if (
@@ -330,8 +364,6 @@ export function decideRecordVerificationResult(
         );
       }
 
-      const observedBaseSha =
-        command.currentLocalBaseSha ?? state.repoBaseShaByRepoId[recordedRun.repoId];
       const baseAdvancedWhileRunning =
         isLocalBaseRef(recordedRun.baseRef, recordedRun.baseTarget) &&
         observedBaseSha !== undefined &&
@@ -602,6 +634,37 @@ export function decideRecordVerificationResult(
               ) {
                 continue;
               }
+              const approval = carriedApproval(
+                workingState,
+                auditNode,
+                state.verificationRuns[prevVerifiedRunId],
+                recordedRun,
+              );
+              if (approval) {
+                if (
+                  !alreadyAdopted &&
+                  (observedBaseSha == null || observedBaseSha === recordedRun.baseSha) &&
+                  !isMultiRepoExecutionPlan(currentNodes) &&
+                  !hasManualFanIn(workingState, planNode)
+                ) {
+                  const refreshed: DomainEvent[] = [];
+                  emitUpsertDecisionEvent(
+                    ctx,
+                    buildAdoptDecisionForVerification(
+                      workingState,
+                      ctx,
+                      thread,
+                      recordedRun,
+                      effectiveTrust,
+                      approval,
+                    ),
+                    refreshed,
+                  );
+                  events.push(...refreshed);
+                  workingState = applyEventsToState(workingState, refreshed);
+                }
+                continue;
+              }
               const rejection = auditChangeRequest(workingState, auditNode);
               if (rejection && !hasVerifiedAuditFix(workingState, auditNode, rejection)) continue;
               const supersededEvents: DomainEvent[] = [];
@@ -694,6 +757,19 @@ export function decideRecordVerificationResult(
                 const nodeById = new Map(latestNodes.map((n) => [n.nodeId, n]));
                 const allParentsReady = auditNode.dependsOn.every((depId) => {
                   const parent = nodeById.get(depId);
+                  const single = generatedAudit(workingState, parent);
+                  if (
+                    single &&
+                    (single.status !== "verified" ||
+                      (depId === planNode.nodeId &&
+                        !carriedApproval(
+                          workingState,
+                          single,
+                          state.verificationRuns[prevVerifiedRunId],
+                          recordedRun,
+                        )))
+                  )
+                    return false;
                   return (
                     parent?.status === "verified" &&
                     (!parent.assignedThreadId ||

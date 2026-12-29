@@ -15,12 +15,15 @@
  * 6. NoDeadlock (TLC deadlock freedom with TerminalStutter on settled states)
  *)
 
+EXTENDS Naturals, FiniteSets
+
 Nodes == {"contract", "impl1", "impl2", "audit"}
 PlanStatuses == {"awaiting_approval", "running", "blocked", "completed", "cancelled"}
 NodeStatuses == {"pending", "running", "verifying", "verified", "blocked", "cancelled"}
 AdoptDecisionStatuses == {"none", "pending", "superseded", "resolved"}
 
 VARIABLES
+  baton,
   implHeadChanged,          \* BOOLEAN: impl1 head differs from the rejected headTreeHash
   planStatus,               \* PlanStatuses
   nodeStatus,               \* [Nodes -> NodeStatuses]
@@ -29,13 +32,21 @@ VARIABLES
   decisionPending,          \* BOOLEAN: TRUE while impl1 pauses for a non-global Decision
   supersededCancelInflight  \* BOOLEAN: TRUE while superseded audit TurnInterrupted drains
 
-vars == <<
+manual == <<
   implHeadChanged,
   planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus,
   decisionPending, supersededCancelInflight
 >>
 
+vars == <<manual, baton>>
+
+\* INV-PLN-003 は単親の合成監査。手動 fan-in とは別の承認経路で検査する。
+Heads == {"A","B","C"}
+InitialBaton == [phase |-> "off", candidate |-> "A", sameSpec |-> TRUE, fuel |-> 2, head |-> "A", rejected |-> {},
+                 inbox |-> FALSE, notify |-> FALSE, decision |-> "none"]
+
 Init ==
+  /\ baton = InitialBaton
   /\ implHeadChanged = FALSE
   /\ planStatus = "awaiting_approval"
   /\ nodeStatus = [
@@ -51,10 +62,11 @@ Init ==
 
 \* Approve plan + permission envelope once -> contract starts running.
 ApprovePlan ==
+  /\ baton.phase = "off"
   /\ planStatus = "awaiting_approval"
   /\ planStatus' = "running"
   /\ nodeStatus' = [nodeStatus EXCEPT !["contract"] = "running"]
-  /\ UNCHANGED <<auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Turn completion enters independent verification for a stage node.
 BeginVerify(n) ==
@@ -63,7 +75,7 @@ BeginVerify(n) ==
   /\ nodeStatus[n] = "running"
   /\ (n = "impl1" => ~decisionPending)
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = "verifying"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Contract verification passes (contract_partial) -> parallel impl1 & impl2 start.
 ContractPass ==
@@ -75,7 +87,7 @@ ContractPass ==
          !["impl1"]    = "running",
          !["impl2"]    = "running"
      ]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Impl1 pauses for a scoped Decision(question) while sibling impl2 continues unblocked.
 Impl1PauseForDecision ==
@@ -83,7 +95,7 @@ Impl1PauseForDecision ==
   /\ nodeStatus["impl1"] = "running"
   /\ ~decisionPending
   /\ decisionPending' = TRUE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
 
 \* Human resolves the scoped Decision for impl1 so impl1 can proceed to verification.
 ResolveImpl1Decision ==
@@ -91,7 +103,7 @@ ResolveImpl1Decision ==
   /\ nodeStatus["impl1"] = "running"
   /\ decisionPending
   /\ decisionPending' = FALSE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
 
 \* A review request pauses the audit only. A failed repair can still block the plan.
 AuditAwaitingFix ==
@@ -107,14 +119,14 @@ Impl1Pass ==
   /\ nodeStatus["impl1"] = "verifying"
   /\ ~AuditAwaitingFix
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verified"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Impl2 passes full_adoptable verification independently (even while impl1 waits on Decision).
 Impl2Pass ==
   /\ planStatus = "running"
   /\ nodeStatus["impl2"] = "verifying"
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl2"] = "verified"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Unexpected crash, TurnInterrupted, or verification approval rejection transitions node & plan to blocked.
 NodeCrashOrReject(n) ==
@@ -126,7 +138,7 @@ NodeCrashOrReject(n) ==
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = "blocked"]
   /\ planStatus' = "blocked"
   /\ auditVerdictPending' = IF n = "audit" THEN FALSE ELSE auditVerdictPending
-  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Human recovers blocked node back to running or verifying, restoring planStatus to running.
 RecoverBlockedNode(n, targetState) ==
@@ -138,7 +150,7 @@ RecoverBlockedNode(n, targetState) ==
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = targetState]
   /\ planStatus' = IF PlanBlockers \ {n} # {} THEN "blocked" ELSE "running"
   /\ auditVerdictPending' = IF n = "audit" THEN TRUE ELSE auditVerdictPending
-  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Human cancels a blocked plan via Decision.
 CancelBlockedPlan ==
@@ -149,7 +161,7 @@ CancelBlockedPlan ==
   /\ decisionPending' = FALSE
   /\ supersededCancelInflight' = FALSE
   /\ implHeadChanged' = FALSE
-  /\ UNCHANGED <<adoptDecisionStatus>>
+  /\ UNCHANGED <<baton, adoptDecisionStatus>>
 
 \* Audit starts ONLY after both parallel impl branches are verified.
 StartAudit ==
@@ -159,7 +171,7 @@ StartAudit ==
   /\ nodeStatus["audit"] = "pending"
   /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "running"]
   /\ auditVerdictPending' = TRUE
-  /\ UNCHANGED <<planStatus, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* request_changes keeps the manual plan running and offers Steer implement worker.
 AuditRequestChanges ==
@@ -170,7 +182,7 @@ AuditRequestChanges ==
   /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "blocked"]
   /\ auditVerdictPending' = FALSE
   /\ adoptDecisionStatus' = "pending"
-  /\ UNCHANGED <<planStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* The current reviewer can amend an approval until the adoption is settled.
 AuditRequestChangesAfterApproval ==
@@ -179,7 +191,7 @@ AuditRequestChangesAfterApproval ==
   /\ adoptDecisionStatus = "pending"
   /\ planStatus' = "running"
   /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "blocked"]
-  /\ UNCHANGED <<auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* A human prompts impl1. BeginVerify("impl1") must run before the next audit.
 SteerImplAfterAuditReject ==
@@ -187,7 +199,7 @@ SteerImplAfterAuditReject ==
   /\ AuditAwaitingFix
   /\ nodeStatus["impl1"] = "verified"
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "running"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Steer alone does not imply a new head. Capture a change before BeginVerify.
 EditRejectedImpl ==
@@ -197,7 +209,7 @@ EditRejectedImpl ==
   /\ ~decisionPending
   /\ ~implHeadChanged
   /\ implHeadChanged' = TRUE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
 
 \* A base-only recheck can change mergedTreeHash but leaves headTreeHash intact.
 BaseAdvanceWhileAwaitingFix ==
@@ -206,7 +218,7 @@ BaseAdvanceWhileAwaitingFix ==
   /\ nodeStatus["impl1"] = "verified"
   /\ ~implHeadChanged
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verifying"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 ReverifyUnchangedImpl ==
   /\ planStatus = "running"
@@ -214,7 +226,7 @@ ReverifyUnchangedImpl ==
   /\ nodeStatus["impl1"] = "verifying"
   /\ ~implHeadChanged
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verified"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Abstract the new full_adoptable pass and successful fan-in into one step.
 ReverifyImplAfterAuditReject ==
@@ -227,7 +239,7 @@ ReverifyImplAfterAuditReject ==
   /\ auditVerdictPending' = TRUE
   /\ implHeadChanged
   /\ implHeadChanged' = FALSE
-  /\ UNCHANGED <<planStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<baton, planStatus, decisionPending, supersededCancelInflight>>
 
 \* approve completes the plan and emits a pending adopt Decision.
 AuditComplete ==
@@ -239,7 +251,7 @@ AuditComplete ==
   /\ auditVerdictPending' = FALSE
   /\ adoptDecisionStatus' = "pending"
   /\ planStatus' = "completed"
-  /\ UNCHANGED <<decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Local base advances and impl1 auto-reverifies:
 \* - If audit is running, cancel old audit turn with superseded_by_reverification & restart.
@@ -249,7 +261,7 @@ BaseAdvanceReverifyImpl1 ==
      /\ nodeStatus["audit"] = "running"
      /\ ~supersededCancelInflight
      /\ supersededCancelInflight' = TRUE
-     /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
+     /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
   \/ /\ planStatus = "completed"
      /\ nodeStatus["audit"] = "verified"
      /\ adoptDecisionStatus = "pending"
@@ -258,13 +270,13 @@ BaseAdvanceReverifyImpl1 ==
      /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "running"]
      /\ auditVerdictPending' = TRUE
      /\ planStatus' = "running"
-     /\ UNCHANGED <<decisionPending, supersededCancelInflight, implHeadChanged>>
+     /\ UNCHANGED <<baton, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Delayed TurnInterrupted from superseded audit turn drains harmlessly without blocking.
 SupersededAuditTurnInterrupted ==
   /\ supersededCancelInflight
   /\ supersededCancelInflight' = FALSE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
 
 \* Human resolves the pending adopt Decision on the completed plan.
 ResolveAdopt ==
@@ -272,7 +284,7 @@ ResolveAdopt ==
   /\ adoptDecisionStatus = "pending"
   /\ ~supersededCancelInflight
   /\ adoptDecisionStatus' = "resolved"
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, decisionPending, supersededCancelInflight, implHeadChanged>>
+  /\ UNCHANGED <<baton, planStatus, nodeStatus, auditVerdictPending, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Terminal stuttering ONLY on settled completed or cancelled states.
 TerminalStutter ==
@@ -283,7 +295,67 @@ TerminalStutter ==
   /\ (planStatus = "completed" => adoptDecisionStatus = "resolved")
   /\ UNCHANGED vars
 
+ApproveReviewedPlan ==
+  /\ planStatus = "awaiting_approval" /\ baton.phase = "off"
+  /\ baton' = [baton EXCEPT !.phase = "audit"]
+  /\ UNCHANGED manual
+
+StopBaton(b) == [b EXCEPT !.phase = "blocked", !.candidate = "A", !.sameSpec = TRUE, !.decision = "repair_exhausted", !.notify = TRUE]
+AcceptBaton(b) == [b EXCEPT !.phase = "verified", !.decision = "adopt", !.notify = TRUE, !.inbox = TRUE]
+
+IndependentReject ==
+  /\ baton.phase = "audit"
+  /\ LET rejected == [baton EXCEPT !.rejected = @ \cup {baton.head}]
+     IN baton' = IF baton.fuel = 0 THEN StopBaton(rejected)
+                 ELSE [rejected EXCEPT !.fuel = @ - 1, !.phase = "repair"]
+  /\ UNCHANGED manual
+
+RepairVerified(h) ==
+  /\ baton.phase = "repair"
+  /\ LET passed == [baton EXCEPT !.head = h]
+     IN baton' = IF h \in baton.rejected THEN StopBaton(passed)
+                 ELSE [passed EXCEPT !.phase = "audit"]
+  /\ UNCHANGED manual
+
+IndependentApprove ==
+  /\ baton.phase = "audit"
+  /\ baton' = AcceptBaton(baton)
+  /\ UNCHANGED manual
+
+UnsafeOrInterrupted ==
+  /\ baton.phase \in {"audit","repair","base"}
+  /\ baton' = StopBaton(baton)
+  /\ UNCHANGED manual
+
+AdvanceLocalBase(h, sameSpec) ==
+  /\ baton.phase = "verified"
+  /\ baton' = [baton EXCEPT !.phase = "base", !.candidate = h, !.sameSpec = sameSpec,
+                            !.inbox = FALSE, !.notify = FALSE, !.decision = "none"]
+  /\ UNCHANGED manual
+
+\* Base 再検証失敗は UnsafeOrInterrupted。合格時は同一 head・同一仕様のみ引き継ぐ。
+BasePassed ==
+  /\ baton.phase = "base"
+  /\ LET h == baton.candidate
+         passed == [baton EXCEPT !.head = h, !.candidate = "A", !.sameSpec = TRUE]
+     IN baton' = IF h \in baton.rejected THEN StopBaton(passed)
+                 ELSE IF h = baton.head /\ baton.sameSpec THEN [AcceptBaton(passed) EXCEPT !.inbox = FALSE]
+                 ELSE [passed EXCEPT !.phase = "audit"]
+  /\ UNCHANGED manual
+
+BatonSettled ==
+  /\ baton.phase \in {"blocked","verified"}
+  /\ UNCHANGED vars
+
 Next ==
+  \/ ApproveReviewedPlan
+  \/ IndependentReject
+  \/ \E h \in Heads : RepairVerified(h)
+  \/ IndependentApprove
+  \/ UnsafeOrInterrupted
+  \/ \E h \in Heads, fresh \in BOOLEAN : AdvanceLocalBase(h, fresh)
+  \/ BasePassed
+  \/ BatonSettled
   \/ ApprovePlan
   \/ \E n \in {"contract", "impl1", "impl2"} : BeginVerify(n)
   \/ ContractPass
@@ -369,6 +441,29 @@ AuditRejectWaitsForReverification ==
         /\ ~auditVerdictPending
         /\ ~supersededCancelInflight)
   /\ (auditVerdictPending <=> nodeStatus["audit"] = "running")
+
+ReviewBatonSafety ==
+  /\ baton.fuel \in 0..2 /\ baton.rejected \subseteq Heads /\ baton.head \in Heads
+  /\ (baton.phase \in {"audit","verified"} => baton.head \notin baton.rejected)
+  /\ (baton.phase = "repair" => baton.head \in baton.rejected)
+  /\ (baton.phase # "blocked" => baton.fuel + Cardinality(baton.rejected) = 2)
+  /\ (baton.inbox => baton.phase = "verified")
+  /\ (baton.notify <=> baton.phase \in {"verified","blocked"})
+  /\ (baton.decision = "adopt" <=> baton.phase = "verified")
+  /\ (baton.decision = "repair_exhausted" <=> baton.phase = "blocked")
+  /\ baton.decision \in {"none","adopt","repair_exhausted"}
+
+ReviewBatonTransitions ==
+  [][
+    /\ (baton'.phase = "repair" => baton.phase = "audit" /\ baton'.fuel + 1 = baton.fuel)
+    /\ (baton'.phase # "repair" => baton'.fuel = baton.fuel)
+    /\ baton.rejected \subseteq baton'.rejected
+    /\ (baton.phase = "repair" /\ baton'.head \in baton.rejected => baton'.phase = "blocked")
+    /\ (baton.phase = "base" /\ baton'.phase # "blocked" =>
+          /\ baton'.head = baton.candidate
+          /\ (baton'.phase = "verified" <=> (baton.candidate = baton.head /\ baton.sameSpec)))
+    /\ (baton.phase = "audit" /\ baton.fuel = 0 => baton'.phase \in {"blocked","verified"})
+  ]_vars
 
 (* ==================== Temporal Transition Properties ==================== *)
 

@@ -19,6 +19,7 @@ import {
   findPendingDecisionBySourceRef,
   findPendingDecisionsByThreadAndKind,
   findPlanNode,
+  hasDownstreamAuditNode,
   hasInflightVerificationForThread,
   isIntegrationTrainRun,
   isVerificationRunInflight,
@@ -327,7 +328,14 @@ export function maybeEnqueueDeferredWorkerFinished(
   thread: Thread,
   run: VerificationRun,
   events: DomainEvent[],
+  approved = false,
 ): void {
+  if (
+    !approved &&
+    run.status === "passed" &&
+    hasDownstreamAuditNode(state, thread.planId, thread.planNodeId)
+  )
+    return;
   if (thread.role !== "worker" || thread.readOnly) {
     return;
   }

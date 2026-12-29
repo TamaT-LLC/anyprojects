@@ -1131,6 +1131,7 @@ export interface SteerWorkerCommand extends WorkRequestTarget {
 }
 
 export interface ExecutionPlanNodeInput {
+  readonly review?: { readonly maxRounds?: number } | null;
   readonly nodeId: string;
   readonly stage: PlanNodeStage;
   readonly title: string;

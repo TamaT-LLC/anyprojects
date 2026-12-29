@@ -13,7 +13,11 @@ import {
   resolvePermissionNotificationKind,
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
-import { hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import {
+  findPlanNode,
+  hasDownstreamAuditNode,
+  hasInflightVerificationForThread,
+} from "../orchestrator/evidence.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
@@ -503,6 +507,20 @@ export function isSupersededNotification(
     return true;
   if (event.eventType === "VerificationRecorded") {
     const { run } = event.payload;
+    const thread = state.threads[run.threadId];
+    if (
+      hasDownstreamAuditNode(state, thread?.planId, thread?.planNodeId) &&
+      (run.status === "passed" ||
+        batch.some(
+          (other) =>
+            (other.eventType === "RepairTurnScheduled" &&
+              other.payload.verificationRunId === run.id) ||
+            (other.eventType === "DecisionUpserted" &&
+              other.payload.decision.kind === "repair_exhausted" &&
+              other.payload.decision.evidence?.verificationRunId === run.id),
+        ))
+    )
+      return true;
     return batch.some((other) => {
       if (other.eventType !== "DecisionUpserted") return false;
       const { decision } = other.payload;
@@ -518,6 +536,12 @@ export function isSupersededNotification(
   if (event.eventType !== "WorkerFinished" || event.payload.status === "blocked") return false;
   const { threadId, status } = event.payload;
   const thread = state.threads[threadId];
+  if (
+    status === "done" &&
+    (findPlanNode(state, thread?.planId, thread?.planNodeId)?.synthesizedForNodeId != null ||
+      hasDownstreamAuditNode(state, thread?.planId, thread?.planNodeId))
+  )
+    return true;
   const verifying =
     status === "done" &&
     ((!thread?.readOnly && !!thread?.pendingVerificationTurnId) ||

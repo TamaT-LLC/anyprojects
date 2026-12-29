@@ -40,6 +40,7 @@ import {
 import { upsertWorkRequest } from "../work-requests.js";
 import { applyEventsToState } from "./apply-events.js";
 import { hasOtherPlanBlocker } from "./plan-recovery.js";
+import { generatedAudit, launchReviewRepair } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   closeRunningToolCallsForTurn,
@@ -62,6 +63,7 @@ export function buildValidatedPlanPatchResult(params: {
   readonly cancelNodeIds: readonly string[];
 }): {
   readonly mergedNodes: readonly ExecutionPlanNode[];
+  readonly cancelNodeIds: readonly string[];
   readonly updatedAllowedRepoIds: readonly string[];
   readonly updatedSpecHashes: Readonly<Record<string, string>>;
 } {
@@ -69,6 +71,15 @@ export function buildValidatedPlanPatchResult(params: {
     params.cancelNodeIds.map((id) => id.trim()).filter((id) => id.length > 0),
   );
   const existingById = new Map(params.existingNodes.map((n) => [n.nodeId, n]));
+  for (const node of params.existingNodes) {
+    if (!node.synthesizedForNodeId) continue;
+    if (cancelIds.has(node.synthesizedForNodeId)) cancelIds.add(node.nodeId);
+    else if (cancelIds.has(node.nodeId))
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Cancel the parent implement node together with its generated audit.",
+      );
+  }
   for (const cancelId of cancelIds) {
     const target = existingById.get(cancelId);
     if (!target) {
@@ -100,20 +111,28 @@ export function buildValidatedPlanPatchResult(params: {
     );
   }
 
+  const audits = new Map(
+    survivingExisting.filter((n) => n.synthesizedForNodeId).map((n) => [n.synthesizedForNodeId, n]),
+  );
   const combinedInputs: ExecutionPlanNodeInput[] = [
-    ...survivingExisting.map((n) => ({
-      nodeId: n.nodeId,
-      stage: n.stage,
-      title: n.title,
-      prompt: n.prompt,
-      repoId: n.repoId,
-      dependsOn: n.dependsOn,
-      scopeHints: n.scopeHints,
-      lockUpstreamTests: n.lockUpstreamTests,
-      requestedSlot: n.requestedSlot,
-      ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
-      ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
-    })),
+    ...survivingExisting
+      .filter((n) => !n.synthesizedForNodeId)
+      .map((n) => ({
+        ...(audits.has(n.nodeId)
+          ? { review: { maxRounds: audits.get(n.nodeId)?.maxReviewRounds ?? 2 } }
+          : {}),
+        nodeId: n.nodeId,
+        stage: n.stage,
+        title: n.title,
+        prompt: n.prompt,
+        repoId: n.repoId,
+        dependsOn: n.dependsOn,
+        scopeHints: n.scopeHints,
+        lockUpstreamTests: n.lockUpstreamTests,
+        requestedSlot: n.requestedSlot,
+        ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
+        ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
+      })),
     ...params.addNodes,
   ];
 
@@ -137,7 +156,18 @@ export function buildValidatedPlanPatchResult(params: {
   const mergedNodes: ExecutionPlanNode[] = [
     ...validation.nodes.map((validated) => {
       const prev = existingById.get(validated.nodeId);
-      return prev ? { ...prev } : validated;
+      if (
+        prev &&
+        (prev.status === "cancelled" ||
+          cancelIds.has(prev.nodeId) ||
+          prev.synthesizedForNodeId !== validated.synthesizedForNodeId)
+      ) {
+        throw new OrchestratorError(
+          "ALREADY_EXISTS",
+          `Node "${validated.nodeId}" already exists in this plan.`,
+        );
+      }
+      return prev ?? validated;
     }),
     ...cancelledExisting,
   ];
@@ -149,7 +179,7 @@ export function buildValidatedPlanPatchResult(params: {
     ...params.plan.permissionEnvelope.allowedVerificationSpecHashes,
     ...validation.allowedVerificationSpecHashes,
   };
-  return { mergedNodes, updatedAllowedRepoIds, updatedSpecHashes };
+  return { mergedNodes, cancelNodeIds: [...cancelIds], updatedAllowedRepoIds, updatedSpecHashes };
 }
 
 function buildCrossRepoBarrierPreambleText(
@@ -344,7 +374,8 @@ export function spawnPlanNodeWorker(
     authorFamilies,
     preset: project.routingPreset ?? "balanced",
     defaultWorkerEngine: project.defaultWorkerEngine,
-    requireIndependentReview: project.requireIndependentReview ?? true,
+    requireIndependentReview:
+      node.synthesizedForNodeId != null || (project.requireIndependentReview ?? true),
     ...(project.slotProfileOverrides ? { slotProfileOverrides: project.slotProfileOverrides } : {}),
     ...(project.slotRouteOverrides ? { slotRouteOverrides: project.slotRouteOverrides } : {}),
     ...ctx.routingAvailability,
@@ -937,6 +968,11 @@ export function launchReadyPlanNodes(
   const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
   const project = workingState.projects[projectId];
   for (const node of nodes) {
+    if (workingState.executionPlans[planId]?.status !== "running") break;
+    if (node.stage === "implement" && node.status === "ready" && node.assignedThreadId) {
+      workingState = launchReviewRepair(workingState, ctx, node, events, outboxEffects);
+      continue;
+    }
     const isPendingFanInAuditCatchup =
       node.stage === "audit" &&
       node.dependsOn.length > 1 &&
@@ -962,6 +998,13 @@ export function launchReadyPlanNodes(
       continue;
     }
     if (node.stage === "audit" && node.dependsOn.length > 1) {
+      if (
+        node.dependsOn.some((id) => {
+          const audit = generatedAudit(workingState, nodeById.get(id));
+          return audit && audit.status !== "verified";
+        })
+      )
+        continue;
       if (isPendingFanInAuditCatchup) {
         const trainsForNode = Object.values(workingState.integrationTrains).filter(
           (t) =>

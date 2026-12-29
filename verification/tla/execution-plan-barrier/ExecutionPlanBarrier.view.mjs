@@ -1,6 +1,7 @@
 export const title = "Phase 7.5 Static Execution Plan / Verified Fan-In Barrier";
 
 export const colors = {
+  合成監査: "blue",
   承認待機と契約: "blue",
   並列実装: "purple",
   監査と再検証: "teal",
@@ -8,6 +9,7 @@ export const colors = {
 };
 
 export function group(v) {
+  if (v.baton.phase !== "off") return "合成監査";
   if (v.planStatus === "blocked" || v.planStatus === "cancelled" || v.planStatus === "completed") {
     return "停止と終端";
   }
@@ -21,6 +23,12 @@ export function group(v) {
 }
 
 export function state(v) {
+  const { phase, fuel } = v.baton;
+  if (phase === "blocked") return "差し戻し停止・人間の判断待ち";
+  if (phase === "verified") return "独立承認済み・採用待ち";
+  if (phase === "base") return "Base 再検証中";
+  if (phase === "audit") return `独立監査中・残り ${fuel} 回`;
+  if (phase === "repair") return `修正と再検証・残り ${fuel} 回`;
   if (v.planStatus === "awaiting_approval") {
     return "計画承認待ち";
   }
@@ -58,6 +66,22 @@ export function state(v) {
 
 export function step(action) {
   switch (action) {
+    case "ApproveReviewedPlan":
+      return "合成監査付き Plan 承認";
+    case "IndependentReject":
+      return "差し戻し";
+    case "RepairVerified":
+      return "修正後の検証合格";
+    case "IndependentApprove":
+      return "独立承認";
+    case "UnsafeOrInterrupted":
+      return "安全条件違反・中断";
+    case "AdvanceLocalBase":
+      return "Base 進行";
+    case "BasePassed":
+      return "Base 検証合格";
+    case "BatonSettled":
+      return "終端維持";
     case "ApprovePlan":
       return "計画承認";
     case "BeginVerify":

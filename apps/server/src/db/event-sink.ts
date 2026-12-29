@@ -921,8 +921,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
          (plan_id, node_id, stage, title, prompt, repo_id, depends_on_json,
           scope_hints_json, lock_upstream_tests, locked_test_paths_json,
           requested_slot, assigned_thread_id, status, verified_run_id,
-          proof_mode, repro_command_ids_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          proof_mode, repro_command_ids_json, synthesized_for_node_id, max_review_rounds,
+          review_repair_remaining, rejected_head_tree_hashes_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtSelectExecutionPlanNodes = w.prepare(
       `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
@@ -3196,6 +3197,10 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       node.verifiedRunId,
       node.proofMode ?? null,
       node.reproCommandIds ? JSON.stringify(node.reproCommandIds) : null,
+      node.synthesizedForNodeId ?? null,
+      node.maxReviewRounds ?? null,
+      node.reviewRepairRemaining ?? null,
+      JSON.stringify(node.rejectedHeadTreeHashes ?? []),
     );
     if (node.assignedThreadId) {
       const updatedThreadRow = this.stmtUpdateThreadPlanAssignment.get(

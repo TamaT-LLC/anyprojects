@@ -19,7 +19,9 @@ import {
   emitInvalidateDecision,
   emitUpsertDecisionEvent,
   findPendingDecisionsByThreadAndKind,
+  findPlanNode,
   getRepoVerificationSpec,
+  hasDownstreamAuditNode,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { maybeEmitArenaReadyEvent, maybeReopenReadyArenaForThread } from "./adoption.js";
@@ -613,7 +615,11 @@ export function decideRecordWorkerFinished(
 
   // Enqueue pointer notification into Coordinator's durable inbox (defer when VerificationSpec active)
   const coord = findPrimaryCoordinatorThread(state, command.projectId);
-  if (coord && !deferForVerification) {
+  const silentFinish =
+    command.status === "done" &&
+    (findPlanNode(state, worker.planId, worker.planNodeId)?.synthesizedForNodeId != null ||
+      hasDownstreamAuditNode(state, worker.planId, worker.planNodeId));
+  if (coord && !deferForVerification && !silentFinish) {
     const isBtw = worker.origin === "btw";
     const inboxKind: InboxItemKind =
       command.status === "done" ? (isBtw ? "btw_finished" : "worker_finished") : "worker_question";
@@ -708,6 +714,14 @@ export function decideSteerWorker(
     );
   }
   assertFolderWriterAvailable(state, worker);
+  const node = findPlanNode(state, worker.planId, worker.planNodeId);
+  if (
+    node?.stage === "implement" &&
+    node.status === "ready" &&
+    node.assignedThreadId === worker.id
+  ) {
+    throw new OrchestratorError("INVALID_STATE", "This worker has a reserved plan turn.");
+  }
   if (worker.status === "archived" || worker.status === "awaiting_permission") {
     throw new OrchestratorError(
       "INVALID_STATE",

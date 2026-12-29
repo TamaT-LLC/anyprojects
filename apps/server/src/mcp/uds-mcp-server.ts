@@ -93,6 +93,7 @@ import {
   hasInflightVerificationForThread,
   resolveThreadTrustLevel,
 } from "../orchestrator/evidence.js";
+import { isValidPlanReview } from "../orchestrator/execution-plan.js";
 import { summarizeRecentRoutingOutcomes } from "../orchestrator/routing-recommendations.js";
 import {
   buildNormalizedSpawnIntentKey,
@@ -466,7 +467,16 @@ function parsePlanNodesJson(raw: string, fieldName: string): ExecutionPlanNodeIn
         `Invalid "${fieldName}[${idx}].reproCommandIds"`,
       );
     }
+    const review = entry.review;
+    if (review != null && !isValidPlanReview(stage, review)) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `INVALID_PLAN_SPEC: Invalid "${fieldName}[${idx}].review"`,
+        { reason: "INVALID_PLAN_SPEC" },
+      );
+    }
     return {
+      ...(review !== undefined ? { review } : {}),
       nodeId,
       stage: stage as PlanNodeStage,
       title,

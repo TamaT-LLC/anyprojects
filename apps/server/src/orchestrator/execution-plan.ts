@@ -6,6 +6,8 @@ import {
   type ExecutionPlanTemplate,
   MAX_PLAN_DEPTH,
   MAX_PLAN_NODES,
+  MAX_SYNTHESIZED_AUDITS,
+  MAX_TOTAL_PLAN_NODES,
   type PlanNodeStage,
   type ProjectRepository,
   type RepositoryVerificationSpec,
@@ -57,6 +59,18 @@ const VALID_TEMPLATES = new Set<ExecutionPlanTemplate>([
   "contract_separated",
 ]);
 const VALID_SLOTS = new Set<string>(ALL_ROUTING_SLOTS);
+
+export function isValidPlanReview(
+  stage: string,
+  value: unknown,
+): value is { readonly maxRounds?: number } {
+  if (stage !== "implement" || !value || typeof value !== "object" || Array.isArray(value))
+    return false;
+  if (Object.keys(value).some((key) => key !== "maxRounds")) return false;
+  if (!("maxRounds" in value)) return true;
+  const rounds = value.maxRounds;
+  return typeof rounds === "number" && Number.isInteger(rounds) && rounds >= 1 && rounds <= 3;
+}
 
 function fail(code: PlanValidationErrorCode, message: string): ValidateExecutionPlanSpecResult {
   return { ok: false, code, message };
@@ -164,7 +178,51 @@ export function validateExecutionPlanSpec(
   const usedRepoIds = new Set<string>();
   const specHashes: Record<string, string> = {};
 
-  for (const rawNode of input.nodes) {
+  // オーサーの入力と合成ノードを区別し、深さ・依存関係は展開後の DAG で検査する。
+  const synthesized = new Map<string, { parent: string; rounds: number }>();
+  const expanded = [...input.nodes];
+  for (const node of input.nodes) {
+    if (node.review == null) continue;
+    if (!isValidPlanReview(node.stage, node.review) || typeof node.nodeId !== "string") {
+      return fail(
+        "INVALID_PLAN_SPEC",
+        "Only implement nodes support review with maxRounds from 1 to 3.",
+      );
+    }
+    const parent = node.nodeId.trim();
+    if (
+      input.nodes.some(
+        (other) =>
+          other.stage === "audit" &&
+          other.dependsOn?.length === 1 &&
+          typeof other.dependsOn[0] === "string" &&
+          other.dependsOn[0].trim() === parent,
+      )
+    ) {
+      return fail("INVALID_PLAN_SPEC", `Duplicate audit for "${parent}".`);
+    }
+    const nodeId = `${parent}__audit`;
+    synthesized.set(nodeId, { parent, rounds: node.review.maxRounds ?? 2 });
+    expanded.push({
+      nodeId,
+      stage: "audit",
+      title: `Review · ${node.title}`,
+      prompt: `Independently review the verified changes for "${parent}" against this task:\n${node.prompt}\nUse submit_review to approve or request changes with specific findings.`,
+      ...(node.repoId !== undefined ? { repoId: node.repoId } : {}),
+      dependsOn: [parent],
+      requestedSlot: "review",
+    });
+  }
+  if (synthesized.size > MAX_SYNTHESIZED_AUDITS) {
+    return fail(
+      "PLAN_NODE_LIMIT_EXCEEDED",
+      `A plan can generate at most ${MAX_SYNTHESIZED_AUDITS} audits.`,
+    );
+  }
+  if (expanded.length > MAX_TOTAL_PLAN_NODES) {
+    return fail("PLAN_NODE_LIMIT_EXCEEDED", `Expanded plan exceeds ${MAX_TOTAL_PLAN_NODES} nodes.`);
+  }
+  for (const rawNode of expanded) {
     const nodeId = typeof rawNode.nodeId === "string" ? rawNode.nodeId.trim() : "";
     if (nodeId.length === 0) {
       return fail("INVALID_PLAN_SPEC", "Every plan node must have a non-empty nodeId.");
@@ -497,6 +555,7 @@ export function validateExecutionPlanSpec(
       item.raw.lockUpstreamTests !== undefined
         ? Boolean(item.raw.lockUpstreamTests)
         : template === "contract_separated" && hasSameRepoContractParent;
+    const review = synthesized.get(item.nodeId);
     const reproCommandIds = dedupeStrings(item.raw.reproCommandIds);
     return {
       planId: input.planId,
@@ -513,6 +572,14 @@ export function validateExecutionPlanSpec(
       assignedThreadId: null,
       status: "pending",
       verifiedRunId: null,
+      ...(review
+        ? {
+            synthesizedForNodeId: review.parent,
+            maxReviewRounds: review.rounds,
+            reviewRepairRemaining: review.rounds,
+            rejectedHeadTreeHashes: [],
+          }
+        : {}),
       ...(item.raw.proofMode !== undefined ? { proofMode: item.raw.proofMode } : {}),
       ...(reproCommandIds.length > 0 ? { reproCommandIds } : {}),
     };

@@ -230,10 +230,11 @@ export function decideProposePlanPatch(
         ...(n.scopeHints !== undefined ? { scopeHints: n.scopeHints } : {}),
         ...(n.lockUpstreamTests !== undefined ? { lockUpstreamTests: n.lockUpstreamTests } : {}),
         ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+        ...(n.review !== undefined ? { review: n.review } : {}),
         ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
         ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
       })),
-      cancelNodeIds: cancelIds,
+      cancelNodeIds: validatedPatch.cancelNodeIds,
     };
   }
 

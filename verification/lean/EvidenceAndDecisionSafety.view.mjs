@@ -15,6 +15,18 @@ const LEMMA_LABELS = {
     label: "自己修復は最新 checkpoint・非アクティブ時のみ発火し燃料単調減少",
     group: "有界自己修復ループ",
   },
+  review_fuel_decreases: {
+    label: "差し戻しごとに残り回数が減り却下した head を記録する",
+    group: "承認済み Plan の独立監査",
+  },
+  review_stops_on_guard: {
+    label: "安全条件違反・振動・燃料切れで即停止する",
+    group: "承認済み Plan の独立監査",
+  },
+  carry_requires_independent_approval: {
+    label: "Base 進行後の承認継承には同じ head・仕様と独立承認が必要",
+    group: "承認済み Plan の独立監査",
+  },
   supervisor_cannot_escalate_via_decision: {
     label: "supervisor は Decision 解決で無サンドボックス承認・自由記述・adopt 等へ昇格不可",
     group: "Decision リモート認可境界",
@@ -55,7 +67,7 @@ const LEMMA_LABELS = {
 
 const BRANCH_LABELS = {
   root: {
-    label: "4つの Phase 7 / 7.5 中核不変条件へ分解",
+    label: "採用・修復・認可・独立監査・静的 Plan の安全条件へ分解",
     detail:
       "full_adoptable+liveTree 一致・有界自己修復レース遮断・supervisor 非昇格・静的プラン非巡回/有界性",
   },
@@ -71,7 +83,10 @@ const BRANCH_LABELS = {
     label: "supervisor Decision 非昇格定理を適用",
     detail: "supervisor_cannot_escalate_via_decision",
   },
-  "root.3": {
+  "root.3": { label: "差し戻しの残り回数と却下履歴", detail: "review_fuel_decreases" },
+  "root.4": { label: "差し戻しの停止条件", detail: "review_stops_on_guard" },
+  "root.5": { label: "Base 進行後の承認継承", detail: "carry_requires_independent_approval" },
+  "root.6": {
     label: "静的 Execution Plan 非巡回・有界性定理を適用",
     detail: "static_plan_acyclic_single_parent_and_bounded",
   },
@@ -81,7 +96,10 @@ const CASE_LABELS = {
   "root.0": "採用ゲート一致",
   "root.1": "有界自己修復",
   "root.2": "supervisor 非昇格",
-  "root.3": "静的 Plan 非巡回/有界",
+  "root.3": "燃料減少",
+  "root.4": "即時停止",
+  "root.5": "独立承認の継承",
+  "root.6": "静的 Plan 非巡回/有界",
 };
 
 export const title = {

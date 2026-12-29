@@ -36,6 +36,7 @@ import {
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { launchReadyPlanNodes } from "./plan-execution.js";
 import { auditChangeRequest, resumePlanNode, retainAuditSteer } from "./plan-recovery.js";
+import { generatedAudit } from "./review-baton.js";
 import { findActiveTurnForThread, selectGitRepository } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
@@ -293,6 +294,13 @@ export function decideRunVerification(
   }
 
   const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+  const generated = generatedAudit(state, planNode);
+  if (generated && (planNode?.status === "ready" || generated.status === "blocked")) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Cannot replace a queued repair or resume a stopped audit through verification.",
+    );
+  }
   if (
     planNode?.stage === "audit" &&
     (planNode.assignedThreadId !== thread.id || auditChangeRequest(state, planNode))
@@ -474,8 +482,12 @@ export function decideObserveRepositoryBase(
 
     const pendingAdopt = findPendingDecisionsByThreadAndKind(state, tid, "adopt");
     const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
-    // Contract nodes freeze their checkpoint & locked tests once verified; never auto-reverify.
-    if (planNode?.stage === "contract") {
+    // 差し戻しの予約・中断を Base 追従で上書きしない。
+    const audit = generatedAudit(state, planNode);
+    if (
+      planNode?.stage === "contract" ||
+      (audit && (planNode?.status !== "verified" || audit.status === "blocked"))
+    ) {
       continue;
     }
     if (findActiveTurnForThread(state, tid) || hasInflightVerificationForThread(state, tid)) {

@@ -83,11 +83,14 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 
 | 定理名                                                       | 区分                             | 証明内容                                                                                                                                    |
 | :----------------------------------------------------------- | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
-| `EvidenceDecision.evidenceAndDecisionSafety_invariants`      | Primary (`out/evidence-decision/`) | 下記 4 つの Phase 7 / 7.5 中核不変条件を統合したマスター定理                                                                                 |
+| `EvidenceDecision.evidenceAndDecisionSafety_invariants`      | Primary (`out/evidence-decision/`) | 既存の中核不変条件と承認済み Plan の独立監査（`INV-PLN-003`）を統合する                                                                                 |
 | `EvidenceDecision.adopt_requires_full_scope_and_live_tree_match` | Primary 配下                 | `canAdopt run ctx = true` から `status = passed`・`requestedScope = fullAdoptable`・`adoptable = true`・`liveWorktreeTreeHash` / `baseSha` / `specHash` / `mergedTreeHash` 一致・`isStale = false` を導出 |
 | `EvidenceDecision.repair_fuel_strictly_decreasing_and_race_free` | Primary 配下                 | `stepRepair` は最新 `latestCheckpointRef` 一致かつ `hasActiveTurn = false` 時のみ遷移し `repairFuel` を狭義単調減少させ、古い checkpoint・アクティブターン・`verificationSurfaceTouched`・`upstreamLockedTestsTouched`・`untrusted`・`lastTurnInterrupted`・`circuitOpenOrUnavailable`・`failedAfterBaseAdvance`・`commandExit` 以外の失敗・同一 `logDigest`・上限到達で即 `none` 停止 |
 | `EvidenceDecision.supervisor_cannot_escalate_via_decision`   | Primary 配下                     | `authorizeDecisionResolution .supervisor ctx` は `humanApprovedUnsandboxed`・自由記述 `hasCustomNote`・`recordsToSharedContext`・`hasExtraCommands`・`adopt`・`repairExhausted`・`failover`・`contextProposal` をすべて `false` で拒否 |
 | `EvidenceDecision.static_plan_acyclic_single_parent_and_bounded` | Primary 配下                 | `validateExecutionPlan` 通過プランは `1 ≤ nodes.length ≤ 8`・単一先行親 (`dependsOn.length ≤ 1`)・単一リポジトリ一致・深さ `≤ 3`・非巡回 (`¬ DependsPlus nodes x x`) を満たす |
+| `EvidenceDecision.review_fuel_decreases` | Primary 配下 | 差し戻しごとに残り回数が厳密に減り、却下した head が履歴に加わる |
+| `EvidenceDecision.review_stops_on_guard` | Primary 配下 | 未信頼、独立性欠如、検証面またはロック済みテストの変更、中断、実行中、却下済み head、残り 0 回のいずれでも即座に `none` を返す |
+| `EvidenceDecision.carry_requires_independent_approval` | Primary 配下 | Base 進行後の承認継承には head・仕様の一致、採用可能な再検証結果、信頼済みの独立承認、検証面とロック済みテストの不変が必要 |
 | `EvidenceDecision.contractPartial_never_adoptable`           | Auxiliary 監査                   | `computeAdoptable` は `contractPartial` スコープに対して常に `false` を返す                                                                |
 
 ### 5. `VerifiedFanInAndRouting.lean` (`out/fanin-routing/`)

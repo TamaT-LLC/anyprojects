@@ -1739,7 +1739,13 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
             expectedRevision: currentRev,
             reason: "Add extra verification node",
             addNodesJson: JSON.stringify([
-              { nodeId: "extra-1", stage: "implement", title: "Extra", prompt: "Extra work" },
+              {
+                nodeId: "extra-1",
+                stage: "implement",
+                title: "Extra",
+                prompt: "Extra work",
+                review: { maxRounds: 3 },
+              },
             ]),
           },
         },
@@ -1748,6 +1754,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       const patchPayload = (patchMcpRes.result as { structuredContent: Record<string, unknown> })
         .structuredContent;
       expect(patchPayload.ok).toBe(true);
+      expect(
+        db.readOrchestratorState().decisions[patchPayload.decisionId as string]?.evidence?.planPatch
+          ?.addNodes[0]?.review,
+      ).toEqual({ maxRounds: 3 });
 
       // run_integration_train MCP call on verified impl thread
       const trainMcpRes = await mcp.handleRequest({
@@ -1779,13 +1789,16 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
             title: "Rejectable",
             goal: "Test plan rejection",
             nodesJson: JSON.stringify([
-              { nodeId: "r1", stage: "implement", title: "R1", prompt: "R1" },
+              { nodeId: "r1", stage: "implement", title: "R1", prompt: "R1", review: {} },
             ]),
           },
         },
       });
       const rejectSubPayload = (rejectSub.result as { structuredContent: Record<string, unknown> })
         .structuredContent;
+      expect(
+        db.readOrchestratorState().executionPlanNodes[rejectSubPayload.planId as string]?.[1],
+      ).toMatchObject({ synthesizedForNodeId: "r1", reviewRepairRemaining: 2 });
       const rejRes = await queue.enqueue({
         source: "external",
         command: {
@@ -4079,7 +4092,11 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     expect(findOutboxEffects(unblockC.outboxEffects, "START_TURN")).toHaveLength(1);
   });
 
-  function setupRunningAudit(fanIn: boolean, siblings: string[] = []) {
+  function setupRunningAudit(
+    fanIn: boolean,
+    siblings: string[] = [],
+    reviewSpec?: { maxRounds?: number },
+  ) {
     const nextId = makeSeqIds("reaudit");
     const { db, sink, state: initial, now } = seedProject(nextId);
     const projectId = "proj-1";
@@ -4108,8 +4125,19 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           stage: "implement" as const,
           title: nodeId,
           prompt: nodeId,
+          ...(reviewSpec && nodeId === "a" ? { review: reviewSpec } : {}),
         })),
-        { nodeId: "audit", stage: "audit", title: "監査", prompt: "監査", dependsOn: parents },
+        ...(reviewSpec
+          ? []
+          : [
+              {
+                nodeId: "audit",
+                stage: "audit" as const,
+                title: "監査",
+                prompt: "監査",
+                dependsOn: parents,
+              },
+            ]),
       ],
     });
     const approved = step({
@@ -4200,7 +4228,17 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         verdict,
         independence: "independent",
         reviewerFamily: must(state.threads[reviewerThreadId]?.routing, "routing").family,
-        findings: [],
+        findings: reviewSpec
+          ? [
+              {
+                severity: "error",
+                file: "a.ts",
+                line: 12,
+                message: "境界条件",
+                suggestion: "上限を含める",
+              },
+            ]
+          : [],
         summary: verdict,
       });
 
@@ -4244,6 +4282,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       get state() {
         return state;
       },
+      first,
       reload: () => {
         state = db.readOrchestratorState();
       },
@@ -4264,6 +4303,420 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       planId,
     };
   }
+
+  it("同じスキーマ版の旧 DB に監査4列を追加し、turns と Plan のテーブルを維持する", () => {
+    const file = join(makeTempDir("swarm-migration-"), "main.db");
+    const old = new MainDb(file);
+    const pages = (db: MainDb) =>
+      db.writer
+        .prepare(
+          "SELECT name, rootpage FROM sqlite_master WHERE name IN ('turns','execution_plan_nodes','decisions') ORDER BY name",
+        )
+        .all();
+    const columns = [
+      "synthesized_for_node_id",
+      "max_review_rounds",
+      "review_repair_remaining",
+      "rejected_head_tree_hashes_json",
+    ];
+    for (const column of columns)
+      old.writer.exec(`ALTER TABLE execution_plan_nodes DROP COLUMN ${column}`);
+    const before = pages(old);
+    old.close();
+    for (let i = 0; i < 2; i++) {
+      const db = new MainDb(file);
+      try {
+        expect(pages(db)).toEqual(before);
+        expect(
+          db.writer
+            .prepare("SELECT name FROM pragma_table_info('execution_plan_nodes')")
+            .pluck()
+            .all(),
+        ).toEqual(expect.arrayContaining(columns));
+        expect(db.writer.pragma("integrity_check", { simple: true })).toBe("ok");
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it("review を合成してから総数・深さを検査し、手動監査の二重指定を拒否する", () => {
+    const { state } = seedProject(makeSeqIds("expand"), { withContractCmd: true });
+    const validate = (nodes: ExecutionPlanNodeInput[]) =>
+      validateExecutionPlanSpec({
+        projectId: "proj-1",
+        planId: "plan",
+        nodes,
+        primaryRepoId: "repo-1",
+        repositories: state.repositories,
+        verificationSpecs: state.verificationSpecs,
+      });
+    const root = { nodeId: "root", stage: "contract" as const, title: "契約", prompt: "契約" };
+    const shards = Array.from({ length: 6 }, (_, i) => ({
+      nodeId: `s${i}`,
+      stage: "implement" as const,
+      title: "実装",
+      prompt: "実装",
+      dependsOn: ["root"],
+      review: {},
+    }));
+    const result = validate([root, ...shards]);
+    expect(result).toMatchObject({ ok: true, maxDepth: 3 });
+    if (!result.ok) throw new Error(result.message);
+    expect(result.nodes).toHaveLength(13);
+    expect(result.nodes[7]).toMatchObject({
+      nodeId: "s0__audit",
+      stage: "audit",
+      dependsOn: ["s0"],
+      requestedSlot: "review",
+      synthesizedForNodeId: "s0",
+      maxReviewRounds: 2,
+      reviewRepairRemaining: 2,
+      rejectedHeadTreeHashes: [],
+    });
+    expect(
+      validate([...shards, root, { ...root, nodeId: "other", stage: "implement" }]),
+    ).toMatchObject({ ok: true });
+    expect(
+      validate([root, ...shards, { ...root, nodeId: "other", stage: "implement", review: {} }]),
+    ).toMatchObject({ code: "PLAN_NODE_LIMIT_EXCEEDED" });
+    // contract がなければ 7 + 7 = 14 でも、合成監査の上限 6 を超える。
+    expect(
+      validate(
+        Array.from({ length: 7 }, (_, i) => ({
+          ...root,
+          nodeId: `impl-${i}`,
+          stage: "implement" as const,
+          review: {},
+        })),
+      ),
+    ).toMatchObject({ code: "PLAN_NODE_LIMIT_EXCEEDED" });
+    const impl = must(shards[0], "実装");
+    for (const maxRounds of [0, 1.1, 4])
+      expect(validate([root, { ...impl, review: { maxRounds } }])).toMatchObject({
+        code: "INVALID_PLAN_SPEC",
+      });
+    expect(validate([{ ...root, review: {} }])).toMatchObject({ code: "INVALID_PLAN_SPEC" });
+    expect(
+      validate([root, impl, { ...root, nodeId: "audit", stage: "audit", dependsOn: ["s0"] }]),
+    ).toMatchObject({ code: "INVALID_PLAN_SPEC" });
+    expect(validate([root, impl, { ...root, nodeId: "s0__audit" }])).toMatchObject({
+      code: "INVALID_PLAN_SPEC",
+    });
+    expect(validate([root, impl, { ...impl, nodeId: "last", dependsOn: ["s0"] }])).toMatchObject({
+      code: "PLAN_DEPTH_EXCEEDED",
+    });
+  });
+
+  it("承認待ちのパッチで review と親子キャンセルを永続化し、既存の残り回数を保つ", () => {
+    const t = setupRunningAudit(false, [], { maxRounds: 3 });
+    const { step, projectId, planId } = t;
+    step({ type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 1 });
+    const patch = (
+      expectedRevision: number,
+      decisionId: string,
+      addNodes: ExecutionPlanNodeInput[],
+      cancelNodeIds: string[],
+    ) => {
+      step({
+        type: "ProposePlanPatch",
+        projectId,
+        planId,
+        coordinatorThreadId: "coord-1",
+        expectedRevision,
+        decisionId,
+        reason: "更新",
+        addNodes,
+        cancelNodeIds,
+      });
+      t.reload();
+      const pending = t.state.decisions[decisionId]?.evidence?.planPatch;
+      step({ type: "ResolveDecision", projectId, decisionId, optionId: "approve" });
+      t.reload();
+      return pending;
+    };
+    const extra = {
+      nodeId: "extra",
+      stage: "implement" as const,
+      title: "追加",
+      prompt: "追加",
+      review: { maxRounds: 1 },
+    };
+    expect(patch(1, "add", [extra], [])?.addNodes[0]?.review).toEqual({ maxRounds: 1 });
+    expect(
+      t.state.executionPlanNodes[planId]?.find((n) => n.nodeId === "extra__audit"),
+    ).toMatchObject({ status: "pending", reviewRepairRemaining: 1 });
+    expect(patch(2, "cancel", [], ["extra"])?.cancelNodeIds).toEqual(["extra", "extra__audit"]);
+    expect(
+      t.state.executionPlanNodes[planId]
+        ?.filter((n) => n.status === "cancelled")
+        .map((n) => n.nodeId)
+        .sort(),
+    ).toEqual(["extra", "extra__audit"]);
+    expect(t.audit()?.reviewRepairRemaining).toBe(3);
+  });
+
+  type AuditFixture = ReturnType<typeof setupRunningAudit>;
+  function onlyStart(res: { outboxEffects: readonly OutboxEffect[] }) {
+    const turns = findOutboxEffects(res.outboxEffects, "START_TURN");
+    expect(turns).toHaveLength(1);
+    return must(turns[0], "開始ターン").payload;
+  }
+  function reject(
+    t: AuditFixture,
+    version: string,
+    reviewer: { threadId: string; turnId: string } = t,
+  ) {
+    if (t.state.turns[reviewer.turnId]?.status === "requested")
+      t.step({
+        type: "DispatchTurn",
+        projectId: t.projectId,
+        threadId: reviewer.threadId,
+        turnId: reviewer.turnId,
+        engineSessionId: null,
+      });
+    const result = t.review(reviewer.threadId, version, "request_changes");
+    const finish = t.step({
+      type: "RecordWorkerFinished",
+      projectId: t.projectId,
+      workerThreadId: reviewer.threadId,
+      turnId: reviewer.turnId,
+      status: "done",
+      summary: "修正依頼",
+    });
+    const event = must(
+      finish.events.find((e) => e.eventType === "WorkerFinished"),
+      "完了",
+    );
+    expect(isSupersededNotification(event, finish.events, t.state)).toBe(true);
+    const end = t.step({
+      type: "CompleteTurn",
+      projectId: t.projectId,
+      threadId: reviewer.threadId,
+      turnId: reviewer.turnId,
+    });
+    expect(Object.values(t.state.inboxItems)).toHaveLength(0);
+    expect(Object.values(t.state.decisions).filter((d) => d.kind === "adopt")).toHaveLength(0);
+    return result.outboxEffects.length ? result : end;
+  }
+  function halt(t: AuditFixture, reason: string) {
+    const pending = Object.values(t.state.decisions).filter((d) => d.status === "pending");
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ kind: "repair_exhausted", reason });
+    expect(t.state.executionPlans[t.planId]?.status).toBe("blocked");
+    expect(t.audit()?.status).toBe("blocked");
+    return must(pending[0], "停止");
+  }
+  function round(t: AuditFixture, version: string, next: string) {
+    const repair = onlyStart(reject(t, version));
+    expect(repair.threadId).toBe(t.targetThreadId);
+    expect(repair.text).toContain("[error] a.ts:12 境界条件");
+    expect(repair.text).toContain("上限を含める");
+    expect(t.state.turns[repair.turnId]?.triggerKind).toBe("coordinator_steer");
+    t.reload();
+    return t.pass(t.complete(repair, `cp-${next}`), next);
+  }
+  it("合成監査の二度の差し戻し中は Inbox と OS 通知を抑止し、承認で一度だけ通知する", () => {
+    const t = setupRunningAudit(false, [], {});
+    const verification = must(
+      t.first.events.find((e) => e.eventType === "VerificationRecorded"),
+      "機械検証",
+    );
+    expect(isSupersededNotification(verification, t.first.events, t.state)).toBe(true);
+    const second = onlyStart(round(t, "old", "B"));
+    expect(t.audit()).toMatchObject({
+      reviewRepairRemaining: 1,
+      rejectedHeadTreeHashes: ["head-old"],
+    });
+    const repair = onlyStart(reject(t, "B", second));
+    t.reload();
+    expect(t.audit()).toMatchObject({
+      reviewRepairRemaining: 0,
+      rejectedHeadTreeHashes: ["head-old", "head-B"],
+    });
+    const third = onlyStart(t.pass(t.complete(repair, "cp-C"), "C"));
+    expect(Object.keys(t.state.inboxItems)).toHaveLength(0);
+    t.review(third.threadId, "C", "approve");
+    expect(t.pendingAdopt().evidence?.mergedTreeHash).toBe("merged-C");
+    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+    expect(Object.values(t.state.inboxItems).map((i) => i.kind)).toEqual(["worker_finished"]);
+  });
+  it.each([false, true])("却下済みの head では再監査を起動しない (振動=%s)", (oscillate) => {
+    const t = setupRunningAudit(false, [], {});
+    let result = round(t, "old", oscillate ? "B" : "old");
+    if (oscillate) {
+      const repair = onlyStart(reject(t, "B", onlyStart(result)));
+      result = t.pass(t.complete(repair, "cp-A"), "old");
+    }
+    expect(result.outboxEffects).toHaveLength(0);
+    t.reload();
+    halt(t, "review_no_progress");
+    expect(t.state.executionPlanNodes[t.planId]?.every((n) => n.status === "blocked")).toBe(true);
+  });
+  it("差し戻し上限では人間の steer だけが燃料を補充する", () => {
+    const t = setupRunningAudit(false, [], { maxRounds: 1 });
+    const second = onlyStart(round(t, "old", "B"));
+    expect(reject(t, "B", second).outboxEffects).toHaveLength(0);
+    const decision = halt(t, "review_repair_exhausted");
+    expect(() =>
+      t.step({
+        type: "SteerWorker",
+        projectId: t.projectId,
+        workerThreadId: t.targetThreadId,
+        turnId: "bypass",
+        userMessageId: "bypass-msg",
+        feedbackPrompt: "修正",
+      }),
+    ).toThrow(/human resolution/);
+    expect(t.audit()?.reviewRepairRemaining).toBe(0);
+    const repair = onlyStart(
+      t.step({
+        type: "ResolveDecision",
+        projectId: t.projectId,
+        decisionId: decision.id,
+        optionId: "steer",
+        responseNote: "再開",
+      }),
+    );
+    t.reload();
+    expect(t.audit()).toMatchObject({ status: "pending", reviewRepairRemaining: 1 });
+    expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+    const final = onlyStart(t.pass(t.complete(repair, "cp-C"), "C"));
+    t.review(final.threadId, "C", "approve");
+    expect(t.audit()?.status).toBe("verified");
+  });
+  it("同時実行枠が埋まった場合は ready を再読込し、枠が空くと同じ Worker を再開する", () => {
+    const t = setupRunningAudit(false, ["sibling"], {});
+    t.step({ type: "UpdateProjectSettings", projectId: t.projectId, maxConcurrentWorkers: 1 });
+    expect(reject(t, "old").outboxEffects).toHaveLength(0);
+    t.reload();
+    expect(t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "a")?.status).toBe(
+      "ready",
+    );
+    expect(t.advance("next")).toHaveLength(0);
+    const repair = onlyStart(t.complete(t.root("sibling"), "cp-sib"));
+    expect(repair.threadId).toBe(t.targetThreadId);
+    expect(t.audit()?.reviewRepairRemaining).toBe(1);
+  });
+  it.each([
+    "untrusted_thread",
+    "verification_surface_touched",
+    "locked_tests_touched",
+    "NO_INDEPENDENT_REVIEWER",
+    "review_target_busy",
+  ])("安全条件 %s で自動差し戻しを停止する", (reason) => {
+    const t = setupRunningAudit(false, [], {});
+    const parent = must(
+      t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "a"),
+      "実装",
+    );
+    const run = must(t.state.verificationRuns[must(parent.verifiedRunId, "検証ID")], "検証");
+    if (reason === "untrusted_thread")
+      Object.assign(must(t.state.turns[t.turnId], "監査ターン"), { trustLevel: "untrusted" });
+    if (reason === "verification_surface_touched")
+      Object.assign(run, { testDelta: { ...run.testDelta, verificationSurfaceTouched: true } });
+    if (reason === "locked_tests_touched")
+      Object.assign(run, { testDelta: { ...run.testDelta, upstreamLockedTestsTouched: true } });
+    if (reason === "NO_INDEPENDENT_REVIEWER")
+      Object.assign(must(t.state.threads[t.targetThreadId], "実装Worker"), {
+        usedFamilies: [t.state.threads[t.threadId]?.routing?.family],
+      });
+    if (reason === "review_target_busy") t.send(t.targetThreadId);
+    expect(t.review(t.threadId, "old", "request_changes").outboxEffects).toHaveLength(0);
+    halt(t, reason);
+  });
+  it("差し戻しターン中断後は再送も Base 追従による自動再開もしない", () => {
+    const t = setupRunningAudit(false, [], {});
+    const { threadId, turnId } = onlyStart(reject(t, "old"));
+    t.step({
+      type: "DispatchTurn",
+      projectId: t.projectId,
+      threadId,
+      turnId,
+      engineSessionId: null,
+    });
+    const interrupted = t.step({
+      type: "InterruptTurn",
+      projectId: t.projectId,
+      threadId,
+      turnId,
+      reason: "daemon_restarted",
+    });
+    expect(findOutboxEffects(interrupted.outboxEffects, "START_TURN")).toHaveLength(0);
+    t.reload();
+    expect(t.state.executionPlans[t.planId]?.status).toBe("blocked");
+    expect(t.state.turns[turnId]?.status).toBe("interrupted");
+    expect(
+      Object.values(t.state.decisions)
+        .filter((d) => d.status === "pending")
+        .map((d) => d.kind),
+    ).toEqual(["repair_exhausted"]);
+    expect(t.advance("next")).toHaveLength(0);
+  });
+
+  it("検証仕様が変わった場合は同じ head でも承認を引き継がない", () => {
+    const t = setupRunningAudit(false, [], {});
+    t.review(t.threadId, "old", "approve");
+    t.step({
+      type: "UpdateRepositoryVerificationSpec",
+      projectId: t.projectId,
+      repoId: "repo-1",
+      commands: makeVerificationCommands(true),
+    });
+    const { payload } = must(t.advance("next")[0], "再検証");
+    const next = t.step({
+      type: "RecordVerificationResult",
+      projectId: t.projectId,
+      repoId: "repo-1",
+      runId: payload.runId,
+      threadId: t.targetThreadId,
+      status: "passed",
+      baseSha: "next",
+      headTreeHash: "head-old",
+      mergedTreeHash: "m-new",
+      verifiedCommitSha: "sha-new",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+    });
+    expect(onlyStart(next).threadId).not.toBe(t.threadId);
+    expect(t.audit()?.status).toBe("running");
+  });
+
+  it("同じ head の Base 追従では独立承認を維持し、head 変更で新しい監査を開始する", () => {
+    const t = setupRunningAudit(false, [], {});
+    t.review(t.threadId, "old", "approve");
+    const id = t.pendingAdopt().evidence?.reviewVerdictId;
+    for (const baseSha of ["base-2", "base-3", "base-4"]) {
+      const { payload } = must(t.advance(baseSha)[0], "Base 再検証");
+      const changed = baseSha === "base-4";
+      const result = t.step({
+        type: "RecordVerificationResult",
+        projectId: t.projectId,
+        repoId: "repo-1",
+        runId: payload.runId,
+        threadId: t.targetThreadId,
+        status: "passed",
+        baseSha,
+        sandboxMode: "os_sandbox",
+        headTreeHash: changed ? "head-new" : "head-old",
+        mergedTreeHash: `m-${baseSha}`,
+        verifiedCommitSha: `sha-${baseSha}`,
+        testDelta: EMPTY_TEST_DELTA_SUMMARY,
+      });
+      t.reload();
+      if (changed) {
+        expect(onlyStart(result).threadId).not.toBe(t.threadId);
+        expect(t.audit()?.status).toBe("running");
+      } else {
+        expect(result.outboxEffects).toHaveLength(0);
+        expect(t.audit()?.status).toBe("verified");
+        expect(t.pendingAdopt().evidence).toMatchObject({
+          verificationRunId: payload.runId,
+          reviewVerdictId: id,
+          mergedTreeHash: `m-${baseSha}`,
+        });
+      }
+    }
+  });
 
   it.each([false, true])(
     "差し戻し待ちでは Base の追従だけで再監査せず、上流の修正を待つ (fanIn=%s)",
