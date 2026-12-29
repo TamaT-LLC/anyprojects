@@ -1802,6 +1802,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Branch Precedence",
             prompt: "Verify base branch precedence",
             engines: ["claude", "codex"],
@@ -1893,6 +1894,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Branch Precedence",
             prompt: "Verify base branch precedence",
             engines: ["claude", "codex"],
@@ -1917,6 +1919,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Default vs Explicit",
             prompt: "Check branch key",
             engines: ["claude", "codex"],
@@ -1930,6 +1933,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Default vs Explicit",
             prompt: "Check branch key",
             engines: ["claude", "codex"],
@@ -2346,6 +2350,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Branch Over Tag",
             prompt: "Verify branch priority",
             engines: ["claude", "codex"],
@@ -2368,6 +2373,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Remote Tracking Base",
             prompt: "Verify origin/ branch resolution",
             engines: ["claude", "codex"],
@@ -2391,6 +2397,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Remote Tracking Base",
             prompt: "Verify origin/ branch resolution",
             engines: ["claude", "codex"],
@@ -2449,6 +2456,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Untrusted Arena Deny",
             prompt: "Requires approval",
             engines: ["claude", "codex"],
@@ -2502,6 +2510,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         params: {
           name: "fork_arena",
           arguments: {
+            newWorkRequestTitle: "比較",
             taskTitle: "Untrusted Arena CancelTurn",
             prompt: "Cancel waiting permission",
             engines: ["claude", "codex"],

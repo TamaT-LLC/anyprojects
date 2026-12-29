@@ -186,6 +186,8 @@ export type AggregateKind =
   | "thread"
   | "turn"
   | "task"
+  | "work_request"
+  | "prompt_intake"
   | "context"
   | "arena"
   | "circuit"
@@ -502,6 +504,7 @@ export interface ThreadDiffPayload {
 }
 
 export interface PullRequestInfo {
+  readonly mergedAt?: number;
   readonly threadId: string;
   readonly repoId: string;
   readonly prUrl: string;
@@ -658,6 +661,80 @@ export interface BtwChipItem {
 export type TimelineItem = MessageItem | ToolCallItem | BtwChipItem | HtmlArtifactSummary;
 
 export type TaskStatus = "queued" | "in_progress" | "review" | "merged" | "cancelled";
+
+export type WorkRequestWait =
+  | {
+      readonly kind: "pr_watch";
+      readonly subscriptionId: string;
+      readonly runId?: string | null;
+      readonly repo: string;
+      readonly prNumber: number;
+    }
+  | {
+      readonly kind: "await_reply";
+      readonly note?: string | null;
+      readonly requestedAt: number;
+      readonly requestedInTurnId?: string;
+    };
+
+export interface WorkRequest {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly originTurnId: string | null;
+  readonly originMessageId: string | null;
+  readonly latestReportTurnId?: string | null;
+  readonly latestReportMessageId?: string | null;
+  readonly latestCoordinatorTurnId?: string | null;
+  readonly threadIds: readonly string[];
+  readonly planIds: readonly string[];
+  readonly arenaIds: readonly string[];
+  readonly waits: readonly WorkRequestWait[];
+  readonly next: string | null;
+  readonly closure: {
+    readonly closedAt: number;
+    readonly closedBy: "coordinator" | "user";
+    readonly summary?: string | null;
+    readonly closedAfterUserMessageId?: string | null;
+  } | null;
+  readonly revision: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface CoordinatorPromptIntake {
+  readonly projectId: string;
+  readonly turnId: string;
+  readonly userMessageId: string;
+  readonly targetWorkRequestId: string | null;
+  readonly workRequestId: string | null;
+  readonly status: "unrouted" | "linked" | "chat_only";
+  readonly createdAt: number;
+}
+
+export type WorkRequestReason =
+  | "closed"
+  | "approval"
+  | "decision"
+  | "compare"
+  | "reply"
+  | "stopped"
+  | "worker"
+  | "verification"
+  | "coordinator"
+  | "inbox"
+  | "pr_watch"
+  | "queued"
+  | "reminded"
+  | "next_step";
+export interface WorkRequestView extends WorkRequest {
+  readonly derivedStatus: "closed" | "waiting_on_user" | "running" | "waiting";
+  readonly statusReason: WorkRequestReason;
+  readonly subStatus: WorkRequestReason;
+  readonly canClose: boolean;
+  readonly closeBlockers: readonly string[];
+  readonly closedSinceLastUserPrompt: boolean;
+}
 
 export interface TaskItem {
   readonly id: string;

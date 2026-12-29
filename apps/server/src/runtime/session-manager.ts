@@ -136,6 +136,7 @@ import {
   isTurnActive,
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
+import { workRequestViews } from "../orchestrator/work-request-view.js";
 import {
   type BriefActiveWorkerEntry,
   type BriefMentionedFile,
@@ -7774,6 +7775,20 @@ export class SessionManager {
           )
         : null;
     const composed = composeTurnPrompt({
+      ...(thread.role === "coordinator"
+        ? {
+            activeWorkRequests: {
+              requests: workRequestViews(targets, thread.projectId),
+              unrouted: Object.values(targets.promptIntakes)
+                .filter((p) => p.projectId === thread.projectId && p.status === "unrouted")
+                .sort((a, b) => a.createdAt - b.createdAt)
+                .map((p) => p.userMessageId),
+              targetWorkRequestId:
+                Object.values(targets.promptIntakes).find((p) => p.turnId === turnId)
+                  ?.targetWorkRequestId ?? null,
+            },
+          }
+        : {}),
       contextHygieneHint,
       lastRewriteVersion: sharedContext.lastRewriteVersion,
       role: thread.role,

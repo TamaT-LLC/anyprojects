@@ -654,6 +654,7 @@ describe("Phase 5 server end-to-end integration", () => {
         name: "spawn_worker",
         arguments: {
           repoId: "repo-2",
+          newWorkRequestTitle: "REQUEST_WRITE_PERM fix typo",
           taskTitle: "REQUEST_WRITE_PERM fix typo",
           prompt: "REQUEST_WRITE_PERM",
         },
@@ -748,6 +749,7 @@ describe("Phase 5 server end-to-end integration", () => {
         name: "fork_arena",
         arguments: {
           repoId: "repo-2",
+          workRequestId: spawnPayload?.["workRequestId"],
           taskTitle: "Arena Untrusted",
           prompt: "Try arena from untrusted turn",
           engines: ["claude", "codex"],
@@ -1234,7 +1236,11 @@ describe("Phase 5 server end-to-end integration", () => {
       method: "tools/call",
       params: {
         name: "spawn_worker",
-        arguments: { taskTitle: "Queued Untrusted Worker", prompt: "UNTRUSTED_WORKER_RUN" },
+        arguments: {
+          newWorkRequestTitle: "Queued work",
+          taskTitle: "Queued Untrusted Worker",
+          prompt: "UNTRUSTED_WORKER_RUN",
+        },
       },
     });
     const spawnPayload = (spawnRes?.result as { structuredContent?: Record<string, unknown> })

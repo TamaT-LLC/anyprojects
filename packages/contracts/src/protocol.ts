@@ -155,6 +155,10 @@ export type ProjectionOp =
   | { readonly op: "verificationSpec.upserted"; readonly spec: RepositoryVerificationSpec }
   | { readonly op: "verificationRun.upserted"; readonly run: VerificationRun }
   | { readonly op: "reviewVerdict.recorded"; readonly verdict: ReviewVerdict }
+  | {
+      readonly op: "workRequest.upserted";
+      readonly workRequest: import("./domain.js").WorkRequestView;
+    }
   | { readonly op: "decision.upserted"; readonly decision: Decision }
   | {
       readonly op: "plan.upserted";
@@ -256,6 +260,7 @@ export interface WorkspaceProjectionSnapshot {
   readonly worktrees?: Readonly<Record<string, ThreadWorktreeInfo>>;
   readonly conflicts?: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs?: Readonly<Record<string, readonly PullRequestInfo[]>>;
+  readonly workRequests?: Readonly<Record<string, import("./domain.js").WorkRequestView>>;
   readonly tasks?: Readonly<Record<string, TaskItem>>;
   readonly sharedContext?: SharedContextState;
   readonly inboxPendingCount?: number;
@@ -566,6 +571,7 @@ export type ServerFrame =
     }
   | {
       readonly t: "command.error";
+      readonly closeBlockers?: readonly string[];
       readonly commandId: string;
       readonly code: string;
       readonly message: string;

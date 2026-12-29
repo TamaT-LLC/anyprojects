@@ -1236,16 +1236,20 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
       }).token;
 
       // Run 6 real routed worker threads in the same repo stratum: 3 impl-codex-high (fail) vs 3 impl-claude-high (pass)
+      let workRequestId: string | undefined;
       for (let i = 1; i <= 3; i += 1) {
         const codexRes = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          ...(workRequestId ? { workRequestId } : { newWorkRequestTitle: "Routing" }),
           taskTitle: `Codex worker ${i}`,
           prompt: "EDIT_FILE:app.js=export const value = 99;",
           role: "implement",
           profile: "impl-codex-high",
         });
         expect(codexRes.isError).toBe(false);
+        workRequestId = String(codexRes.payload["workRequestId"]);
 
         const claudeRes = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          workRequestId,
           taskTitle: `Claude worker ${i}`,
           prompt: "EDIT_FILE:app.js=export const value = 42;",
           role: "implement",
@@ -1348,6 +1352,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
             source: "user",
           });
         const spawned = await callUdsMcpTool(mcpSockPath, coordToken, "spawn_worker", {
+          workRequestId,
           taskTitle: "Explore with the approved route",
           prompt: "Look around",
           role: "explore",
@@ -2013,6 +2018,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
 
       // B1. Contract-only repo-api + implement webRepoId -> local merge works without error
       const subContractOnly = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        newWorkRequestTitle: "Contract",
         title: "Contract-only API -> Web",
         goal: "Merge web while excluding contract-only api",
         planVersion: 2,
@@ -2067,6 +2073,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
 
       // B2. Mixed IntegrationTrain (repo-api 2 impls + fan-in audit) + single-thread implement (webRepoId) -> linked PRs
       const subMixed = await callUdsMcpTool(mcpSockPath, coordToken, "submit_plan", {
+        newWorkRequestTitle: "Mixed",
         title: "Mixed train + thread PRs",
         goal: "Create linked PRs across train and single-thread repos",
         planVersion: 2,

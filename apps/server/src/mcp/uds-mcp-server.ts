@@ -274,6 +274,53 @@ function requireNonEmptyString(args: Record<string, unknown>, key: string): stri
   return val;
 }
 
+function isWorkRequestUpdate(
+  value: unknown,
+): value is import("@anyprojects/contracts").WorkRequestUpdate {
+  if (!isPlainRecord(value)) return false;
+  const allowed = [
+    "action",
+    "workRequestId",
+    "userMessageId",
+    "title",
+    "next",
+    "awaitReply",
+    "summary",
+  ];
+  return (
+    Object.keys(value).every((k) => allowed.includes(k)) &&
+    typeof value.action === "string" &&
+    ["create", "update", "close", "reopen", "chat_only"].includes(value.action) &&
+    ["workRequestId", "userMessageId", "title", "summary"].every(
+      (k) => value[k] === undefined || typeof value[k] === "string",
+    ) &&
+    (value.next == null || typeof value.next === "string") &&
+    (value.awaitReply == null ||
+      typeof value.awaitReply === "boolean" ||
+      typeof value.awaitReply === "string")
+  );
+}
+
+function requestLink(
+  state: Pick<import("../orchestrator/state-machine.js").OrchestratorState, "workRequests">,
+  key: "threadIds" | "arenaIds" | "planIds",
+  id: string,
+) {
+  const request = Object.values(state.workRequests).find((r) => r[key].includes(id));
+  return request ? { workRequestId: request.id } : {};
+}
+
+function workRequestTarget(args: Record<string, unknown>) {
+  return {
+    ...(args.workRequestId !== undefined
+      ? { workRequestId: requireNonEmptyString(args, "workRequestId") }
+      : {}),
+    ...(args.newWorkRequestTitle !== undefined
+      ? { newWorkRequestTitle: requireNonEmptyString(args, "newWorkRequestTitle") }
+      : {}),
+  };
+}
+
 function optionalString(args: Record<string, unknown>, key: string): string | undefined {
   const val = args[key];
   if (val === undefined || val === null) {
@@ -1311,6 +1358,33 @@ export class UdsMcpServer {
     switch (toolName) {
       case "curate_shared_context":
         return this.handleCurateContext(grant, args);
+      case "update_work_requests": {
+        this.requireCoordinatorCaller(grant, toolName);
+        const trustLevel = this.resolveEffectiveTrustLevel(grant);
+        if (trustLevel !== "trusted")
+          throw new OrchestratorError("FORBIDDEN", "Only trusted turns may update work requests");
+        if (!Array.isArray(args.updates) || !args.updates.every(isWorkRequestUpdate))
+          throw new OrchestratorError("INVALID_INPUT", "Expected an array of updates");
+        const result = await this.commandQueue.enqueue({
+          source: "external",
+          command: {
+            type: "UpdateWorkRequests",
+            projectId: grant.projectId,
+            coordinatorThreadId: grant.threadId,
+            coordinatorTurnId: this.resolveCoordinatorTurnId(grant),
+            trustLevel,
+            updates: args.updates,
+          },
+        });
+        return {
+          workRequests: result.events.flatMap((e) =>
+            e.eventType === "WorkRequestUpserted" ? [e.payload.workRequest] : [],
+          ),
+          prompts: result.events.flatMap((e) =>
+            e.eventType === "CoordinatorPromptIntakeUpserted" ? [e.payload.intake] : [],
+          ),
+        };
+      }
       case "spawn_worker":
         return this.handleSpawnWorker(grant, args);
       case "fork_arena":
@@ -1655,9 +1729,12 @@ export class UdsMcpServer {
       reviewOfThreadId: requestedReviewOf,
       retryOfThreadId,
     });
-    const dedupIntentKey = additionalWriteRepoIds.length
-      ? JSON.stringify([baseIntent, additionalWriteRepoIds])
-      : baseIntent;
+    const target = workRequestTarget(args);
+    const dedupIntentKey = Object.keys(target).length
+      ? JSON.stringify([baseIntent, additionalWriteRepoIds, target])
+      : additionalWriteRepoIds.length
+        ? JSON.stringify([baseIntent, additionalWriteRepoIds])
+        : baseIntent;
     const dedupKey = buildSpawnDedupKey(
       grant.projectId,
       coordinatorTurnId,
@@ -1672,6 +1749,7 @@ export class UdsMcpServer {
     ) => {
       const existingThread = snap.threads[existingBefore.workerThreadId];
       return {
+        ...requestLink(snap, "threadIds", existingBefore.workerThreadId),
         workerThreadId: existingBefore.workerThreadId,
         repoId: existingThread?.repoId ?? null,
         taskId: existingBefore.taskId,
@@ -1785,6 +1863,7 @@ export class UdsMcpServer {
           source: "external",
           command: {
             type: "SpawnWorkerFromMcp",
+            ...target,
             ...(additionalWriteRepoIds.length ? { additionalWriteRepoIds } : {}),
             repoId,
             projectId: grant.projectId,
@@ -1881,6 +1960,7 @@ export class UdsMcpServer {
     }
 
     return {
+      ...requestLink(latestResult.state, "threadIds", finalWorkerId),
       workerThreadId: finalWorkerId,
       repoId,
       taskId: finalTaskId,
@@ -1960,6 +2040,7 @@ export class UdsMcpServer {
       sha256Hex(
         JSON.stringify({
           kind: "fork_arena",
+          ...workRequestTarget(args),
           repoId: repo?.id ?? null,
           projectId: grant.projectId,
           turnId: coordinatorTurnId,
@@ -1974,6 +2055,7 @@ export class UdsMcpServer {
       existing: (typeof state.arenas)[string],
       latestState: typeof state,
     ) => ({
+      ...requestLink(latestState, "arenaIds", existing.id),
       arenaGroupId: existing.id,
       workerThreadIds: existing.workerThreadIds,
       baseCommit: existing.baseCommit,
@@ -2117,6 +2199,8 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "StartArena",
+        coordinatorTurnId,
+        ...workRequestTarget(args),
         repoId: repo?.id ?? null,
         projectId: grant.projectId,
         arenaGroupId,
@@ -2220,6 +2304,7 @@ export class UdsMcpServer {
     });
 
     return {
+      ...requestLink(res.state, "arenaIds", finalArenaId),
       arenaGroupId: finalArenaId,
       workerThreadIds: finalWorkerIds,
       baseCommit: resolvedArena?.baseCommit ?? baseCommit,
@@ -2416,6 +2501,8 @@ export class UdsMcpServer {
         source: "external",
         command: {
           type: "SteerWorker",
+          ...workRequestTarget(args),
+          coordinatorTurnId: this.resolveCoordinatorTurnId(grant),
           projectId: grant.projectId,
           workerThreadId,
           turnId,
@@ -2451,6 +2538,7 @@ export class UdsMcpServer {
     }
 
     return {
+      ...requestLink(this.commandQueue.getState(), "threadIds", workerThreadId),
       workerThreadId,
       turnId,
       status: "running",
@@ -2512,7 +2600,7 @@ export class UdsMcpServer {
         'Tool "archive_worker" is restricted to Coordinator',
       );
     }
-    if (grant.trustLevel === "untrusted") {
+    if (this.resolveEffectiveTrustLevel(grant) !== "trusted") {
       throw new OrchestratorError(
         "FORBIDDEN",
         'Tool "archive_worker" is blocked on untrusted Coordinator turns',
@@ -2521,6 +2609,14 @@ export class UdsMcpServer {
 
     const allCompleted = optionalBoolean(args, "allCompleted") === true;
     const rawIds = optionalString(args, "workerThreadId");
+    if (
+      args.taskOutcome !== undefined &&
+      (args.taskOutcome !== "merged" || allCompleted || !rawIds?.trim() || rawIds.includes(","))
+    )
+      throw new OrchestratorError(
+        "INVALID_INPUT",
+        "taskOutcome requires one explicit workerThreadId and merged",
+      );
     const state = this.commandQueue.getState();
 
     const targetIds: string[] = [];
@@ -2594,6 +2690,9 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "ArchiveWorkers",
+        ...(args.taskOutcome === "merged"
+          ? { taskOutcome: "merged" as const, trustLevel: "trusted" as const }
+          : {}),
         projectId: grant.projectId,
         threadIds: targetIds,
       },
@@ -4038,6 +4137,8 @@ export class UdsMcpServer {
       source: "external",
       command: {
         type: "SubmitExecutionPlan",
+        coordinatorTurnId: this.resolveCoordinatorTurnId(grant),
+        ...workRequestTarget(args),
         projectId: grant.projectId,
         planId,
         coordinatorThreadId: grant.threadId,
@@ -4054,6 +4155,7 @@ export class UdsMcpServer {
 
     const plan = result.state.executionPlans[planId];
     return {
+      ...requestLink(result.state, "planIds", planId),
       ok: true,
       planId,
       decisionId,
@@ -4401,6 +4503,7 @@ export class UdsMcpServer {
       throw new OrchestratorError("INVALID_STATE", "Enable at least one signal to watch");
     }
     const { projectId } = grant;
+    const coordinatorTurnId = this.resolveCoordinatorTurnId(grant);
     const repo = await this.resolveWatchedRepoSlug(grant, args);
     const repoKey = repo.toLowerCase();
     return this.withPrWatchLock(`${projectId}\0${repoKey}\0${prNumber}`, async () => {
@@ -4414,13 +4517,16 @@ export class UdsMcpServer {
       );
       const active = matches.filter(({ enabled }) => enabled);
       const existing = active[0] ?? matches[0];
-      for (const { id } of cancel ? active : active.slice(1)) {
-        await this.commandQueue.enqueue({
-          source: "external",
-          command: { type: "UpdateSubscription", projectId, subscriptionId: id, enabled: false },
-        });
-      }
+      const disable = async (watches: readonly SubscriptionRecord[]) => {
+        for (const { id } of watches) {
+          await this.commandQueue.enqueue({
+            source: "external",
+            command: { type: "UpdateSubscription", projectId, subscriptionId: id, enabled: false },
+          });
+        }
+      };
       if (cancel) {
+        await disable(active);
         return { status: active.length > 0 ? "cancelled" : "not_watching", repo, prNumber };
       }
 
@@ -4442,7 +4548,14 @@ export class UdsMcpServer {
       let subscriptionId =
         existing?.id ??
         `pr-watch-${sha256Hex(JSON.stringify([projectId, repoKey, prNumber])).slice(0, 32)}`;
-      const shared = { projectId, name: `PR watch ${repo}#${prNumber}`, config, enabled: true };
+      const shared = {
+        projectId,
+        coordinatorTurnId,
+        ...workRequestTarget(args),
+        name: `PR watch ${repo}#${prNumber}`,
+        config,
+        enabled: true,
+      };
       const create = () =>
         this.commandQueue.enqueue({
           source: "external",
@@ -4453,26 +4566,20 @@ export class UdsMcpServer {
           source: "external",
           command: { type: "UpdateSubscription", ...shared, subscriptionId },
         });
-      if (existing) {
-        await update();
-      } else {
-        try {
-          await create();
-        } catch (err) {
-          if (!(err instanceof OrchestratorError) || err.code !== "ALREADY_EXISTS") {
-            throw err;
-          }
-          const holder = this.commandQueue.getState().subscriptions[subscriptionId];
-          if (holder && watchesThisPr(holder)) {
-            await update();
-          } else {
+      const result = existing
+        ? await update()
+        : await create().catch((err: unknown) => {
+            if (!(err instanceof OrchestratorError) || err.code !== "ALREADY_EXISTS") throw err;
+            const holder = this.commandQueue.getState().subscriptions[subscriptionId];
+            if (holder && watchesThisPr(holder)) return update();
             // Another subscription holds the ID; leave it alone.
             subscriptionId = `pr-watch-${this.nextId().toLowerCase()}`;
-            await create();
-          }
-        }
-      }
+            return create();
+          });
+      await disable(active.slice(1));
+      const linked = result.events.findLast((e) => e.eventType === "WorkRequestUpserted");
       return {
+        ...(linked ? { workRequestId: linked.payload.workRequest.id } : {}),
         status: "watching",
         subscriptionId,
         repo,

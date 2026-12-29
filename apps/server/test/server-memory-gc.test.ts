@@ -261,6 +261,7 @@ describe("Server memory bounds, SQLite hygiene, and SessionManager cleanup", () 
         projectId: "p1",
         threadId: "coord-1",
         turnId: "ct-2",
+        targetWorkRequestId: state.promptIntakes["um-ct-1"]?.workRequestId ?? null,
         userMessageId: "um-ct-2",
         text: "Spawn worker 2",
       },
