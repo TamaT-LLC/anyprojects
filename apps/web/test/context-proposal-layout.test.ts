@@ -235,11 +235,11 @@ const routingProject = {
   slotRouteOverrides: {
     impl: {
       engine: "claude",
-      model: "claude-opus-5-6",
+      model: "custommodelid1234567890abcdefghij1234567890",
       effort: "high",
       onUnavailable: "strict",
       source: "user",
-      note: "Pinned long route before patch",
+      note: "Pinned long unbroken custom model ID before patch",
       updatedAt: 1,
     },
   },
@@ -253,10 +253,10 @@ const routingPatch = {
       slot: "impl",
       target: {
         engine: "claude",
-        model: "claude-opus-5-6",
+        model: "proposedcustommodelid9876543210zyxwvutsrqpon",
         effort: "xhigh",
         onUnavailable: "strict",
-        note: "Proposed long route after patch",
+        note: "Proposed long unbroken custom model ID after patch",
       },
     },
   ],
@@ -366,6 +366,8 @@ const routingCells = Array.from(
     return {
       text: badgeEl.textContent?.trim() ?? "",
       right: Math.round(rect.right * 10) / 10,
+      scrollWidth: badgeEl.scrollWidth,
+      clientWidth: badgeEl.clientWidth,
       whiteSpace: getComputedStyle(badgeEl).whiteSpace,
     };
   });
@@ -472,7 +474,13 @@ document.body.dataset.geometry = JSON.stringify({
           right: number;
           scrollWidth: number;
           clientWidth: number;
-          badges: Array<{ text: string; right: number; whiteSpace: string }>;
+          badges: Array<{
+            text: string;
+            right: number;
+            scrollWidth: number;
+            clientWidth: number;
+            whiteSpace: string;
+          }>;
         }>;
         statusBarCheck: {
           barRight: number;
@@ -535,6 +543,10 @@ document.body.dataset.geometry = JSON.stringify({
         );
         for (const badge of cell.badges) {
           expect(badge.whiteSpace, `${cell.kind} badge "${badge.text}"`).toBe("normal");
+          expect(
+            badge.scrollWidth,
+            `${cell.kind} badge "${badge.text}" inner horizontal overflow`,
+          ).toBeLessThanOrEqual(badge.clientWidth + 1);
           expect(
             badge.right,
             `${cell.kind} badge "${badge.text}" overflowed cell`,

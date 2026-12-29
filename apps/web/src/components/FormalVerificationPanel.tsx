@@ -438,7 +438,7 @@ export function FormalVerificationPanel(props: {
                             {(label) => (
                               <Badge
                                 tone="success"
-                                class="max-w-full shrink whitespace-normal break-words"
+                                class="max-w-full shrink whitespace-normal wrap-anywhere"
                               >
                                 {label}
                               </Badge>
