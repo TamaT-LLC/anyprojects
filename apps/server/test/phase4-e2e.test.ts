@@ -3507,12 +3507,15 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       ).rejects.toThrow(/already used/i);
 
       // Run-17 Finding #5: cancelling one untrusted Arena participant before permission approval skips worktree creation & setup script for that participant
+      writeFileSync(join(repoPath, ".env.local"), "private");
+      writeFileSync(join(repoPath, "public-cache"), "cached");
       const setupMarkerFile = join(dir, "r17-setup-marker.log");
       await server.commandQueue.enqueue({
         source: "external",
         command: {
           type: "UpdateProjectSettings",
           projectId: "proj-e2e9",
+          worktreeCopyPaths: [".env.local", "public-cache"],
           worktreeSetupScript:
             process.platform === "win32"
               ? `echo %ANYPROJECTS_WORKTREE_PATH%>>"${setupMarkerFile}"`
@@ -3578,6 +3581,9 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
         await waitForDbCondition(
           () => server.mainDb.getThreadWorktree(keptWorkerId, "repo-e2e9") !== null,
         );
+        const wt = server.mainDb.getThreadWorktree(keptWorkerId, "repo-e2e9")?.worktreePath ?? "";
+        expect(readFileSync(join(wt, "public-cache"), "utf8")).toBe("cached");
+        expect(existsSync(join(wt, ".env.local"))).toBe(false);
         expect(server.mainDb.getThreadWorktree(cancelledWorkerId, "repo-e2e9")).toBeNull();
         const markerLines = existsSync(setupMarkerFile)
           ? readFileSync(setupMarkerFile, "utf8")

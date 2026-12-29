@@ -272,6 +272,10 @@ async function ensureApprovedWorkerWorktree(
             ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
             ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
             worktreeCopyPaths: project?.worktreeCopyPaths ?? [],
+            trustLevel:
+              request.reason === "untrusted_approval" || request.trustLevel === "untrusted"
+                ? "untrusted"
+                : resolveThreadTrustLevel(runtime.commandQueue.getState(), worker.id),
             ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
           });
 

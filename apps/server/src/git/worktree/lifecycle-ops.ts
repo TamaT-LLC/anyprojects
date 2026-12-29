@@ -29,6 +29,7 @@ import {
 } from "./refs-and-paths.js";
 import {
   atomicWriteFile,
+  cleanCopyStages,
   collectBaselineFingerprints,
   copyWorktreePaths,
   readWorktreeBaseCommitMarker,
@@ -209,8 +210,9 @@ export async function createWorktree(
             );
           }
           const recordedBase = await readWorktreeBaseCommitMarker(ctx, worktreePath);
+          const setupStatus = await readWorktreeSetupStatus(ctx, worktreePath);
+          if (setupStatus?.completed === false) await cleanCopyStages(ctx, worktreePath);
           if (needsSetup) {
-            const setupStatus = await readWorktreeSetupStatus(ctx, worktreePath);
             if (setupStatus?.completed === false) {
               pendingSetupRetry = true;
               if (setupStatus.artifactsRecorded) {
@@ -236,6 +238,7 @@ export async function createWorktree(
               await rm(pendingIntentPath, { force: true }).catch(() => undefined);
             } else if (setupStatus === null && (await pathExists(pendingIntentPath))) {
               pendingSetupRetry = true;
+              await cleanCopyStages(ctx, worktreePath);
               const collected = await collectBaselineFingerprints(ctx, worktreePath);
               for (const [k, v] of Object.entries(collected)) {
                 setupBaselineFingerprints.set(k, v);
@@ -400,6 +403,7 @@ export async function createWorktree(
 
           await writeWorktreeBaseCommitMarker(ctx, worktreePath, baseCommit);
           if (needsSetup) {
+            if (copyPaths.length) await cleanCopyStages(ctx, worktreePath);
             const collected = await collectBaselineFingerprints(ctx, worktreePath);
             for (const [k, v] of Object.entries(collected)) {
               setupBaselineFingerprints.set(k, v);
@@ -438,7 +442,15 @@ export async function createWorktree(
         await options.onStartup?.("running_setup");
         let setupRes: Awaited<ReturnType<typeof runWorktreeSetupScript>> | undefined;
         try {
-          if (copyPaths.length) await copyWorktreePaths(repoPath, worktreePath, copyPaths);
+          if (copyPaths.length) {
+            await copyWorktreePaths(
+              repoPath,
+              worktreePath,
+              copyPaths,
+              options,
+              pendingSetupRetry ? ctx : undefined,
+            );
+          }
           setupRes = trimmedScript
             ? await ctx.runWorktreeSetupScript(
                 createdResult.worktreePath,

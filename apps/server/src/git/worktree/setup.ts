@@ -1,8 +1,19 @@
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, opendir, readlink, realpath, symlink } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  opendir,
+  readlink,
+  realpath,
+  symlink,
+} from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
 import { childEnv, systemTool } from "../../runtime/windows-tools.js";
+import { isSecretRepositoryPath } from "../../security/secret-paths.js";
 import {
   BASE_COMMIT_MARKER,
   computeFileFingerprint,
@@ -16,6 +27,7 @@ import {
 } from "../checkpoint.js";
 import { resolveWorktreeGitDir, type WorktreeContext } from "./context.js";
 import { join, readFile, rename, rm, spawn, writeFile } from "./platform.js";
+import type { CreateWorktreeOptions } from "./types.js";
 
 async function inspectPath(path: string) {
   try {
@@ -31,75 +43,193 @@ function inside(root: string, path: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+const COPY_STAGE_PREFIX = ".anyprojects-cow-stage-";
+const MAX_COPY_ENTRIES = 500_000;
+const COPY_TIMEOUT_MS = 120_000;
+
+// 再試行時は、親が追跡ディレクトリでも Git が全体を未追跡と判定した一時領域だけを消す。
+export async function cleanCopyStages(ctx: WorktreeContext, worktreePath: string) {
+  const root = await realpath(worktreePath);
+  const pattern = `:(glob)**/${COPY_STAGE_PREFIX}*`;
+  const result = await ctx.runGit(
+    root,
+    ["ls-files", "--others", "--directory", "-z", "--", pattern, `${pattern}/**`],
+    false,
+    false,
+  );
+  for (const entry of result.stdout.split("\0")) {
+    if (!/(?:^|\/)\.anyprojects-cow-stage-\d+-[a-zA-Z0-9]{6}\/$/.test(entry)) continue;
+    const stage = join(root, entry.slice(0, -1));
+    if (
+      !inside(root, stage) ||
+      !(await lstat(stage)).isDirectory() ||
+      (await realpath(stage)) !== stage
+    )
+      throw new Error("Unsafe worktree copy stage");
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
 export async function copyWorktreePaths(
   repoPath: string,
   worktreePath: string,
   input: readonly string[],
+  options: Pick<CreateWorktreeOptions, "trustLevel" | "copyMaxEntries" | "copyTimeoutMs">,
+  retryContext?: WorktreeContext,
 ) {
   const paths = normalizeWorktreeCopyPaths(input);
   if (!paths) throw new Error("Invalid worktree copy paths");
+  const timeout = Math.min(options.copyTimeoutMs ?? COPY_TIMEOUT_MS, COPY_TIMEOUT_MS);
+  const deadline = performance.now() + timeout;
+  const limit = Math.min(options.copyMaxEntries ?? MAX_COPY_ENTRIES, MAX_COPY_ENTRIES);
+  let remaining = limit;
   const [repo, wt] = await Promise.all([realpath(repoPath), realpath(worktreePath)]);
   if (repo === wt || inside(wt, repo)) throw new Error("Overlapping copy roots");
-  const copied = new Set<string>();
-  const links: { dest: string; target: string }[] = [];
-  let remaining = 100_000;
+  const stages = new Map<string, string>();
+  const moves = new Map<string, string>();
+  const copied = new Map<string, string>();
+  const links: { rel: string; target: string }[] = [];
 
-  // 親から一段ずつ確認する。既存ディレクトリは設定パスの途中でのみ許可する。
+  // 公開中に停止すると、別の項目から参照するリンク先だけが配置済みになり得る。
+  // 再試行では未追跡領域のうち、今回も搬入検査を通った実体だけを再利用する。
+  const untracked = new Set<string>();
+  const published = new Set<string>();
+  if (retryContext) {
+    const result = await retryContext.runGit(
+      wt,
+      ["ls-files", "--others", "--directory", "-z"],
+      false,
+      false,
+    );
+    for (const entry of result.stdout.split("\0")) {
+      if (entry) untracked.add(entry.replace(/\/$/, "").split("/").join(sep));
+    }
+  }
+
+  function checkDeadline() {
+    if (performance.now() >= deadline)
+      throw new Error(`Worktree copy timed out after ${timeout} ms`);
+  }
+
+  // 既存の実ディレクトリごとに、その直下に公開前の領域を確保する。
+  // 新規ディレクトリの子はすべて同じ領域に置き、親ごと一度で公開する。
+  async function stagePath(rel: string) {
+    const parent = copied.get(dirname(rel));
+    if (parent) return join(parent, basename(rel));
+    const dest = join(wt, rel);
+    const dir = dirname(dest);
+    let stage = stages.get(dir);
+    if (!stage) {
+      if ((await realpath(dir)) !== dir) throw new Error("Unsafe worktree copy destination");
+      stage = await mkdtemp(join(dir, `${COPY_STAGE_PREFIX}${process.pid}-`));
+      stages.set(dir, stage);
+    }
+    const path = join(stage, basename(rel));
+    moves.set(dest, path);
+    return path;
+  }
+
   async function visit(rel: string, depth: number, parents: boolean): Promise<boolean> {
-    if (--remaining < 0 || depth > 64) throw new Error("Worktree copy limit exceeded");
+    checkDeadline();
+    if (--remaining < 0) throw new Error(`Worktree copy entry limit exceeded (${limit})`);
+    if (depth > 64) throw new Error("Worktree copy depth limit exceeded (64)");
+    const name = basename(rel);
+    if (
+      name.startsWith(COPY_STAGE_PREFIX) ||
+      name.trim() !== name ||
+      !normalizeWorktreeCopyPaths([name])
+    )
+      return false;
+    if (
+      options.trustLevel === "untrusted" &&
+      (isSecretRepositoryPath(rel.split(sep).join("/")) || /secret|credential/i.test(rel))
+    )
+      return false;
     const src = join(repo, rel);
     const dest = join(wt, rel);
     if (!inside(repo, src) || !inside(wt, dest) || src === wt || inside(wt, src)) return false;
     const source = await inspectPath(src);
     if (!source || (parents && !source.isDirectory())) return false;
-    const existing = await inspectPath(dest);
-    if (existing && !(parents && existing.isDirectory())) return false;
+    const existing = copied.has(dirname(rel)) ? undefined : await inspectPath(dest);
+    if (existing) {
+      const directory = source.isDirectory() && existing.isDirectory();
+      if (
+        (directory || (source.isFile() && existing.isFile())) &&
+        (untracked.has(rel) || published.has(dirname(rel))) &&
+        (await realpath(src)) === src &&
+        (await realpath(dest)) === dest
+      )
+        published.add(rel);
+      if (!directory) return false;
+    }
     if (source.isSymbolicLink()) {
       const target = await readlink(src);
-      // .. は先頭だけ許可し、リンクの途中に別のリンクを含む経路を作らない。
       if (
         !isAbsolute(target) &&
         !target.includes("\\") &&
         normalizeWorktreeCopyPaths([target.replace(/^(?:\.\.?\/)+/, "")])?.length
       ) {
         const resolved = resolve(dirname(src), target);
-        if (inside(repo, resolved)) links.push({ dest, target: relative(repo, resolved) });
+        if (inside(repo, resolved)) links.push({ rel, target: relative(repo, resolved) });
       }
       return false;
     }
     if (!source.isFile() && !source.isDirectory()) return false;
     if ((await realpath(src)) !== src) return false;
     if (source.isDirectory()) {
-      if (!existing) await mkdir(dest, { mode: 0o700 });
-      if ((await realpath(dest)) !== dest) return false;
+      let dirPath = dest;
+      if (!existing) {
+        dirPath = copied.get(rel) ?? (await stagePath(rel));
+        if (!copied.has(rel)) {
+          const mode = (source.mode & 0o777) | 0o700;
+          await mkdir(dirPath, { mode });
+          await chmod(dirPath, mode);
+          copied.set(rel, dirPath);
+        }
+      }
+      if ((await realpath(dirPath)) !== dirPath) throw new Error("Unsafe worktree copy directory");
       if (parents) return true;
       const dir = await opendir(src);
-      for await (const entry of dir) {
-        if (entry.name.trim() !== entry.name || !normalizeWorktreeCopyPaths([entry.name])) continue;
-        await visit(join(rel, entry.name), depth + 1, false);
-      }
+      for await (const entry of dir) await visit(join(rel, entry.name), depth + 1, false);
     } else {
-      await copyFile(src, dest, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+      const staged = await stagePath(rel);
+      await copyFile(src, staged, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+      copied.set(rel, staged);
     }
-    copied.add(rel);
     return true;
   }
 
-  for (const path of paths) {
-    const parts = path.split("/");
-    let rel = "";
-    for (const [index, part] of parts.entries()) {
-      rel = join(rel, part);
-      if (!(await visit(rel, index + 1, index < parts.length - 1))) break;
+  try {
+    const selected = new Set(paths);
+    for (const path of paths) {
+      const parts = path.split("/");
+      let rel = "";
+      for (const [index, part] of parts.entries()) {
+        rel = join(rel, part);
+        const parents = index < parts.length - 1;
+        if (parents && selected.has(rel.split(sep).join("/"))) break;
+        if (!(await visit(rel, index + 1, parents))) break;
+      }
     }
-  }
-  // 検査済みの複製先にだけ相対リンクを張る。既存の追跡ファイルには接続しない。
-  for (const { dest, target } of links) {
-    if (!copied.has(target) || (await inspectPath(dest))) continue;
-    const local = join(wt, target);
-    if ((await realpath(local)) !== local || (await realpath(dirname(dest))) !== dirname(dest))
-      continue;
-    await symlink(relative(dirname(dest), local), dest);
+    // リンクは検査済みの搬入対象だけを指すよう、公開後の相対位置で作る。
+    for (const { rel, target } of links) {
+      checkDeadline();
+      const local = copied.get(target) ?? (published.has(target) ? join(wt, target) : undefined);
+      if (!local || (await realpath(local)) !== local) continue;
+      const staged = await stagePath(rel);
+      await symlink(relative(dirname(join(wt, rel)), join(wt, target)), staged);
+    }
+    checkDeadline();
+    for (const [dest, staged] of moves) {
+      checkDeadline();
+      if ((await realpath(dirname(dest))) !== dirname(dest) || (await inspectPath(dest)))
+        throw new Error("Worktree copy destination changed");
+      await rename(staged, dest);
+    }
+  } finally {
+    await Promise.all(
+      [...stages.values()].map((stage) => rm(stage, { recursive: true, force: true })),
+    );
   }
 }
 

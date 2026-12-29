@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -14,10 +15,11 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildDetachedReadOnlyDirName,
   buildWorktreeBranchName,
@@ -32,6 +34,11 @@ import {
   sanitizeBranchSlug,
   WorktreeBranchDeleteError,
 } from "../src/git/index.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, copyFile: vi.fn(fs.copyFile) };
+});
 
 function runGitSync(args: readonly string[]): string {
   return execFileSync("git", args, {
@@ -202,6 +209,147 @@ describe("GitWorktreeService", () => {
         expect(existsSync(join(target.worktreePath, ".env.local"))).toBe(false);
     },
   );
+
+  it("2件目のコピーで I/O エラーが発生しても、未公開の領域を消して全件再試行する", async () => {
+    const { repoPath } = createTempRepo();
+    const reserved = "app/.anyprojects-cow-stage-123-AbCd12";
+    mkdirSync(join(repoPath, reserved), { recursive: true });
+    writeFileSync(join(repoPath, reserved, "tracked"), "keep");
+    writeFileSync(join(repoPath, "app/tracked"), "keep");
+    runGitSync(["-C", repoPath, "add", "app"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "track app"]);
+    mkdirSync(join(repoPath, "app/cache"));
+    for (const name of ["a", "b"]) writeFileSync(join(repoPath, "app/cache", name), name);
+    const service = new GitWorktreeService();
+    const options = {
+      repoPath,
+      worktreesRoot: makeTempDir("anyprojects-io-"),
+      projectId: "p",
+      threadId: "w",
+      baseBranch: "main",
+      slug: "copy",
+      worktreeCopyPaths: ["app"],
+    };
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(copyFile).mockImplementationOnce(fs.copyFile).mockRejectedValueOnce(new Error("EIO"));
+    await expect(service.createWorktree(options)).rejects.toThrow("EIO");
+    const dest = join(options.worktreesRoot, "p", "w");
+    expect(readdirSync(join(dest, "app")).sort()).toEqual([
+      ".anyprojects-cow-stage-123-AbCd12",
+      "tracked",
+    ]);
+    const stale = join(dest, "app/.anyprojects-cow-stage-111-AbCd12");
+    mkdirSync(stale);
+    writeFileSync(join(stale, "partial"), "partial");
+    // 公開中の中断で、リンク先のディレクトリだけが先に配置された状態を再現する。
+    if (process.platform !== "win32") {
+      mkdirSync(join(dest, "app/cache"));
+      writeFileSync(join(dest, "app/cache/a"), "a");
+      symlinkSync("cache/a", join(repoPath, "app/bin"));
+      symlinkSync("cache/b", join(repoPath, "app/bin2"));
+      symlinkSync("tracked", join(repoPath, "app/to-tracked"));
+    }
+    expect((await service.createWorktree(options)).alreadyExisted).toBe(true);
+    expect(existsSync(stale)).toBe(false);
+    if (process.platform !== "win32") {
+      expect(readlinkSync(join(dest, "app/bin"))).toBe("cache/a");
+      expect(readlinkSync(join(dest, "app/bin2"))).toBe("cache/b");
+      expect(existsSync(join(dest, "app/to-tracked"))).toBe(false);
+    }
+    expect(readFileSync(join(dest, reserved, "tracked"), "utf8")).toBe("keep");
+    for (const name of ["a", "b"])
+      expect(readFileSync(join(dest, "app/cache", name), "utf8")).toBe(name);
+    const cp = await new GitCheckpointService().createCheckpoint({
+      worktreePath: dest,
+      repoId: "r",
+      threadId: "w",
+      turnId: "next",
+    });
+    expect(runGitSync(["-C", dest, "diff", "--name-only", "HEAD", cp.refName]).trim()).toBe("");
+  });
+
+  it("上限超過で未完成のキャッシュを公開せず、残骸を清掃して再試行する", async () => {
+    const { repoPath } = createTempRepo();
+    const cache = join(repoPath, "node_modules");
+    mkdirSync(cache);
+    chmodSync(cache, 0o755);
+    writeFileSync(join(cache, "one"), "1");
+    writeFileSync(join(cache, "two"), "2");
+    const service = new GitWorktreeService();
+    const options = {
+      repoPath,
+      worktreesRoot: makeTempDir("anyprojects-stage-"),
+      projectId: "p",
+      threadId: "w",
+      baseBranch: "main",
+      slug: "copy",
+      worktreeCopyPaths: ["node_modules"],
+    };
+    const dest = join(options.worktreesRoot, "p", "w");
+    const stages = () => readdirSync(dest).filter((n) => n.startsWith(".anyprojects-cow-stage-"));
+    await expect(service.createWorktree({ ...options, copyMaxEntries: 2 })).rejects.toThrow(
+      /entry limit/,
+    );
+    const gitDir = runGitSync(["-C", dest, "rev-parse", "--git-dir"]).trim();
+    const completed = () =>
+      JSON.parse(readFileSync(join(gitDir, SETUP_STATUS_MARKER), "utf8")).completed;
+    expect(completed()).toBe(false);
+    expect(existsSync(join(dest, "node_modules"))).toBe(false);
+    expect(stages()).toEqual([]);
+    const stale = join(dest, ".anyprojects-cow-stage-111-AbCd12");
+    mkdirSync(stale);
+    writeFileSync(join(stale, "partial"), "partial");
+    await expect(service.createWorktree({ ...options, copyTimeoutMs: 0 })).rejects.toThrow(
+      /timed out/,
+    );
+    expect(stages()).toEqual([]);
+    expect(completed()).toBe(false);
+    expect((await service.createWorktree(options)).alreadyExisted).toBe(true);
+    expect(completed()).toBe(true);
+    expect(stages()).toEqual([]);
+    expect(readFileSync(join(dest, "node_modules", "one"), "utf8")).toBe("1");
+    expect(readFileSync(join(dest, "node_modules", "two"), "utf8")).toBe("2");
+    if (process.platform !== "win32")
+      expect(statSync(join(dest, "node_modules")).mode & 0o777).toBe(0o755);
+  });
+
+  it("追跡済みディレクトリでは欠損した項目だけを複製し、未信頼なら配下の秘密ファイルも除外する", async () => {
+    const { repoPath } = createTempRepo();
+    const app = join(repoPath, "app");
+    mkdirSync(app);
+    writeFileSync(join(app, "tracked"), "committed");
+    runGitSync(["-C", repoPath, "add", "app"]);
+    runGitSync(["-C", repoPath, "commit", "-m", "track app"]);
+    writeFileSync(join(app, "tracked"), "local");
+    mkdirSync(join(app, "cache"));
+    writeFileSync(join(app, "cache", "index"), "ok");
+    const secrets = [
+      ".env.local",
+      "app/.env.test",
+      "app/cache/server.pem",
+      "app/cache/keys.key",
+      "app/clientSecretData",
+      "app/credential-store",
+    ];
+    for (const path of secrets) writeFileSync(join(repoPath, path), "private");
+    const service = new GitWorktreeService();
+    for (const trustLevel of ["trusted", "untrusted"] as const) {
+      const { worktreePath } = await service.createWorktree({
+        repoPath,
+        worktreesRoot: makeTempDir("anyprojects-merge-"),
+        projectId: "p",
+        threadId: trustLevel,
+        baseBranch: "main",
+        slug: "merge",
+        worktreeCopyPaths: [".env.local", "app"],
+        trustLevel,
+      });
+      expect(readFileSync(join(worktreePath, "app", "tracked"), "utf8")).toBe("committed");
+      expect(readFileSync(join(worktreePath, "app", "cache", "index"), "utf8")).toBe("ok");
+      for (const path of secrets)
+        expect(existsSync(join(worktreePath, path))).toBe(trustLevel === "trusted");
+    }
+  });
 
   it("各基点の後の未コミット変更だけを取得し、欠損したレビューでも HEAD と index を保持する", async () => {
     const { repoPath, baseCommit } = createTempRepo();
