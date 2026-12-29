@@ -25,6 +25,7 @@
 3. ESM のみで記述した時相仕様（`web.spec.ts`）
    - 専用の `verification/bombadil/tsconfig.json`（`lib: ["ES2023", "DOM", "DOM.Iterable"]`、`types: []`）で型検査します。`boa_engine` では Node.js API を使えません。
    - 初回マウントや再読み込み中の `Error: no actions available` を防ぐため、`weighted([...])` の末尾に `[1, "Wait"]` を置きます。
+   - 初回のチャット追加を送信した後は、移動先のプロジェクト、チャット、ユーザーとアシスタントのメッセージの各 ID が画面上で一致するまで `Wait` だけを実行します。一度一致を確認すると、別のスレッドへ移っても待機に戻りません。
 
 ## 実行中の日英切替（第1・第2段階）
 
