@@ -397,6 +397,15 @@ describe("MCP tool catalog", () => {
     expect(getServerInstructionsForRole("coordinator")).toContain("role='chore'");
   });
 
+  it("steer_worker は既存依頼 ID と新規タイトルをそれぞれ省略可能にする", () => {
+    const tool = getToolsForRole("coordinator").find(({ name }) => name === "steer_worker");
+    if (!tool) throw Error("steer_worker");
+    const args = { workerThreadId: "w", feedbackPrompt: "続行" };
+    for (const target of [{}, { workRequestId: "r" }, { newWorkRequestTitle: "作業" }])
+      expect(matchesSchema(tool.inputSchema, { ...args, ...target })).toBe(true);
+    expect(matchesSchema(tool.inputSchema, { ...args, workRequestId: 1 })).toBe(false);
+  });
+
   it("defines Coordinator and Worker tools with structured arrays only for batch proposals", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");

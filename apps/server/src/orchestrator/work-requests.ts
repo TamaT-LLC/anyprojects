@@ -5,7 +5,6 @@ import {
   getGithubPrOneShotWatch,
   parseGithubPrWatchRun,
   type WorkRequest,
-  type WorkRequestTarget,
   type WorkRequestWait,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "./errors.js";
@@ -92,7 +91,6 @@ function toolLinks(command: WorkTool, state: OrchestratorState) {
   const planIds: string[] = [];
   const arenaIds: string[] = [];
   let watch: Watch | undefined;
-  const target: WorkRequestTarget = command.type === "SteerWorker" ? {} : command;
   switch (command.type) {
     case "SpawnWorkerFromMcp":
       for (const id of [command.routing?.reviewOfThreadId, command.routing?.retryOfThreadId])
@@ -107,8 +105,8 @@ function toolLinks(command: WorkTool, state: OrchestratorState) {
       if (
         !command.coordinatorTurnId &&
         !command.sourceTurnId &&
-        !target.workRequestId &&
-        !target.newWorkRequestTitle
+        !command.workRequestId &&
+        !command.newWorkRequestTitle
       )
         return;
       arenaIds.push(command.arenaGroupId);
@@ -133,7 +131,7 @@ function toolLinks(command: WorkTool, state: OrchestratorState) {
       break;
     }
   }
-  return { target, lineage, threadIds, planIds, arenaIds, watch };
+  return { lineage, threadIds, planIds, arenaIds, watch };
 }
 
 export function upsertWorkRequest(ctx: DecisionContext, r: WorkRequest) {
@@ -352,8 +350,8 @@ export function workRequestEvents(
     case "UpdateSubscription": {
       const links = toolLinks(command, state);
       if (!links) break;
-      const { target, lineage, threadIds, planIds, arenaIds, watch } = links;
-      const { workRequestId: id, newWorkRequestTitle: title } = target;
+      const { lineage, threadIds, planIds, arenaIds, watch } = links;
+      const { workRequestId: id, newWorkRequestTitle: title } = command;
       if (id !== undefined && title !== undefined) reject("Conflicting work request arguments");
       const turnId =
         command.coordinatorTurnId ??
@@ -373,6 +371,14 @@ export function workRequestEvents(
         (inherited.length && (title !== undefined || (id !== undefined && inherited[0]?.id !== id)))
       )
         reject("Worker lineage belongs to another request");
+      // 旧版や /btw で起動した未所属 Worker は、返信先への紐付けや自動起票を行わず続行できる。
+      if (
+        command.type === "SteerWorker" &&
+        !inherited.length &&
+        id === undefined &&
+        title === undefined
+      )
+        break;
       const owners = watch ? open.filter((r) => r.waits.some((w) => samePr(w, watch))) : [];
       const current = Array.from(prompts.values()).find((p) => p.turnId === turnId);
       if (watch && !turnId && !id && title === undefined && !owners.length) break;

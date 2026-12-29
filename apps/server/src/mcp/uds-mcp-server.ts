@@ -2501,6 +2501,7 @@ export class UdsMcpServer {
         source: "external",
         command: {
           type: "SteerWorker",
+          ...workRequestTarget(args),
           coordinatorTurnId: this.resolveCoordinatorTurnId(grant),
           projectId: grant.projectId,
           workerThreadId,

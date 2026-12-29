@@ -17,6 +17,8 @@ type Facts = Pick<
   | "turns"
   | "executionPlanNodes"
   | "verificationRuns"
+  | "integrationTrains"
+  | "workspaceVerificationRuns"
   | "arenas"
   | "decisions"
   | "permissions"
@@ -95,9 +97,22 @@ export function deriveWorkRequestView(
   const ids = requestThreads(state, request);
   const turnId = request.latestCoordinatorTurnId ?? request.originTurnId;
   const turn = turnId ? state.turns[turnId] : undefined;
-  const pending = Object.values(state.inboxItems).filter(
-    (item) => item.wakes && item.status === "pending" && belongsToRequest(item, request, ids),
-  );
+  const coordinatorActive = turn && ["requested", "dispatched", "streaming"].includes(turn.status);
+  const handling = new Set<string>();
+  let pending = false;
+  for (const item of Object.values(state.inboxItems)) {
+    const queuedNotice = item.status === "pending" && item.wakes;
+    const delivered =
+      coordinatorActive && item.status === "delivered" && item.deliveredTurnId === turnId;
+    if ((!queuedNotice && !delivered) || !belongsToRequest(item, request, ids)) continue;
+    pending ||= queuedNotice;
+    if (
+      item.kind === "worker_question" ||
+      item.kind === "worker_failed" ||
+      item.kind === "worker_finished"
+    )
+      handling.add(item.refId);
+  }
   const linked = (threadId: string | null, sourceTurnId?: string) =>
     !!threadId &&
     (ids.has(threadId) ||
@@ -126,7 +141,7 @@ export function deriveWorkRequestView(
     }
     if (
       ["needs_input", "blocked", "failed"].includes(worker.status) &&
-      !pending.some((item) => item.refId === id) &&
+      !handling.has(id) &&
       !Array.from(ids).some((other) => state.threads[other]?.routing?.retryOfThreadId === id)
     )
       stalled = true;
@@ -153,6 +168,32 @@ export function deriveWorkRequestView(
       approval ||= run.status === "awaiting_approval";
       verification = true;
     }
+  const trainIds = new Set<string>();
+  for (const train of Object.values(state.integrationTrains)) {
+    if (train.projectId !== request.projectId) continue;
+    if (
+      !(train.planId && request.planIds.includes(train.planId)) &&
+      !train.members.some((member) => ids.has(member.threadId))
+    )
+      continue;
+    // 採用判断は検証終了後も train.id を参照し、blockedThreadIds が空のことがある。
+    trainIds.add(train.id);
+    if (train.status === "queued" || train.status === "running") {
+      verification = true;
+      closeBlockers.push(`integration_train:${train.id}`);
+    }
+  }
+  for (const run of Object.values(state.workspaceVerificationRuns)) {
+    if (
+      run.projectId !== request.projectId ||
+      !ids.has(run.threadId) ||
+      !isVerificationRunInflight(run.status)
+    )
+      continue;
+    closeBlockers.push(`workspace_verification:${run.id}`);
+    approval ||= run.status === "awaiting_approval";
+    verification = true;
+  }
   for (const wait of request.waits) {
     if (wait.kind !== "pr_watch") continue;
     const sub = state.subscriptions[wait.subscriptionId];
@@ -201,6 +242,7 @@ export function deriveWorkRequestView(
         id === d.sourceRefId ||
         d.blockingScope.blockedNodeIds.some((nodeId) => d.sourceRefId === `${id}:${nodeId}`),
     );
+    const train = trainIds.has(d.sourceRefId);
     const arena = request.arenaIds.includes(d.sourceRefId);
     const blocked = d.blockingScope.blockedThreadIds.some((id) => ids.has(id));
     if (d.kind === "plan_approval" && !plan) continue;
@@ -208,13 +250,30 @@ export function deriveWorkRequestView(
     const elicitation = state.elicitations[d.sourceRefId];
     if (permission && !permissionBelongs(permission)) continue;
     if (elicitation && !linked(elicitation.threadId, elicitation.turnId)) continue;
-    if (!plan && !arena && !blocked && !permission && !elicitation && d.sourceRefId !== turnId) {
+    if (
+      !plan &&
+      !train &&
+      !arena &&
+      !blocked &&
+      !permission &&
+      !elicitation &&
+      d.sourceRefId !== turnId
+    ) {
       if (d.blockingScope.blockedThreadIds.length || !linked(d.threadId)) continue;
     }
     closeBlockers.push(`decision:${d.id}`);
+    // 自動生成された個別質問は、Coordinator が処理できる間も終了は阻止する。
+    if (
+      d.kind === "question" &&
+      d.reason === "needs_input" &&
+      d.threadId === d.sourceRefId &&
+      handling.has(d.sourceRefId)
+    )
+      continue;
     approval ||= d.kind === "permission";
     decision ||=
       plan ||
+      train ||
       arena ||
       blocked ||
       d.blockingScope.blockedNodeIds.length > 0 ||
@@ -231,16 +290,15 @@ export function deriveWorkRequestView(
       !active &&
       !verification &&
       !watch &&
-      !pending.length &&
+      !pending &&
       !queued &&
       !reminded)
   )
     return view("waiting_on_user", "stopped");
   if (active) return view("running", "worker");
   if (verification) return view("running", "verification");
-  if (turn && ["requested", "dispatched", "streaming"].includes(turn.status))
-    return view("running", "coordinator");
-  if (pending.length) return view("running", "inbox");
+  if (coordinatorActive) return view("running", "coordinator");
+  if (pending) return view("running", "inbox");
   return view(
     "waiting",
     watch ? "pr_watch" : queued ? "queued" : reminded ? "reminded" : "next_step",
@@ -268,6 +326,8 @@ export function workRequestChanges(before: Facts, after: Facts, projectId: strin
     before.arenas === after.arenas &&
     before.executionPlanNodes === after.executionPlanNodes &&
     before.verificationRuns === after.verificationRuns &&
+    before.integrationTrains === after.integrationTrains &&
+    before.workspaceVerificationRuns === after.workspaceVerificationRuns &&
     before.subscriptions === after.subscriptions
   )
     return [];

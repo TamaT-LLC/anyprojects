@@ -648,6 +648,10 @@ Project snapshots expose `workRequests` by ID. A `workRequest.upserted` delta al
 | `running` | Related work, verification, a plan node or a Coordinator turn is active, or a pending notification will wake the Coordinator. |
 | `waiting` | A PR watch, a queued Worker, a reminder or the next step remains. |
 
+When a Worker is `blocked`, `failed` or `needs_input`, the request stays `running` while its wake-up notification is pending (`pending` with `wakes`) and while the receiving Coordinator turn processes it. If the issue remains after processing, the request becomes `waiting_on_user`. An automatically generated individual question still blocks closure during processing. Separate approvals and explicit human decisions take precedence.
+
+An `IntegrationTrain` linked by plan ID or member Worker and a `WorkspaceVerificationRun` for a linked Worker, including one assigned to a plan node, count as active verification while queued or running and block closure. Match an adoption decision to its `IntegrationTrain` by `sourceRefId`. Pending adoption decisions and verification approvals set `waiting_on_user` and block closure.
+
 Both actors must resolve active or queued work, verification, active watches, pending permissions, privileged operations, elicitations, decisions and running or unselected Arenas before closing. `canClose` describes the user action. The Coordinator must also clear `next`. Local and full clients can send `CloseWorkRequest` or `ReopenWorkRequest` with `projectId` and `workRequestId`. Supervisor clients cannot. A manual close preserves the step. A rejected close returns concrete `closeBlockers`.
 
 A current one-shot GitHub poll that observes `MERGED` records `PullRequestMerged` v1 for matching Worker PR URLs in the same Project, even when state changes do not trigger notifications. Archiving uses this fact or a trusted explicit outcome to mark the Task as merged. Local branch preservation still follows local adoption.

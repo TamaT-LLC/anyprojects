@@ -993,6 +993,308 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
   } as const;
   const watch = { prNumber: 7, repo: "Acme/App" };
   const update = { tool: "update_work_requests" };
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  async function startWorker(h: Harness, readOnly = false) {
+    await h.run({
+      type: "SpawnWorkerFromMcp",
+      projectId: "p",
+      coordinatorThreadId: "coord",
+      coordinatorTurnId: "t",
+      callerRole: "coordinator",
+      trustLevel: "trusted",
+      workerThreadId: "worker",
+      taskId: "task",
+      initialTurnId: "work",
+      initialUserMessageId: "m-work",
+      taskTitle: "task",
+      prompt: "work",
+      promptHash: "work",
+      readOnly,
+    });
+    await h.run({
+      type: "DispatchTurn",
+      projectId: "p",
+      threadId: "worker",
+      turnId: "work",
+      engineSessionId: null,
+    });
+  }
+  async function completeWorker(h: Harness, turnId = "work") {
+    await h.run({ type: "CompleteTurn", projectId: "p", threadId: "worker", turnId });
+  }
+  async function completeCoordinator(h: Harness, turnId = "t") {
+    await h.run({
+      type: "DispatchTurn",
+      projectId: "p",
+      threadId: "coord",
+      turnId,
+      engineSessionId: null,
+    });
+    await h.run({ type: "CompleteTurn", projectId: "p", threadId: "coord", turnId });
+  }
+  const background = {
+    ...prompt,
+    turnId: "bg",
+    userMessageId: "bg-notice",
+    triggerKind: "inbox",
+  } as const;
+  it.each(["existing", "new"])(
+    "未所属 Worker を背景ターンで継続し、明示的に依頼に紐付ける (%s)",
+    async (mode) => {
+      const h = await setup();
+      await startWorker(h);
+      await completeWorker(h);
+      await h.run(prompt);
+      await h.callTool(
+        {
+          updates: [
+            { action: "create", title: "A" },
+            { action: "create", title: "B" },
+          ],
+        },
+        update,
+      );
+      const [a, b] = Object.values(h.queue.getState().workRequests);
+      if (!a || !b) throw Error();
+      await completeCoordinator(h);
+      await h.run(background);
+      const steer = (target: Record<string, string> = {}) =>
+        h.callTool(
+          { workerThreadId: "worker", feedbackPrompt: "続行", ...target },
+          { tool: "steer_worker" },
+        );
+      const finish = async (id: unknown) => {
+        const turnId = String(id);
+        await h.run({
+          type: "DispatchTurn",
+          threadId: "worker",
+          projectId: "p",
+          turnId,
+          engineSessionId: null,
+        });
+        await completeWorker(h, turnId);
+      };
+      const unlinked = await steer();
+      expect(unlinked.isError).toBe(false);
+      expect(unlinked.payload).not.toHaveProperty("workRequestId");
+      expect(h.db.readOrchestratorState().workRequests).toEqual({ [a.id]: a, [b.id]: b });
+      await finish(unlinked.payload["turnId"]);
+      const linked = await steer(
+        mode === "existing" ? { workRequestId: a.id } : { newWorkRequestTitle: "C" },
+      );
+      expect(linked.isError).toBe(false);
+      const id = String(linked.payload["workRequestId"]);
+      expect(h.db.readWorkspaceSnapshot("p").state.workRequests?.[id]).toMatchObject({
+        title: mode === "existing" ? "A" : "C",
+        threadIds: ["worker"],
+      });
+      await finish(linked.payload["turnId"]);
+      for (const target of [
+        { workRequestId: b.id },
+        { newWorkRequestTitle: "別件" },
+        { workRequestId: id, newWorkRequestTitle: "両方" },
+      ]) {
+        expect((await steer(target)).isError).toBe(true);
+      }
+      expect((await steer()).payload["workRequestId"]).toBe(id);
+    },
+  );
+
+  it.each(["blocked", "failed", "needs_input"] as const)(
+    "Worker の %s 通知の配達待ちと処理中は進行中で、未解決のまま終了すると人間を待つ",
+    async (status) => {
+      const h = await setup();
+      await h.run(prompt);
+      await startWorker(h);
+      await completeCoordinator(h);
+      const id = h.queue.getState().promptIntakes["m"]?.workRequestId;
+      if (!id) throw Error();
+      const view = () =>
+        h.db.readWorkspaceSnapshot("p", undefined, undefined, { timelineLimitPerThread: 1 }).state
+          .workRequests?.[id];
+      if (status === "failed") {
+        await h.run({
+          type: "FailTurn",
+          projectId: "p",
+          threadId: "worker",
+          turnId: "work",
+          errorKind: "test",
+          errorDetail: "test",
+        });
+        await h.run({
+          type: "EnqueueInboxItem",
+          projectId: "p",
+          threadId: "coord",
+          itemId: "notice",
+          kind: "worker_failed",
+          refId: "worker",
+          refRev: 1,
+          wakes: true,
+          trustLevel: "trusted",
+        });
+      } else {
+        await h.run({
+          type: "RecordWorkerFinished",
+          projectId: "p",
+          workerThreadId: "worker",
+          status,
+          summary: "停止",
+          inboxItemId: "notice",
+        });
+        await completeWorker(h);
+      }
+      expect(h.queue.getState().threads["worker"]?.status).toBe(status);
+      expect(view()).toMatchObject({ derivedStatus: "running", subStatus: "inbox" });
+      if (status === "needs_input") expect(view()?.canClose).toBe(false);
+      await h.run(background);
+      const delivery = await h.run({
+        type: "DeliverInboxBatch",
+        projectId: "p",
+        threadId: "coord",
+        turnId: "bg",
+        itemIds: ["notice"],
+        triggerKind: "inbox",
+      });
+      expect(view()).toMatchObject({ derivedStatus: "running", subStatus: "coordinator" });
+      expect(delivery.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      const target = { projectId: "p", threadId: "coord", turnId: "bg" };
+      await h.run({ type: "DispatchTurn", ...target, engineSessionId: null });
+      expect(view()?.derivedStatus).toBe("running");
+      await h.run({ type: "StartTurnStreaming", ...target });
+      expect(view()?.derivedStatus).toBe("running");
+      const finished = await h.run({ type: "CompleteTurn", ...target });
+      expect(view()?.derivedStatus).toBe("waiting_on_user");
+      expect(finished.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      await h.run({
+        ...prompt,
+        turnId: "again",
+        userMessageId: "again-m",
+        targetWorkRequestId: id,
+      });
+      expect(view()?.derivedStatus).toBe("waiting_on_user");
+    },
+  );
+
+  it("Worker を含む統合検証と Workspace 検証の開始・終了と採用待ちを差分に投影し、双方の終了を拒否する", async () => {
+    const h = await setup();
+    await h.run(prompt);
+    await startWorker(h);
+    await completeWorker(h);
+    await completeCoordinator(h);
+    const id = h.queue.getState().promptIntakes["m"]?.workRequestId;
+    if (!id) throw Error();
+    const view = () => h.db.readWorkspaceSnapshot("p").state.workRequests?.[id];
+    const blocked = async (reason: string) => {
+      expect(view()?.canClose).toBe(false);
+      await expect(
+        h.run({ type: "CloseWorkRequest", projectId: "p", workRequestId: id }),
+      ).rejects.toThrow(reason);
+      const attempt = await h.callTool(
+        { updates: [{ action: "close", workRequestId: id, summary: "終了" }] },
+        update,
+      );
+      expect(attempt.payload["closeBlockers"]).toContain(reason);
+    };
+    const workspace = (status: "queued" | "running" | "awaiting_approval" | "passed") =>
+      h.run({
+        type: "RecordWorkspaceVerificationResult",
+        projectId: "p",
+        run: {
+          id: "ws",
+          projectId: "p",
+          threadId: "worker",
+          turnId: "work",
+          manifestSha256: HEAD,
+          fileCount: 1,
+          totalBytes: 1,
+          commands: [],
+          executedCommandIds: [],
+          status,
+          exitCode: null,
+          failedCommandId: null,
+          logBlobSha256: null,
+          logDigest: null,
+          sandboxMode: null,
+          startedAt: START,
+          endedAt: null,
+        },
+      });
+    await h.run({
+      type: "CreateThread",
+      projectId: "p",
+      threadId: "other",
+      repoId: "r",
+      role: "worker",
+      origin: "spawned",
+      title: "統合検証の先頭メンバー",
+      preferredEngine: "codex",
+    });
+    const train = (status: "queued" | "running" | "passed") =>
+      h.run({
+        type: "RecordIntegrationTrain",
+        projectId: "p",
+        train: {
+          id: "combined",
+          projectId: "p",
+          repoId: "r",
+          planId: null,
+          targetNodeId: null,
+          members: [
+            { threadId: "other", checkpointRef: "other" },
+            { threadId: "worker", checkpointRef: "ref" },
+          ],
+          baseRef: null,
+          baseSha: null,
+          combinedTreeHash: null,
+          verifiedCommitSha: null,
+          verificationRunId: null,
+          specHash: "spec",
+          adoptable: status === "passed",
+          conflictingThreadId: null,
+          conflictingFiles: [],
+          prUrl: null,
+          adoptedCommit: null,
+          status,
+          createdAt: START,
+          updatedAt: START,
+        },
+      });
+    expect(view()?.canClose).toBe(true);
+    for (const [run, reason] of [
+      [workspace, "workspace_verification:ws"],
+      [train, "integration_train:combined"],
+    ] as const) {
+      const queued = await run("queued");
+      expect(view()?.derivedStatus).toBe("running");
+      expect(queued.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      await blocked(reason);
+      await run("running");
+      expect(view()?.derivedStatus).toBe("running");
+      await blocked(reason);
+      if (run === workspace) {
+        await workspace("awaiting_approval");
+        expect(view()).toMatchObject({
+          derivedStatus: "waiting_on_user",
+          subStatus: "approval",
+          canClose: false,
+        });
+      }
+      const passed = await run("passed");
+      expect(passed.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      expect(view()?.closeBlockers).not.toContain(reason);
+    }
+    expect(view()).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      subStatus: "decision",
+      canClose: false,
+    });
+    const decision = Object.values(h.queue.getState().decisions).find(
+      (d) => d.sourceRefId === "combined",
+    );
+    expect(decision?.kind).toBe("adopt");
+    await blocked(`decision:${decision?.id}`);
+  });
+
   it("同じ PR の全依頼が新しい監視世代に移り、発火後は通知の配達を待つ", async () => {
     const h = await setup();
     await h.run(prompt);
@@ -1153,30 +1455,8 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     async (mode) => {
       const h = await setup();
       const readOnly = mode === "readonly";
-      await h.run({
-        type: "SpawnWorkerFromMcp",
-        projectId: "p",
-        coordinatorThreadId: "coord",
-        coordinatorTurnId: "coord-turn",
-        callerRole: "coordinator",
-        trustLevel: "trusted",
-        workerThreadId: "worker",
-        taskId: "task",
-        initialTurnId: "work",
-        initialUserMessageId: "m-work",
-        taskTitle: "task",
-        prompt: "work",
-        promptHash: "work",
-        readOnly,
-      });
-      await h.run({
-        type: "DispatchTurn",
-        projectId: "p",
-        threadId: "worker",
-        turnId: "work",
-        engineSessionId: null,
-      });
-      await h.run({ type: "CompleteTurn", projectId: "p", threadId: "worker", turnId: "work" });
+      await startWorker(h, readOnly);
+      await completeWorker(h);
       await h.run({
         type: "RecordPullRequestCreated",
         projectId: "p",

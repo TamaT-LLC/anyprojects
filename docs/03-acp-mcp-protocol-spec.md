@@ -106,7 +106,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId?, workRequestId?, newWorkRequestTitle? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
 | `list_workers` | `{ statusFilter? }` | 接続一覧と、各 Worker の対象、状態、`revision`、最新の進捗要約、競合有無を返す |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果（登録済み `MediaArtifact` のメタデータ要約を含む。バイナリ本体は含まない）を返す。差分は該当リポジトリに接続している場合だけ取得する |
-| `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
+| `steer_worker` | `{ workerThreadId, feedbackPrompt, workRequestId?, newWorkRequestTitle? }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
 | `archive_worker` | `{ workerThreadId?, allCompleted?, taskOutcome? }` | 非稼働 Worker をアーカイブし、競合を解消する。信頼済みの呼び出しで書き込み可能な 1 件を指定したときだけ、PR マージ確認後に `taskOutcome: "merged"` を渡せる。採用済みまたはマージ確認済みの Task は `merged`、それ以外の未完了 Task は `cancelled` にする。未採用の書き込み可能なブランチは保持し、一括操作では引き続き未採用の書き込み可能な worktree を除外する。未信頼の呼び出しは拒否する。 |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
@@ -153,9 +153,9 @@ Shared Context を変更する Coordinator ツールは権限トークンと現�
 
 #### Project 内の作業の紐付け
 
-紐付けに成功した作業ツールは、続く呼び出しで指定できるように `workRequestId` を返す。人間の発話と通知が混ざるターンでも、ツール呼び出しごとに所属を解決する。明示した `workRequestId` または `newWorkRequestTitle` の一方を優先する。省略時は `reviewOf`、`retryOf`、`steer_worker` の対象 Worker、同一 PR の既存監視から継承する。次に発話の明示的な返信先を使う。開いている依頼が 0 件で、そのターンの未整理の人間発話が 1 件の場合に限り自動起票する。曖昧な場合、明示引数を併用した場合、Worker の系譜と衝突した場合は起動せず、開いている候補を返す。発話履歴も台帳もない従来の直接呼び出しでは起票しない。
+紐付けに成功した作業ツールは、続く呼び出しで指定できるように `workRequestId` を返す。人間の発話と通知が混ざるターンでも、ツール呼び出しごとに所属を解決する。明示した `workRequestId` または `newWorkRequestTitle` の一方を優先する。省略時は `reviewOf`、`retryOf`、`steer_worker` の対象 Worker、同一 PR の既存監視から継承する。未所属の Worker への `steer_worker` は、依頼を明示しない限り、返信先があっても未所属のまま続行する。この場合は発話を消費せず、自動起票もしない。ほかのツールで継承できない場合は発話の明示的な返信先を使う。開いている依頼が 0 件で、そのターンの未整理の人間発話が 1 件の場合に限り自動起票する。曖昧な場合、明示引数を併用した場合、Worker の系譜と衝突した場合は起動せず、開いている候補を返す。発話履歴も台帳もない従来の直接呼び出しでは起票しない。
 
-`update_work_requests` の `create` にはタイトルを、`update` には ID を渡す。どちらでも未整理の `userMessageId` を紐付けられる。`chat_only` は依頼を作らず発話を整理する。`next` には 1 行のメモを指定し、null で消す。`awaitReply` は true またはメモで設定し、false または null で解除する。`close` は要約付きで閉じ、`reopen` は ID を指定して再開する。Coordinator のプリアンブルには `[Active Work Requests]` として、開いている依頼を最大 8 件（ID、タイトル、導出状態、残作業）、未整理の発話 ID、返信先を載せる。
+`update_work_requests` の `create` にはタイトルを、`update` には ID を渡す。どちらでも未整理の `userMessageId` を紐付けられる。`chat_only` は依頼を作らず発話を整理する。`next` には 1 行のメモを指定し、null で消す。`awaitReply` は true またはメモで設定し、false または null で解除する。`close` は要約付きで閉じ、`reopen` は ID を指定して再開する。Coordinator のプリアンブルには `[Active Work Requests]` として、開いている依頼を最大 8 件（ID、タイトル、導出状態、残作業）、未整理の直近 8 件までの発話 ID、返信先を載せる。160 文字を超える ID や制御文字・書式制御文字・行区切りを含む ID は表示しない。省略件数を `(+N more)` で示す。発話本文はこの欄には含めない。
 
 ### 2.3 Worker ロール公開ツール一覧
 

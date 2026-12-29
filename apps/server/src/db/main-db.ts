@@ -113,6 +113,7 @@ import {
 } from "@anyprojects/contracts";
 import Database from "better-sqlite3";
 import {
+  isTurnActive,
   MAX_SUBSCRIPTION_DEDUPE_GENERATION_KEYS,
   type OrchestratorState,
   type PendingFailoverHandover,
@@ -3941,8 +3942,19 @@ export class MainDb {
             "SELECT * FROM turns WHERE id IN (SELECT value FROM json_each(?))",
           ).all(JSON.stringify(missing)) as RawTurnRow[])
             requestTurns[row.id] = mapTurn(row);
+        // 稼働中の Coordinator に配達済みの通知だけ、未配達分に加えて導出に使う。
+        for (const turn of Object.values(requestTurns)) {
+          if (!coordThreadIds.has(turn.threadId) || !isTurnActive(turn.status)) continue;
+          const delivered = this.prepareRead(
+            "SELECT * FROM coordinator_inbox WHERE thread_id = ? AND status = 'delivered' AND delivered_turn_id = ?",
+          ).all(turn.threadId, turn.id) as RawInboxRow[];
+          for (const row of delivered)
+            inboxItems[row.id] = mapInboxRow(row, threads[turn.threadId]?.projectId);
+        }
         const facts = {
           ...ledger,
+          integrationTrains,
+          workspaceVerificationRuns,
           threads,
           turns: requestTurns,
           permissions,

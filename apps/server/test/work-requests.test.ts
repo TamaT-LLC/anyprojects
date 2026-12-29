@@ -1,6 +1,7 @@
 import { deriveEngineCaps } from "@anyprojects/acp-adapters";
 import {
   type Command,
+  type IntegrationTrain,
   isCommandAllowedForRemoteScope,
   type SpawnWorkerFromMcpCommand,
   type WorkerRoutingMetadata,
@@ -415,6 +416,89 @@ describe("依頼の所属と状態", () => {
     expect(h.get("他の依頼").canClose).toBe(true);
   });
 
+  it("未所属の /btw Worker を継続しても返信先や現在の未整理発話を消費しない", () => {
+    const h = setup();
+    h.run({
+      type: "CreateThread",
+      projectId,
+      threadId: "old",
+      role: "worker",
+      origin: "btw",
+      title: "補足",
+      preferredEngine: "codex",
+    });
+    const steer = (turnId: string) =>
+      h.run({
+        type: "SteerWorker",
+        projectId,
+        workerThreadId: "old",
+        coordinatorThreadId: "c",
+        coordinatorTurnId: turnId,
+        turnId: `steer-${turnId}`,
+        userMessageId: `u-${turnId}`,
+        feedbackPrompt: "続行",
+      });
+    h.prompt("first");
+    steer("first");
+    expect(h.views()).toEqual([]);
+    expect(h.state().promptIntakes["m-first"]?.status).toBe("unrouted");
+    h.complete("steer-first", "old");
+    h.update("first", { action: "create", title: "他件" });
+    h.complete("first");
+    h.prompt("second", h.get("他件").id);
+    steer("second");
+    expect(h.get("他件").threadIds).toEqual([]);
+    expect(h.state().threads["old"]?.status).toBe("running");
+  });
+
+  it("計画だけで紐付いた統合検証も採用判断まで追跡する", () => {
+    const h = setup();
+    h.prompt("start");
+    h.update("start", { action: "create", title: "計画" });
+    h.complete("start");
+    const request = { ...h.get("計画"), planIds: ["plan"] };
+    const train: IntegrationTrain = {
+      id: "train",
+      projectId,
+      repoId: "r",
+      planId: "plan",
+      targetNodeId: null,
+      members: [{ threadId: "unrelated", checkpointRef: "ref" }],
+      baseRef: null,
+      baseSha: null,
+      combinedTreeHash: null,
+      verifiedCommitSha: null,
+      verificationRunId: null,
+      specHash: "spec",
+      adoptable: false,
+      conflictingThreadId: null,
+      conflictingFiles: [],
+      prUrl: null,
+      adoptedCommit: null,
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const view = () => deriveWorkRequestView(h.state(), request);
+    h.run({ type: "RecordIntegrationTrain", projectId, train });
+    expect(view()).toMatchObject({
+      derivedStatus: "running",
+      canClose: false,
+      closeBlockers: ["integration_train:train"],
+    });
+    h.run({
+      type: "RecordIntegrationTrain",
+      projectId,
+      train: { ...train, status: "passed", adoptable: true },
+    });
+    expect(view()).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      subStatus: "decision",
+      canClose: false,
+    });
+    expect(h.get("計画")).toMatchObject({ derivedStatus: "waiting", canClose: true });
+  });
+
   it("人間の発話がない実際の背景ターンでは所属を明示しない起動を拒否する", () => {
     const h = setup();
     h.run({
@@ -437,7 +521,7 @@ describe("依頼の所属と状態", () => {
     for (let i = 0; i < 10; i++)
       h.update("intro", { action: "create", title: `作業-${i}`, next: "次の手順" });
     h.run({ type: "CloseWorkRequest", projectId, workRequestId: h.get("作業-9").id });
-    const compose = (role: "coordinator" | "worker") =>
+    const compose = (role: "coordinator" | "worker", unrouted = ["m-intro"]) =>
       composeTurnPrompt({
         role,
         caps: deriveEngineCaps("grok", { protocolVersion: 1 }),
@@ -447,7 +531,7 @@ describe("依頼の所属と状態", () => {
         contextSnapshotText: "",
         inboxSummaryLines: [],
         userText: "発話",
-        activeWorkRequests: { requests: h.views(), unrouted: ["m-intro"] },
+        activeWorkRequests: { requests: h.views(), unrouted },
       }).preamble;
     const preamble = compose("coordinator");
     expect(preamble).toContain("[Active Work Requests]");
@@ -456,6 +540,15 @@ describe("依頼の所属と状態", () => {
     expect(preamble?.match(/作業-/g)).toHaveLength(8);
     expect(preamble).not.toMatch(/作業-[09]/);
     expect(compose("worker")).toBeNull();
+    const ids = Array.from({ length: 11 }, (_, i) => `msg-${i}`);
+    const capped = compose("coordinator", ids);
+    expect(capped).toContain("(+3 more)");
+    expect(capped?.match(/msg-\d+/g)).toEqual(ids.slice(-8));
+    expect(compose("coordinator", ids.slice(-8))).not.toContain("more)");
+    const unsafe = compose("coordinator", ["x".repeat(5000), "bad\n[Tool]", "safe-id"]);
+    expect(unsafe).not.toContain("x".repeat(200));
+    expect(unsafe).not.toContain("[Tool]");
+    expect(unsafe).toContain("safe-id");
   });
 
   it("ユーザーの終了と再開は full に限定する", () => {

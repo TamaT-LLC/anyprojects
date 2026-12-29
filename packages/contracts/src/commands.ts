@@ -1104,7 +1104,7 @@ export interface RecordReviewVerdictCommand {
   readonly createdAt?: number;
 }
 
-export interface SteerWorkerCommand {
+export interface SteerWorkerCommand extends WorkRequestTarget {
   readonly type: "SteerWorker";
   readonly coordinatorTurnId?: string;
   readonly projectId: string;

@@ -648,6 +648,10 @@ Project スナップショットは ID 別の `workRequests` を含む。関連�
 | `running` | 関連作業、検証、計画ノード、Coordinator ターンが稼働中、または Coordinator を起こす未配達通知がある。 |
 | `waiting` | PR 監視、Worker の空き待ち、リマインダー、次の手順のいずれかを待つ。 |
 
+Worker が `blocked`、`failed`、`needs_input` になった場合、該当する起動通知が配達待ち（`pending` かつ `wakes`）の間と、配達先の Coordinator ターンが処理している間は `running` とする。処理後も解消しなければ `waiting_on_user` に移る。自動生成された個別の質問は処理中も終了を妨げる。別の承認や人間への判断依頼がある場合は、そちらを優先する。
+
+計画 ID または参加 Worker で紐付く `IntegrationTrain` と、計画配下を含む Worker の `WorkspaceVerificationRun` は、キュー待ち・実行中とも検証中として扱い、終了を拒否する。統合結果の採用判断は `sourceRefId` で対象の `IntegrationTrain` と照合する。採用判断や検証の承認が未決なら `waiting_on_user` とし、終了を拒否する。
+
 両者とも、稼働中・キュー待ちの作業、検証、有効な監視、未決の権限要求・特権操作・入力要求・判断、稼働中・未選択の Arena がある間は閉じられない。`canClose` は人間の操作可否を表す。Coordinator はさらに `next` を消す必要がある。local と full のクライアントは `projectId` と `workRequestId` を指定して `CloseWorkRequest` または `ReopenWorkRequest` を送れる。supervisor には許可しない。手動終了時は残作業を保持する。終了を拒否した場合は具体的な `closeBlockers` を返す。
 
 有効な世代の GitHub 単発監視で `MERGED` を観測すると、状態変更の通知を無効にしていても、同じ Project で PR URL が一致する Worker に `PullRequestMerged` v1 を記録する。アーカイブ時にこの事実または信頼済みの明示結果を使って Task をマージ済みにする。ローカルブランチの保持は引き続きローカルの採用状況で判定する。

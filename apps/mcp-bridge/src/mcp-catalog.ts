@@ -510,10 +510,11 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "steer_worker",
     description:
-      "Send follow-up feedback or clarification to a completed, blocked, or needs_input Worker as a new turn. Returns immediately.",
+      "Send follow-up feedback or clarification to a completed, blocked, or needs_input Worker as a new turn. Inherit the Worker’s request. An unlinked Worker stays unlinked unless you specify a request. Returns immediately.",
     inputSchema: {
       type: "object",
       properties: {
+        ...WORK_REQUEST_TARGET,
         workerThreadId: {
           type: "string",
           description: "Target Worker thread ID.",
