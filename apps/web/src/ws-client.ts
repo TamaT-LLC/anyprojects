@@ -3866,6 +3866,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function forkThread(input: {
+    readonly fromTurnId?: string;
     readonly projectId: string;
     readonly sourceThreadId: string;
     readonly fromSeq?: number;
@@ -3885,6 +3886,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         type: "ForkThread",
         projectId: input.projectId,
         sourceThreadId: input.sourceThreadId,
+        ...(input.fromTurnId !== undefined ? { fromTurnId: input.fromTurnId } : {}),
         ...(input.fromSeq !== undefined ? { fromSeq: input.fromSeq } : {}),
         ...(input.engine !== undefined ? { engine: input.engine } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
@@ -4090,6 +4092,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly permissionMode?: PermissionMode;
     readonly projectId: string;
     readonly autoFailoverEnabled?: boolean;
+    readonly worktreeCopyPaths?: readonly string[];
     readonly worktreeSetupScript?: string | null;
     readonly maxConcurrentWorkers?: number;
     readonly maxAutonomousTurns?: number;
@@ -4112,6 +4115,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
         ...(input.autoFailoverEnabled !== undefined
           ? { autoFailoverEnabled: input.autoFailoverEnabled }
+          : {}),
+        ...(input.worktreeCopyPaths !== undefined
+          ? { worktreeCopyPaths: input.worktreeCopyPaths }
           : {}),
         ...(input.worktreeSetupScript !== undefined
           ? { worktreeSetupScript: input.worktreeSetupScript }

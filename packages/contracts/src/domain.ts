@@ -246,6 +246,7 @@ export interface Project {
   readonly maxConcurrentWorkers: number;
   readonly maxAutonomousTurns: number;
   readonly worktreeSetupScript: string | null;
+  readonly worktreeCopyPaths?: readonly string[];
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
   /** 旧クライアント向けの写し。正本は `slotRouteOverrides`。 */
@@ -255,6 +256,35 @@ export interface Project {
   readonly maxRepairAttempts?: MaxRepairAttempts;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export function normalizeWorktreeCopyPaths(input: unknown): string[] | null {
+  if (!Array.isArray(input)) return null;
+  const paths = new Set<string>();
+  for (const raw of input) {
+    if (typeof raw !== "string" || /\p{Cc}/u.test(raw)) return null;
+    const path = raw.trim();
+    if (!path) continue;
+    if (
+      path.length > 256 ||
+      path.includes("\\") ||
+      path.includes(":") ||
+      path
+        .split("/")
+        .some(
+          (part) =>
+            !part ||
+            part === "." ||
+            part === ".." ||
+            /^(?:\.git|git~1)[. ]*$/i.test(part) ||
+            /[. ]$/.test(part),
+        )
+    )
+      return null;
+    paths.add(path);
+    if (paths.size > 32) return null;
+  }
+  return [...paths];
 }
 
 export interface ProjectRepairSettings {

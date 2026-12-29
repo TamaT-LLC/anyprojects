@@ -2303,6 +2303,7 @@ export async function startHarnessServer(options = {}) {
   let baseWsUrl = `ws://${host}:${port}/ws`;
   let wsUrl = `${baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(localWsToken)}`;
   let state = createInitialState(origin);
+  const terminalSeqs = new Map(Object.keys(state.turns).map((id) => [id, state.seq]));
   const guides = new Map();
   const guideRevision = {
     headSha: "a7e9".repeat(10),
@@ -3048,7 +3049,11 @@ export async function startHarnessServer(options = {}) {
       if (!byProject.has(scope)) byProject.set(scope, []);
       byProject.get(scope).push(op);
       if (op.op === "project.upserted") projects.push(op.project);
-      if (op.op === "turn.upserted") changedThreads.add(op.turn.threadId);
+      if (op.op === "turn.upserted") {
+        changedThreads.add(op.turn.threadId);
+        if (op.turn.endedAt && !terminalSeqs.has(op.turn.id))
+          terminalSeqs.set(op.turn.id, state.seq + 1);
+      }
       if (op.op === "thread.upserted") changedThreads.add(op.thread.id);
       if (op.op === "privilegedCommand.upserted") changedThreads.add(op.command.threadId);
       if (op.op === "permission.upserted") changedThreads.add(op.permission.threadId);
@@ -5059,6 +5064,23 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const turn = state.turns[payload.fromTurnId];
+        if (
+          source.projectId !== project.id ||
+          source.role === "chat" ||
+          (payload.fromTurnId !== undefined &&
+            (turn?.threadId !== source.id ||
+              !terminalSeqs.has(turn.id) ||
+              payload.fromSeq !== undefined))
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "Invalid fork source",
+          });
+          return;
+        }
         const forkId = nextId("thread-fork");
         const engine = VALID_ENGINES.has(payload.engine) ? payload.engine : source.preferredEngine;
         const title =
@@ -5075,7 +5097,7 @@ export async function startHarnessServer(options = {}) {
           origin: "fork",
           arenaGroupId: null,
           parentThreadId: source.id,
-          forkFromSeq: typeof payload.fromSeq === "number" ? payload.fromSeq : state.seq,
+          forkFromSeq: terminalSeqs.get(payload.fromTurnId) ?? payload.fromSeq ?? state.seq,
           title,
           preferredEngine: engine,
           preferredModel: null,
@@ -5086,7 +5108,9 @@ export async function startHarnessServer(options = {}) {
           finishSummary: null,
           finishNextSteps: null,
           latestCheckpointSummary: `Forked from ${source.title}`,
-          latestCheckpointRef: source.latestCheckpointRef,
+          latestCheckpointRef: turn
+            ? (turn.endCheckpointRef ?? turn.startCheckpointRef)
+            : source.latestCheckpointRef,
           conflictThreadIds: [],
           revision: 1,
           createdAt: now,
@@ -5710,6 +5734,9 @@ export async function startHarnessServer(options = {}) {
             : {}),
           ...(typeof payload.autoFailoverEnabled === "boolean"
             ? { autoFailoverEnabled: payload.autoFailoverEnabled }
+            : {}),
+          ...(Array.isArray(payload.worktreeCopyPaths)
+            ? { worktreeCopyPaths: payload.worktreeCopyPaths }
             : {}),
           ...(payload.worktreeSetupScript !== undefined
             ? { worktreeSetupScript: payload.worktreeSetupScript }

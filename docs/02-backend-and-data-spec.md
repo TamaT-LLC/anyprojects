@@ -199,6 +199,7 @@ CREATE TABLE projects (
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
+  worktree_copy_paths TEXT NOT NULL DEFAULT '[]',
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT, -- 旧クライアント向けの写し（組み込みプロファイルの ID のみ）
@@ -794,3 +795,15 @@ Worker・Chat・Coordinator の人間による通常発話は1件だけ予約で
 自動送信が `THREAD_BUSY` で待たされた場合は `ready` を維持する。それ以外のエラーは警告に記録し、予約 ID が一致する `ready` の予約を `held` に戻す。Coordinator は待機中の Inbox を再評価する。自律ターン中に保留した予約を「今すぐ送信」すると、自律ターンを中断して Inbox を再配送し、人間への応答を優先する。Worker では `ready` の予約だけが `finish` の呼び出しを促す再通知を抑止する。
 
 Worktree の作成に成功していれば、セットアップの非ゼロ終了を Coordinator に通知し、終了コードを記録して Worker の起動を続ける。リポジトリ不在、Worktree 作成失敗、エンジン起動失敗では起動を中止する。
+
+## 終了したターンからの分岐と Worktree の初期ファイル
+
+`ForkThread` は `fromTurnId` と従来の `fromSeq` のいずれかを受け取る。ターンを指定すると、サーバーは同じプロジェクトとスレッドに属することを確認し、`TurnCompleted`、`TurnFailed`、`TurnInterrupted` の終端イベントの `event_log.seq` を `forkFromSeq` に保存する。実行中のターンや終端イベントのないターンは拒否する。新しい Worker はこの位置までの会話を復元する。Git では終了時、開始時、指定位置以前の順に Checkpoint を探し、基点を特定できなければ分岐を拒否する。元スレッドの履歴、Evidence、ReviewVerdict、WorkRequest は書き換えない。
+
+`Project.worktreeCopyPaths` の正本は SQLite の `projects.worktree_copy_paths`。既存 DB には列を追加し、初期値を空配列にする。リポジトリから設定や実行指示を取り込まない。各行の前後の空白を取り除き、空行と重複を除く。相対パスは最大32件、各256文字まで。絶対パス、制御文字、逆斜線、コロン、空の区間、`.`、`..`、`.git` は拒否する。
+
+書き込み可能な Worktree の初回セットアップと未完了時の再試行では、初期状態の記録、コピー、設定済みスクリプトの実行の順に処理する。コピーだけの場合も生成物の指紋を記録し、未変更のものを Checkpoint から除外する。Coordinator、review、explore の読み取り専用 Worktree には複製しない。未信頼の起動（承認後も含む）では、配下の全階層で `.env*`、鍵ファイル、名前に `secret` や `credential` を含む項目などの秘密パスを除外する。信頼済みの起動では設定した `.env.local` も複製する。
+
+既存の実ディレクトリには不足分だけを追加し、既存ファイルとリンクは上書きしない。新しいファイルやディレクトリは同じ親の一時領域で複製を終えてから、項目ごとに `rename` で原子的に配置する。通常ファイルは排他的に作成し、Copy-on-Write 非対応の環境では通常コピーを使う。新規ディレクトリは元の権限に所有者の読み書きと実行を加える。存在しないコピー元、特殊ファイル、Git 管理領域はスキップする。リンクは辿らず、複製した対象への相対リンクだけを再作成する。
+
+搬入1回の上限は深さ64、50万エントリ、120秒。処理の区切りで期限を確認する。上限超過や I/O エラー時は一時領域を清掃し、セットアップを未完了のまま起動に失敗する。再試行時は中断で残った未追跡の一時領域を先に清掃し、配置済みの項目を保持して不足分を複製し直す。

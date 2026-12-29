@@ -328,6 +328,8 @@ export function startWorktreeCreation(
                 baseBranch,
                 ...(baseRemoteRef ? { baseRemoteRef } : {}),
                 ...(fromCommit ? { fromCommit } : {}),
+                worktreeCopyPaths: project?.worktreeCopyPaths ?? [],
+                trustLevel: resolveThreadTrustLevel(state, threadId),
                 ...(effectiveSetupScript !== null ? { setupScript: effectiveSetupScript } : {}),
               });
 

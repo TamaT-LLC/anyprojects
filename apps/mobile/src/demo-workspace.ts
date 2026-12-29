@@ -1,9 +1,11 @@
 import {
   CHAT_SCOPE,
   type ClientFrame,
+  normalizeWorktreeCopyPaths,
   type ServerFrame,
   type Thread,
   type TimelineItem,
+  type Turn,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { DEMO_HOST_ID, DEMO_PROJECT_ID as projectId } from "@anyprojects/web/mobile-bridge.js";
@@ -49,6 +51,24 @@ function thread(id: string, title: string, role: Thread["role"], scope = project
     revision: 1,
     createdAt: now,
     updatedAt: now,
+  };
+}
+
+function demoTurn(id: string, threadId: string, now: number): Turn {
+  return {
+    id,
+    threadId,
+    engineSessionId: null,
+    triggerKind: "user",
+    trustLevel: "trusted",
+    status: "completed",
+    preambleBlobSha256: null,
+    startCheckpointRef: null,
+    endCheckpointRef: null,
+    errorKind: null,
+    errorDetail: null,
+    startedAt: now,
+    endedAt: now,
   };
 }
 
@@ -148,7 +168,10 @@ function sample(): WorkspaceProjectionSnapshot {
         },
       ]),
     ),
-    turns: {},
+    turns: {
+      "turn-lead": demoTurn("turn-lead", "lead", now),
+      "turn-checkout": demoTurn("turn-checkout", "checkout", now),
+    },
     timeline,
     items,
     permissions: {
@@ -277,6 +300,7 @@ export function createDemoWorkspace() {
     permissions: {},
   };
   let seq = 0;
+  const terminalSeqs = new Map(Object.keys(state.turns).map((id) => [id, 1]));
   return (): WebSocketLike => {
     let scope = projectId;
     const emit = (frame: ServerFrame) =>
@@ -359,10 +383,12 @@ export function createDemoWorkspace() {
                 : p.permissionId !== permission.id)
             )
               return reject();
+            terminalSeqs.set("turn-cart", seq + 1);
             const approve =
               p.type === "ResolveDecision" ? p.optionId === "approve" : p.decision === "approved";
             state = {
               ...state,
+              turns: { ...state.turns, "turn-cart": demoTurn("turn-cart", "cart", now) },
               permissions: {
                 test: { ...permission, status: approve ? "approved" : "denied", resolvedAt: now },
               },
@@ -390,6 +416,49 @@ export function createDemoWorkspace() {
                     : "Test request denied. No tests ran.",
                   createdAt: now,
                 },
+              },
+            };
+          } else if (p.type === "ForkThread" && scope === projectId) {
+            const source = state.threads[p.sourceThreadId];
+            const turn = p.fromTurnId ? state.turns[p.fromTurnId] : undefined;
+            if (
+              !source ||
+              source.role === "chat" ||
+              source.projectId !== p.projectId ||
+              (p.fromTurnId !== undefined &&
+                (turn?.threadId !== source.id || !turn.endedAt || p.fromSeq !== undefined))
+            )
+              return reject();
+            const id = `fork-${commandId}`;
+            const fork: Thread = {
+              ...thread(id, p.title?.trim() || `Fork: ${source.title}`, "worker"),
+              origin: "fork",
+              parentThreadId: source.id,
+              preferredEngine: p.engine ?? source.preferredEngine,
+              forkFromSeq: turn ? (terminalSeqs.get(turn.id) ?? seq) : (p.fromSeq ?? seq),
+              latestCheckpointRef: turn?.endCheckpointRef ?? turn?.startCheckpointRef ?? null,
+            };
+            state = {
+              ...state,
+              threads: { ...state.threads, [id]: fork },
+              timeline: { ...state.timeline, [id]: [] },
+            };
+            snapshot();
+            emit({ t: "command.ack", commandId, seq, ok: true });
+            return;
+          } else if (
+            p.type === "UpdateProjectSettings" &&
+            p.worktreeCopyPaths !== undefined &&
+            scope === projectId
+          ) {
+            const project = state.projects[projectId];
+            const paths = normalizeWorktreeCopyPaths(p.worktreeCopyPaths);
+            if (!project || p.projectId !== projectId || !paths) return reject();
+            state = {
+              ...state,
+              projects: {
+                ...state.projects,
+                [projectId]: { ...project, worktreeCopyPaths: paths },
               },
             };
           } else if (p.type === "ClearQueuedThreadPrompt") {
@@ -450,8 +519,10 @@ export function createDemoWorkspace() {
               status: "complete",
               createdAt: now,
             } as const;
+            if (scope === projectId) terminalSeqs.set(base.turnId, seq + 1);
             const next: WorkspaceProjectionSnapshot = {
               ...current,
+              turns: { ...current.turns, [base.turnId]: demoTurn(base.turnId, threadId, now) },
               threads: { ...current.threads, [threadId]: { ...target, queuedPrompt: null } },
               timeline: {
                 ...current.timeline,

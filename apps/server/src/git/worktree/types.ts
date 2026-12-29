@@ -6,6 +6,7 @@ import type {
   ThreadConflictInfo,
   ThreadDiffPayload,
   ThreadDiffScope,
+  TrustLevel,
   VerificationRun,
 } from "@anyprojects/contracts";
 import type { RepoSemaphorePool } from "../checkpoint.js";
@@ -53,6 +54,10 @@ export interface CreateWorktreeOptions {
   readonly baseBranch: string;
   readonly baseRemoteRef?: string | null;
   readonly fromCommit?: string;
+  readonly worktreeCopyPaths?: readonly string[];
+  readonly trustLevel?: TrustLevel;
+  readonly copyMaxEntries?: number;
+  readonly copyTimeoutMs?: number;
   readonly setupScript?: string | null;
   readonly setupTimeoutMs?: number;
 }

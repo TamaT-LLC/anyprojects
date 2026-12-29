@@ -1,5 +1,10 @@
+import {
+  ALL_ENGINE_IDS,
+  type EngineId,
+  isCommandAllowedForAuthContext,
+} from "@anyprojects/contracts";
 import { FolderGit2 } from "lucide";
-import { For, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { startupStatus } from "../thread-startup.js";
 import { createTimelineComposer } from "./chat-timeline/TimelineComposerDock.js";
@@ -12,9 +17,10 @@ import {
 import { createTimelineModel } from "./chat-timeline/timeline-model.js";
 import type { ChatTimelineProps } from "./chat-timeline/timeline-props.js";
 import { createTimelineScroll } from "./chat-timeline/timeline-scroll.js";
+import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import { TourButton } from "./Tour.js";
-import { Badge, Button, Notice } from "./ui/index.js";
+import { Badge, Button, Dialog, FieldLabel, Input, Notice, Select } from "./ui/index.js";
 
 export { BackgroundTrigger, SilentTurnGroup } from "./chat-timeline/TimelineTurnItems.js";
 export {
@@ -49,7 +55,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const model = createTimelineModel(props);
   const scroll = createTimelineScroll(props, model);
   const { attachments, TimelineComposerDock } = createTimelineComposer(props, model, scroll);
-  const renderTimelineItem = createTimelineItemRenderer(props, model);
+  const allowed = () =>
+    model.canControlThread() &&
+    !!props.thread &&
+    !model.isChat() &&
+    !!props.authContext &&
+    isCommandAllowedForAuthContext("ForkThread", props.authContext);
+  const [forkId, setForkId] = createSignal<string>();
+  const close = () => setForkId(undefined);
+  const renderTimelineItem = createTimelineItemRenderer(props, model, { allowed, open: setForkId });
   const { welcome, canControlThread, hiddenOlderCount, timelineGroups } = model;
   const { bindViewport, bindContent, handleScroll, loadOlderMessages, requestOlderHistoryPage } =
     scroll;
@@ -223,6 +237,57 @@ export function ChatTimeline(props: ChatTimelineProps) {
             {status().detail}
           </div>
         )}
+      </Show>
+      <Show
+        keyed
+        when={allowed() && props.turns?.[forkId() ?? ""]?.threadId === props.thread?.id && forkId()}
+      >
+        {(id) => {
+          const [engine, setEngine] = createSignal<EngineId>(
+            props.thread?.preferredEngine ?? "codex",
+          );
+          const [title, setTitle] = createSignal("");
+          return (
+            <Dialog open size="sm" title={tr("Fork from here")} onClose={close}>
+              <form
+                class="space-y-3"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (!allowed() || !props.isConnected) return;
+                  props.onForkThread({ fromTurnId: id, engine: engine(), title: title().trim() });
+                  close();
+                }}
+              >
+                <p class="text-sm ap-ink-muted">
+                  {tr(
+                    "Start a new Worker with the history through this turn. The original thread stays unchanged.",
+                  )}
+                </p>
+                <FieldLabel class="flex flex-col gap-1">
+                  {tr("Engine")}
+                  <Select
+                    value={engine()}
+                    onChange={(ev) => setEngine(ev.currentTarget.value as EngineId)}
+                  >
+                    <For each={ALL_ENGINE_IDS}>
+                      {(e) => <option value={e}>{ENGINE_META[e].label}</option>}
+                    </For>
+                  </Select>
+                </FieldLabel>
+                <FieldLabel class="flex flex-col gap-1">
+                  {tr("Title (optional)")}
+                  <Input value={title()} onInput={(ev) => setTitle(ev.currentTarget.value)} />
+                </FieldLabel>
+                <div class="flex justify-end gap-2">
+                  <Button onClick={close}>{tr("Cancel")}</Button>
+                  <Button type="submit" variant="primary" disabled={!props.isConnected}>
+                    {tr("Fork from here")}
+                  </Button>
+                </div>
+              </form>
+            </Dialog>
+          );
+        }}
       </Show>
       <TimelineComposerDock />
     </div>

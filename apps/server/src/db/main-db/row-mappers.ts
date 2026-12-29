@@ -1,3 +1,4 @@
+import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
 import { mapPermissionPhase5Fields } from "../phase5-rows.js";
 import {
   ALL_ROUTING_SLOTS,
@@ -74,6 +75,7 @@ export interface RawProjectRow extends LibraryRow {
   max_concurrent_workers: number;
   max_autonomous_turns: number;
   worktree_setup_script: string | null;
+  worktree_copy_paths: string;
   routing_preset?: string | null;
   require_independent_review?: number | null;
   slot_profile_overrides_json?: string | null;
@@ -468,6 +470,14 @@ function parseStoredSlotRouteOverrides(
   }
 }
 
+function storedCopyPaths(raw: string): readonly string[] {
+  try {
+    return normalizeWorktreeCopyPaths(JSON.parse(raw)) ?? [];
+  } catch {
+    return [];
+  }
+}
+
 export function mapProject(row: RawProjectRow): Project {
   const slotProfileOverrides = parseSlotProfileOverrides(row.slot_profile_overrides_json);
   const slotRouteOverrides = parseStoredSlotRouteOverrides(row.slot_route_overrides_json);
@@ -481,6 +491,7 @@ export function mapProject(row: RawProjectRow): Project {
     maxConcurrentWorkers: row.max_concurrent_workers,
     maxAutonomousTurns: row.max_autonomous_turns,
     worktreeSetupScript: row.worktree_setup_script,
+    worktreeCopyPaths: storedCopyPaths(row.worktree_copy_paths),
     routingPreset: (row.routing_preset as RoutingPreset | null | undefined) ?? "balanced",
     requireIndependentReview:
       row.require_independent_review !== undefined && row.require_independent_review !== null

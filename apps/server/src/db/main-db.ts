@@ -200,6 +200,19 @@ export class MainDb {
     return events.readCircuitEventSeqsInRange(this.db, afterSeq, upToSeq);
   }
 
+  resolveTurnEndSeq(projectId: string, threadId: string, turnId: string): number | undefined {
+    const row = this.db
+      .prepareRead(
+        `SELECT seq FROM event_log
+       WHERE project_id = ? AND aggregate_kind = 'turn' AND aggregate_id = ?
+         AND event_type IN ('TurnCompleted', 'TurnFailed', 'TurnInterrupted')
+         AND json_extract(payload_json, '$.threadId') = ?
+       ORDER BY seq ASC LIMIT 1`,
+      )
+      .get(projectId, turnId, threadId) as { seq: number } | undefined;
+    return row?.seq;
+  }
+
   resolveThreadCheckpointAtSeq(
     projectId: string,
     threadId: string,

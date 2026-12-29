@@ -231,6 +231,11 @@ export function normalizeClientCommand(
   resolveCheckpointAtSeq?: CheckpointAtSeqResolver,
   options?: {
     readonly skipHistoricalValidation?: boolean;
+    readonly resolveTurnEndSeq?: (
+      projectId: string,
+      threadId: string,
+      turnId: string,
+    ) => number | undefined;
     readonly checkoutIdentity?: string | undefined;
     readonly primaryKind?: "git" | "folder";
     readonly additionalRepositories?: NonNullable<CreateProjectCommand["additionalRepositories"]>;
@@ -522,27 +527,48 @@ export function normalizeClientCommand(
 
     case "ForkThread": {
       const sourceThread = state.threads[payload.sourceThreadId];
-      const sourceRepoId = options?.skipHistoricalValidation
+      const repo = options?.skipHistoricalValidation
         ? undefined
-        : selectRepository(state, payload.projectId, sourceThread?.repoId)?.id;
+        : selectRepository(state, payload.projectId, sourceThread?.repoId);
+      let fromSeq = payload.fromSeq;
+      let turnCheckpoint: string | null = null;
+      if (payload.fromTurnId !== undefined && !options?.skipHistoricalValidation) {
+        const turn = state.turns[payload.fromTurnId];
+        if (
+          !turn ||
+          turn.threadId !== payload.sourceThreadId ||
+          sourceThread?.projectId !== payload.projectId ||
+          isTurnActive(turn.status)
+        ) {
+          throw new CommandQueueError(
+            "INVALID_STATE",
+            "Select a finished turn in the source thread",
+          );
+        }
+        fromSeq = options?.resolveTurnEndSeq?.(payload.projectId, payload.sourceThreadId, turn.id);
+        if (fromSeq === undefined)
+          throw new CommandQueueError("INVALID_STATE", "Missing terminal turn event");
+        turnCheckpoint = turn.endCheckpointRef ?? turn.startCheckpointRef;
+      }
       const checkpointAtSeq =
-        payload.fromSeq !== undefined
-          ? !sourceRepoId || options?.skipHistoricalValidation
+        fromSeq === undefined
+          ? sourceThread?.latestCheckpointRef
+          : !repo || repo.kind === "folder" || options?.skipHistoricalValidation
             ? undefined
-            : (resolveCheckpointAtSeq?.(
+            : (turnCheckpoint ??
+              resolveCheckpointAtSeq?.(
                 payload.projectId,
                 payload.sourceThreadId,
-                payload.fromSeq,
-                sourceRepoId,
-              ) ?? undefined)
-          : (sourceThread?.latestCheckpointRef ?? undefined);
+                fromSeq,
+                repo.id,
+              ));
       return {
         type: "ForkThread",
         projectId: payload.projectId,
         sourceThreadId: payload.sourceThreadId,
         newThreadId: nextId(),
         taskId: nextId(),
-        ...(payload.fromSeq !== undefined ? { fromSeq: payload.fromSeq } : {}),
+        ...(fromSeq !== undefined ? { fromSeq } : {}),
         ...(checkpointAtSeq ? { fromCommit: checkpointAtSeq } : {}),
         ...(payload.engine !== undefined ? { engine: payload.engine } : {}),
         ...(payload.model !== undefined ? { model: payload.model } : {}),
@@ -724,6 +750,9 @@ export function normalizeClientCommand(
         projectId: payload.projectId,
         ...(payload.autoFailoverEnabled !== undefined
           ? { autoFailoverEnabled: payload.autoFailoverEnabled }
+          : {}),
+        ...(payload.worktreeCopyPaths !== undefined
+          ? { worktreeCopyPaths: payload.worktreeCopyPaths }
           : {}),
         ...(payload.worktreeSetupScript !== undefined
           ? { worktreeSetupScript: payload.worktreeSetupScript }
@@ -2428,6 +2457,7 @@ export class CommandQueue {
         (projId, thId, maxSeq, repoId) =>
           this.mainDb.resolveThreadCheckpointAtSeq(projId, thId, maxSeq, repoId),
         {
+          resolveTurnEndSeq: (pid, tid, turnId) => this.mainDb.resolveTurnEndSeq(pid, tid, turnId),
           checkoutIdentity,
           additionalRepositories,
           primaryKind,

@@ -18,6 +18,7 @@ import {
   type MessageItem,
   mirroredSlotProfileId,
   newConversation,
+  normalizeWorktreeCopyPaths,
   type OutboxEffect,
   type Project,
   type ProjectRepository,
@@ -125,7 +126,13 @@ function buildCreateProjectEvent(
   if (state.projects[command.projectId]) {
     throw new OrchestratorError("ALREADY_EXISTS", `Project ${command.projectId} already exists`);
   }
+  const worktreeCopyPaths = normalizeWorktreeCopyPaths(
+    command.worktreeCopyPaths === undefined ? [] : command.worktreeCopyPaths,
+  );
+  if (!worktreeCopyPaths)
+    throw new OrchestratorError("INVALID_STATE", "Invalid worktree copy paths");
   const project: Project = {
+    worktreeCopyPaths,
     id: command.projectId,
     name: command.name,
     defaultCoordinatorEngine: command.defaultCoordinatorEngine,
@@ -1176,6 +1183,12 @@ export function decideUpdateProjectSettings(
     slotRouteOverrides: _prevRoutes,
     ...projectBase
   } = project;
+  const worktreeCopyPaths =
+    command.worktreeCopyPaths === undefined
+      ? (project.worktreeCopyPaths ?? [])
+      : normalizeWorktreeCopyPaths(command.worktreeCopyPaths);
+  if (!worktreeCopyPaths)
+    throw new OrchestratorError("INVALID_STATE", "Invalid worktree copy paths");
   const updatedProject: Project = {
     ...projectBase,
     ...(command.permissionMode !== undefined ? { permissionMode: command.permissionMode } : {}),
@@ -1183,6 +1196,7 @@ export function decideUpdateProjectSettings(
       command.autoFailoverEnabled !== undefined
         ? command.autoFailoverEnabled
         : project.autoFailoverEnabled,
+    worktreeCopyPaths,
     worktreeSetupScript:
       command.worktreeSetupScript !== undefined
         ? command.worktreeSetupScript

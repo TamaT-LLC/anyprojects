@@ -150,6 +150,7 @@ export interface CreateProjectCommand {
   readonly defaultCoordinatorEngine: EngineId;
   readonly defaultWorkerEngine: EngineId;
   readonly worktreeSetupScript?: string | null;
+  readonly worktreeCopyPaths?: readonly string[];
 }
 
 export interface AttachRepositoryCommand {
@@ -909,6 +910,7 @@ export interface UpdateProjectSettingsCommand {
   readonly projectId: string;
   readonly autoFailoverEnabled?: boolean;
   readonly worktreeSetupScript?: string | null;
+  readonly worktreeCopyPaths?: readonly string[];
   readonly maxConcurrentWorkers?: number;
   readonly maxAutonomousTurns?: number;
   readonly routingPreset?: RoutingPreset;
@@ -1688,6 +1690,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "ForkThread";
+      readonly fromTurnId?: string;
       readonly projectId: string;
       readonly sourceThreadId: string;
       readonly fromSeq?: number;
@@ -1754,6 +1757,7 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly autoFailoverEnabled?: boolean;
       readonly worktreeSetupScript?: string | null;
+      readonly worktreeCopyPaths?: readonly string[];
       readonly maxConcurrentWorkers?: number;
       readonly maxAutonomousTurns?: number;
       readonly routingPreset?: RoutingPreset;

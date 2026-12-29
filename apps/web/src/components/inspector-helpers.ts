@@ -404,6 +404,7 @@ export interface ProjectSettingsUpdateInput {
   readonly maxAutonomousTurns?: number;
   readonly permissionMode?: PermissionMode;
   readonly autoFailoverEnabled?: boolean;
+  readonly worktreeCopyPaths?: readonly string[];
   readonly worktreeSetupScript?: string | null;
   readonly routingPreset?: RoutingPreset;
   readonly requireIndependentReview?: boolean;
