@@ -730,7 +730,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       threadId: string;
       scope: ThreadDiffScope;
       requestId: string;
-      timer: ReturnType<typeof setTimeout>;
+      timer: ReturnType<typeof setTimeout> | null;
     }
   >();
 
@@ -2379,7 +2379,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function clearDiffTimer(key: string | symbol): void {
     const pending = pendingDiffs.get(key);
     if (pending) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       pendingDiffs.delete(key);
     }
   }
@@ -2423,8 +2423,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       const key = scope === "all" ? threadId : partialDiffKey;
       clearDiffTimer(key);
       const timer = setTimeout(() => {
-        if (!disposed && pendingDiffs.get(key)?.requestId === requestId) {
-          pendingDiffs.delete(key);
+        const pending = pendingDiffs.get(key);
+        if (!disposed && pending?.requestId === requestId) {
+          // タイムアウトは再試行を可能にする。再要求までは最新の遅延応答を受け付ける。
+          pending.timer = null;
           store.markDiffError(
             threadId,
             "Diff refresh timed out. Retry to fetch latest changes.",

@@ -1831,19 +1831,79 @@ describe("WorkspaceWsClient", () => {
       expect(store.state.scopedDiff?.baseCommit).toBe("partial");
       expect(store.state.scopedDiffStatus).toBeNull();
       expect(store.state.diffLoading[tid]).toBe(false);
-      const retry = request(requestAllFirst);
+      const late = request(requestAllFirst);
       vi.advanceTimersByTime(25);
       const other = request(!requestAllFirst);
       vi.advanceTimersByTime(25);
-      retry();
       other();
       expect(store.state.diffReceivedCount[tid]).toBe(requestAllFirst ? 1 : 2);
       expect(store.state.diffError[tid]?.includes("timed out") ?? false).toBe(requestAllFirst);
       expect(store.state.scopedDiffStatus?.error?.includes("timed out") ?? false).toBe(
         !requestAllFirst,
       );
+      late();
+      expect(store.state.diffReceivedCount[tid]).toBe(2);
+      expect(store.state.diffError[tid]).toBeNull();
+      expect(store.state.diffLoading[tid]).toBe(false);
+      expect(store.state.scopedDiffStatus).toBeNull();
       client.dispose();
       store.dispose();
+    },
+  );
+
+  it.each(["all", "latest_turn", "since_last_review"] as const)(
+    "タイムアウト後も最新の %s 差分だけを一度受理し、再要求前の応答は無視する",
+    (scope) => {
+      vi.useFakeTimers();
+      const url = "ws://127.0.0.1:43120/ws";
+      const ws = new MockWebSocket(url);
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const client = createWorkspaceWsClient({ store, url, createSocket: () => ws });
+      const tid = "worker";
+      const request = () => {
+        expect(client.requestDiff(tid, scope)).toBe(true);
+        const frame = ws.sent.at(-1);
+        if (frame?.t !== "requestDiff" || !frame.requestId) throw new Error("差分要求がありません");
+        const requestId = frame.requestId;
+        return (baseCommit: string) =>
+          ws.simulateMessage({
+            t: "diff",
+            requestId,
+            diff: {
+              threadId: tid,
+              scope,
+              repoId: "r",
+              baseCommit,
+              headRef: "HEAD",
+              files: [],
+              truncated: false,
+            },
+          });
+      };
+      const diff = () => (scope === "all" ? store.state.diffs[tid] : store.state.scopedDiff);
+      const error = () =>
+        scope === "all" ? store.state.diffError[tid] : store.state.scopedDiffStatus?.error;
+      try {
+        ws.simulateOpen();
+        const stale = request();
+        vi.advanceTimersByTime(10_001);
+        expect(error()).toContain("timed out");
+        const latest = request();
+        vi.advanceTimersByTime(10_001);
+        stale("stale");
+        expect(diff()).toBeFalsy();
+        expect(error()).toContain("timed out");
+        latest("current");
+        expect(diff()?.baseCommit).toBe("current");
+        expect(error()).toBeFalsy();
+        expect(store.state.diffLoading[tid]).toBeFalsy();
+        expect(store.state.scopedDiffStatus).toBeNull();
+        latest("duplicate");
+        expect(diff()?.baseCommit).toBe("current");
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
     },
   );
 
