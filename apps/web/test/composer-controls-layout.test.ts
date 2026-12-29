@@ -117,16 +117,18 @@ function FixtureApp() {
  const [duplicate,setDuplicate]=createSignal(false);
  window.setDuplicate=setDuplicate;
  window.sent=[];
+ const [resumed,setResumed]=createSignal(false);
+ window.resumeWorker=setResumed;
  const [requests,setRequests]=createSignal([]);
  const [surface,setSurface]=createSignal();
  const [history,setHistory]=createSignal(false);
  window.showRequests=(count=5)=>setRequests(["waiting","running","waiting_on_user","closed","closed"].slice(0,count).map((derivedStatus,i)=>({
    id:"r"+i, projectId:baseProject.id,title:"Request "+i+"x".repeat(120),derivedStatus,
    subStatus:["pr_watch","verification","reply","closed","closed"][i],closedSinceLastUserPrompt:i===3,
-   waits:i===0?[{kind:"pr_watch",repo:"test/app",prNumber:1}]:[],threadIds:i===0?["w"]:[],arenaIds:[],
+   waits:i===0?[{kind:"pr_watch",repo:"test/app",prNumber:1}]:[],threadIds:i===0?["w"]:i===2?["resumed"]:[],closure:derivedStatus==="closed"?{closedBy:"user",closedAt:1}:null,arenaIds:[],
    originMessageId:"origin",latestReportMessageId:"msg-1",planIds:[],updatedAt:100-i,canClose:i===2,closeBlockers:i===2?[]:["worker:w"],next:i===0?"Review":null
  })));
- const toggle=(id,close)=>setRequests(rs=>rs.map(r=>r.id===id?{...r,derivedStatus:close?"closed":"waiting_on_user",closedSinceLastUserPrompt:close,subStatus:close?"closed":"reply"}:r));
+ const toggle=(id,close)=>setRequests(rs=>rs.map(r=>r.id===id?{...r,closure:close?{closedBy:"user",closedAt:1}:null,derivedStatus:close?"closed":"waiting_on_user",closedSinceLastUserPrompt:close,subStatus:close?"closed":"reply"}:r));
  const config={source:"github_pr",repo:"test/app",events:[],oneShot:{prNumber:42,expiresAt:1000}};
  const [subs,setSubs]=createSignal([config,config,{source:"github_pr",repo:"test/app",events:["opened"]},{source:"cron",schedule:"0 9 * * *",prompt:"test"},config].map((config,i)=>({id:"sub"+i,name:"Watch"+i,projectId:baseProject.id,source:config.source,config,enabled:i===4,lastTriggeredAt:null})));
  window.showSubs=()=>{setRightPanel("subs");setRightOpen(true)};
@@ -156,7 +158,7 @@ function FixtureApp() {
  <ChatTimeline registerAction={fn=>action=fn}
             activity={{...projectActivity({
               projectId: baseProject.id,
-              threads: [thread()],
+              threads: resumed()?[thread(),{...thread(),role:"worker",origin:"spawned",id:"resumed",title:"Resumed worker",status:"running"}]:[thread()],
               requests:requests(),
               tasks: [],
               arenas: [],
@@ -1049,8 +1051,15 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         expect(
           await chrome.evaluate('document.querySelector("[data-request-id=r2]").innerText'),
         ).toContain("✓");
+        await chrome.evaluate("window.resumeWorker(true)");
+        const progress = () =>
+          chrome.evaluate('document.querySelector(".ap-work")?.textContent ?? ""');
+        expect(await progress()).toContain("Resumed worker");
+        await snap("requests-resumed");
         await click("[data-request-id=r2] [data-request-toggle]");
         expect(await rows()).toEqual(["r2", "r1", "r0"]);
+        expect(await progress()).not.toContain("Resumed worker");
+        await chrome.evaluate("window.resumeWorker(false)");
         await click("[data-request-closed]");
         expect(
           await chrome.evaluate(

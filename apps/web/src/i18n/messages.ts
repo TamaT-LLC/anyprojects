@@ -31,8 +31,8 @@ export const en = {
   "No completed requests": "No completed requests",
   "Request: {p0}": "Request: {p0}",
   "Clear stopped PR watches ({p0})": "Clear stopped PR watches ({p0})",
-  "Watches with undelivered notifications will be kept.":
-    "Watches with undelivered notifications will be kept.",
+  "Watches with pending notifications or notifications being processed will be kept.":
+    "Watches with pending notifications or notifications being processed will be kept.",
   "Action needed": "Action needed",
   Suggestion: "Suggestion",
   View: "View",
@@ -2737,7 +2737,8 @@ export const ja = {
   "No completed requests": "完了済みの依頼はありません",
   "Request: {p0}": "依頼: {p0}",
   "Clear stopped PR watches ({p0})": "停止済みの単発監視を整理 ({p0})",
-  "Watches with undelivered notifications will be kept.": "未配達の通知がある監視は残します。",
+  "Watches with pending notifications or notifications being processed will be kept.":
+    "未配達または処理中の通知がある監視は残します。",
   "Action needed": "要確認",
   Suggestion: "提案",
   View: "表示",

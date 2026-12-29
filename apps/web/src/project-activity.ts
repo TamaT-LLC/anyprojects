@@ -16,12 +16,13 @@ import {
   type SharedContextState,
   type TaskItem,
   type Thread,
+  type WorkRequestView,
 } from "@anyprojects/contracts";
 import { t as tr } from "./i18n/index.js";
 import { indexRequests, type RequestIndex } from "./work-requests.js";
 
 interface ActivityInput {
-  requests?: readonly import("@anyprojects/contracts").WorkRequestView[];
+  requests?: readonly WorkRequestView[];
   projectId: string;
   threads: readonly Thread[];
   threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
@@ -560,9 +561,15 @@ export function actionRequest(requests: RequestIndex, action: ProjectAction) {
   return requests.thread.get(("threadId" in action ? action.threadId : action.id) ?? "");
 }
 
+export function isOpenRequest(request: WorkRequestView | undefined) {
+  return request !== undefined && request.derivedStatus !== "closed";
+}
+
 /** Keep long queues from pushing the conversation off screen. The Tasks view lists all groups. */
 export function chatComparisons(work: ProjectActivity, next: ProjectAction) {
-  const groups = [...work.ready, ...work.comparing].filter((a) => !work.requests?.arena.has(a.id));
+  const groups = [...work.ready, ...work.comparing].filter(
+    (a) => !isOpenRequest(work.requests?.arena.get(a.id)),
+  );
   // An Arena already offered above the composer takes one of the two visible slots.
   const offset = next?.kind === "comparison" && groups[0]?.id === next.id ? 1 : 0;
   const limit = next?.kind === "comparison" && !offset ? 1 : 2;

@@ -14,6 +14,7 @@ import { createContext, createMemo, For, Show, useContext } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import {
   chatComparisons,
+  isOpenRequest,
   type ProjectAction,
   type ProjectActivity,
   THREAD_LABEL,
@@ -217,7 +218,11 @@ export function WorkSummary(
     let running = 0;
     let queued = 0;
     for (const task of work().tasks) {
-      if (task.assignedThreadId && work().requests?.thread.has(task.assignedThreadId)) continue;
+      if (
+        task.assignedThreadId &&
+        isOpenRequest(work().requests?.thread.get(task.assignedThreadId))
+      )
+        continue;
       if (task.status !== "in_progress" && task.status !== "queued") continue;
       const thread = task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined;
       if (thread?.status === "completed" || thread?.status === "archived") continue;
@@ -235,7 +240,7 @@ export function WorkSummary(
       else if (!needsAttention) running += 1;
     }
     for (const thread of work().independent) {
-      if (work().requests?.thread.has(thread.id)) continue;
+      if (isOpenRequest(work().requests?.thread.get(thread.id))) continue;
       if (thread.status === "completed" || thread.status === "archived") continue;
       list.push({
         id: `thread:${thread.id}`,

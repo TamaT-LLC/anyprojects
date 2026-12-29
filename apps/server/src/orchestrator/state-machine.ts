@@ -1387,12 +1387,24 @@ function inboxSubscriptionId(item: CoordinatorInboxItem): string {
   return item.subscriptionId ?? item.refId.split(":", 1)[0] ?? "";
 }
 
-function hasPendingSubscriptionInbox(state: OrchestratorState, subscriptionId: string) {
-  for (const ids of getStateIndex(state).pendingInboxByThread.values()) {
+function hasUnfinishedSubscriptionInbox(state: OrchestratorState, subscriptionId: string) {
+  const index = getStateIndex(state);
+  const matches = (ids: ReadonlySet<string>) => {
     for (const id of ids) {
       const item = state.inboxItems[id];
       if (item?.kind === "subscription" && inboxSubscriptionId(item) === subscriptionId)
         return true;
+    }
+    return false;
+  };
+  for (const ids of index.pendingInboxByThread.values()) {
+    if (matches(ids)) return true;
+  }
+  for (const [threadId, turnIds] of index.activeTurnIdsByThread) {
+    if (state.threads[threadId]?.role !== "coordinator") continue;
+    for (const turnId of turnIds) {
+      const ids = index.deliveredInboxByTurn.get(turnId);
+      if (ids && matches(ids)) return true;
     }
   }
   return false;
@@ -8168,6 +8180,48 @@ function privilegedEvent(
   }
 }
 
+/** 完了を投影してから同じトランザクションで整理し、他の処理中の通知は保護する。 */
+function pruneDeliveredPrWatches(
+  result: DecisionResult,
+  turnId: string,
+  ctx: DecisionContext,
+): DecisionResult {
+  let state = result.nextState;
+  const turn = state.turns[turnId];
+  if (turn?.status !== "completed") return result;
+  const thread = state.threads[turn.threadId];
+  if (thread?.role !== "coordinator") return result;
+  const removals: DomainEvent[] = [];
+  for (const id of getStateIndex(state).deliveredInboxByTurn.get(turnId) ?? []) {
+    const item = state.inboxItems[id];
+    if (item?.kind !== "subscription" || item.threadId !== thread.id) continue;
+    const subscriptionId = inboxSubscriptionId(item);
+    const sub = state.subscriptions[subscriptionId];
+    if (!sub || sub.enabled) continue;
+    const run = parseGithubPrWatchRun(sub.cursorStateJson);
+    if (!run || !item.refId.endsWith(`:one_shot:${run.runId}`)) continue;
+    try {
+      const removal = decide(
+        state,
+        {
+          type: "DeleteSubscription",
+          projectId: thread.projectId,
+          subscriptionId,
+          onlyStoppedPrWatch: true,
+        },
+        ctx,
+      );
+      removals.push(...removal.events);
+      state = removal.nextState;
+    } catch {
+      // 不整合のある監視を残し、ターンの完了と他の監視の整理は確定する。
+    }
+  }
+  return removals.length
+    ? { ...result, events: [...result.events, ...removals], nextState: state }
+    : result;
+}
+
 /**
  * Strictly pure Orchestrator decision function: no I/O, no timers, no SQLite, no Git.
  */
@@ -8179,6 +8233,8 @@ export function decide(
   const result = finalizeTurnAttention(state, decideCommand(state, command, ctx));
   if (!result.events.length) return result;
   switch (command.type) {
+    case "CompleteTurn":
+      return pruneDeliveredPrWatches(result, command.turnId, ctx);
     case "CompleteMessage":
     case "SendPrompt":
     case "SpawnWorkerFromMcp":
@@ -10608,31 +10664,6 @@ function decideCommand(
           endedAt: ctx.now,
         },
       });
-      // 配達した世代だけをターン成功と同じトランザクションで整理する。
-      if (thread?.role === "coordinator") {
-        const deleted = new Set<string>();
-        for (const id of getStateIndex(state).deliveredInboxByTurn.get(turn.id) ?? []) {
-          const item = state.inboxItems[id];
-          if (item?.kind !== "subscription" || item.threadId !== thread.id) continue;
-          const subscriptionId = inboxSubscriptionId(item);
-          const sub = state.subscriptions[subscriptionId];
-          if (!sub || sub.enabled || deleted.has(subscriptionId)) continue;
-          const run = parseGithubPrWatchRun(sub.cursorStateJson);
-          if (!run || !item.refId.endsWith(`:one_shot:${run.runId}`)) continue;
-          const removal = decide(
-            state,
-            {
-              type: "DeleteSubscription",
-              projectId: command.projectId,
-              subscriptionId,
-              onlyStoppedPrWatch: true,
-            },
-            ctx,
-          );
-          events.push(...removal.events);
-          deleted.add(subscriptionId);
-        }
-      }
       const handedOver = maybeEmitPendingFailoverHandover(
         state,
         ctx,
@@ -15055,7 +15086,7 @@ function decideCommand(
           sub.projectId !== command.projectId ||
           sub.enabled ||
           getGithubPrOneShotWatch(sub.config) === null ||
-          hasPendingSubscriptionInbox(state, sub.id)
+          hasUnfinishedSubscriptionInbox(state, sub.id)
         )
           return finalizeDecision(state, events, outboxEffects);
       }

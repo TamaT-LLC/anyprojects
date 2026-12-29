@@ -96,7 +96,7 @@ Operations cockpit checkup (weekdays at 09:00) and Routing and model generation 
   * Only a one-shot PR watch wakes a `trusted` turn. Its wakeup contains the validated `owner/repo`, the PR number, fixed state names and counts. It never contains text from GitHub such as PR titles, bodies, comments, branch names, user names or check names.
   * Require **explicit human approval** for Coordinator `spawn_worker` and permissions involving file changes or external communication on `untrusted` turns to prevent remote code execution via prompt injection.
 
-The daemon clears stopped one-shot PR watches at startup and after the Coordinator successfully handles the corresponding notification. **Clear stopped PR watches** in Subscriptions runs cleanup immediately for the current project. Pending notifications, active watches and recurring triggers are preserved.
+The daemon clears stopped one-shot PR watches at startup and after the Coordinator successfully handles the corresponding notification. **Clear stopped PR watches** in Subscriptions runs cleanup immediately for the current project. Cleanup preserves watches in archived or trashed projects, watches with pending or in-progress notifications, active watches and recurring triggers.
 
 ### 2.8 Mobile Companion for iOS and Android
 The thin Capacitor shell connects securely to the local Mac daemon for remote approvals, instructions and monitoring.
@@ -161,7 +161,7 @@ An authorized command has root privileges and cannot be forcibly stopped once ex
 | Location | Display and actions |
 | --- | --- |
 | Below project name | Open Goal in **Context** from the shared goal heading. Search Goal, Architecture, Decisions and Discoveries and jump to matches. Review pending **Suggested updates** individually. |
-| Above the Coordinator composer | **Requests** stays visible while reading history. **Progress** at the end of the conversation still shows unlinked work, including independent Workers. |
+| Above the Coordinator composer | **Requests** stays visible while reading history. **Progress** at the end of the conversation shows work outside open requests, including Workers restarted directly after their request was closed. |
 | Above composer | Suggest one Coordinator action in priority order of approval, quota handoff, input, comparison, change review and shared proposals. Chats and Workers show approvals and handoffs for the open conversation. |
 | **Inbox** | Collect human approvals, engine handoffs, input requests, comparisons, task reviews and shared proposals. Exclude internal `coordinator_inbox` counts. Show action meaning, origin, thread, actual input and why the request was not approved automatically. Approve external input individually. Bulk approval covers trusted requests only. Deny all includes external input. |
 | Left **Chats** and **Projects** | Switch between unfiled and filed chats, Coordinator, individual Workers, comparisons, reminders and archives. **Past comparisons** groups adopted and discarded runs. The Worker header returns to Coordinator. |

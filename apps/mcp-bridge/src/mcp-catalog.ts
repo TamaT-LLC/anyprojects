@@ -1063,7 +1063,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         pruneStopped: {
           type: "boolean",
           description:
-            "Only clear stopped one-shot watches without pending notifications across this project. Ignores prNumber and returns status pruned and deletedCount.",
+            "Only clear stopped one-shot watches without pending or in-progress notifications across this project. Ignores prNumber and returns status pruned and deletedCount.",
         },
         prNumber: {
           type: "integer",

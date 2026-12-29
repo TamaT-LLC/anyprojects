@@ -10,13 +10,13 @@ import {
   type SubscriptionTriggerPayload,
   type TrustLevel,
 } from "@anyprojects/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import type { CommandRunner } from "../src/git/pr.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
-import { validateSubscriptionConfig } from "../src/orchestrator/state-machine.js";
+import { decide, validateSubscriptionConfig } from "../src/orchestrator/state-machine.js";
 import { buildSubscriptionRunnerCallbacks } from "../src/phase5-wiring.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { pruneStoppedPrWatches } from "../src/runtime/pr-watch-cleanup.js";
@@ -1039,6 +1039,148 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     userMessageId: "bg-notice",
     triggerKind: "inbox",
   } as const;
+  it("再起動時はアーカイブ済みとゴミ箱内の Project に削除を発行しない", async () => {
+    const h = await setup();
+    for (const kind of ["archive", "trash"] as const) {
+      await h.run({
+        type: "CreateProject",
+        projectId: kind,
+        repoId: kind,
+        primaryThreadId: kind,
+        name: kind,
+        rootPath: tempDir(),
+        defaultBaseBranch: "main",
+        defaultCoordinatorEngine: "claude",
+        defaultWorkerEngine: "codex",
+      });
+      await h.run({
+        type: "CreateSubscription",
+        projectId: kind,
+        subscriptionId: kind,
+        name: kind,
+        config: watchConfig(),
+        enabled: false,
+      });
+      await h.run({
+        type: "ManageLibraryItem",
+        projectId: kind,
+        target: { kind: "project" },
+        action: kind === "trash" ? { kind, chats: "keep" } : { kind },
+        expectedVersion: 0,
+      });
+    }
+    await h.create();
+    await h.update({ enabled: false });
+    const restarted = new CommandQueue({ mainDb: h.db, eventSink: new EventSink(h.db) });
+    const enqueue = vi.spyOn(restarted, "enqueue");
+    await expect(pruneStoppedPrWatches(restarted)).resolves.toBe(1);
+    expect(enqueue.mock.calls.map(([input]) => input.command.projectId)).toEqual(["p"]);
+    expect(
+      h.db
+        .listSubscriptions()
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(["archive", "trash"]);
+  });
+
+  it("起動時に一件の削除が拒否されても次の監視を整理する", async () => {
+    const h = await setup();
+    for (const prNumber of [7, 8]) {
+      await h.run({
+        type: "CreateSubscription",
+        projectId: "p",
+        subscriptionId: String(prNumber),
+        name: "PR",
+        config: watchConfig({ prNumber }),
+        enabled: false,
+      });
+    }
+    vi.spyOn(h.queue, "enqueue").mockRejectedValueOnce(new Error("INVALID_STATE"));
+    await expect(pruneStoppedPrWatches(h.queue)).resolves.toBe(1);
+    expect(h.db.listSubscriptions()).toHaveLength(1);
+  });
+
+  it("配達後も処理中は MCP と画面の整理から保護し、完了時に削除する", async () => {
+    const h = await setup();
+    await h.create();
+    h.github.pr = openPr({ state: "MERGED" });
+    await h.tick();
+    const target = { projectId: "p", threadId: "coord", turnId: "bg" };
+    await h.run(background);
+    await h.run({
+      type: "DeliverInboxBatch",
+      ...target,
+      itemIds: h.inbox().map((i) => i.id),
+      triggerKind: "inbox",
+    });
+    for (const status of ["requested", "dispatched", "streaming"]) {
+      if (status === "dispatched")
+        await h.run({ type: "DispatchTurn", ...target, engineSessionId: null });
+      if (status === "streaming") await h.run({ type: "StartTurnStreaming", ...target });
+      expect(h.queue.getState().turns.bg?.status).toBe(status);
+      expect((await h.callTool({ pruneStopped: true })).payload).toEqual({
+        status: "pruned",
+        deletedCount: 0,
+      });
+      await h.queue.enqueueClientCommand(`clean-${status}`, {
+        type: "DeleteSubscription",
+        projectId: "p",
+        subscriptionId: "watch",
+        onlyStoppedPrWatch: true,
+      });
+      expect(h.subscription()?.enabled).toBe(false);
+    }
+    await h.run({ type: "CompleteTurn", ...target });
+    expect(h.db.listSubscriptions()).toEqual([]);
+  });
+
+  it("一件の監視が不整合でもターン完了と他の監視の削除を確定する", async () => {
+    const h = await setup();
+    await h.create();
+    await h.run({
+      type: "CreateSubscription",
+      projectId: "p",
+      subscriptionId: "second",
+      name: "PR",
+      config: watchConfig({ prNumber: 8 }),
+      enabled: true,
+    });
+    h.github.pr = openPr({ state: "MERGED" });
+    await h.tick();
+    expect(h.inbox()).toHaveLength(2);
+    const target = { projectId: "p", threadId: "coord", turnId: "bg" };
+    await h.run(background);
+    await h.run({
+      type: "DeliverInboxBatch",
+      ...target,
+      itemIds: h.inbox().map((i) => i.id),
+      triggerKind: "inbox",
+    });
+    await h.run({ type: "DispatchTurn", ...target, engineSessionId: null });
+    const state = h.queue.getState();
+    const broken = state.subscriptions.watch;
+    if (!broken) throw new Error("監視がありません");
+    let id = 0;
+    const result = decide(
+      {
+        ...state,
+        subscriptions: {
+          ...state.subscriptions,
+          watch: {
+            ...broken,
+            get config(): SubscriptionConfig {
+              throw new Error("INVALID_STATE");
+            },
+          },
+        },
+      },
+      { type: "CompleteTurn", ...target },
+      { now: START, commandId: "done", nextId: () => String(++id) },
+    );
+    expect(result.nextState.turns.bg?.status).toBe("completed");
+    expect(Object.keys(result.nextState.subscriptions)).toEqual(["watch"]);
+  });
+
   it.each(["startup", "prune", "numbered"])(
     "停止済み単発監視だけを一括整理する (%s)",
     async (mode) => {

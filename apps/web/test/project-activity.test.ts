@@ -9,6 +9,7 @@ import type {
   SharedContextState,
   TaskItem,
   Thread,
+  WorkRequestView,
 } from "@anyprojects/contracts";
 import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
@@ -597,6 +598,48 @@ it("renders only active progress and keeps completed edits accessible in NextAct
       /in review| done|archived-task|pending-edit|research|finished|stale-task/,
     );
     expect(render(finished)).not.toContain("Project progress");
+    const closed: WorkRequestView = {
+      id: "closed",
+      projectId: "a",
+      title: "Closed request",
+      originTurnId: null,
+      originMessageId: null,
+      threadIds: ["live", "waiting"],
+      planIds: [],
+      arenaIds: [arena.id],
+      waits: [],
+      next: null,
+      closure: { closedAt: 2, closedBy: "user" },
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 2,
+      derivedStatus: "closed",
+      statusReason: "closed",
+      subStatus: "closed",
+      canClose: false,
+      closeBlockers: [],
+      closedSinceLastUserPrompt: false,
+    };
+    const resumed = (request: WorkRequestView) =>
+      projectActivity({
+        ...empty,
+        requests: [request],
+        threads: [worker("live", "running"), worker("waiting", "queued")],
+        tasks: [task("current", "in_progress", "live")],
+        arenas: [arena],
+      });
+    const afterClose = resumed(closed);
+    expect(render(afterClose)).toContain("1 in progress · 1 queued");
+    expect(chatComparisons(afterClose, null).visible).toEqual([arena]);
+    const reopened = resumed({
+      ...closed,
+      closure: null,
+      derivedStatus: "running",
+      subStatus: "worker",
+      statusReason: "worker",
+    });
+    expect(render(reopened)).not.toContain("Project progress");
+    expect(chatComparisons(reopened, null).visible).toEqual([]);
 
     for (const status of ["awaiting_permission", "needs_input", "blocked", "failed"] as const) {
       const attention = render(

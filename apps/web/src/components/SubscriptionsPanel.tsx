@@ -448,7 +448,9 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           size="sm"
           class="max-w-full"
           singleClick
-          title={tr("Watches with undelivered notifications will be kept.")}
+          title={tr(
+            "Watches with pending notifications or notifications being processed will be kept.",
+          )}
           onClick={() => {
             for (const sub of stopped()) props.onDelete(sub.id, true);
           }}
