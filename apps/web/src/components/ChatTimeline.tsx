@@ -3036,7 +3036,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                 };
                 return (
                   <>
-                    <Badge data-routing-rationale="true" title={rationale()} class="font-mono">
+                    <Badge
+                      data-routing-rationale="true"
+                      title={rationale()}
+                      class="max-w-full shrink whitespace-normal wrap-anywhere font-mono"
+                    >
                       {routing().slot}
                     </Badge>
                     <Show when={routing().skipped.length > 0}>
@@ -3044,7 +3048,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         data-routing-fallback="true"
                         title={rationale()}
                         tone="accent"
-                        class="font-mono"
+                        class="max-w-full shrink whitespace-normal wrap-anywhere font-mono"
                       >
                         ↪ {routing().engine} ({routing().skipped[0]?.engine}:{" "}
                         {routing().skipped[0]?.reason})
@@ -3055,7 +3059,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
                         data-review-independence={routing().independence ?? "independent"}
                         title={rationale()}
                         tone={routing().independence === "independent" ? "success" : "privileged"}
-                        class="font-mono font-semibold"
+                        class="max-w-full shrink whitespace-normal break-words font-mono font-semibold"
                       >
                         {routing().independence === "independent"
                           ? tr("Independent ✓")
@@ -3909,8 +3913,9 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   >
                     <Badge
                       tone={effectivePermission() === "auto_trusted" ? "privileged" : "neutral"}
+                      class="min-w-0 max-w-full shrink"
                     >
-                      <span class="whitespace-normal">
+                      <span class="min-w-0 truncate">
                         {effectivePermission() === "auto_trusted"
                           ? tr("Full Auto")
                           : effectivePermission() === "auto_worktree"

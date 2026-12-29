@@ -257,6 +257,9 @@ window.__composerFixture = {
   setEffort(level) {
     setEffort(level);
   },
+  setPermissionMode(mode) {
+    setPermissionMode(mode);
+  },
 };
 
 setLocalePreference("ja");
@@ -291,6 +294,10 @@ interface LayoutMetrics {
   readonly permissionModeHeight: number;
   readonly permissionFieldWidth: number;
   readonly permissionFieldVisible: boolean;
+  readonly permissionTriggerLeft: number;
+  readonly permissionTriggerRight: number;
+  readonly permissionBadgeLeft: number;
+  readonly permissionBadgeRight: number;
   readonly compareVisible: boolean;
   readonly effortVisible: boolean;
   readonly configVisible: boolean;
@@ -566,6 +573,8 @@ const measureScript = `(() => {
   const permModeStyle = getComputedStyle(permMode);
 
   const permFieldRect = permField.getBoundingClientRect();
+  const permBadge = permField.querySelector(".ap-ui-badge");
+  const permBadgeRect = permBadge ? permBadge.getBoundingClientRect() : permFieldRect;
   const controlsRect = controls.getBoundingClientRect();
 
   return {
@@ -584,6 +593,10 @@ const measureScript = `(() => {
     permissionModeHeight: permMode.offsetHeight,
     permissionFieldWidth: Math.round(permFieldRect.width),
     permissionFieldVisible: isVisible(permField),
+    permissionTriggerLeft: Math.round(permFieldRect.left * 10) / 10,
+    permissionTriggerRight: Math.round(permFieldRect.right * 10) / 10,
+    permissionBadgeLeft: Math.round(permBadgeRect.left * 10) / 10,
+    permissionBadgeRight: Math.round(permBadgeRect.right * 10) / 10,
     compareVisible: isVisible(compareBtn),
     effortVisible: isVisible(effortBtn),
     configVisible: isVisible(configBadge),
@@ -900,15 +913,41 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           await snap(`800x800-${lang}-coarse`);
 
           // 6. 390x844 mobile collapsed (data-settings="false") and expanded (data-settings="true")
+          // Verify with long model name + long permission mode ("auto_worktree") + Stop button visible
+          await chrome.evaluate(
+            `window.__composerFixture.setModel("gemini-carbon-ultra-max-length"); window.__composerFixture.setPermissionMode("auto_worktree");`,
+          );
           await chrome.setViewport(390, 844, { mobile: true });
           const mobileCollapsed = await measure();
           expect(mobileCollapsed.settingsOpen).toBe("false");
           expect(mobileCollapsed.permissionFieldVisible).toBe(true);
+          expect(mobileCollapsed.stopVisible).toBe(true);
           expect(mobileCollapsed.compareVisible).toBe(false);
           expect(mobileCollapsed.effortVisible).toBe(false);
           expect(mobileCollapsed.controlsScrollWidth).toBeLessThanOrEqual(
             mobileCollapsed.controlsClientWidth,
           );
+          expect(
+            mobileCollapsed.permissionBadgeRight,
+            `390x844-${lang}: permission badge overflowed trigger button`,
+          ).toBeLessThanOrEqual(mobileCollapsed.permissionTriggerRight + 0.5);
+          expect(
+            mobileCollapsed.permissionBadgeLeft,
+            `390x844-${lang}: permission badge overflowed trigger left edge`,
+          ).toBeGreaterThanOrEqual(mobileCollapsed.permissionTriggerLeft - 0.5);
+          const sortedMobileItems = [...mobileCollapsed.visibleRowItems].sort(
+            (a, b) => a.left - b.left,
+          );
+          for (let i = 0; i + 1 < sortedMobileItems.length; i++) {
+            const current = sortedMobileItems[i];
+            const next = sortedMobileItems[i + 1];
+            if (current && next && Math.abs(current.centerY - next.centerY) <= 8) {
+              expect(
+                current.right,
+                `390x844-${lang}: ${current.selector} overlapped ${next.selector}`,
+              ).toBeLessThanOrEqual(next.left + 0.5);
+            }
+          }
           await snap(`390x844-${lang}-collapsed`);
 
           await chrome.evaluate(
@@ -927,9 +966,9 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           );
           await snap(`390x844-${lang}-expanded`);
 
-          // Close the permission dialog for the next locale iteration
+          // Close the permission dialog and restore default permission mode for the next locale iteration
           await chrome.evaluate(
-            `document.querySelector("dialog[open]")?.dispatchEvent(new Event("cancel")); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
+            `document.querySelector("dialog[open]")?.dispatchEvent(new Event("cancel")); window.__composerFixture.setPermissionMode("auto_trusted"); window.__composerFixture.setModel("gemini-carbon"); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
           );
         }
       } finally {

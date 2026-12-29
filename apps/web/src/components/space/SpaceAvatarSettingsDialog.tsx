@@ -242,7 +242,7 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                       <div class="grid min-w-0 gap-2">
                         <div class={row}>
                           <strong>{title}</strong>
-                          <Badge>
+                          <Badge class="max-w-full shrink whitespace-normal wrap-anywhere">
                             {state().assets.find((a) => a.id === selected())?.name ??
                               tr("Bundled avatar")}
                           </Badge>
@@ -342,7 +342,11 @@ export function SpaceAvatarSettingsDialog(p: SpaceAvatarSettingsDialogProps) {
                     {a.name}
                   </span>
                   <For each={usages(a.id)} fallback={<Badge>{tr("Unused")}</Badge>}>
-                    {(label) => <Badge>{label}</Badge>}
+                    {(label) => (
+                      <Badge class="max-w-full shrink whitespace-normal wrap-anywhere">
+                        {label}
+                      </Badge>
+                    )}
                   </For>
                   <Badge>VRM {a.vrmVersion}</Badge>
                   <small>

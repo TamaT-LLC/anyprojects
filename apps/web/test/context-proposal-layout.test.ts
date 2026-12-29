@@ -214,16 +214,65 @@ import "/src/components/formal-verification.css";
 import { render } from "solid-js/web";
 import { setLocalePreference } from "/src/i18n/index.ts";
 import { SharedContextPanel } from "/src/components/SharedContextPanel.tsx";
+import { RoutingPatchTable } from "/src/components/RoutingPatchTable.tsx";
+import { SystemStatusBar } from "/src/components/SystemStatusBar.tsx";
 import { Badge } from "/src/components/ui/index.ts";
 
 setLocalePreference("ja");
 const fixture = ${JSON.stringify(fixture)};
+const routingProject = {
+  id: "proj-layout",
+  name: "Layout Check",
+  defaultCoordinatorEngine: "claude",
+  defaultWorkerEngine: "codex",
+  permissionMode: "standard",
+  autoFailoverEnabled: false,
+  maxConcurrentWorkers: 4,
+  maxAutonomousTurns: 6,
+  worktreeSetupScript: null,
+  routingPreset: "balanced",
+  requireIndependentReview: true,
+  slotRouteOverrides: {
+    impl: {
+      engine: "claude",
+      model: "claude-opus-5-6",
+      effort: "high",
+      onUnavailable: "strict",
+      source: "user",
+      note: "Pinned long route before patch",
+      updatedAt: 1,
+    },
+  },
+  createdAt: 1,
+  updatedAt: 1,
+};
+const routingPatch = {
+  source: "recommendation",
+  updates: [
+    {
+      slot: "impl",
+      target: {
+        engine: "claude",
+        model: "claude-opus-5-6",
+        effort: "xhigh",
+        onUnavailable: "strict",
+        note: "Proposed long route after patch",
+      },
+    },
+  ],
+};
 
 const root = document.createElement("div");
 root.style.width = "320px";
 root.style.boxSizing = "border-box";
 document.body.style.margin = "0";
 document.body.appendChild(root);
+
+const wideRoot = document.createElement("div");
+wideRoot.style.width = "390px";
+wideRoot.style.boxSizing = "border-box";
+wideRoot.style.marginTop = "12px";
+document.body.appendChild(wideRoot);
 
 render(
   () => (
@@ -250,6 +299,29 @@ render(
     </>
   ),
   root,
+);
+
+render(
+  () => (
+    <>
+      <div data-routing-table-wrap="true" style={{ width: "360px" }}>
+        <RoutingPatchTable patch={routingPatch as never} project={routingProject as never} />
+      </div>
+      <div data-status-bar-wrap="true" style={{ width: "390px", "margin-top": "12px" }}>
+        <SystemStatusBar
+          isRemoteSupervisor={true}
+          remoteDeviceName="MacBook-Pro-Ultra-Long-Device-Name-2026"
+          daemonStatus={null}
+          isConnected={true}
+          canCancelDrain={false}
+          canForceInterrupt={false}
+          onCancelDrain={() => {}}
+          onForceInterrupt={() => {}}
+        />
+      </div>
+    </>
+  ),
+  wideRoot,
 );
 
 const cards = Array.from(root.querySelectorAll("[data-proposal-id]")).map((card) => {
@@ -283,7 +355,46 @@ const wrapCheck = {
   badgeWhiteSpace: getComputedStyle(wrapBadge).whiteSpace,
 };
 
-document.body.dataset.geometry = JSON.stringify({ cards, wrapCheck });
+const routingCells = Array.from(
+  wideRoot.querySelectorAll("[data-routing-patch-before], [data-routing-patch-after]"),
+).map((cell) => {
+  const el = cell as HTMLElement;
+  const cellRect = el.getBoundingClientRect();
+  const badges = Array.from(el.querySelectorAll(".ap-ui-badge")).map((b) => {
+    const badgeEl = b as HTMLElement;
+    const rect = badgeEl.getBoundingClientRect();
+    return {
+      text: badgeEl.textContent?.trim() ?? "",
+      right: Math.round(rect.right * 10) / 10,
+      whiteSpace: getComputedStyle(badgeEl).whiteSpace,
+    };
+  });
+  return {
+    kind: el.hasAttribute("data-routing-patch-before") ? "before" : "after",
+    left: Math.round(cellRect.left * 10) / 10,
+    right: Math.round(cellRect.right * 10) / 10,
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+    badges,
+  };
+});
+
+const statusBar = wideRoot.querySelector('[data-remote-supervisor="true"]') as HTMLElement;
+const statusBadge = statusBar.querySelector(".ap-ui-badge") as HTMLElement;
+const statusBarCheck = {
+  barRight: Math.round(statusBar.getBoundingClientRect().right * 10) / 10,
+  badgeRight: Math.round(statusBadge.getBoundingClientRect().right * 10) / 10,
+  barScrollWidth: statusBar.scrollWidth,
+  barClientWidth: statusBar.clientWidth,
+  badgeWhiteSpace: getComputedStyle(statusBadge).whiteSpace,
+};
+
+document.body.dataset.geometry = JSON.stringify({
+  cards,
+  wrapCheck,
+  routingCells,
+  statusBarCheck,
+});
 `,
       );
 
@@ -355,6 +466,21 @@ document.body.dataset.geometry = JSON.stringify({ cards, wrapCheck });
           badgeWidth: number;
           badgeWhiteSpace: string;
         };
+        routingCells: Array<{
+          kind: "before" | "after";
+          left: number;
+          right: number;
+          scrollWidth: number;
+          clientWidth: number;
+          badges: Array<{ text: string; right: number; whiteSpace: string }>;
+        }>;
+        statusBarCheck: {
+          barRight: number;
+          badgeRight: number;
+          barScrollWidth: number;
+          barClientWidth: number;
+          badgeWhiteSpace: string;
+        };
       };
 
       expect(geometry.cards).toHaveLength(4);
@@ -394,6 +520,40 @@ document.body.dataset.geometry = JSON.stringify({ cards, wrapCheck });
       );
       expect(geometry.wrapCheck.badgeWidth).toBeLessThanOrEqual(
         geometry.wrapCheck.rowClientWidth + 1,
+      );
+
+      expect(geometry.routingCells).toHaveLength(2);
+      const beforeCell = geometry.routingCells.find((c) => c.kind === "before");
+      const afterCell = geometry.routingCells.find((c) => c.kind === "after");
+      if (!beforeCell || !afterCell) {
+        throw new Error("missing Before/After cells in RoutingPatchTable");
+      }
+      for (const cell of [beforeCell, afterCell]) {
+        expect(cell.badges.length, `${cell.kind} badges count`).toBeGreaterThanOrEqual(2);
+        expect(cell.scrollWidth, `${cell.kind} cell horizontal overflow`).toBeLessThanOrEqual(
+          cell.clientWidth + 1,
+        );
+        for (const badge of cell.badges) {
+          expect(badge.whiteSpace, `${cell.kind} badge "${badge.text}"`).toBe("normal");
+          expect(
+            badge.right,
+            `${cell.kind} badge "${badge.text}" overflowed cell`,
+          ).toBeLessThanOrEqual(cell.right + 0.5);
+        }
+      }
+      for (const badge of beforeCell.badges) {
+        expect(
+          badge.right,
+          `before badge "${badge.text}" spilled into after cell`,
+        ).toBeLessThanOrEqual(afterCell.left + 0.5);
+      }
+
+      expect(geometry.statusBarCheck.badgeWhiteSpace).toBe("normal");
+      expect(geometry.statusBarCheck.badgeRight).toBeLessThanOrEqual(
+        geometry.statusBarCheck.barRight + 0.5,
+      );
+      expect(geometry.statusBarCheck.barScrollWidth).toBeLessThanOrEqual(
+        geometry.statusBarCheck.barClientWidth + 1,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

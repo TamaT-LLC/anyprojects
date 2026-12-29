@@ -76,7 +76,10 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
           class="flex shrink-0 items-center justify-between gap-3 border-b border-(--privileged-border) bg-(--privileged-surface) px-4 py-1.5 text-xs text-(--privileged-fg)"
         >
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <Badge tone="privileged" class="font-mono uppercase">
+            <Badge
+              tone="privileged"
+              class="max-w-full shrink whitespace-normal break-words font-mono uppercase"
+            >
               {tr("Remote Supervisor — Read & Approve/Deny Only")}
             </Badge>
             <span class="text-(--privileged-fg) wrap-anywhere">
