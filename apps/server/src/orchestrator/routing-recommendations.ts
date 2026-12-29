@@ -104,6 +104,8 @@ function isSlotCompatibleProfile(
       return profileId.startsWith("impl-");
     case "visual":
       return profileId.startsWith("visual-");
+    case "perf":
+      return profileId.startsWith("perf-");
     case "review":
       return profileId.startsWith("review-");
     case "explore":

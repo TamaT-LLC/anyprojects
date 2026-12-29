@@ -1,4 +1,9 @@
-import type { ThreadRole, WorkerIntentRole } from "@anyprojects/contracts";
+import {
+  ALL_ROUTING_SLOTS,
+  ALL_WORKER_WORK_CLASSES,
+  type ThreadRole,
+  type WorkerIntentRole,
+} from "@anyprojects/contracts";
 
 export const ANYPROJECTS_MCP_SERVER_NAME = "anyprojects" as const;
 export const ANYPROJECTS_MCP_PROTOCOL_VERSION = "2024-11-05" as const;
@@ -358,14 +363,14 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         },
         workClass: {
           type: "string",
-          enum: ["standard", "high_repair_cost", "visual"],
+          enum: ALL_WORKER_WORK_CLASSES,
           description:
-            "Only for role='implement': repair cost class ('standard', 'high_repair_cost' for concurrency/migrations/critical state, or 'visual' for UI/layout).",
+            "Only for role='implement': work class ('standard', 'high_repair_cost' for concurrency/migrations/critical state, 'visual' for UI/layout, or 'perf' for performance/latency/memory/rendering optimization).",
         },
         workClassReason: {
           type: "string",
           description:
-            "Required 1-line justification whenever workClass is 'high_repair_cost' or 'visual'.",
+            "Required 1-line justification whenever workClass is 'high_repair_cost', 'visual', or 'perf'.",
         },
         additionalWriteRepoIds: {
           type: "array",
@@ -386,7 +391,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
           type: "array",
           items: { type: "string" },
           description:
-            "Optional file/directory paths expected to be touched (high-risk globs promote implement -> implement_hard).",
+            "Optional file/directory paths expected to be touched (high-risk globs promote implement, visual, or perf to implement_hard).",
         },
         profile: {
           type: "string",
@@ -824,7 +829,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
             properties: {
               slot: {
                 type: "string",
-                enum: ["implement", "implement_hard", "visual", "review", "explore", "chore"],
+                enum: ALL_ROUTING_SLOTS,
                 description: "Routing slot to change.",
               },
               target: {
@@ -1255,7 +1260,7 @@ const COORDINATOR_INSTRUCTIONS = [
   "4. Inspect repositories and Worker results with read_repo_file, list_files, search_files, list_workers, inspect_worker, git_summary, and git_diff; follow up via steer_worker, cancel_worker, or archive_worker (for completed/inactive Workers).",
   "5. Maintain Shared Context via read_shared_context, append_context_entry (decisions/discoveries), replace_context_section (architecture only; goal is user-only), and review_context_proposals. Use curate_shared_context to distill durable rules and retire shipped specs. Keep PR reports and SHAs in Git. Pull-only discoveries are for non-obvious traps.",
   "6. If a tool response includes _pendingNotifications, incorporate those updates before finishing your turn.",
-  "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, role='explore' for read-only investigation, and role='chore' for light errands that need commands (gh lookups, log checks, cleanup).",
+  "7. Routing: the server deterministically selects Worker profiles. Fallback entries in routing.skipped are normal operation — do NOT respawn or retry on fallback. Only escalate to the user on NO_ROUTE, NO_INDEPENDENT_REVIEWER, or ESCALATION_EXHAUSTED (consider fork_arena or ask the user). Use role='review' with reviewOf=<workerThreadId> for reviews, retryOf=<workerThreadId> for retries, role='explore' for read-only investigation, and role='chore' for light errands that need commands (gh lookups, log checks, cleanup). For role='implement', use workClass='visual' for UI/layout and workClass='perf' for performance optimization. Give a one-line workClassReason for each non-standard work class.",
   "8. Use get_verification_playbook to assess verification layers and guide implementation after user confirmation.",
   "9. To change which engine or model handles a slot, read get_routing_config and call propose_routing_update once with every slot. It only creates an approval card, so do not report the change as applied until get_routing_config shows it.",
   "Use propose_goal and propose_subscription for human approval. Use schedule_followup for one timed check.",

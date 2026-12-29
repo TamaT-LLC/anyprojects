@@ -42,12 +42,38 @@ describe("Phase 8 contracts: outcome-fed routing, slot overrides, and human-gate
     }
   });
 
+  it.each([
+    ["balanced", "codex", "visual-codex-high"],
+    ["speed", "codex", "visual-codex-high"],
+    ["balanced", "claude", "visual-claude-high"],
+    ["speed", "claude", "visual-claude-high"],
+    ["quality", "claude", "visual-claude-max"],
+    ["quality", "codex", "visual-codex-high"],
+    ["quality", "grok", "visual-claude-max"],
+    ["balanced", "antigravity", "visual-codex-high"],
+  ] as const)("visual は %s / %s で %s を優先する", (preset, defaultWorkerEngine, profileId) => {
+    const input = { role: "implement", workClass: "visual", preset, defaultWorkerEngine } as const;
+    expect(resolveWorkerRoute(input)).toMatchObject({ routing: { slot: "visual", profileId } });
+    expect(resolveWorkerRoute({ ...input, installedEngines: { codex: false } })).toMatchObject({
+      routing: { engine: "claude", effort: preset === "quality" ? "max" : "high" },
+    });
+    expect(resolveWorkerRoute({ ...input, installedEngines: { claude: false } })).toMatchObject({
+      routing: { profileId: "visual-codex-high" },
+    });
+    expect(
+      resolveWorkerRoute({ ...input, installedEngines: { codex: false, claude: false } }),
+    ).toMatchObject({
+      routing: { profileId: "visual-agy" },
+    });
+  });
+
   it("supports slotProfileOverrides across all slots with fallback when overridden engine is unavailable", () => {
     const policy = buildPresetPolicy("balanced", "codex");
     expect(ALL_ROUTING_SLOTS).toEqual([
       "implement",
       "implement_hard",
       "visual",
+      "perf",
       "review",
       "explore",
       "chore",

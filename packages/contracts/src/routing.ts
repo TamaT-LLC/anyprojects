@@ -6,12 +6,13 @@ export type ModelFamily = "anthropic" | "openai" | "google" | "xai";
 /** `chore` は `gh` の照会、ログの確認、掃除などの軽い作業。コマンドを実行できるため読み取り専用にしない。 */
 export type WorkerIntentRole = "implement" | "review" | "explore" | "chore";
 
-export type WorkerWorkClass = "standard" | "high_repair_cost" | "visual";
+export type WorkerWorkClass = "standard" | "high_repair_cost" | "visual" | "perf";
 
 export type RoutingSlot =
   | "implement"
   | "implement_hard"
   | "visual"
+  | "perf"
   | "review"
   | "explore"
   | "chore";
@@ -280,10 +281,18 @@ export const ALL_ROUTING_PRESETS: readonly RoutingPreset[] = [
   "quality",
 ] as const;
 
+export const ALL_WORKER_WORK_CLASSES: readonly WorkerWorkClass[] = [
+  "standard",
+  "high_repair_cost",
+  "visual",
+  "perf",
+] as const;
+
 export const ALL_ROUTING_SLOTS: readonly RoutingSlot[] = [
   "implement",
   "implement_hard",
   "visual",
+  "perf",
   "review",
   "explore",
   "chore",
@@ -381,6 +390,34 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     model: null,
     effort: "high",
     family: "anthropic",
+  },
+  "visual-codex-high": {
+    id: "visual-codex-high",
+    engine: "codex",
+    model: null,
+    effort: "high",
+    family: "openai",
+  },
+  "visual-claude-max": {
+    id: "visual-claude-max",
+    engine: "claude",
+    model: null,
+    effort: "max",
+    family: "anthropic",
+  },
+  "perf-agy-neon": {
+    id: "perf-agy-neon",
+    engine: "antigravity",
+    model: "gemini-4-neon-high",
+    effort: "high",
+    family: "google",
+  },
+  "perf-agy": {
+    id: "perf-agy",
+    engine: "antigravity",
+    model: null,
+    effort: "high",
+    family: "google",
   },
   "review-claude-high": {
     id: "review-claude-high",
@@ -922,7 +959,12 @@ const REVIEW_BASE_SLOTS: readonly string[] = Object.freeze([
   "review-agy",
   "review-grok-high",
 ]);
-const VISUAL_BASE_SLOTS: readonly string[] = Object.freeze(["visual-agy", "visual-claude-high"]);
+const PERF_BASE_SLOTS: readonly string[] = Object.freeze([
+  "perf-agy-neon",
+  "perf-agy",
+  "impl-codex-xhigh",
+  "impl-claude-high",
+]);
 const EXPLORE_BALANCED_SLOTS: readonly string[] = Object.freeze([
   "explore-grok-fast",
   "explore-agy",
@@ -942,6 +984,17 @@ const CHORE_BASE_SLOTS: readonly string[] = Object.freeze([
   "chore-agy",
 ]);
 
+function visualCandidates(preset: RoutingPreset, defaultWorkerEngine: EngineId): readonly string[] {
+  if (preset === "quality") {
+    return defaultWorkerEngine === "codex"
+      ? ["visual-codex-high", "visual-claude-max", "visual-claude-high", "visual-agy"]
+      : ["visual-claude-max", "visual-claude-high", "visual-codex-high", "visual-agy"];
+  }
+  return defaultWorkerEngine === "claude"
+    ? ["visual-claude-high", "visual-codex-high", "visual-claude-max", "visual-agy"]
+    : ["visual-codex-high", "visual-claude-high", "visual-claude-max", "visual-agy"];
+}
+
 function createPresetPolicy(
   preset: RoutingPreset,
   defaultWorkerEngine: EngineId,
@@ -950,6 +1003,7 @@ function createPresetPolicy(
 ): RoutingPolicy {
   const profiles = BUILTIN_EXECUTION_PROFILES;
 
+  const visual = visualCandidates(preset, defaultWorkerEngine);
   let rawSlots: Record<RoutingSlot, readonly string[]>;
   if (preset === "speed") {
     rawSlots = {
@@ -963,7 +1017,8 @@ function createPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: VISUAL_BASE_SLOTS,
+      visual,
+      perf: PERF_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_BALANCED_SLOTS,
       chore: CHORE_BASE_SLOTS,
@@ -980,7 +1035,8 @@ function createPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: VISUAL_BASE_SLOTS,
+      visual,
+      perf: PERF_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_QUALITY_SLOTS,
       chore: CHORE_BASE_SLOTS,
@@ -997,7 +1053,8 @@ function createPresetPolicy(
         defaultWorkerEngine,
         profiles,
       ),
-      visual: VISUAL_BASE_SLOTS,
+      visual,
+      perf: PERF_BASE_SLOTS,
       review: REVIEW_BASE_SLOTS,
       explore: EXPLORE_BALANCED_SLOTS,
       chore: CHORE_BASE_SLOTS,
@@ -1035,6 +1092,8 @@ export function buildPresetPolicy(
     );
     Object.freeze(raw.slots.implement);
     Object.freeze(raw.slots.implement_hard);
+    Object.freeze(raw.slots.visual);
+    Object.freeze(raw.slots.perf);
     Object.freeze(raw.slots);
     const built = Object.freeze(raw);
     INTERNAL_FROZEN_POLICIES.add(built);
@@ -1294,6 +1353,7 @@ function implementSlotRank(slot: RoutingSlot): number {
     case "implement_hard":
       return 2;
     case "visual":
+    case "perf":
       return 1;
     default:
       return 0;
@@ -1320,9 +1380,9 @@ function determineSlot(
   let slot: RoutingSlot = "implement";
   let slotReason = "workClass:standard";
 
-  if (input.workClass === "visual") {
-    slot = "visual";
-    slotReason = "workClass:visual";
+  if (input.workClass === "visual" || input.workClass === "perf") {
+    slot = input.workClass;
+    slotReason = `workClass:${slot}`;
   } else if (input.workClass === "high_repair_cost") {
     slot = "implement_hard";
     slotReason = "workClass:high_repair_cost";
@@ -1336,9 +1396,14 @@ function determineSlot(
 
   const retry = input.retryOf;
   if (retry) {
-    if (retry.heldSlot && implementSlotRank(retry.heldSlot) > implementSlotRank(slot)) {
-      slot = retry.heldSlot;
-      slotReason = `retry_held:${retry.heldSlot}`;
+    const held = retry.heldSlot;
+    // 可用性エラーでは同順位の visual と perf を入れ替えない。高リスクパスの昇格は維持する。
+    const availabilityTie =
+      retry.failureKind === "availability" &&
+      ((held === "perf" && slot === "visual") || (held === "visual" && slot === "perf"));
+    if (held && (implementSlotRank(held) > implementSlotRank(slot) || availabilityTie)) {
+      slot = held;
+      slotReason = `retry_held:${held}`;
     }
     if (retry.failureKind === "quality" && !input.profileId) {
       if (retry.heldSlot === "implement_hard") {
@@ -1348,7 +1413,7 @@ function determineSlot(
             "Previous implement_hard worker failed with a quality error; escalation exhausted. Use fork_arena or consult the user.",
         };
       }
-      if (slot === "implement" || slot === "visual") {
+      if (slot === "implement" || slot === "visual" || slot === "perf") {
         slot = "implement_hard";
         slotReason = "retry_quality_escalation";
       }
@@ -1582,7 +1647,8 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
   balanced: {
     implement: "codex",
     implement_hard: "claude",
-    visual: "antigravity",
+    visual: "codex",
+    perf: "antigravity",
     review: "claude",
     explore: "grok",
     chore: "grok",
@@ -1590,7 +1656,8 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
   speed: {
     implement: "grok",
     implement_hard: "codex",
-    visual: "antigravity",
+    visual: "codex",
+    perf: "antigravity",
     review: "claude",
     explore: "grok",
     chore: "grok",
@@ -1598,7 +1665,8 @@ const PRESET_BASE_FIRST_ENGINE: Readonly<
   quality: {
     implement: "claude",
     implement_hard: "claude",
-    visual: "antigravity",
+    visual: "claude",
+    perf: "antigravity",
     review: "claude",
     explore: "grok",
     chore: "grok",
@@ -1642,7 +1710,7 @@ export function previewProjectRoutingSlots(params: {
     const resolved = ordered[0] ?? null;
     const fallbacks = ordered.slice(1);
     const prioritizedDefaultWorker =
-      (slot === "implement" || slot === "implement_hard") &&
+      (slot === "implement" || slot === "implement_hard" || slot === "visual") &&
       resolved !== null &&
       resolved.engine === params.defaultWorkerEngine &&
       baseFirstEngines[slot] !== resolved.engine &&

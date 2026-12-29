@@ -427,7 +427,14 @@ export function SlotRouteEditor(props: {
               <div>
                 <div class="flex items-center justify-between gap-2">
                   <div class="min-w-0">
-                    <div>{slot}</div>
+                    <div>
+                      {slot}
+                      <Show when={slot === "visual"}> · {tr("UI and layout")}</Show>
+                      <Show when={slot === "perf"}> · {tr("Performance")}</Show>
+                    </div>
+                    <Show when={slot === "perf"}>
+                      <div>{tr("Latency, throughput, memory, and rendering optimization")}</div>
+                    </Show>
                     <Show
                       when={pin()}
                       fallback={

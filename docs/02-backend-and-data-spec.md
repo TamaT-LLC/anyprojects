@@ -631,6 +631,7 @@ DB v24 は `turns` にも、ターンを動かした経路として `execution_e
 推薦の Decision には、比較した 2 つのプロファイルの最新モデルを `currentActualModel` と `recommendedActualModel` として記録する（記録がなければ `null`）。新しい実績でどちらかの最新モデルが変わると、同じプロジェクトとスロットの保留中の推薦を `superseded` にする。モデルが一致しない推薦の適用は `INVALID_STATE` で拒否し、却下は許可する。この 2 項目がない旧形式の推薦は、モデル不明として比較する。
 
 軽作業用の `chore` は `slot` の値として記録し、`implement` と `implement_hard` の実績には含めない。
+UI の調整は `visual`、性能改善は `perf` として集計する。`perf` で実装用のプロファイルに切り替わった場合も、実績のスロットは `perf` のままにする。
 
 ### 3.2 `journal.db`（進行中ストリームの一時退避）
 

@@ -27,7 +27,6 @@ import {
   type RepositoryVerificationSpec,
   resolveProjectPermissionMode,
   resolveProjectRepairSettings,
-  resolveSlotPin,
   type ThreadWorktreeInfo,
   type Turn,
   updateDeferralLabel,
@@ -607,15 +606,6 @@ export function ProjectSettingsExtraFields(props: {
         : [];
     }),
   );
-  // 固定したモデルが現在の一覧にあるかをプレビューへ反映する。
-  createEffect(() => {
-    if (!routingPreviewOpen() || !modelsConnected()) return;
-    for (const slot of ALL_ROUTING_SLOTS) {
-      const pin = resolveSlotPin(slot, props.project);
-      if (pin?.profile.model && !untrack(slotModels.catalog)[pin.profile.engine])
-        untrack(() => slotModels.load(pin.profile.engine));
-    }
-  });
   const routingSlotsPreview = createMemo(() => {
     if (!routingPreviewOpen()) return [];
     return previewProjectRoutingSlots({
@@ -632,6 +622,17 @@ export function ProjectSettingsExtraFields(props: {
       engineCircuits: props.engineCircuits,
       ...(props.circuitNowMs !== undefined ? { nowMs: props.circuitNowMs } : {}),
     });
+  });
+  // 固定の有無にかかわらず、プレビューの候補に指定されたモデルを一覧と照合する。
+  createEffect(() => {
+    if (!routingPreviewOpen() || !modelsConnected()) return;
+    const catalog = untrack(slotModels.catalog);
+    for (const { resolved, fallbacks, skipped } of routingSlotsPreview()) {
+      for (const candidate of [resolved, ...fallbacks, ...skipped]) {
+        if (candidate?.model && !catalog[candidate.engine])
+          untrack(() => slotModels.load(candidate.engine));
+      }
+    }
   });
 
   return (
@@ -865,7 +866,7 @@ export function ProjectSettingsExtraFields(props: {
             <div class="mt-2 space-y-1.5">
               <For each={routingSlotsPreview()}>
                 {(entry) => (
-                  <Card padding="sm" tone="inset">
+                  <Card padding="sm" tone="inset" data-routing-preview-slot={entry.slot}>
                     <div class="space-y-1">
                       <div class="flex items-center justify-between gap-2">
                         <span>{entry.slot}</span>

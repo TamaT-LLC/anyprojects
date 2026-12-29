@@ -137,6 +137,23 @@ async function setup(
 const visualArgs = { workClass: "visual", workClassReason: "UI" };
 
 describe("spawn_worker はスロットの固定を適用する", () => {
+  it("perf には理由を必須とし、Neon を指定して起動する", async () => {
+    const { spawn } = await setup();
+    for (const workClassReason of [undefined, "  "]) {
+      const invalid = await spawn({ workClass: "perf", workClassReason });
+      expect(invalid.isError).toBe(true);
+      expect(invalid.payload["message"]).toContain("workClassReason");
+    }
+    const args = { workClass: "perf", workClassReason: "描画負荷の削減" };
+    expect((await spawn({ ...args, role: "explore" })).isError).toBe(true);
+    expect((await spawn(args)).thread).toMatchObject({
+      preferredEngine: "antigravity",
+      preferredModel: "gemini-4-neon-high",
+      preferredEffort: "high",
+      routing: { ...args, slot: "perf", profileId: "perf-agy-neon" },
+    });
+  });
+
   it("旧形式の slotProfileOverrides を無視しない（S1）", async () => {
     const { run, spawn } = await setup();
     expect((await spawn()).thread?.routing?.profileId).toBe("impl-codex-high");

@@ -1496,12 +1496,10 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       const ui = mount();
       try {
         const row = ui.find("data-slot-route-row", "visual");
-        expect(getText(row)).toContain("Preset · antigravity · high");
+        expect(getText(row)).toContain("Preset · codex · high");
         expect(collectNodes(row, (n) => hasProp(n, "data-reset-slot-route"))).toHaveLength(0);
         ui.click("data-edit-slot-route", "visual");
-        await vi.waitFor(() =>
-          expect(ui.load).toHaveBeenCalledWith("antigravity", undefined, false),
-        );
+        await vi.waitFor(() => expect(ui.load).toHaveBeenCalledWith("codex", undefined, false));
         ui.choose("engine", "visual", "claude");
         expect(ui.load).toHaveBeenCalledWith("claude", undefined, false);
         ui.choose("model", "visual", "claude-opus-5-6");
@@ -1626,15 +1624,18 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     it("モデル ID に強度が含まれるときは effort を送らない", async () => {
       const ui = mount();
       try {
-        ui.click("data-edit-slot-route", "visual");
+        const row = getText(ui.find("data-slot-route-row", "perf"));
+        expect(row).toContain("Performance");
+        expect(row).toContain("Preset · antigravity · gemini-4-neon-high · high");
+        ui.click("data-edit-slot-route", "perf");
         await vi.waitFor(() =>
-          expect(getText(ui.find("data-slot-route-model", "visual"))).toContain("Gemini 3 Pro"),
+          expect(getText(ui.find("data-slot-route-model", "perf"))).toContain("Gemini 3 Pro"),
         );
-        ui.choose("model", "visual", "gemini-3-pro-high");
-        expect(ui.find("data-slot-route-effort", "visual").props["disabled"]).toBe(true);
-        ui.click("data-save-slot-route", "visual");
+        ui.choose("model", "perf", "gemini-3-pro-high");
+        expect(ui.find("data-slot-route-effort", "perf").props["disabled"]).toBe(true);
+        ui.click("data-save-slot-route", "perf");
         expect(ui.onUpdate.mock.lastCall?.[0]).toMatchObject({
-          slotRouteOverrides: { visual: { model: "gemini-3-pro-high", effort: null } },
+          slotRouteOverrides: { perf: { model: "gemini-3-pro-high", effort: null } },
         });
       } finally {
         ui.dispose();
@@ -1669,6 +1670,48 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
         ui.dispose();
       }
     });
+
+    it("未固定の perf は編集せずプレビューを開くだけで Neon の代替候補を表示する", async () => {
+      const ui = mount({}, true, {
+        antigravity: {
+          antigravity: {
+            routingAuthoritative: true,
+            models: [{ id: "gemini-3-pro-high", label: "Gemini 3 Pro" }],
+          },
+        },
+      });
+      try {
+        const preview = ui.find("data-routing-preview", "true");
+        expect(ui.load).not.toHaveBeenCalled();
+        (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+        const perf = () => getText(ui.find("data-routing-preview-slot", "perf"));
+        await vi.waitFor(() =>
+          expect(perf()).toContain("Fallback (antigravity: model_not_advertised)"),
+        );
+        expect(ui.load).toHaveBeenCalledExactlyOnceWith("antigravity", undefined, false);
+        expect(perf()).toContain("antigravity · gemini-4-neon-high (model_not_advertised)");
+        expect(perf()).toContain("antigravity · high");
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it.each(["strict", "fallback"] as const)(
+      "perf を固定した場合は %s の候補に必要な一覧だけを取得する",
+      async (onUnavailable) => {
+        const ui = mount({ slotRouteOverrides: { perf: { ...opusPin, onUnavailable } } });
+        try {
+          const preview = ui.find("data-routing-preview", "true");
+          (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+          await vi.waitFor(() => expect(ui.load).toHaveBeenCalledWith("claude", undefined, false));
+          expect(ui.load.mock.calls.map(([engine]) => engine)).toEqual(
+            onUnavailable === "strict" ? ["claude"] : ["claude", "antigravity"],
+          );
+        } finally {
+          ui.dispose();
+        }
+      },
+    );
 
     it("経路のプレビューに、一覧にないモデルのスキップ理由を表示する", async () => {
       const ui = mount({

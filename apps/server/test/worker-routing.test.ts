@@ -141,7 +141,7 @@ describe("Deterministic worker routing policy & resolveWorkerRoute()", () => {
     expect(visual.ok).toBe(true);
     if (visual.ok) {
       expect(visual.routing.slot).toBe("visual");
-      expect(visual.routing.engine).toBe("antigravity");
+      expect(visual.routing.engine).toBe("codex");
       expect(visual.readOnly).toBe(false);
     }
 

@@ -126,7 +126,7 @@ rl.on("line", async (line) => {
     });
     return;
   }
-  if (msg.method === "session/new") {
+  if (msg.method === "session/new" || msg.method === "session/load") {
     sessionCwd = msg.params?.cwd || sessionCwd;
     const mcp = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers[0] : null;
     if (mcp && Array.isArray(mcp.env)) {
@@ -138,7 +138,8 @@ rl.on("line", async (line) => {
       mcpSock = mcp.env.ANYPROJECTS_CONTROL_SOCK || null;
       mcpToken = mcp.env.ANYPROJECTS_CAP_TOKEN || null;
     }
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "p7-sess-" + process.pid } });
+    const sessionId = msg.method === "session/load" ? msg.params.sessionId : "p7-sess-" + process.pid;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
     return;
   }
   if (msg.method === "session/prompt") {
@@ -857,6 +858,8 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       port: 0,
       e2eeLanPort: 0,
       e2eeTunnelPort: 0,
+      // 初回の完了順に左右されず、PR 更新時に Worker B の session/load を通す。
+      maxIdleSessions: 0,
       prRunner,
       engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
     });
@@ -1064,13 +1067,14 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       expect(runGit(repoPath, ["show", `${prHead1}:app.js`])).toBe("export const value = 3;");
 
       // Subsequent turn on Worker B + re-verification + PR update preserves Worker A's app.js and skips `gh pr create`
-      await client.sendCommand("cmd-pb2", {
+      const promptAck = await client.sendCommand("cmd-pb2", {
         type: "SendPrompt",
         projectId: "proj-702",
         threadId: "wb-702",
         userMessageId: "mb-2",
         text: "EDIT_FILE:sibling.js=export const sib = 3;",
       });
+      expect(promptAck.t, JSON.stringify(promptAck)).toBe("command.ack");
       await waitFor(
         () =>
           server.mainDb

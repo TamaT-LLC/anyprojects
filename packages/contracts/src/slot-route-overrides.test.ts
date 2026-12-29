@@ -180,6 +180,105 @@ describe("slotRouteOverrides の経路解決", () => {
   });
 });
 
+describe('workClass: "perf"', () => {
+  const perf = (extra: Partial<ResolveWorkerRouteInput> = {}) =>
+    route({ workClass: "perf", ...extra });
+
+  it.each(ALL_ROUTING_PRESETS)("%s では既定の Worker にかかわらず Neon を優先する", (preset) => {
+    for (const engine of ALL_ENGINE_IDS) {
+      const { slots } = buildPresetPolicy(preset, engine);
+      expect(Object.isFrozen(slots.visual)).toBe(true);
+      expect(Object.isFrozen(slots.perf)).toBe(true);
+      expect(slots.perf).toEqual([
+        "perf-agy-neon",
+        "perf-agy",
+        "impl-codex-xhigh",
+        "impl-claude-high",
+      ]);
+      expect(perf({ preset, defaultWorkerEngine: engine })).toMatchObject({
+        ok: true,
+        readOnly: false,
+        routing: {
+          slot: "perf",
+          slotReason: "workClass:perf",
+          profileId: "perf-agy-neon",
+          engine: "antigravity",
+          model: "gemini-4-neon-high",
+          effort: "high",
+          family: "google",
+        },
+      });
+    }
+  });
+
+  it("Neon が一覧にないときは同じエンジンを使い、未導入なら Codex、Claude の順に試す", () => {
+    expect(perf({ advertisedModels: { antigravity: ["gemini-3-pro-high"] } })).toMatchObject({
+      routing: {
+        slot: "perf",
+        profileId: "perf-agy",
+        model: null,
+        skipped: [{ profileId: "perf-agy-neon", reason: "model_not_advertised" }],
+      },
+    });
+    expect(perf({ installedEngines: { antigravity: false } })).toMatchObject({
+      routing: { slot: "perf", profileId: "impl-codex-xhigh" },
+    });
+    expect(perf({ installedEngines: { antigravity: false, codex: false } })).toMatchObject({
+      routing: { slot: "perf", profileId: "impl-claude-high" },
+    });
+  });
+
+  it.each([
+    ["perf", "visual", "perf-agy"],
+    ["visual", "perf", "visual-claude-high"],
+  ] as const)(
+    "可用性エラー後の %s に %s を指定しても元の固定を維持する",
+    (heldSlot, workClass, profileId) => {
+      const input = {
+        workClass,
+        retryOf: { threadId: "t", heldSlot, failureKind: "availability" },
+        slotProfileOverrides: { perf: "perf-agy", visual: "visual-claude-high" },
+      } as const;
+      expect(route(input)).toMatchObject({
+        routing: { slot: heldSlot, slotReason: `retry_held:${heldSlot}`, profileId },
+      });
+      expect(route({ ...input, targetPaths: ["src/auth/login.ts"] })).toMatchObject({
+        routing: { slot: "implement_hard", slotReason: "path_rule:**/auth/**" },
+      });
+    },
+  );
+
+  it("可用性による再試行で perf を維持し、高リスクのパスと品質失敗では昇格する", () => {
+    const retry = { threadId: "t", heldSlot: "perf" } as const;
+    expect(route({ retryOf: { ...retry, failureKind: "availability" } })).toMatchObject({
+      routing: { slot: "perf", slotReason: "retry_held:perf" },
+    });
+    expect(perf({ retryOf: { ...retry, failureKind: "quality" } })).toMatchObject({
+      routing: { slot: "implement_hard", slotReason: "retry_quality_escalation" },
+    });
+    for (const path of [
+      "db/migrations/1.sql",
+      "src/auth/a.ts",
+      "src/security/b.ts",
+      "db/schema.ts",
+    ]) {
+      expect(
+        perf({ targetPaths: [path], slotRouteOverrides: { perf: strict(opus) } }),
+      ).toMatchObject({
+        routing: { slot: "implement_hard", slotReason: expect.stringMatching(/^path_rule:/) },
+      });
+    }
+  });
+
+  it("保存済みの visual-agy と perf の固定を独立して扱う", () => {
+    const pins = { slotProfileOverrides: { visual: "visual-agy", perf: "perf-agy" } };
+    expect(route({ ...pins, workClass: "visual" })).toMatchObject({
+      routing: { profileId: "visual-agy" },
+    });
+    expect(perf(pins)).toMatchObject({ routing: { profileId: "perf-agy" } });
+  });
+});
+
 describe('role: "chore"', () => {
   const chores = ["chore-grok-fast", "chore-codex-low", "chore-claude-low", "chore-agy"];
   const chore = (extra: Partial<ResolveWorkerRouteInput> = {}) =>
