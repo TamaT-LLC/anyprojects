@@ -13,8 +13,10 @@ import {
   type RepositoryVerificationSpec,
   type RoutingSlot,
 } from "@anyprojects/contracts";
+import { normalizeScopeHints, scopeHintsIntersect } from "./scope-hints.js";
 
 export type PlanValidationErrorCode =
+  | "PLAN_SCOPE_OVERLAP"
   | "PLAN_REQUIRES_VERIFIABLE_REPO"
   | "CONTRACT_STAGE_REQUIRES_VERIFICATION_COMMAND"
   | "MULTI_PARENT_DEPENDENCY_UNSUPPORTED_IN_V1"
@@ -356,12 +358,18 @@ export function validateExecutionPlanSpec(
           ? "review"
           : null;
 
+    const scopeHints = normalizeScopeHints(rawNode.scopeHints ?? []);
+    if (!scopeHints)
+      return fail(
+        "INVALID_PLAN_SPEC",
+        `Invalid scopeHints for "${nodeId}" (no traversal or controls, up to 16 patterns of 256 characters and 24 segments each).`,
+      );
     resolvedNodes.push({
       raw: rawNode,
       nodeId,
       repoId: resolvedRepoId,
       dependsOn: deps,
-      scopeHints: dedupeStrings(rawNode.scopeHints),
+      scopeHints,
       requestedSlot,
     });
   }
@@ -501,6 +509,7 @@ export function validateExecutionPlanSpec(
     }
   }
 
+  const ancestors = new Map<string, Set<string>>();
   let visitedCount = 0;
   let maxDepth = 0;
   while (queue.length > 0) {
@@ -511,6 +520,10 @@ export function validateExecutionPlanSpec(
       maxDepth = currentDepth;
     }
     for (const childId of childrenById.get(currentId) ?? []) {
+      const inherited = ancestors.get(childId) ?? new Set<string>();
+      inherited.add(currentId);
+      for (const id of ancestors.get(currentId) ?? []) inherited.add(id);
+      ancestors.set(childId, inherited);
       const nextDepth = currentDepth + 1;
       const existingDepth = depthById.get(childId) ?? 0;
       if (nextDepth > existingDepth) {
@@ -533,6 +546,44 @@ export function validateExecutionPlanSpec(
       "PLAN_DEPTH_EXCEEDED",
       `Execution plan dependency depth (${maxDepth}) exceeds MAX_PLAN_DEPTH (${MAX_PLAN_DEPTH}).`,
     );
+  }
+
+  for (const repoId of usedRepoIds) {
+    const shards = resolvedNodes.filter((n) => n.repoId === repoId && n.raw.stage === "implement");
+    if (!shards.some((n) => n.raw.review != null)) continue;
+    const coveringFanIn = resolvedNodes.some(
+      (n) =>
+        n.repoId === repoId &&
+        n.raw.stage === "audit" &&
+        n.dependsOn.length > 1 &&
+        shards.every((shard) => n.dependsOn.includes(shard.nodeId)),
+    );
+    const unreviewed = shards.find((n) => n.raw.review == null);
+    if (unreviewed && !coveringFanIn)
+      return fail(
+        "INVALID_PLAN_SPEC",
+        `All implement nodes in repository "${repoId}" require review without a covering fan-in audit (missing on "${unreviewed.nodeId}").`,
+      );
+    for (const [i, a] of shards.entries()) {
+      for (const b of shards.slice(i + 1)) {
+        if (ancestors.get(a.nodeId)?.has(b.nodeId) || ancestors.get(b.nodeId)?.has(a.nodeId))
+          continue;
+        if ((a.raw.review || b.raw.review) && (!a.scopeHints.length || !b.scopeHints.length))
+          return fail(
+            "INVALID_PLAN_SPEC",
+            `Parallel implement nodes "${a.nodeId}" and "${b.nodeId}" require non-empty scopeHints.`,
+          );
+        for (const left of a.scopeHints) {
+          for (const right of b.scopeHints) {
+            if (scopeHintsIntersect(left, right))
+              return fail(
+                "PLAN_SCOPE_OVERLAP",
+                `"${a.nodeId}" (${left}) overlaps "${b.nodeId}" (${right}).`,
+              );
+          }
+        }
+      }
+    }
   }
 
   const allowedRepoIds =
@@ -627,4 +678,17 @@ export function areAllActivePlanNodesVerified(nodes: readonly ExecutionPlanNode[
     }
   }
   return activeCount > 0;
+}
+
+export function isAutoIntegrationPlan(nodes: readonly ExecutionPlanNode[]): boolean {
+  const active = nodes.filter((n) => n.status !== "cancelled");
+  const shards = active.filter((n) => n.stage === "implement");
+  return (
+    !isMultiRepoExecutionPlan(active) &&
+    shards.length >= 2 &&
+    shards.every((shard) =>
+      active.some((n) => n.stage === "audit" && n.synthesizedForNodeId === shard.nodeId),
+    ) &&
+    !active.some((n) => n.stage === "audit" && n.dependsOn.length > 1)
+  );
 }

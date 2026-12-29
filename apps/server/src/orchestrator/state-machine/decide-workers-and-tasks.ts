@@ -23,6 +23,7 @@ import {
   getRepoVerificationSpec,
   resolveThreadTrustLevel,
 } from "../evidence.js";
+import { isAutoIntegrationPlan } from "../execution-plan.js";
 import { maybeEmitArenaReadyEvent, maybeReopenReadyArenaForThread } from "./adoption.js";
 import { finalizeDecision } from "./apply-events.js";
 import { generatedAudit, runningGeneratedAudit, stopUnfinishedReview } from "./review-baton.js";
@@ -629,7 +630,9 @@ export function decideRecordWorkerFinished(
   const planNode = findPlanNode(state, worker.planId, worker.planNodeId);
   const silentFinish =
     command.status === "done" &&
-    (planNode?.synthesizedForNodeId != null || generatedAudit(state, planNode) != null);
+    ((worker.planId && isAutoIntegrationPlan(state.executionPlanNodes[worker.planId] ?? [])) ||
+      planNode?.synthesizedForNodeId != null ||
+      generatedAudit(state, planNode) != null);
   if (coord && !deferForVerification && !silentFinish) {
     const isBtw = worker.origin === "btw";
     const inboxKind: InboxItemKind =

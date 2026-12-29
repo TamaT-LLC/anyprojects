@@ -2,7 +2,7 @@ import type {
   IntegrationTrainAdoptMemberInput,
   IntegrationTrainMemberInput,
 } from "../../git/integration-train.js";
-import { resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
+import { isAutoIntegrationTrain, resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import type { ApprovedVerificationSnapshot } from "../../verification/runner.js";
 import type { ExecutedCommandResult } from "../command-queue.js";
@@ -105,7 +105,9 @@ async function executeIntegrationTrainRun(
 
   for (const threadId of threadIds) {
     const thread = state.threads[threadId];
-    if (!thread?.latestCheckpointRef) {
+    const existingMember = existingTrain.members.find((m) => m.threadId === threadId);
+    const fromPlan = existingTrain.planId != null;
+    if (!thread || (!thread.latestCheckpointRef && !fromPlan)) {
       await runtime.commandQueue
         .enqueue({
           source: "runtime",
@@ -136,14 +138,21 @@ async function executeIntegrationTrainRun(
       thread.planId && thread.planNodeId
         ? state.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
         : undefined;
-    const existingMember = existingTrain.members.find((m) => m.threadId === threadId);
-    const { verificationRun } = resolveVerificationGateContext(
-      runtime,
-      threadId,
-      repoId,
-      existingMember?.verificationRunId ?? planNode?.verifiedRunId ?? null,
-    );
-    if (!verificationRun) {
+    const pinnedId = fromPlan ? existingMember?.verificationRunId : null;
+    const verificationRun = pinnedId
+      ? (runtime.mainDb.getVerificationRun(pinnedId) ?? state.verificationRuns[pinnedId])
+      : resolveVerificationGateContext(
+          runtime,
+          threadId,
+          repoId,
+          existingMember?.verificationRunId ?? planNode?.verifiedRunId ?? null,
+        ).verificationRun;
+    const checkpointRef = fromPlan
+      ? (existingMember?.checkpointRef ??
+        verificationRun?.checkpointRef ??
+        thread.latestCheckpointRef)
+      : thread.latestCheckpointRef;
+    if (!verificationRun || !checkpointRef) {
       await runtime.commandQueue
         .enqueue({
           source: "runtime",
@@ -165,7 +174,7 @@ async function executeIntegrationTrainRun(
     }
     members.push({
       threadId,
-      checkpointRef: thread.latestCheckpointRef,
+      checkpointRef,
       headTreeHash: verificationRun.headTreeHash ?? null,
       worktreePath: worktree?.worktreePath ?? null,
       nodeId: thread.planNodeId ?? null,
@@ -278,6 +287,15 @@ async function executeIntegrationTrainRun(
       return;
     }
 
+    // Base がキュー投入後に進んだ場合は、古い構成での失敗を通知する前に各シャードを追従させる。
+    if (
+      isAutoIntegrationTrain(state, existingTrain) &&
+      effectiveBaseTarget === "local" &&
+      verifyRes.errorKind === "stale_base" &&
+      verifyRes.baseSha
+    ) {
+      await observeRepositoryLocalBase(runtime, projectId, repoId, baseBranch, verifyRes.baseSha);
+    }
     const mappedStatus = verifyRes.status === "conflict" ? "unmergeable" : verifyRes.status;
     const recordedTrain: IntegrationTrain = {
       ...existingTrain,

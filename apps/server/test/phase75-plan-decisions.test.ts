@@ -16,7 +16,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventSink, JournalDb, MainDb } from "../src/db/index.js";
 import type { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
-import { validateExecutionPlanSpec } from "../src/orchestrator/execution-plan.js";
+import {
+  isAutoIntegrationPlan,
+  validateExecutionPlanSpec,
+} from "../src/orchestrator/execution-plan.js";
 import {
   createEmptyOrchestratorState,
   decide,
@@ -1494,6 +1497,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           stage: "implement",
           title: "Implement feature",
           prompt: "Make contract tests pass",
+          scopeHints: ["src"],
           dependsOn: ["contract-1"],
           lockUpstreamTests: true,
         },
@@ -1515,6 +1519,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           arguments: {
             title: "Feature A",
             goal: "Ship Feature A safely",
+            planVersion: 2,
             template: "contract_separated",
             nodesJson: JSON.stringify(nodes),
           },
@@ -1744,7 +1749,15 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
                 stage: "implement",
                 title: "Extra",
                 prompt: "Extra work",
+                scopeHints: ["extra"],
                 review: { maxRounds: 3 },
+              },
+              {
+                nodeId: "covering",
+                stage: "audit",
+                title: "統合監査",
+                prompt: "統合監査",
+                dependsOn: ["impl-1", "extra-1"],
               },
             ]),
           },
@@ -4107,7 +4120,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       state = result.nextState;
       return result;
     };
-    const audit = () => state.executionPlanNodes[planId]?.find((n) => n.stage === "audit");
+    const audit = () =>
+      state.executionPlanNodes[planId]?.find(
+        (n) => n.nodeId === (reviewSpec ? "a__audit" : "audit"),
+      );
     const parents = fanIn ? ["a", "b"] : ["a"];
     const roots = [...parents, ...siblings];
     step({
@@ -4125,7 +4141,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
           stage: "implement" as const,
           title: nodeId,
           prompt: nodeId,
-          ...(reviewSpec && nodeId === "a" ? { review: reviewSpec } : {}),
+          ...(reviewSpec ? { scopeHints: [nodeId], review: reviewSpec } : {}),
         })),
         ...(reviewSpec
           ? []
@@ -4340,6 +4356,84 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     }
   });
 
+  it("並列 scopeHints の交差だけを拒否し、相対パス正規化と推移的な直列依存を扱う", () => {
+    const { state } = seedProject(makeSeqIds("scope"), { withContractCmd: true });
+    const validate = (...nodes: ExecutionPlanNodeInput[]) =>
+      validateExecutionPlanSpec({
+        projectId: "proj-1",
+        planId: "p",
+        nodes,
+        primaryRepoId: "repo-1",
+        repositories: state.repositories,
+        verificationSpecs: state.verificationSpecs,
+      });
+    const a = {
+      nodeId: "left",
+      title: "左",
+      prompt: "左",
+      stage: "implement" as const,
+      scopeHints: ["./apps/web"],
+    };
+    const b = { ...a, nodeId: "right", scopeHints: ["/apps/server/"] };
+    expect(validate(a, { ...b, scopeHints: ["apps/web/shared"] }).ok).toBe(true);
+    expect(validate({ ...a, review: {} }, b)).toMatchObject({ code: "INVALID_PLAN_SPEC" });
+    expect(validate({ ...a, review: {} }, { ...b, review: {}, scopeHints: [" "] })).toMatchObject({
+      code: "INVALID_PLAN_SPEC",
+    });
+    const hints = Array.from({ length: 16 }, (_, i) => `p${i}`);
+    const segments = Array(24).fill("a").join("/");
+    expect(validate({ ...a, scopeHints: hints }).ok).toBe(true);
+    expect(validate({ ...a, scopeHints: [...hints, "p0"] })).toMatchObject({
+      code: "INVALID_PLAN_SPEC",
+    });
+    expect(validate({ ...a, scopeHints: ["x".repeat(256), segments] }).ok).toBe(true);
+    for (const hint of ["src/../secret", "..", "src\0x", "src\n", "x".repeat(257), `${segments}/b`])
+      expect(validate({ ...a, scopeHints: [hint] })).toMatchObject({ code: "INVALID_PLAN_SPEC" });
+    for (const [left, right] of [
+      ["apps/web/**/*.tsx", "apps/web/src/**"],
+      ["apps/web", "apps/web/x"],
+      ["a/**/b", "a/b"],
+      ["a/?/x", "a/*/x"],
+      ["a**z", "ab/**/z"],
+      ["a**/b", "ab/x/b"],
+      ["a/**/x*.ts", "a/b/*y.ts"],
+    ] as const) {
+      const r = validate(
+        { ...a, review: {}, scopeHints: [left] },
+        { ...b, review: {}, scopeHints: [right] },
+      );
+      expect(r).toMatchObject({ code: "PLAN_SCOPE_OVERLAP" });
+      if (!r.ok)
+        for (const token of ["left", "right", left, right]) expect(r.message).toContain(token);
+    }
+    for (const [left, right] of [
+      ["a/*/x", "a/?"],
+      ["a**/b", "a?"],
+      ["apps/web", "apps/web2"],
+      ["a/b\u2028c", "a/bc"],
+      ["a/*.ts", "a/**/*.tsx"],
+      ["a/*", "a/*/b"],
+      ["a/?", "a/xy"],
+      ["a/**/b", "a/?b"],
+    ] as const) {
+      expect(
+        validate(
+          { ...a, review: {}, scopeHints: [left] },
+          { ...b, review: {}, scopeHints: [right] },
+        ).ok,
+      ).toBe(true);
+    }
+    expect(validate({ ...a, review: {} }, { ...b, review: {} })).toMatchObject({
+      ok: true,
+      nodes: [{ scopeHints: ["apps/web"] }, { scopeHints: ["apps/server/**"] }, {}, {}],
+    });
+    const mid = { ...a, nodeId: "mid", dependsOn: ["left"] };
+    const last = { ...a, nodeId: "last", dependsOn: ["mid"] };
+    expect(validate({ ...mid, review: {} }, { ...a, review: {} }).ok).toBe(true);
+    expect(validate(last, mid, a).ok).toBe(true);
+    expect(validate({ ...a, stage: "contract" }, mid, last).ok).toBe(true);
+  });
+
   it("review を合成してから総数・深さを検査し、手動監査の二重指定を拒否する", () => {
     const { state } = seedProject(makeSeqIds("expand"), { withContractCmd: true });
     const validate = (nodes: ExecutionPlanNodeInput[]) =>
@@ -4358,12 +4452,15 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       title: "実装",
       prompt: "実装",
       dependsOn: ["root"],
+      scopeHints: [`src/s${i}`],
       review: {},
     }));
     const result = validate([root, ...shards]);
     expect(result).toMatchObject({ ok: true, maxDepth: 3 });
     if (!result.ok) throw new Error(result.message);
     expect(result.nodes).toHaveLength(13);
+    expect(isAutoIntegrationPlan(result.nodes)).toBe(true);
+    expect(isAutoIntegrationPlan(result.nodes.filter((n) => n.nodeId !== "s0__audit"))).toBe(false);
     expect(result.nodes[7]).toMatchObject({
       nodeId: "s0__audit",
       stage: "audit",
@@ -4375,8 +4472,12 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       rejectedHeadTreeHashes: [],
     });
     expect(
-      validate([...shards, root, { ...root, nodeId: "other", stage: "implement" }]),
-    ).toMatchObject({ ok: true });
+      validate([
+        ...shards,
+        root,
+        { ...root, nodeId: "other", stage: "implement", scopeHints: ["other"] },
+      ]),
+    ).toMatchObject({ code: "INVALID_PLAN_SPEC" });
     expect(
       validate([root, ...shards, { ...root, nodeId: "other", stage: "implement", review: {} }]),
     ).toMatchObject({ code: "PLAN_NODE_LIMIT_EXCEEDED" });
@@ -4440,8 +4541,12 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       stage: "implement" as const,
       title: "追加",
       prompt: "追加",
+      scopeHints: ["extra"],
       review: { maxRounds: 1 },
     };
+    expect(() => patch(1, "overlap", [{ ...extra, scopeHints: ["a/**"] }], [])).toThrow(
+      /PLAN_SCOPE_OVERLAP/,
+    );
     expect(patch(1, "add", [extra], [])?.addNodes[0]?.review).toEqual({ maxRounds: 1 });
     expect(
       t.state.executionPlanNodes[planId]?.find((n) => n.nodeId === "extra__audit"),
@@ -4462,6 +4567,398 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     expect(turns).toHaveLength(1);
     return must(turns[0], "開始ターン").payload;
   }
+  it("合成監査のない従来 Plan では範囲外パスが証跡にあっても採用を妨げない", () => {
+    const t = setupRunningAudit(false, ["b"]);
+    const { projectId, planId } = t;
+    const b = t.root("b");
+    const done = t.complete(b, "cp-b");
+    const { runId } = must(
+      findOutboxEffects(done.outboxEffects, "RUN_VERIFICATION")[0],
+      "検証",
+    ).payload;
+    const result = t.step({
+      type: "RecordVerificationResult",
+      projectId,
+      repoId: "repo-1",
+      threadId: b.threadId,
+      runId,
+      status: "passed",
+      baseSha: "base",
+      headTreeHash: "head-b",
+      mergedTreeHash: "tree-b",
+      testDelta: { ...EMPTY_TEST_DELTA_SUMMARY, outOfScopePaths: ["x", "y"] },
+    });
+    t.reload();
+    expect(result.outboxEffects).toHaveLength(0);
+    expect(t.state.executionPlans[planId]?.status).toBe("running");
+    expect(t.state.verificationRuns[runId]?.adoptable).toBe(true);
+    expect(Object.values(t.state.decisions).filter((d) => d.status === "pending")).toEqual([
+      expect.objectContaining({ kind: "adopt", threadId: b.threadId }),
+    ]);
+  });
+
+  function autoTrainFixture() {
+    const t = setupRunningAudit(false, ["b"], {});
+    const { projectId, planId, step } = t;
+    const first = t.review(t.threadId, "old", "approve");
+    expect(first.outboxEffects).toHaveLength(0);
+    expect(Object.values(t.state.decisions).filter((d) => d.kind === "adopt")).toHaveLength(0);
+    expect(Object.values(t.state.inboxItems)).toHaveLength(0);
+    step({ type: "CompleteTurn", projectId, threadId: t.threadId, turnId: t.turnId });
+    const b = t.root("b");
+    const approveB = (worker: typeof b, version: string, restoreCompleted = false) => {
+      const reviewer = onlyStart(t.pass(t.complete(worker, `cp-${version}`), version));
+      step({
+        type: "DispatchTurn",
+        projectId,
+        threadId: reviewer.threadId,
+        turnId: reviewer.turnId,
+        engineSessionId: null,
+      });
+      if (restoreCompleted)
+        Object.assign(must(t.state.executionPlans[planId], "旧 Plan"), { status: "completed" });
+      const accepted = step({
+        type: "RecordReviewVerdict",
+        projectId,
+        verdictId: `approve-${version}`,
+        reviewerThreadId: reviewer.threadId,
+        targetThreadId: b.threadId,
+        targetTreeHash: `merged-${version}`,
+        verdict: "approve",
+        independence: "independent",
+        reviewerFamily: must(t.state.threads[reviewer.threadId]?.routing, "routing").family,
+        findings: [],
+        summary: "承認",
+      });
+      step({
+        type: "CompleteTurn",
+        projectId,
+        threadId: reviewer.threadId,
+        turnId: reviewer.turnId,
+      });
+      expect(accepted.outboxEffects.map((e) => e.effectType)).toEqual(["RUN_INTEGRATION_TRAIN"]);
+      const effect = must(
+        findOutboxEffects(accepted.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+        "自動統合",
+      );
+      return must(t.state.integrationTrains[effect.payload.trainId], "自動統合");
+    };
+    const train = approveB(b, "b");
+    expect(train).toMatchObject({
+      targetNodeId: null,
+      planId,
+      status: "queued",
+      members: [
+        { nodeId: "a", checkpointRef: "cp-old", headTreeHash: "head-old" },
+        { nodeId: "b", checkpointRef: "cp-b", headTreeHash: "head-b" },
+      ],
+    });
+    expect(t.state.executionPlans[planId]?.status).toBe("running");
+    expect(Object.values(t.state.inboxItems)).toHaveLength(0);
+    const passTrain = (target: typeof train) =>
+      step({
+        type: "RecordIntegrationTrain",
+        projectId,
+        train: {
+          ...target,
+          status: "passed",
+          adoptable: true,
+          combinedTreeHash: "combined",
+          verifiedCommitSha: "combined-sha",
+        },
+      });
+    return { t, train, passTrain, approveB };
+  }
+
+  it.each(["SendPrompt", "SteerWorker"] as const)(
+    "採用待ちの2番目のシャードを %s で更新し、再監査後に一度だけ再統合する",
+    (mode) => {
+      const { t, train, passTrain, approveB } = autoTrainFixture();
+      passTrain(train);
+      const old = t.pendingAdopt();
+      const worker = t.root("b");
+      expect(old.threadId).not.toBe(worker.threadId);
+      const start =
+        mode === "SendPrompt"
+          ? t.send(worker.threadId)
+          : t.step({
+              type: "SteerWorker",
+              projectId: t.projectId,
+              workerThreadId: worker.threadId,
+              turnId: "new-turn",
+              userMessageId: "new-message",
+              feedbackPrompt: "更新",
+            });
+      t.reload();
+      expect(t.state.decisions[old.id]?.status).toBe("superseded");
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+      const next = approveB(onlyStart(start), "updated");
+      expect(next.id).not.toBe(train.id);
+      expect(next.members[1]?.checkpointRef).toBe("cp-updated");
+      expect(
+        passTrain(next).events.filter((e) => e.eventType === "InboxItemEnqueued"),
+      ).toHaveLength(1);
+      expect(
+        Object.values(t.state.decisions).filter(
+          (d) => d.kind === "adopt" && d.status === "pending",
+        ),
+      ).toEqual([expect.objectContaining({ sourceRefId: next.id })]);
+      expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+    },
+  );
+
+  it.each([false, true])(
+    "合流中・採用待ちに元の監査担当が承認を撤回する（採用待ち=%s）",
+    (pending) => {
+      const { t, train, passTrain, approveB } = autoTrainFixture();
+      if (pending) passTrain(train);
+      const old = pending ? t.pendingAdopt() : undefined;
+      const reviewer = must(
+        t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b__audit")
+          ?.assignedThreadId,
+        "監査担当",
+      );
+      const reject = t.step({
+        type: "RecordReviewVerdict",
+        projectId: t.projectId,
+        verdictId: "retracted-b",
+        reviewerThreadId: reviewer,
+        targetThreadId: t.root("b").threadId,
+        targetTreeHash: "merged-b",
+        verdict: "request_changes",
+        independence: "independent",
+        reviewerFamily: must(t.state.threads[reviewer]?.routing, "routing").family,
+        findings: [],
+        summary: "修正依頼",
+      });
+      if (old) {
+        expect(t.state.decisions[old.id]?.status).toBe("superseded");
+        expect(reject.events).toContainEqual(
+          expect.objectContaining({
+            eventType: "DecisionInvalidated",
+            payload: expect.objectContaining({
+              decisionId: old.id,
+              reason: "review_requested_changes",
+            }),
+          }),
+        );
+      } else {
+        expect(t.state.integrationTrains[train.id]?.status).toBe("cancelled");
+        expect(passTrain(train).events).toHaveLength(0);
+      }
+      t.reload();
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+      expect(
+        t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b__audit"),
+      ).toMatchObject({ status: "pending", reviewRepairRemaining: 1 });
+      expect(reject.events.some((e) => e.eventType === "InboxItemEnqueued")).toBe(false);
+      const repair = onlyStart(reject);
+      expect(repair.threadId).toBe(t.root("b").threadId);
+      const next = approveB(repair, "repaired");
+      passTrain(next);
+      expect(t.pendingAdopt().sourceRefId).toBe(next.id);
+    },
+  );
+
+  it("旧版で completed のまま再監査が進んだ場合も変更後のメンバーで統合する", () => {
+    const { t, train, passTrain, approveB } = autoTrainFixture();
+    passTrain(train);
+    const next = approveB(onlyStart(t.send(t.root("b").threadId)), "restored", true);
+    expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+    passTrain(next);
+    expect(t.pendingAdopt().sourceRefId).toBe(next.id);
+  });
+
+  it("残り0回の承認撤回は採用判断を取り消し、1件だけ停止を通知する", () => {
+    const { t, train, passTrain } = autoTrainFixture();
+    passTrain(train);
+    const old = t.pendingAdopt();
+    Object.assign(must(t.audit(), "監査"), { reviewRepairRemaining: 0 });
+    const stopped = t.review(t.threadId, "old", "request_changes");
+    expect(stopped.outboxEffects).toHaveLength(0);
+    expect(stopped.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(1);
+    expect(t.state.decisions[old.id]?.status).toBe("superseded");
+    expect(t.state.executionPlans[t.planId]?.status).toBe("blocked");
+    expect(Object.values(t.state.decisions).filter((d) => d.status === "pending")).toEqual([
+      expect.objectContaining({ kind: "repair_exhausted", reason: "review_repair_exhausted" }),
+    ]);
+  });
+
+  it("監査対象の差し替えと採用済み Train の承認撤回を拒否する", () => {
+    const { t, train, passTrain } = autoTrainFixture();
+    passTrain(train);
+    expect(() => t.review(t.threadId, "other", "request_changes")).toThrow(/different merged tree/);
+    const decision = t.pendingAdopt();
+    t.step({
+      type: "FinalizeIntegrationTrainAdoption",
+      projectId: t.projectId,
+      trainId: train.id,
+      strategy: "merge",
+      adoptedCommit: "landed",
+      mergedIntoBranch: "main",
+      decisionResolution: { decisionId: decision.id, optionId: "merge" },
+    });
+    expect(() => t.review(t.threadId, "old", "request_changes")).toThrow(/pending adoption/);
+    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+  });
+
+  it("採用待ちの先頭・後続どちらの手動検証でも旧判断を一度だけ失効させる", () => {
+    for (const id of ["a", "b"]) {
+      const { t, train, passTrain } = autoTrainFixture();
+      passTrain(train);
+      const old = t.pendingAdopt();
+      const result = t.step({
+        type: "RunVerification",
+        projectId: t.projectId,
+        threadId: t.root(id).threadId,
+        repoId: "repo-1",
+      });
+      expect(
+        result.events.filter(
+          (e) => e.eventType === "DecisionInvalidated" && e.payload.decisionId === old.id,
+        ),
+      ).toHaveLength(1);
+      expect(t.state.decisions[old.id]?.status).toBe("superseded");
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+    }
+  });
+
+  it.each(["unmergeable", "failed", "error"] as const)(
+    "自動統合 %s 後の Steer で対象だけを再監査・再統合する",
+    (status) => {
+      const { t, train, passTrain, approveB } = autoTrainFixture();
+      const { step, projectId, planId } = t;
+      const conflictingThreadId = t.root("b").threadId;
+      const failed = step({
+        type: "RecordIntegrationTrain",
+        projectId,
+        train: { ...train, status, conflictingThreadId },
+      });
+      expect(failed.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(1);
+      t.reload();
+      expect(t.state.executionPlans[planId]?.status).toBe("blocked");
+      const halt = must(
+        Object.values(t.state.decisions).find((d) => d.kind === "repair_exhausted"),
+        "統合停止",
+      );
+      expect(halt).toMatchObject({
+        threadId: conflictingThreadId,
+        reason:
+          status === "unmergeable" ? "integration_train_conflict" : "integration_train_failed",
+      });
+      const repair = onlyStart(
+        step({
+          type: "ResolveDecision",
+          projectId,
+          decisionId: halt.id,
+          optionId: "steer",
+          responseNote: "修正",
+        }),
+      );
+      expect(t.state.executionPlans[planId]?.status).toBe("running");
+      expect(
+        t.state.executionPlanNodes[planId]?.find((n) => n.nodeId === "b__audit"),
+      ).toMatchObject({
+        status: "pending",
+        assignedThreadId: null,
+        verifiedRunId: null,
+        reviewRepairRemaining: 2,
+      });
+      const next = approveB(repair, "fixed");
+      expect(next.id).not.toBe(train.id);
+      expect(next.members[1]?.checkpointRef).toBe("cp-fixed");
+      expect(
+        passTrain(next).events.filter((e) => e.eventType === "InboxItemEnqueued"),
+      ).toHaveLength(1);
+      expect(t.pendingAdopt().sourceRefId).toBe(next.id);
+      expect(t.state.executionPlans[planId]?.status).toBe("completed");
+    },
+  );
+
+  it("自動統合中の再起動では停止を通知し、人間の再試行で固定メンバーのまま再開する", () => {
+    const { t, train, passTrain } = autoTrainFixture();
+    const { step, projectId, planId } = t;
+    t.reload();
+    const interrupted = step({
+      type: "InterruptInflightVerifications",
+      projectId,
+      runIds: [],
+      trainIds: [train.id],
+      reason: "daemon_restarted",
+    });
+    expect(interrupted.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(1);
+    expect(t.state.executionPlans[planId]?.status).toBe("blocked");
+    const halt = must(
+      Object.values(t.state.decisions).find((d) => d.kind === "repair_exhausted"),
+      "停止",
+    );
+    const retry = step({
+      type: "ResolveDecision",
+      projectId,
+      decisionId: halt.id,
+      optionId: "retry_verification",
+    });
+    const effect = must(
+      findOutboxEffects(retry.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+      "再試行",
+    );
+    const next = must(t.state.integrationTrains[effect.payload.trainId], "再統合");
+    expect(next.members).toEqual(train.members);
+    expect(t.state.executionPlans[planId]?.status).toBe("running");
+    passTrain(next);
+    expect(t.pendingAdopt().sourceRefId).toBe(next.id);
+  });
+
+  it.each([false, true])(
+    "ローカル Base 進行で全承認を引き継ぎ新たな統合だけを採用可能にする (承認待ち=%s)",
+    (pending) => {
+      const { t, train, passTrain } = autoTrainFixture();
+      if (pending) passTrain(train);
+      const tasks = t.advance("next");
+      expect(tasks).toHaveLength(2);
+      if (!pending) passTrain(train);
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+      expect(
+        Object.values(t.state.decisions).filter(
+          (d) => d.kind === "adopt" && d.status === "pending",
+        ),
+      ).toHaveLength(0);
+      for (const [i, task] of tasks.entries()) {
+        const { threadId, runId } = task.payload;
+        const version = threadId === t.targetThreadId ? "old" : "b";
+        const r = t.step({
+          type: "RecordVerificationResult",
+          projectId: t.projectId,
+          repoId: "repo-1",
+          runId,
+          threadId,
+          status: "passed",
+          baseSha: "next",
+          sandboxMode: "os_sandbox",
+          headTreeHash: `head-${version}`,
+          mergedTreeHash: `next-${version}`,
+          verifiedCommitSha: `sha-next-${version}`,
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        });
+        expect(r.outboxEffects.map((e) => e.effectType)).toEqual(
+          i === 0 ? [] : ["RUN_INTEGRATION_TRAIN"],
+        );
+        expect(r.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(0);
+      }
+      const next = must(
+        Object.values(t.state.integrationTrains).find((tr) => tr.baseSha === "next"),
+        "新しい統合",
+      );
+      passTrain(next);
+      expect(t.pendingAdopt()).toMatchObject({
+        sourceRefId: next.id,
+        evidence: { baseSha: "next" },
+      });
+      expect(passTrain(next).events).toHaveLength(0);
+      expect(Object.values(t.state.reviewVerdicts)).toHaveLength(2);
+    },
+  );
+
   function reject(
     t: AuditFixture,
     version: string,

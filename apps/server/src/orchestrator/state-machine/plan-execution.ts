@@ -26,6 +26,7 @@ import {
   emitInvalidateDecision,
   emitUpsertDecisionEvent,
   findPendingDecisionBySourceRef,
+  findPendingDecisionsByThreadAndKind,
   findPlanNode,
   getRepoVerificationSpec,
   hasInflightVerificationForThread,
@@ -34,6 +35,7 @@ import {
 } from "../evidence.js";
 import {
   areAllActivePlanNodesVerified,
+  isAutoIntegrationPlan,
   isMultiRepoExecutionPlan,
   validateExecutionPlanSpec,
 } from "../execution-plan.js";
@@ -758,25 +760,55 @@ export function spawnPlanNodeWorker(
   return applyEventsToState(workingState, spawnedEvents);
 }
 
-export function queueIntegrationTrainForPlanAuditNode(
+export function queuePlanIntegrationTrain(
   workingState: OrchestratorState,
   ctx: DecisionContext,
   projectId: string,
   plan: ExecutionPlan,
-  auditNode: ExecutionPlanNode,
+  auditNode: ExecutionPlanNode | null,
   events: DomainEvent[],
   outboxEffects: OutboxEffect[],
 ): OrchestratorState {
   const nodes = workingState.executionPlanNodes[plan.id] ?? [];
   const nodeById = new Map(nodes.map((n) => [n.nodeId, n]));
+  // 自動統合では監査ノードを追加せず、同じ深さでは定義順を保つ。
+  const depth = (n: ExecutionPlanNode): number => {
+    const parent = n.dependsOn[0] && nodeById.get(n.dependsOn[0]);
+    return parent ? depth(parent) + 1 : 0;
+  };
+  const deps =
+    auditNode?.dependsOn ??
+    nodes
+      .filter((n) => n.stage === "implement" && n.status !== "cancelled")
+      .sort((a, b) => depth(a) - depth(b))
+      .map((n) => n.nodeId);
+  const repoId = auditNode?.repoId ?? nodes.find((n) => n.status !== "cancelled")?.repoId;
+  if (!repoId) return workingState;
+  const targetNodeId = auditNode?.nodeId ?? null;
+  const repo = workingState.repositories[repoId];
+  const spec = getRepoVerificationSpec(workingState, repoId);
+  const observed = workingState.repoBaseShaByRepoId[repoId];
   const members: IntegrationTrainMember[] = [];
-  for (const depId of auditNode.dependsOn) {
+  for (const depId of deps) {
     const dep = nodeById.get(depId);
     if (dep?.status !== "verified" || !dep.assignedThreadId) {
       return workingState;
     }
     const depThread = workingState.threads[dep.assignedThreadId];
     const depRun = dep.verifiedRunId ? workingState.verificationRuns[dep.verifiedRunId] : undefined;
+    if (
+      !auditNode &&
+      (!depRun?.adoptable ||
+        !depRun.headTreeHash ||
+        !depRun.checkpointRef ||
+        depRun.status !== "passed" ||
+        depRun.requestedScope !== "full_adoptable" ||
+        depRun.threadId !== dep.assignedThreadId ||
+        depRun.specHash !== spec?.specHash ||
+        !depRun.baseSha ||
+        depRun.baseSha !== (observed ?? members[0]?.baseSha ?? depRun.baseSha))
+    )
+      return workingState;
     const checkpointRef = depRun?.checkpointRef ?? depThread?.latestCheckpointRef ?? null;
     if (!checkpointRef) {
       return workingState;
@@ -791,38 +823,69 @@ export function queueIntegrationTrainForPlanAuditNode(
     });
   }
 
-  // Avoid duplicate in-flight or already-matching passed train for the same member runs
-  const memberSignature = members
-    .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
-    .join("|");
-  for (const train of Object.values(workingState.integrationTrains)) {
-    if (
-      train.projectId === projectId &&
-      train.planId === plan.id &&
-      train.targetNodeId === auditNode.nodeId &&
-      (train.status === "queued" || train.status === "running" || train.status === "passed")
-    ) {
-      const sig = train.members
-        .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
-        .join("|");
-      if (sig === memberSignature) {
-        return workingState;
-      }
+  const baseSha = members[0]?.baseSha ?? observed ?? null;
+  const existing = Object.values(workingState.integrationTrains).filter(
+    (t) => t.projectId === projectId && t.planId === plan.id && t.targetNodeId === targetNodeId,
+  );
+  // 再読込でノードの順序が変わっても同じ検証・チェックポイントの組は再投入しない。
+  const matching = existing.filter(
+    (t) =>
+      t.members.length === members.length &&
+      members.every((m) =>
+        t.members.some(
+          (other) =>
+            other.threadId === m.threadId &&
+            other.verificationRunId === m.verificationRunId &&
+            other.checkpointRef === m.checkpointRef,
+        ),
+      ) &&
+      (auditNode ||
+        t.status === "adopted" ||
+        (t.baseSha === baseSha && t.specHash === spec?.specHash)),
+  );
+  if (
+    matching.some(
+      (t) =>
+        (t.status === "passed" && (auditNode || t.adoptable)) ||
+        (!auditNode && t.status === "adopted"),
+    )
+  )
+    return workingState;
+
+  const trainEvents: DomainEvent[] = [];
+  if (!auditNode) {
+    // 旧版で completed のまま残った Plan も、現在のメンバー全員の承認が揃えば再開する。
+    if (plan.status === "completed") {
+      const first = nodeById.get(deps[0] ?? "");
+      if (first) trainEvents.push(reviewNodeUpdate(ctx, projectId, first, "running"));
+    }
+    for (const old of existing) {
+      const pending = findPendingDecisionBySourceRef(workingState, "adopt", old.id);
+      if (pending)
+        emitInvalidateDecision(
+          ctx,
+          pending,
+          "superseded",
+          "superseded_by_reverification",
+          trainEvents,
+        );
     }
   }
+  if (matching.some((t) => t.status === "queued" || t.status === "running")) {
+    events.push(...trainEvents);
+    return applyEventsToState(workingState, trainEvents);
+  }
 
-  const repo = workingState.repositories[auditNode.repoId];
-  const spec = getRepoVerificationSpec(workingState, auditNode.repoId);
   const trainId = ctx.nextId();
   const train: IntegrationTrain = {
     id: trainId,
     projectId,
-    repoId: auditNode.repoId,
+    repoId,
     planId: plan.id,
-    targetNodeId: auditNode.nodeId,
+    targetNodeId,
     members,
     baseRef: repo ? `refs/heads/${repo.defaultBaseBranch}` : null,
-    baseSha: members[0]?.baseSha ?? workingState.repoBaseShaByRepoId[auditNode.repoId] ?? null,
+    baseSha,
     combinedTreeHash: null,
     verifiedCommitSha: null,
     verificationRunId: null,
@@ -837,23 +900,23 @@ export function queueIntegrationTrainForPlanAuditNode(
     updatedAt: ctx.now,
   };
 
-  const trainEvents: DomainEvent[] = [
-    {
+  trainEvents.push({
+    eventId: ctx.nextId(),
+    projectId,
+    repoId,
+    aggregateKind: "verification",
+    aggregateId: trainId,
+    eventType: "IntegrationTrainUpdated",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: { train },
+  });
+  if (auditNode)
+    trainEvents.push({
       eventId: ctx.nextId(),
       projectId,
-      repoId: auditNode.repoId,
-      aggregateKind: "verification",
-      aggregateId: trainId,
-      eventType: "IntegrationTrainUpdated",
-      eventVersion: 1,
-      commandId: ctx.commandId,
-      createdAt: ctx.now,
-      payload: { train },
-    },
-    {
-      eventId: ctx.nextId(),
-      projectId,
-      repoId: auditNode.repoId,
+      repoId,
       aggregateKind: "plan",
       aggregateId: plan.id,
       eventType: "ExecutionPlanNodeUpdated",
@@ -873,8 +936,7 @@ export function queueIntegrationTrainForPlanAuditNode(
           ? { planStatus: "running" as const }
           : {}),
       },
-    },
-  ];
+    });
 
   outboxEffects.push({
     id: ctx.nextId(),
@@ -883,10 +945,10 @@ export function queueIntegrationTrainForPlanAuditNode(
     idempotencyClass: "at-most-once",
     payload: {
       trainId,
-      repoId: auditNode.repoId,
+      repoId,
       threadIds: members.map((m) => m.threadId),
       planId: plan.id,
-      targetNodeId: auditNode.nodeId,
+      targetNodeId,
     },
   });
 
@@ -1107,7 +1169,7 @@ export function launchReadyPlanNodes(
         }
         continue;
       }
-      workingState = queueIntegrationTrainForPlanAuditNode(
+      workingState = queuePlanIntegrationTrain(
         workingState,
         ctx,
         projectId,
@@ -1265,17 +1327,36 @@ export function findLatestPassedVerificationRunForThread(
   return candidate;
 }
 
-export function maybeCompletePlanAndEmitCrossRepoAdopt(
+export function maybeFinalizePlan(
   initialState: OrchestratorState,
   ctx: DecisionContext,
   projectId: string,
   planId: string,
   events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
   latestReviewVerdict?: ReviewVerdict,
 ): OrchestratorState {
   let workingState = initialState;
   const plan = workingState.executionPlans[planId];
   const nodes = workingState.executionPlanNodes[planId] ?? [];
+  const automatic = isAutoIntegrationPlan(nodes);
+  if (automatic && (plan?.status === "running" || plan?.status === "completed")) {
+    const invalidations: DomainEvent[] = [];
+    for (const node of nodes) {
+      if (node.stage !== "implement" || !node.assignedThreadId || node.status === "cancelled")
+        continue;
+      for (const old of findPendingDecisionsByThreadAndKind(
+        workingState,
+        node.assignedThreadId,
+        "adopt",
+      )) {
+        if (!workingState.integrationTrains[old.sourceRefId])
+          emitInvalidateDecision(ctx, old, "superseded", "automatic_integration", invalidations);
+      }
+    }
+    events.push(...invalidations);
+    workingState = applyEventsToState(workingState, invalidations);
+  }
   if (
     !plan ||
     plan.projectId !== projectId ||
@@ -1294,6 +1375,12 @@ export function maybeCompletePlanAndEmitCrossRepoAdopt(
     ) {
       return workingState;
     }
+  }
+
+  if (automatic) {
+    return plan.status === "running" || plan.status === "completed"
+      ? queuePlanIntegrationTrain(workingState, ctx, projectId, plan, null, events, outboxEffects)
+      : workingState;
   }
 
   const followUpEvents: DomainEvent[] = [];

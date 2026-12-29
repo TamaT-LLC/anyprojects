@@ -24,7 +24,9 @@ import {
   findPlanNode,
   getRepoVerificationSpec,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
   isIntegrationTrainRun,
+  isLocalBaseRef,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
@@ -36,12 +38,15 @@ import {
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { launchReadyPlanNodes } from "./plan-execution.js";
 import { auditChangeRequest, resumePlanNode, retainAuditSteer } from "./plan-recovery.js";
-import { generatedAudit } from "./review-baton.js";
+import { generatedAudit, reviewNodeUpdate } from "./review-baton.js";
 import { findActiveTurnForThread, selectGitRepository } from "./state-helpers.js";
+import { autoTrainNode, settleAutoTrain } from "./swarm-train.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
+  cancelIntegrationTrain,
   emitVerificationInterrupted,
   hasNewerVerificationRunForThread,
+  invalidateAutoIntegrationForMember,
   invalidatePendingVerificationApprovals,
   queueBaseReverification,
   requeueOrSettleSpecChangedVerification,
@@ -377,6 +382,13 @@ export function decideRunVerification(
     createdAt: ctx.now,
     payload: { run },
   });
+  invalidateAutoIntegrationForMember(
+    state,
+    ctx,
+    thread.id,
+    "manual_verification_requested",
+    events,
+  );
   invalidatePendingVerificationApprovals(
     state,
     ctx,
@@ -471,6 +483,27 @@ export function decideObserveRepositoryBase(
     },
   });
 
+  const invalidated = new Set<string>();
+  for (const train of Object.values(state.integrationTrains)) {
+    if (
+      train.repoId !== repo.id ||
+      !isAutoIntegrationTrain(state, train) ||
+      train.baseSha === command.currentBaseSha ||
+      !isLocalBaseRef(train.baseRef, train.baseTarget)
+    )
+      continue;
+    if (train.status === "queued" || train.status === "running") {
+      cancelIntegrationTrain(state, ctx, train, "base_advanced", events);
+      continue;
+    }
+    const node = autoTrainNode(state, train);
+    const adopt = findPendingDecisionBySourceRef(state, "adopt", train.id);
+    if (node && adopt && state.executionPlans[train.planId]?.status === "completed") {
+      emitInvalidateDecision(ctx, adopt, "superseded", "base_advanced", events);
+      invalidated.add(adopt.id);
+      events.push(reviewNodeUpdate(ctx, command.projectId, node, "running"));
+    }
+  }
   const threadIds = Object.keys(state.threads).sort();
   for (const tid of threadIds) {
     const thread = state.threads[tid];
@@ -527,6 +560,7 @@ export function decideObserveRepositoryBase(
     }
 
     for (const dec of pendingAdopt) {
+      if (invalidated.has(dec.id)) continue;
       if (retainAuditSteer(state, ctx, dec, events)) continue;
       emitInvalidateDecision(ctx, dec, "superseded", "base_advanced", events);
     }
@@ -565,6 +599,14 @@ export function decideRecordVerificationStarted(
     );
   }
   const startedAt = command.startedAt ?? ctx.now;
+  if (!isIntegrationTrainRun(existing))
+    invalidateAutoIntegrationForMember(
+      state,
+      ctx,
+      existing.threadId,
+      "verification_started",
+      events,
+    );
   if (command.manualCheckpointCaptured && command.checkpointRef) {
     events.push({
       eventId: ctx.nextId(),
@@ -843,7 +885,9 @@ export function decideInterruptInflightVerifications(
         },
       },
     });
-    if (train.planId && train.targetNodeId) {
+    if (train.planId && (train.targetNodeId || isAutoIntegrationTrain(state, train))) {
+      if (!train.targetNodeId)
+        settleAutoTrain(state, ctx, { ...train, status: "interrupted" }, events, command.reason);
       const plan = state.executionPlans[train.planId];
       const planNode = findPlanNode(state, train.planId, train.targetNodeId);
       if (planNode && (planNode.status === "running" || planNode.status === "verifying")) {

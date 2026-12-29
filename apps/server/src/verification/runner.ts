@@ -278,6 +278,8 @@ export interface RunVerificationOptions {
   readonly trustLevel?: TrustLevel;
   readonly lockUpstreamTests?: boolean;
   readonly lockedTestPaths?: readonly string[];
+  readonly scopeHints?: readonly string[];
+  readonly scopeParentRefs?: readonly string[];
   readonly contractCheckpointRef?: string | null;
   readonly humanApproved?: boolean;
   readonly approvedSnapshot?: ApprovedVerificationSnapshot | null;
@@ -710,6 +712,9 @@ export class VerificationRunner {
       ...(options.lockUpstreamTests !== undefined
         ? { lockUpstreamTests: options.lockUpstreamTests }
         : {}),
+      ...(options.scopeHints
+        ? { scopeHints: options.scopeHints, scopeParentRefs: options.scopeParentRefs ?? [] }
+        : {}),
       ...(options.lockedTestPaths ? { lockedTestPaths: options.lockedTestPaths } : {}),
       ...(options.contractCheckpointRef !== undefined
         ? { contractCheckpointRef: options.contractCheckpointRef }
@@ -744,10 +749,10 @@ export class VerificationRunner {
     }
 
     const { testDelta } = deltaRes;
-    if (testDelta.upstreamLockedTestsTouched) {
+    if (testDelta.outOfScopePaths?.length || testDelta.upstreamLockedTestsTouched) {
       return makeTerminal({
         status: "failed",
-        failureKind: "locked_tests_touched",
+        failureKind: testDelta.outOfScopePaths?.length ? null : "locked_tests_touched",
         checkpointRef: effectiveCheckpointRef,
         baseRef,
         baseSha,

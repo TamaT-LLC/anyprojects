@@ -24,11 +24,12 @@ import {
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
   isIntegrationTrainRun,
   isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
-import { isMultiRepoExecutionPlan } from "../execution-plan.js";
+import { isAutoIntegrationPlan, isMultiRepoExecutionPlan } from "../execution-plan.js";
 import { isThreadAdopted, isUnsettledArenaParticipant } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import {
@@ -36,7 +37,7 @@ import {
   findLatestPassedVerificationRunForThread,
   launchReadyPlanNodes,
   launchReviewRepair,
-  maybeCompletePlanAndEmitCrossRepoAdopt,
+  maybeFinalizePlan,
   trainMatchesAuditParents,
 } from "./plan-execution.js";
 import {
@@ -51,7 +52,11 @@ import {
   findLatestRoutingOutcome,
 } from "./routing.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
-import { maybeEnqueueDeferredWorkerFinished, queueBaseReverification } from "./verification.js";
+import {
+  invalidateAutoIntegrationForMember,
+  maybeEnqueueDeferredWorkerFinished,
+  queueBaseReverification,
+} from "./verification.js";
 
 export function decideRecordReviewVerdict(
   state: OrchestratorState,
@@ -99,6 +104,10 @@ export function decideRecordReviewVerdict(
       "Only the current generated audit can review this target.",
     );
   }
+  const retracting =
+    generated?.status === "verified" &&
+    command.verdict === "request_changes" &&
+    isAutoIntegrationPlan(state.executionPlanNodes[generated.planId] ?? []);
   let fanInMatchingTrain: IntegrationTrain | undefined;
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
     if (auditNode.assignedThreadId !== reviewerThread.id) {
@@ -121,6 +130,12 @@ export function decideRecordReviewVerdict(
           d.kind === "adopt" &&
           d.status === "pending" &&
           (d.sourceRefId === auditNode.planId ||
+            (retracting &&
+              isAutoIntegrationTrain(state, state.integrationTrains[d.sourceRefId]) &&
+              state.integrationTrains[d.sourceRefId]?.planId === auditNode.planId &&
+              state.integrationTrains[d.sourceRefId]?.members.some(
+                (m) => m.threadId === targetThread.id,
+              )) ||
             (d.evidence?.reviewVerdictId &&
               state.reviewVerdicts[d.evidence.reviewVerdictId]?.reviewerThreadId ===
                 reviewerThread.id)),
@@ -176,6 +191,22 @@ export function decideRecordReviewVerdict(
           parentNode.verifiedRunId,
           parentNode.stage !== "contract",
         );
+        if (
+          retracting &&
+          (!parentRun ||
+            parentNode.status !== "verified" ||
+            isThreadAdopted(state, command.projectId, targetThread, parentRun) ||
+            Object.values(state.integrationTrains).some(
+              (train) =>
+                train.planId === auditNode.planId &&
+                train.status === "adopted" &&
+                train.members.some((m) => m.threadId === targetThread.id),
+            ))
+        )
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "Cannot revise an adopted or superseded shard.",
+          );
         const reviewed = generated?.verifiedRunId
           ? state.verificationRuns[generated.verifiedRunId]
           : undefined;
@@ -253,7 +284,21 @@ export function decideRecordReviewVerdict(
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
     const currentPlan = state.executionPlans[reviewerThread.planId];
     if (generated) {
-      const outcome = handleGeneratedReview(state, ctx, generated, verdict, events);
+      if (retracting)
+        invalidateAutoIntegrationForMember(
+          state,
+          ctx,
+          targetThread.id,
+          "review_requested_changes",
+          events,
+        );
+      const outcome = handleGeneratedReview(
+        retracting ? applyEventsToState(state, events) : state,
+        ctx,
+        generated,
+        verdict,
+        events,
+      );
       if (outcome === "stopped") return finalizeDecision(state, events, outboxEffects);
       if (outcome !== "approved") {
         const nextState = launchReviewRepair(
@@ -426,12 +471,13 @@ export function decideRecordReviewVerdict(
         }
       }
       if (command.verdict === "approve") {
-        workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+        workingState = maybeFinalizePlan(
           workingState,
           ctx,
           command.projectId,
           reviewerThread.planId,
           events,
+          outboxEffects,
           verdict,
         );
       }
@@ -500,7 +546,11 @@ export function decideRecordReviewVerdict(
     targetThread.planId !== null &&
     targetThread.planId !== undefined &&
     isMultiRepoExecutionPlan(state.executionPlanNodes[targetThread.planId] ?? []);
+  const autoIntegration =
+    targetThread.planId &&
+    isAutoIntegrationPlan(state.executionPlanNodes[targetThread.planId] ?? []);
   if (
+    !autoIntegration &&
     !planIsMultiRepo &&
     !(generated && targetNode && hasManualFanIn(state, targetNode)) &&
     hasDownstreamAuditNode(state, targetThread.planId, targetThread.planNodeId) &&
@@ -578,12 +628,13 @@ export function decideRecordReviewVerdict(
         outboxEffects,
       );
     }
-    workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+    workingState = maybeFinalizePlan(
       workingState,
       ctx,
       command.projectId,
       reviewerThread.planId,
       events,
+      outboxEffects,
       verdict,
     );
     return { events, outboxEffects, nextState: workingState };
