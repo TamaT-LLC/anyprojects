@@ -670,7 +670,12 @@ export type WorkRequestWait =
       readonly repo: string;
       readonly prNumber: number;
     }
-  | { readonly kind: "await_reply"; readonly note?: string | null; readonly requestedAt: number };
+  | {
+      readonly kind: "await_reply";
+      readonly note?: string | null;
+      readonly requestedAt: number;
+      readonly requestedInTurnId?: string;
+    };
 
 export interface WorkRequest {
   readonly id: string;

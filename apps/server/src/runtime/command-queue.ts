@@ -2313,6 +2313,7 @@ export class CommandQueue {
         this.state,
         decision.nextState,
         decisionCommand.projectId,
+        getOrchestratorStateIndex,
       );
       const committed = this.eventSink.commit({
         commandId,

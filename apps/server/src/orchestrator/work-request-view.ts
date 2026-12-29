@@ -9,7 +9,8 @@ import {
   type WorkRequestView,
 } from "@anyprojects/contracts";
 import { isVerificationRunInflight } from "./evidence.js";
-import type { OrchestratorState } from "./state-machine.js";
+import type { OrchestratorState, OrchestratorStateIndex } from "./state-machine.js";
+import { isTurnActive } from "./turn-status.js";
 
 type Facts = Pick<
   OrchestratorState,
@@ -70,10 +71,25 @@ export function latestUserMessage(state: Pick<Facts, "promptIntakes">, projectId
   return latest;
 }
 
+type ActiveTurns = OrchestratorStateIndex["activeTurnIdsByThread"];
+
+// 履歴を制限した SQLite のスナップショットにも稼働中のターンは全件含まれる。
+function indexActiveTurns(state: Facts): ActiveTurns {
+  const active = new Map<string, Set<string>>();
+  for (const turn of Object.values(state.turns)) {
+    if (!isTurnActive(turn.status)) continue;
+    const ids = active.get(turn.threadId) ?? new Set<string>();
+    ids.add(turn.id);
+    active.set(turn.threadId, ids);
+  }
+  return active;
+}
+
 export function deriveWorkRequestView(
   state: Facts,
   request: WorkRequest,
   latest = latestUserMessage(state, request.projectId),
+  activeTurns = indexActiveTurns(state),
 ): WorkRequestView {
   const closeBlockers: string[] = [];
   const view = (
@@ -97,7 +113,7 @@ export function deriveWorkRequestView(
   const ids = requestThreads(state, request);
   const turnId = request.latestCoordinatorTurnId ?? request.originTurnId;
   const turn = turnId ? state.turns[turnId] : undefined;
-  const coordinatorActive = turn && ["requested", "dispatched", "streaming"].includes(turn.status);
+  const coordinatorActive = turn && isTurnActive(turn.status);
   const handling = new Set<string>();
   let pending = false;
   for (const item of Object.values(state.inboxItems)) {
@@ -128,9 +144,16 @@ export function deriveWorkRequestView(
     watch = false;
   for (const id of ids) {
     const worker = state.threads[id];
-    if (!worker) continue;
-    if (["running", "queued", "awaiting_permission"].includes(worker.status))
+    if (worker && ["running", "queued", "awaiting_permission"].includes(worker.status))
       closeBlockers.push(`worker:${id}:${worker.status}`);
+    else {
+      // finish で Worker の状態が先に変わっても、ターンが終端に達するまで閉じない。
+      for (const activeId of activeTurns.get(id) ?? []) {
+        closeBlockers.push(`worker_turn:${id}:${activeId}`);
+        active = true;
+      }
+    }
+    if (!worker) continue;
     active ||= worker.status === "running";
     approval ||= worker.status === "awaiting_permission";
     queued ||= worker.status === "queued";
@@ -305,14 +328,20 @@ export function deriveWorkRequestView(
   );
 }
 
-export function workRequestViews(state: Facts, projectId: string) {
+export function workRequestViews(state: Facts, projectId: string, indexedTurns?: ActiveTurns) {
   const requests = Object.values(state.workRequests).filter((r) => r.projectId === projectId);
   if (!requests.length) return [];
   const latest = latestUserMessage(state, projectId);
-  return requests.map((r) => deriveWorkRequestView(state, r, latest));
+  const activeTurns = indexedTurns ?? indexActiveTurns(state);
+  return requests.map((r) => deriveWorkRequestView(state, r, latest, activeTurns));
 }
 
-export function workRequestChanges(before: Facts, after: Facts, projectId: string) {
+export function workRequestChanges(
+  before: OrchestratorState,
+  after: OrchestratorState,
+  projectId: string,
+  getIndex: (state: OrchestratorState) => OrchestratorStateIndex,
+) {
   if (
     before.workRequests === after.workRequests &&
     before.promptIntakes === after.promptIntakes &&
@@ -331,8 +360,10 @@ export function workRequestChanges(before: Facts, after: Facts, projectId: strin
     before.subscriptions === after.subscriptions
   )
     return [];
-  const previous = new Map(workRequestViews(before, projectId).map((v) => [v.id, v]));
-  return workRequestViews(after, projectId)
+  const views = (state: OrchestratorState) =>
+    workRequestViews(state, projectId, getIndex(state).activeTurnIdsByThread);
+  const previous = new Map(views(before).map((v) => [v.id, v]));
+  return views(after)
     .filter((view) => {
       const prev = previous.get(view.id);
       return (

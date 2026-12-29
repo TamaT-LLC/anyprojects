@@ -172,6 +172,7 @@ import {
   isRecommendationSuppressedByDecisions,
   parseRoutingRecommendationMetadata,
 } from "./routing-recommendations.js";
+import { isTurnActive } from "./turn-status.js";
 import { upsertWorkRequest, workRequestEvents } from "./work-requests.js";
 
 function isApplyRoutingOption(option: DecisionOption): boolean {
@@ -451,9 +452,7 @@ export function canTransitionTurn(from: TurnStatus, to: TurnStatus): boolean {
   return ALLOWED_TURN_TRANSITIONS[from].includes(to);
 }
 
-export function isTurnActive(status: TurnStatus): boolean {
-  return status === "requested" || status === "dispatched" || status === "streaming";
-}
+export { isTurnActive };
 
 export interface OrchestratorStateIndex {
   readonly activeTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;

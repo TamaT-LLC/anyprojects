@@ -9,6 +9,7 @@ import {
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "./errors.js";
 import type { DecisionContext, OrchestratorState } from "./state-machine.js";
+import { isTurnActive } from "./turn-status.js";
 import {
   belongsToRequest,
   deriveWorkRequestView,
@@ -27,11 +28,29 @@ function line(value: unknown, field: string): string {
   return value.trim();
 }
 
-function linkPrompt(request: WorkRequest, prompt: CoordinatorPromptIntake): WorkRequest {
+function linkPrompt(
+  state: OrchestratorState,
+  request: WorkRequest,
+  prompt: CoordinatorPromptIntake,
+): WorkRequest {
   return {
     ...request,
     closure: null,
-    waits: request.waits.filter((w) => w.kind !== "await_reply"),
+    waits: request.waits.filter((wait) => {
+      if (wait.kind !== "await_reply") return true;
+      // 明示返信は SendPrompt で即時に処理する。後から整理する発話は受付順で判定する。
+      if (prompt.targetWorkRequestId === request.id) return false;
+      if (prompt.createdAt !== wait.requestedAt) return prompt.createdAt < wait.requestedAt;
+      const asked = wait.requestedInTurnId ? state.turns[wait.requestedInTurnId] : undefined;
+      const received = state.turns[prompt.turnId];
+      if (
+        asked?.ordinal !== undefined &&
+        received?.ordinal !== undefined &&
+        asked.threadId === received.threadId
+      )
+        return received.ordinal <= asked.ordinal;
+      return true;
+    }),
     originTurnId: request.originTurnId ?? prompt.turnId,
     originMessageId: request.originMessageId ?? prompt.userMessageId,
   };
@@ -256,7 +275,7 @@ export function workRequestEvents(
         createdAt: ctx.now,
       };
       if (id !== null)
-        save({ ...linkPrompt(lookup(id), intake), latestCoordinatorTurnId: command.turnId });
+        save({ ...linkPrompt(state, lookup(id), intake), latestCoordinatorTurnId: command.turnId });
       record(intake);
       break;
     }
@@ -317,7 +336,7 @@ export function workRequestEvents(
         let r = update.action === "create" ? create(update.title) : lookup(update.workRequestId);
         if (prompt) {
           record({ ...prompt, status: "linked", workRequestId: r.id });
-          r = linkPrompt(r, prompt);
+          r = linkPrompt(state, r, prompt);
         }
         if (update.action === "reopen") r = { ...r, closure: null };
         if (update.title !== undefined) r = { ...r, title: line(update.title, "title") };
@@ -329,6 +348,7 @@ export function workRequestEvents(
             waits.push({
               kind: "await_reply",
               requestedAt: ctx.now,
+              requestedInTurnId: command.coordinatorTurnId,
               note: update.awaitReply === true ? null : line(update.awaitReply, "awaitReply"),
             });
           r = { ...r, waits };
@@ -358,9 +378,7 @@ export function workRequestEvents(
         (command.type === "StartArena" ? command.sourceTurnId : undefined) ??
         ("coordinatorThreadId" in command
           ? Object.values(state.turns).find(
-              (t) =>
-                t.threadId === command.coordinatorThreadId &&
-                ["requested", "dispatched", "streaming"].includes(t.status),
+              (t) => t.threadId === command.coordinatorThreadId && isTurnActive(t.status),
             )?.id
           : undefined);
       const all = Array.from(requests.values());
@@ -390,6 +408,7 @@ export function workRequestEvents(
             : (inherited[0] ??
               owners[0] ??
               (current?.targetWorkRequestId ? lookup(current.targetWorkRequestId) : undefined));
+      if (chosen?.closure) reject("Work request is closed. Reopen it before starting work");
       let request = chosen;
       if (!request && !open.length && current?.status === "unrouted") {
         const text = state.messages[current.userMessageId]?.text.trim().replace(/\s+/g, " ");
@@ -416,7 +435,7 @@ export function workRequestEvents(
         (id !== undefined || title !== undefined || (!inherited.length && !owners.length))
       ) {
         record({ ...current, status: "linked", workRequestId: request.id });
-        request = linkPrompt(request, current);
+        request = linkPrompt(state, request, current);
       }
       const replaceWatch = (r: WorkRequest) =>
         watch ? [...r.waits.filter((w) => !samePr(w, watch)), watch] : r.waits;
@@ -429,7 +448,6 @@ export function workRequestEvents(
           });
       save({
         ...request,
-        closure: null,
         ...(turnId ? { latestCoordinatorTurnId: turnId } : {}),
         threadIds: [...new Set([...request.threadIds, ...threadIds])],
         planIds: [...new Set([...request.planIds, ...planIds])],

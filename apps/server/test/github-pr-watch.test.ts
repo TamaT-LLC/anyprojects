@@ -1175,6 +1175,90 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     },
   );
 
+  it.each(["dispatched", "streaming"])(
+    "Worker の終了報告後も %s ターンが完了するまで依頼の終了を拒否する",
+    async (status) => {
+      const h = await setup();
+      await h.run(prompt);
+      await startWorker(h);
+      await completeCoordinator(h);
+      const id = h.queue.getState().promptIntakes["m"]?.workRequestId;
+      if (!id) throw Error();
+      const turn = { projectId: "p", threadId: "worker", turnId: "work" };
+      if (status === "streaming") await h.run({ type: "StartTurnStreaming", ...turn });
+      const view = () =>
+        h.db.readWorkspaceSnapshot("p", undefined, undefined, { timelineLimitPerThread: 1 }).state
+          .workRequests?.[id];
+      const reported = await h.run({
+        type: "RecordWorkerFinished",
+        projectId: "p",
+        workerThreadId: "worker",
+        turnId: "work",
+        status: "done",
+        summary: "完了",
+      });
+      expect(h.queue.getState().threads["worker"]?.status).toBe("completed");
+      const reason = "worker_turn:worker:work";
+      expect(view()).toMatchObject({ canClose: false, closeBlockers: [reason] });
+      expect(reported.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      const close = { type: "CloseWorkRequest", projectId: "p", workRequestId: id } as const;
+      await expect(h.run(close)).rejects.toThrow(reason);
+      const attempt = await h.callTool(
+        { updates: [{ action: "close", workRequestId: id, summary: "終了" }] },
+        update,
+      );
+      expect(attempt.payload["closeBlockers"]).toContain(reason);
+      const completed = await h.run({ type: "CompleteTurn", ...turn });
+      expect(view()).toMatchObject({ canClose: true, closeBlockers: [] });
+      expect(completed.ops).toContainEqual({ op: "workRequest.upserted", workRequest: view() });
+      await h.run(close);
+      expect(view()?.derivedStatus).toBe("closed");
+    },
+  );
+
+  it("手動終了した依頼の ID で起動を試みても Worker・Outbox・発話受付を変更せず、明示再開後に起動できる", async () => {
+    const h = await setup();
+    await h.run(prompt);
+    await h.callTool(
+      {
+        updates: [
+          { action: "create", title: "A" },
+          { action: "create", title: "B" },
+        ],
+      },
+      update,
+    );
+    const requests = Object.values(h.queue.getState().workRequests);
+    const a = requests.find((r) => r.title === "A");
+    const b = requests.find((r) => r.title === "B");
+    if (!a || !b) throw Error();
+    await h.run({ type: "CloseWorkRequest", projectId: "p", workRequestId: a.id });
+    const before = h.queue.getState();
+    const saved = h.db.readOrchestratorState();
+    const outbox = h.db.listAllOutbox();
+    const spawn = () =>
+      h.callTool(
+        { taskTitle: "Task", prompt: "work", workspace: true, workRequestId: a.id },
+        { tool: "spawn_worker" },
+      );
+    expect(await spawn()).toMatchObject({
+      isError: true,
+      payload: { candidates: [{ id: b.id, title: b.title }] },
+    });
+    expect(h.queue.getState()).toBe(before);
+    const persisted = h.db.readOrchestratorState();
+    expect(persisted.threads).toEqual(saved.threads);
+    expect(persisted.tasks).toEqual(saved.tasks);
+    expect(persisted.workRequests).toEqual(saved.workRequests);
+    expect(persisted.promptIntakes).toEqual(saved.promptIntakes);
+    expect(h.db.listAllOutbox()).toEqual(outbox);
+    expect(
+      (await h.callTool({ updates: [{ action: "reopen", workRequestId: a.id }] }, update)).isError,
+    ).toBe(false);
+    expect((await spawn()).isError).toBe(false);
+    expect(h.queue.getState().workRequests[a.id]?.threadIds).toHaveLength(1);
+  });
+
   it("Worker を含む統合検証と Workspace 検証の開始・終了と採用待ちを差分に投影し、双方の終了を拒否する", async () => {
     const h = await setup();
     await h.run(prompt);
@@ -1364,6 +1448,28 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     expect(reloaded.workRequests).toEqual(h.queue.getState().workRequests);
     expect(reloaded.promptIntakes).toEqual(h.queue.getState().promptIntakes);
     expect(reloaded.workRequests[requestId]).not.toHaveProperty("derivedStatus");
+  });
+
+  it("同一ミリ秒の未整理発話はターン順で返信待ちの前後を判定する", async () => {
+    const h = await setup();
+    await h.run(prompt);
+    await h.callTool({ updates: [{ action: "create", title: "A", awaitReply: true }] }, update);
+    const request = Object.values(h.queue.getState().workRequests)[0];
+    if (!request) throw Error();
+    const link = (userMessageId: string) =>
+      h.callTool(
+        { updates: [{ action: "update", workRequestId: request.id, userMessageId }] },
+        update,
+      );
+    await completeCoordinator(h);
+    await h.run({ ...prompt, turnId: "answer", userMessageId: "later" });
+    expect((await link("m")).isError).toBe(false);
+    const read = () => h.db.readOrchestratorState().workRequests[request.id];
+    expect(read()?.waits).toEqual([
+      { kind: "await_reply", requestedAt: START, requestedInTurnId: "t", note: null },
+    ]);
+    expect((await link("later")).isError).toBe(false);
+    expect(read()?.waits).toEqual([]);
   });
 
   it("未信頼の操作と不正な一括変更を拒否し、手動終了・再開と返信先を差分に投影する", async () => {

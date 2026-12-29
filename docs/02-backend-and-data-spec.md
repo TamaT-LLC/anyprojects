@@ -637,6 +637,8 @@ UI の調整は `visual`、性能改善は `perf` として集計する。`perf`
 
 スキーマ v28 では `work_requests`（主キー `id`）と `coordinator_prompt_intakes`（主キー `user_message_id`）に `project_id` と `data_json` を保存する。両表に Project の索引を置く。v1 の `WorkRequestUpserted` と `CoordinatorPromptIntakeUpserted` を元の操作と同じトランザクションで確定する。既存イベントの変換は不要。人間が Coordinator に `SendPrompt` を送ると、ターンと発話の ID を記録する。`targetWorkRequestId` があれば、その依頼に紐付け、必要に応じて再開し、返信待ちを解除する。指定がない発話は紐付けまたは `chat_only` の確定まで `unrouted` とする。背景通知の受付行は作らない。
 
+未整理の発話を後から紐付けた場合、受付時刻が返信待ちの開始時刻より後なら、その依頼の返信待ちを解除する。同時刻の場合は、待機を設定したターン（`requestedInTurnId`）と発話のターンが同じスレッドにあれば、ターンの順序で判定する。順序が不明なら待機を維持する。
+
 各依頼はタイトル、起点と報告の参照、Worker・計画・Arena の ID、待機条件、残作業（`next`）、版、時刻を持つ。タイトルと null 以外の残作業は各 1〜160 文字の 1 行に収める。完了は `closure` のみに記録し、時刻、主体、任意の要約、直近の人間の発話 ID を保存する。PR 待ちは購読 ID と実行世代の両方を追う。同一リポジトリ・同一番号の PR を再監視すると、その PR を待つ開いている全依頼の世代を付け替える。
 
 Project スナップショットは ID 別の `workRequests` を含む。関連する事実の変化も `workRequest.upserted` 差分で届ける。どちらもサーバーが同じ事実から `derivedStatus`、`statusReason`、`subStatus`、`canClose`、`closeBlockers`、`closedSinceLastUserPrompt` を導出する。上から最初に該当した行を採用する。
@@ -652,7 +654,7 @@ Worker が `blocked`、`failed`、`needs_input` になった場合、該当す�
 
 計画 ID または参加 Worker で紐付く `IntegrationTrain` と、計画配下を含む Worker の `WorkspaceVerificationRun` は、キュー待ち・実行中とも検証中として扱い、終了を拒否する。統合結果の採用判断は `sourceRefId` で対象の `IntegrationTrain` と照合する。採用判断や検証の承認が未決なら `waiting_on_user` とし、終了を拒否する。
 
-両者とも、稼働中・キュー待ちの作業、検証、有効な監視、未決の権限要求・特権操作・入力要求・判断、稼働中・未選択の Arena がある間は閉じられない。`canClose` は人間の操作可否を表す。Coordinator はさらに `next` を消す必要がある。local と full のクライアントは `projectId` と `workRequestId` を指定して `CloseWorkRequest` または `ReopenWorkRequest` を送れる。supervisor には許可しない。手動終了時は残作業を保持する。終了を拒否した場合は具体的な `closeBlockers` を返す。
+両者とも、稼働中・キュー待ちの作業、検証、有効な監視、未決の権限要求・特権操作・入力要求・判断、稼働中・未選択の Arena がある間は閉じられない。Worker が `finish` を報告した後も、所属 Worker に `requested`・`dispatched`・`streaming` のターンが残る間は終了を拒否する。履歴件数を制限したスナップショットでも同じ条件を使う。`canClose` は人間の操作可否を表す。Coordinator はさらに `next` を消す必要がある。local と full のクライアントは `projectId` と `workRequestId` を指定して `CloseWorkRequest` または `ReopenWorkRequest` を送れる。supervisor には許可しない。手動終了時は残作業を保持する。終了を拒否した場合は具体的な `closeBlockers` を返す。
 
 有効な世代の GitHub 単発監視で `MERGED` を観測すると、状態変更の通知を無効にしていても、同じ Project で PR URL が一致する Worker に `PullRequestMerged` v1 を記録する。アーカイブ時にこの事実または信頼済みの明示結果を使って Task をマージ済みにする。ローカルブランチの保持は引き続きローカルの採用状況で判定する。
 

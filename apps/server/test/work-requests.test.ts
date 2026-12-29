@@ -200,6 +200,61 @@ describe("依頼の所属と状態", () => {
     expect(h.state().promptIntakes["m-reply"]?.workRequestId).toBe(b.id);
   });
 
+  it("所属 Worker が終了報告済みでも requested のターンが残っていれば閉じられない", () => {
+    const h = setup();
+    h.prompt("first");
+    h.spawn("first", "worker");
+    h.run({
+      type: "RecordWorkerFinished",
+      projectId,
+      workerThreadId: "worker",
+      status: "done",
+      summary: "完了",
+    });
+    expect(h.state().turns["t-worker"]?.status).toBe("requested");
+    expect(h.get("依頼 first")).toMatchObject({
+      canClose: false,
+      closeBlockers: ["worker_turn:worker:t-worker"],
+    });
+  });
+
+  it("過去の発話を背景ターンで整理しても、その後に設定した返信待ちを維持する", () => {
+    const h = setup();
+    h.prompt("first");
+    h.update("first", { action: "create", title: "A" });
+    const workRequestId = h.get("A").id;
+    const edit = { action: "update", workRequestId } as const;
+    h.update("first", { ...edit, awaitReply: "確認してください" });
+    const waits = h.get("A").waits;
+    h.complete("first");
+    h.run({
+      type: "SendPrompt",
+      ...coord,
+      turnId: "bg",
+      userMessageId: "notice",
+      triggerKind: "inbox",
+      text: "通知",
+    });
+    h.update("bg", { ...edit, userMessageId: "m-first" });
+    expect(h.state().promptIntakes["m-first"]).toMatchObject({ status: "linked", workRequestId });
+    expect(h.get("A")).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      subStatus: "reply",
+      waits,
+    });
+    h.complete("bg");
+    h.prompt("answer", workRequestId);
+    expect(h.get("A").waits).toEqual([]);
+    h.update("answer", { ...edit, awaitReply: true });
+    h.update("answer", { ...edit, awaitReply: false });
+    expect(h.get("A").waits).toEqual([]);
+    h.update("answer", { ...edit, awaitReply: true });
+    h.complete("answer");
+    h.prompt("later");
+    h.update("later", { ...edit, userMessageId: "m-later" });
+    expect(h.get("A").waits).toEqual([]);
+  });
+
   it("返信待ちは該当依頼への発話だけで解除し、終了済みへの返信で再開する", () => {
     const h = setup();
     h.prompt("start");
