@@ -131,6 +131,14 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
 
+Claude Fable を使う場合は、`spawn_worker` の `profile` に次の ID を指定するか、スロットを `engine: "claude"`、`model: "fable"` と対応する `effort` に固定する。固定時に `profileId` を省くと、スロットと `effort` に応じて表の ID を補う。プリセットは Fable を自動選択しない。
+
+| スロット | `high` | `max` |
+| --- | --- | --- |
+| `implement`、`implement_hard` | `impl-claude-fable-high` | `impl-claude-fable-max` |
+| `visual` | `visual-claude-fable-high` | `visual-claude-fable-max` |
+| `review` | `review-claude-fable-high` | 組み込み ID なし |
+
 `role: "implement"` で `workClass` に `high_repair_cost`、`visual`、`perf` を指定するときは、`workClassReason` に理由を1行で書く。
 
 * `visual` は UI とレイアウトの調整に使う。`balanced` と `speed` は Codex（high）、`quality` は Claude（max）を優先する。既定の Worker が Codex または Claude ならそのエンジンを優先する。どちらも利用できない場合に限り、プリセットは `visual-agy` を使う。保存済みの固定設定は引き続き有効。

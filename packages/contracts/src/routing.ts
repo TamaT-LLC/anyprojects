@@ -342,6 +342,20 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     effort: "max",
     family: "anthropic",
   },
+  "impl-claude-fable-high": {
+    id: "impl-claude-fable-high",
+    engine: "claude",
+    model: "fable",
+    effort: "high",
+    family: "anthropic",
+  },
+  "impl-claude-fable-max": {
+    id: "impl-claude-fable-max",
+    engine: "claude",
+    model: "fable",
+    effort: "max",
+    family: "anthropic",
+  },
   "impl-codex-low": {
     id: "impl-codex-low",
     engine: "codex",
@@ -405,6 +419,20 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     effort: "max",
     family: "anthropic",
   },
+  "visual-claude-fable-high": {
+    id: "visual-claude-fable-high",
+    engine: "claude",
+    model: "fable",
+    effort: "high",
+    family: "anthropic",
+  },
+  "visual-claude-fable-max": {
+    id: "visual-claude-fable-max",
+    engine: "claude",
+    model: "fable",
+    effort: "max",
+    family: "anthropic",
+  },
   "perf-agy-neon": {
     id: "perf-agy-neon",
     engine: "antigravity",
@@ -423,6 +451,13 @@ export const BUILTIN_EXECUTION_PROFILES: Readonly<Record<string, ExecutionProfil
     id: "review-claude-high",
     engine: "claude",
     model: null,
+    effort: "high",
+    family: "anthropic",
+  },
+  "review-claude-fable-high": {
+    id: "review-claude-fable-high",
+    engine: "claude",
+    model: "fable",
     effort: "high",
     family: "anthropic",
   },
@@ -512,7 +547,8 @@ export function inferModelFamily(engine: EngineId, model?: string | null): Model
       lower.includes("claude") ||
       lower.includes("opus") ||
       lower.includes("sonnet") ||
-      lower.includes("haiku")
+      lower.includes("haiku") ||
+      lower.includes("fable")
     ) {
       return "anthropic";
     }
@@ -673,22 +709,30 @@ export function parseSlotRouteOverrideInput(raw: unknown): SlotRouteOverridePars
 }
 
 function matchingBuiltinProfile(
-  override: Pick<SlotRouteOverrideInput, "profileId" | "engine" | "model" | "effort">,
+  override: SlotRouteOverrideInput,
+  slot?: RoutingSlot,
 ): ExecutionProfile | undefined {
-  if (!override.profileId) return undefined;
-  const profile = getOwnProfile(BUILTIN_EXECUTION_PROFILES, override.profileId);
-  return profile &&
-    profile.engine === override.engine &&
-    profile.model === (override.model ?? null) &&
-    profile.effort === (override.effort ?? null)
-    ? profile
-    : undefined;
+  if (override.profileId) {
+    const profile = getOwnProfile(BUILTIN_EXECUTION_PROFILES, override.profileId);
+    if (profile && isSameRoute(profile, override)) return profile;
+  }
+  // Fable の同じ経路に複数の ID があるため、スロットが分かる場合だけ補う。
+  if (!slot || override.model !== "fable" || !override.effort) return undefined;
+  const prefix = slot === "implement" || slot === "implement_hard" ? "impl" : slot;
+  const id = `${prefix}-claude-fable-${override.effort}`;
+  const profile = getOwnProfile(BUILTIN_EXECUTION_PROFILES, id);
+  return profile && isSameRoute(profile, override) ? profile : undefined;
 }
 
 /** 検証済みの入力を保存形へ揃える。内容と合わない `profileId` は残さない。 */
-export function toSlotRouteOverride(input: SlotRouteOverrideInput, now: number): SlotRouteOverride {
+export function toSlotRouteOverride(
+  input: SlotRouteOverrideInput,
+  now: number,
+  slot?: RoutingSlot,
+): SlotRouteOverride {
+  const profile = matchingBuiltinProfile(input, slot);
   return {
-    ...(matchingBuiltinProfile(input) ? { profileId: input.profileId ?? null } : {}),
+    ...(profile ? { profileId: profile.id } : {}),
     engine: input.engine,
     model: input.model ?? null,
     effort: input.effort ?? null,
@@ -706,7 +750,7 @@ export function parseSlotRouteOverrides(raw: unknown): SlotRouteOverrides | unde
   for (const slot of ALL_ROUTING_SLOTS) {
     if (!Object.hasOwn(raw, slot)) continue;
     const parsed = parseSlotRouteOverrideInput(raw[slot]);
-    if (parsed.ok) out[slot] = toSlotRouteOverride(parsed.value, 0);
+    if (parsed.ok) out[slot] = toSlotRouteOverride(parsed.value, 0, slot);
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -742,9 +786,12 @@ export function mirroredSlotProfileId(override: SlotRouteOverride): string | nul
 }
 
 /** 固定設定から実行プロファイルを作る。family は入力を信用せず必ず導出する。 */
-export function slotOverrideProfile(override: SlotRouteOverride): ExecutionProfile {
+export function slotOverrideProfile(
+  override: SlotRouteOverride,
+  slot?: RoutingSlot,
+): ExecutionProfile {
   return (
-    matchingBuiltinProfile(override) ?? {
+    matchingBuiltinProfile(override, slot) ?? {
       id: `custom:${override.engine}:${override.model ?? "default"}:${override.effort ?? "default"}`,
       engine: override.engine,
       model: override.model,
@@ -768,7 +815,7 @@ export function resolveSlotPin(
   const route = routes && Object.hasOwn(routes, slot) ? routes[slot] : undefined;
   if (route && ALL_ENGINE_IDS.includes(route.engine)) {
     return {
-      profile: slotOverrideProfile(route),
+      profile: slotOverrideProfile(route, slot),
       source: route.source,
       onUnavailable: route.onUnavailable ?? "fallback",
     };

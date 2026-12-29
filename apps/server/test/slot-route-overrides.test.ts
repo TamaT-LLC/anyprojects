@@ -857,6 +857,36 @@ describe("Coordinator からの Routing 提案", () => {
     expect((await h.spawn(visualArgs)).thread?.preferredModel).toBe("claude-opus-5-6");
   });
 
+  it("ID を省いた Fable の提案を承認すると、スロット別の組み込み ID を保存して使う", async () => {
+    const h = await setup();
+    const target = { engine: "claude", model: "fable", effort: "high" } as const;
+    const { payload } = await propose(
+      h,
+      [update("implement", target), update("visual", target), update("review", target)],
+      { source: "research", summary: "Fable を使う" },
+    );
+    await resolve(h, payload["decisionId"], "apply");
+    const ids = {
+      implement: "impl-claude-fable-high",
+      visual: "visual-claude-fable-high",
+      review: "review-claude-fable-high",
+    };
+    expect(h.project().slotProfileOverrides).toEqual(ids);
+    const saved = h.db.readOrchestratorState().projects["p"];
+    expect(saved?.slotProfileOverrides).toEqual(ids);
+    for (const slot of ["implement", "visual", "review"] as const) {
+      expect(saved?.slotRouteOverrides?.[slot]).toMatchObject({
+        ...target,
+        profileId: ids[slot],
+        source: "research",
+      });
+    }
+    expect((await h.spawn()).thread?.routing).toMatchObject({
+      ...target,
+      profileId: ids.implement,
+    });
+  });
+
   it("却下では設定を変えず、research の承認では由来を残して旧形式とも同期する", async () => {
     const h = await setup();
     await h.run({
