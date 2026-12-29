@@ -31,6 +31,7 @@ import {
   type AttachmentReply,
   type AttachmentRequest,
   MAX_E2EE_MEDIA_CHUNK_BYTES as chunkSize,
+  classifyMediaMimeType,
   type EngineCaps,
   isAttachmentImage,
   MAX_FILE_ATTACHMENT_BYTES,
@@ -380,16 +381,29 @@ export class AttachmentStore {
     bytes: Buffer,
   ): Promise<PromptAttachment> {
     if (bytes.length > MAX_FILE_ATTACHMENT_BYTES) throw new AttachmentTooLarge();
+    const safeName = sanitizeAttachmentName(name);
     const svg = mime === "image/svg+xml" || name.toLowerCase().endsWith(".svg");
-    const match = svg ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536));
+    const imageMatch = svg ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536));
     const image =
-      match?.kind === "image" && isAttachmentImage(match.mimeType) ? match.mimeType : null;
+      imageMatch?.kind === "image" && isAttachmentImage(imageMatch.mimeType)
+        ? imageMatch.mimeType
+        : null;
     if (image && bytes.length > MAX_IMAGE_ATTACHMENT_BYTES) throw new AttachmentTooLarge();
     if (!svg && isAttachmentImage(mime) && image !== mime)
       throw new Error("画像形式が一致しません");
-    const mimeType = svg
-      ? "image/svg+xml"
-      : (image ?? (/^[\w.+-]+\/[\w.+-]+$/.test(mime) ? mime : "application/octet-stream"));
+    const mediaMatch =
+      svg || image ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536), safeName);
+    const verifiedMediaKind =
+      mediaMatch?.kind === "audio" ? "audio" : mediaMatch?.kind === "video" ? "video" : null;
+    const verifiedMediaMime = verifiedMediaKind && mediaMatch ? mediaMatch.mimeType : null;
+    const declaredMediaKind = classifyMediaMimeType(mime);
+    const fallbackMime =
+      declaredMediaKind === "audio" || declaredMediaKind === "video"
+        ? "application/octet-stream"
+        : /^[\w.+-]+\/[\w.+-]+$/.test(mime)
+          ? mime
+          : "application/octet-stream";
+    const mimeType = svg ? "image/svg+xml" : (image ?? verifiedMediaMime ?? fallbackMime);
     const byteLength = bytes.length;
     validateAttachments([{ mimeType, byteLength }]);
     const dimensions = image ? await extractImageDimensionsFromBuffer(bytes, image) : null;
@@ -398,11 +412,12 @@ export class AttachmentStore {
     const info = dimensions?.ok ? dimensions.dimensions : null;
     const item: PromptAttachment = {
       id: randomUUID(),
-      name: sanitizeAttachmentName(name),
+      name: safeName,
       sha256: digest(bytes),
       mimeType,
       byteLength,
       kind: image ? "image" : "file",
+      ...(verifiedMediaKind ? { verifiedMediaKind } : {}),
       ...(info ? { width: info.width, height: info.height } : {}),
     };
     await this.withBlobLock(item.sha256, async () => {

@@ -33,6 +33,7 @@ import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shi
 import { encodeSvgDataUrl } from "../svg-preview.js";
 import { MediaGalleryItem, useMediaContext } from "./MediaGallery.js";
 import { MermaidDiagramView } from "./MermaidDiagramView.js";
+import { textOnlyPreview } from "./TextOnlyPreview.js";
 
 const MAX_INLINE_DEPTH = 4;
 const MAX_BLOCK_DEPTH = 4;
@@ -808,7 +809,7 @@ function CodeBlockView(props: {
   const [mermaidMode, setMermaidMode] = createSignal<"diagram" | "source">("diagram");
   const svgDataUrl = createMemo(() => {
     const lang = props.lang.trim().toLowerCase();
-    if (isStreamingOpen() || lang !== "svg") return null;
+    if (isStreamingOpen() || lang !== "svg" || textOnlyPreview()) return null;
     return encodeSvgDataUrl(props.code);
   });
   const [svgMode, setSvgMode] = createSignal<"preview" | "source">("preview");

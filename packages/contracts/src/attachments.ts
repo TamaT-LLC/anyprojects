@@ -1,4 +1,5 @@
 export type PromptAttachmentKind = "image" | "file";
+export type PromptAttachmentVerifiedMediaKind = "audio" | "video";
 export interface PromptAttachment {
   readonly id: string;
   readonly name: string;
@@ -6,6 +7,7 @@ export interface PromptAttachment {
   readonly byteLength: number;
   readonly sha256: string;
   readonly kind: PromptAttachmentKind;
+  readonly verifiedMediaKind?: PromptAttachmentVerifiedMediaKind | undefined;
   readonly width?: number | null;
   readonly height?: number | null;
 }

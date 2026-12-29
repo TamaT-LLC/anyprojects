@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { type FileHandle, mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,8 @@ import {
   type Turn,
 } from "@anyprojects/contracts";
 import { expect, it, vi } from "vitest";
+import { AttachmentStore } from "../src/attachments.js";
+import { MainDb } from "../src/db/main-db.js";
 import { detectVerifiedMediaMime } from "../src/media/magic-mime.js";
 import { readDirectFilePreview, readProjectFile } from "../src/ws/direct-file-preview.js";
 
@@ -501,7 +504,113 @@ it("拡張音声フォーマットのマジックバイト検証と非 Git ワ�
         data,
       ),
     ).toEqual({ kind: "unavailable", reason: "not_found" });
+
+    // Reading a missing managed workspace must never create directories on disk
+    const uncreatedDir = join(data, "workspaces", "p1", "w-uncreated");
+    const stateWithUncreated = {
+      ...state,
+      threads: { ...state.threads, "w-uncreated": baseThread("w-uncreated") },
+    };
+    expect(
+      await readDirectFilePreview(
+        stateWithUncreated,
+        { kind: "open", projectId: "p1", path: join(uncreatedDir, "mix.flac") },
+        data,
+      ),
+    ).toEqual({ kind: "unavailable", reason: "not_found" });
+    expect(existsSync(uncreatedDir)).toBe(false);
+
+    // Intermediate symlinks under managed workspace roots must be rejected in BOTH preview and delivery
+    const outside = join(data, "outside-escape");
+    await mkdir(join(outside, "workspace"), { recursive: true });
+    await mkdir(join(outside, "w-sym"), { recursive: true });
+    await mkdir(join(outside, "w-proj"), { recursive: true });
+    await writeFile(join(outside, "workspace", "leak.flac"), flacHeader);
+    await writeFile(join(outside, "w-sym", "leak.flac"), flacHeader);
+    await writeFile(join(outside, "w-proj", "leak.flac"), flacHeader);
+
+    const symChatSlot = join(data, "chats", "chat-sym");
+    await symlink(outside, symChatSlot, "junction");
+    const symWsProj = join(data, "workspaces", "p-sym");
+    await symlink(outside, symWsProj, "junction");
+    const symWorkersParent = join(data, "projects", "p1");
+    await mkdir(symWorkersParent, { recursive: true });
+    await symlink(outside, join(symWorkersParent, "workers"), "junction");
+
+    const symState = {
+      ...state,
+      threads: {
+        ...state.threads,
+        "chat-sym": baseThread("chat-sym", {
+          projectId: CHAT_SCOPE,
+          role: "chat",
+          origin: "primary",
+        }),
+        "w-sym": baseThread("w-sym", { projectId: "p-sym" }),
+        "w-proj": baseThread("w-proj", { projectId: "p1" }),
+      },
+    };
+    const escapeCases = [
+      { projectId: CHAT_SCOPE, path: join(symChatSlot, "workspace", "leak.flac") },
+      { projectId: "p-sym", path: join(symWsProj, "w-sym", "leak.flac") },
+      { projectId: "p1", path: join(symWorkersParent, "workers", "w-proj", "leak.flac") },
+    ] as const;
+    for (const target of escapeCases) {
+      const action = { kind: "open" as const, projectId: target.projectId, path: target.path };
+      expect(await readDirectFilePreview(symState, action, data)).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+      expect(await readProjectFile(symState, action, data, "delivery")).toEqual({
+        kind: "unavailable",
+        reason: "forbidden",
+      });
+    }
   } finally {
     await rm(data, { recursive: true, force: true });
+  }
+});
+
+it("AttachmentStore.save はマジックバイトと拡張子で音声・動画を検証し、空 MIME の正規化と誤申告の降格を行う", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "att-media-verify-"));
+  const db = new MainDb(join(dir, "main.db"));
+  const store = new AttachmentStore(dir, db);
+  try {
+    const flacBytes = Buffer.from("fLaC\x00\x00\x00\x22payload");
+    const mp4Bytes = Buffer.from("000000106674797069736f6d00000000", "hex");
+
+    // Empty / generic MIME with valid FLAC bytes + .flac filename -> verified audio/flac
+    const verifiedEmpty = await store.save(CHAT_SCOPE, "t1", "stem.flac", "", flacBytes);
+    expect(verifiedEmpty.mimeType).toBe("audio/flac");
+    expect(verifiedEmpty.verifiedMediaKind).toBe("audio");
+
+    const verifiedOctet = await store.save(
+      CHAT_SCOPE,
+      "t1",
+      "clip.mp4",
+      "application/octet-stream",
+      mp4Bytes,
+    );
+    expect(verifiedOctet.mimeType).toBe("video/mp4");
+    expect(verifiedOctet.verifiedMediaKind).toBe("video");
+
+    // Spoofed audio/flac with non-audio bytes -> downgraded to application/octet-stream, no verifiedMediaKind
+    const spoofed = await store.save(
+      CHAT_SCOPE,
+      "t1",
+      "fake.flac",
+      "audio/flac",
+      Buffer.from("<html>not audio</html>"),
+    );
+    expect(spoofed.mimeType).toBe("application/octet-stream");
+    expect(spoofed.verifiedMediaKind).toBeUndefined();
+
+    // Valid FLAC bytes with mismatched .txt extension claiming audio/flac -> rejected as playable media
+    const mismatchedExt = await store.save(CHAT_SCOPE, "t1", "notes.txt", "audio/flac", flacBytes);
+    expect(mismatchedExt.mimeType).toBe("application/octet-stream");
+    expect(mismatchedExt.verifiedMediaKind).toBeUndefined();
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

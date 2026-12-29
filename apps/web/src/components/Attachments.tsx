@@ -75,7 +75,10 @@ function isPromptAttachment(value: unknown): value is PromptAttachment {
     typeof obj.sha256 === "string" &&
     typeof obj.mimeType === "string" &&
     typeof obj.byteLength === "number" &&
-    (obj.kind === "image" || obj.kind === "file")
+    (obj.kind === "image" || obj.kind === "file") &&
+    (obj.verifiedMediaKind === undefined ||
+      obj.verifiedMediaKind === "audio" ||
+      obj.verifiedMediaKind === "video")
   );
 }
 async function uploadViaWs(file: File, target: Target, transfer: Transfer) {
@@ -456,8 +459,12 @@ export function SentAttachment(props: {
   const [url, setUrl] = createSignal("");
   const [failed, setFailed] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
-  const mediaKind = () => classifyMediaMimeType(props.item.mimeType);
-  const isPlayableMedia = () => mediaKind() === "audio" || mediaKind() === "video";
+  const mediaKind = () => {
+    const verified = props.item.verifiedMediaKind;
+    if (verified !== "audio" && verified !== "video") return null;
+    return classifyMediaMimeType(props.item.mimeType) === verified ? verified : null;
+  };
+  const isPlayableMedia = () => mediaKind() !== null;
   let disposed = false;
   onCleanup(() => {
     disposed = true;

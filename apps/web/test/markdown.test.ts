@@ -1315,4 +1315,68 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("blocks SVG image preview in both Markdown fences and SharedFilePreview when rendererSandboxed is false", async () => {
+    vi.stubGlobal("document", {
+      documentElement: {},
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", {
+      anyprojectsDesktop: { rendererSandboxed: false },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    const md = [
+      "```svg",
+      '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>',
+      "```",
+      "",
+      "[icon.svg](file:///repo/icon.svg)",
+    ].join("\n");
+    const harness = await mountMarkdownRendererInSolid(md, false);
+    try {
+      // Fenced ```svg must stay source-only with zero <img> and no toggle
+      expect(collectElementsByTag(harness.root, "img")).toHaveLength(0);
+      expect(
+        collectElementsByTag(harness.root, "button").filter(
+          (n) => n.props["data-svg-toggle"] !== undefined,
+        ),
+      ).toHaveLength(0);
+      expect(collectElementsByTag(harness.root, "pre")).toHaveLength(1);
+
+      // SharedFilePreview .svg must also stay source-only with zero <img> and no mode toggle
+      const open = vi.fn().mockResolvedValue({
+        kind: "direct",
+        file: {
+          path: "/repo/icon.svg",
+          relativePath: "icon.svg",
+          text: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>',
+          startLine: 1,
+          totalLines: 1,
+          truncated: false,
+          modifiedAt: 1,
+        },
+      });
+      harness.enablePreview("en", open);
+      harness.ready();
+      const svgBtn = collectElementsByTag(harness.root, "button").find(
+        (n) => getTextContent(n) === "icon.svg",
+      );
+      if (!svgBtn) throw new Error("missing icon.svg button");
+      (svgBtn.props["onClick"] as () => void)();
+      await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+      await Promise.resolve();
+      expect(collectElementsByTag(harness.root, "img")).toHaveLength(0);
+      expect(
+        collectElementsByTag(harness.root, "button").filter(
+          (n) => n.props["data-file-preview-mode-toggle"] !== undefined,
+        ),
+      ).toHaveLength(0);
+      expect(getTextContent(harness.root)).toContain("<rect width=");
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 });

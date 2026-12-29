@@ -388,9 +388,13 @@ function CandidateSummary(props: {
   const totals = createMemo(() => computeArenaDiffTotals(props.entry.diff));
   const hasArtifacts = () =>
     (props.htmlArtifacts?.length ?? 0) > 0 || (props.mediaArtifacts?.length ?? 0) > 0;
+  const sameAsChatOutput = createMemo(() => {
+    const text = props.chatOutput?.trim();
+    return Boolean(text && text === outcome(props.entry).trim());
+  });
   const showChatResponse = createMemo(() => {
     const text = props.chatOutput?.trim();
-    return Boolean(text && text !== outcome(props.entry).trim());
+    return Boolean(text && !sameAsChatOutput());
   });
   return (
     <div
@@ -402,7 +406,7 @@ function CandidateSummary(props: {
         style={{
           flex: "none",
           overflow: "visible",
-          "padding-bottom": showChatResponse() ? "0" : undefined,
+          "padding-bottom": showChatResponse() || sameAsChatOutput() ? "0" : undefined,
         }}
       >
         <Show when={props.evidence}>
@@ -420,19 +424,34 @@ function CandidateSummary(props: {
           )}
         </Show>
         <h3>{tr("What changed")}</h3>
-        <p>{outcome(props.entry)}</p>
-        <For each={reviewCautions(props.entry, props.checks)}>
-          {(item) => (
-            <Notice tone="caution" class="mt-2">
-              {item.detail}
-            </Notice>
-          )}
-        </For>
-        <Show when={props.entry.thread?.finishNextSteps}>
-          <h3>{tr("Next step")}</h3>
-          <p>{props.entry.thread?.finishNextSteps}</p>
+        <Show when={!sameAsChatOutput()}>
+          <p>{outcome(props.entry)}</p>
+          <For each={reviewCautions(props.entry, props.checks)}>
+            {(item) => (
+              <Notice tone="caution" class="mt-2">
+                {item.detail}
+              </Notice>
+            )}
+          </For>
+          <Show when={props.entry.thread?.finishNextSteps}>
+            <h3>{tr("Next step")}</h3>
+            <p>{props.entry.thread?.finishNextSteps}</p>
+          </Show>
         </Show>
       </div>
+      <Show when={sameAsChatOutput()}>
+        <div class="px-5" data-arena-chat-response="true">
+          <MarkdownRenderer
+            text={props.chatOutput ?? ""}
+            turnId={props.latestTurnId}
+            onPreviewFile={props.onPreviewFile}
+            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+            mediaArtifacts={props.mediaArtifacts}
+            mediaSession={props.mediaSession}
+            mediaDeliveryMode={props.mediaDeliveryMode}
+          />
+        </div>
+      </Show>
       <Show when={showChatResponse()}>
         <section class="px-5 pt-5" data-arena-chat-response="true">
           <h3 class="mb-1.5 text-xs font-medium ap-ink-muted">{tr("Chat response")}</h3>
@@ -452,9 +471,22 @@ function CandidateSummary(props: {
         style={{
           flex: "none",
           overflow: "visible",
-          "padding-top": showChatResponse() ? undefined : "0",
+          "padding-top": showChatResponse() || sameAsChatOutput() ? undefined : "0",
         }}
       >
+        <Show when={sameAsChatOutput()}>
+          <For each={reviewCautions(props.entry, props.checks)}>
+            {(item) => (
+              <Notice tone="caution" class="mb-2">
+                {item.detail}
+              </Notice>
+            )}
+          </For>
+          <Show when={props.entry.thread?.finishNextSteps}>
+            <h3>{tr("Next step")}</h3>
+            <p>{props.entry.thread?.finishNextSteps}</p>
+          </Show>
+        </Show>
         <Show when={hasArtifacts()}>
           <h3>{tr("Attached artifacts")}</h3>
           <For each={props.htmlArtifacts ?? []}>
@@ -803,10 +835,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
           item.kind === "message" && item.role === "assistant" && item.text.trim().length > 0,
       );
       if (assistantMessages.length === 0) continue;
-      const latestMessages = latestTurnId
+      const selectedMessages = latestTurnId
         ? assistantMessages.filter((item) => item.turnId === latestTurnId)
-        : [];
-      const selectedMessages = latestMessages.length > 0 ? latestMessages : assistantMessages;
+        : assistantMessages;
+      if (selectedMessages.length === 0) continue;
       map.set(workerId, selectedMessages.map((item) => item.text.trim()).join("\n\n---\n\n"));
     }
     return map;

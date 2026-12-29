@@ -25,6 +25,7 @@ import {
 } from "./ArenaPreviewRenderers.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGalleryItem } from "./MediaGallery.js";
+import { textOnlyPreview } from "./TextOnlyPreview.js";
 import { Button, Card, CodeWell } from "./ui/index.js";
 
 export interface SharedFilePreviewProps {
@@ -65,6 +66,7 @@ function classifyRichPreview(relativePath: string, text: string): RichPreviewSpe
     case ".json":
       return { kind: "json" };
     case ".svg": {
+      if (textOnlyPreview()) return null;
       const dataUrl = encodeSvgDataUrl(text);
       return dataUrl ? { kind: "svg", dataUrl } : null;
     }

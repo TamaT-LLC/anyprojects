@@ -882,4 +882,253 @@ describe("Arena preview parsers and renderers", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("omits stale prior-turn replies when latestTurn has no assistant message and keeps Summary file chips clickable when finishSummary equals chat output", async () => {
+    const webRoot = resolve(import.meta.dirname, "..");
+    const renderer = "virtual:arena-split-renderer";
+    const entry = "virtual:arena-split-entry";
+    const source = `
+      import { createElement, render } from "${renderer}";
+      import { ArenaSplitView } from "/src/components/ArenaSplitView.tsx";
+      export function mountSplit(props) {
+        const root = createElement("div");
+        const dispose = render(() => ArenaSplitView(props), root);
+        return { root, dispose };
+      }
+    `;
+    const built = await build({
+      root: webRoot,
+      configFile: false,
+      logLevel: "silent",
+      resolve: { conditions: ["browser"] },
+      plugins: [
+        {
+          name: "arena-split-harness",
+          enforce: "pre",
+          resolveId(id) {
+            if (id.endsWith(entry)) return `\0${entry}`;
+            if (id === renderer) return `\0${renderer}`;
+            if (id.endsWith("/Icon.js") || id === "./Icon.js") {
+              return "\0icon-stub";
+            }
+            if (id.endsWith("/shiki-client.js") || id === "../shiki-client.js") {
+              return "\0shiki-stub";
+            }
+            if (id.endsWith("/PreviewModel3D.js") || id === "./PreviewModel3D.js") {
+              return "\0model3d-stub";
+            }
+            return null;
+          },
+          load(id) {
+            if (id === `\0${entry}`) return source;
+            if (id === `\0${renderer}`) return universalRendererSource;
+            if (id === "\0icon-stub") return "export function Icon() { return []; }";
+            if (id === "\0shiki-stub") {
+              return `export function getSharedShikiHighlightClient() {
+                return {
+                  getCachedHighlight: () => null,
+                  highlightLines: async (_lang, lines) => lines.map((l) => [{ content: l }]),
+                };
+              }`;
+            }
+            if (id === "\0model3d-stub") {
+              return "export default function PreviewModel3D() { return []; }";
+            }
+            return null;
+          },
+        },
+        solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
+      ],
+      build: {
+        write: false,
+        rollupOptions: { output: { inlineDynamicImports: true } },
+        lib: { entry, formats: ["es"], fileName: "entry" },
+      },
+    });
+    const output = Array.isArray(built) ? built[0] : built;
+    const chunk =
+      output && "output" in output ? output.output.find((o) => o.type === "chunk") : null;
+    if (chunk?.type !== "chunk") throw new Error("Failed to bundle ArenaSplitView");
+    const { mountSplit } = (await import(
+      `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+    )) as {
+      mountSplit: (props: Record<string, unknown>) => { root: TestNode; dispose: () => void };
+    };
+
+    const onPreviewFile = vi.fn();
+    const identicalSummary = "Rendered stem: [mix.flac](file:///repo/mix.flac)";
+    const baseThread = (id: string, finishSummary: string | null) => ({
+      id,
+      projectId: "p1",
+      repoId: "r1",
+      role: "worker",
+      origin: "arena",
+      title: id,
+      status: "completed",
+      arenaGroupId: "ar1",
+      parentThreadId: null,
+      forkFromSeq: null,
+      preferredEngine: "codex",
+      preferredModel: null,
+      preferredEffort: null,
+      remindAt: null,
+      finishSummary,
+      finishNextSteps: null,
+      latestCheckpointSummary: null,
+      latestCheckpointRef: null,
+      conflictThreadIds: [],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+
+    vi.stubGlobal("window", { location: { href: "http://127.0.0.1:5173/" } });
+    try {
+      // Adopted arena -> Summary only (Preview unavailable).
+      // Worker A: latest turn t-a2 has NO assistant message; old turn t-a1 message MUST NOT leak.
+      // Worker B: finishSummary equals latest turn t-b1 assistant message with file:// link -> rendered once via MarkdownRenderer with clickable chip!
+      const mounted = mountSplit({
+        repositories: [
+          {
+            id: "r1",
+            projectId: "p1",
+            rootPath: "/repo",
+            isPrimary: true,
+            defaultBaseBranch: "main",
+          },
+        ],
+        arena: {
+          id: "ar1",
+          projectId: "p1",
+          repoId: "r1",
+          baseCommit: "12345678",
+          contextVersion: 1,
+          prompt: "Compare mixes",
+          engines: ["codex", "claude"],
+          workerThreadIds: ["w-a", "w-b"],
+          status: "adopted",
+          winnerThreadId: "w-b",
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        threads: {
+          "w-a": baseThread("w-a", "Latest turn failed before reply"),
+          "w-b": baseThread("w-b", identicalSummary),
+        },
+        turns: {
+          "t-a1": {
+            id: "t-a1",
+            threadId: "w-a",
+            engineSessionId: null,
+            triggerKind: "user",
+            trustLevel: "trusted",
+            status: "completed",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: null,
+            errorDetail: null,
+            startedAt: 10,
+            endedAt: 20,
+          },
+          "t-a2": {
+            id: "t-a2",
+            threadId: "w-a",
+            engineSessionId: null,
+            triggerKind: "user",
+            trustLevel: "trusted",
+            status: "failed",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: "unknown",
+            errorDetail: "boom",
+            startedAt: 30,
+            endedAt: 40,
+          },
+          "t-b1": {
+            id: "t-b1",
+            threadId: "w-b",
+            engineSessionId: null,
+            triggerKind: "user",
+            trustLevel: "trusted",
+            status: "completed",
+            preambleBlobSha256: null,
+            startCheckpointRef: null,
+            endCheckpointRef: null,
+            errorKind: null,
+            errorDetail: null,
+            startedAt: 10,
+            endedAt: 20,
+          },
+        },
+        diffs: {},
+        diffLoading: {},
+        safeMode: { active: false, reason: null },
+        canPreview: false,
+        observePreviews: () => () => {},
+        onPreparePreview: () => {},
+        items: {
+          "m-a1": {
+            kind: "message",
+            id: "m-a1",
+            threadId: "w-a",
+            turnId: "t-a1",
+            role: "assistant",
+            text: "STALE PRIOR TURN REPLY",
+            status: "complete",
+            createdAt: 15,
+          },
+          "m-b1": {
+            kind: "message",
+            id: "m-b1",
+            threadId: "w-b",
+            turnId: "t-b1",
+            role: "assistant",
+            text: identicalSummary,
+            status: "complete",
+            createdAt: 15,
+          },
+        },
+        timeline: {
+          "w-a": ["m-a1"],
+          "w-b": ["m-b1"],
+        },
+        wsUrl: "ws://127.0.0.1:4100/ws",
+        onOpenInbox: () => {},
+        lastError: null,
+        isConnected: true,
+        canManage: true,
+        onBackToChat: () => {},
+        onSelectThread: () => {},
+        onRequestDiff: () => false,
+        onAdoptWinner: () => undefined,
+        onDiscardArena: () => undefined,
+        onDismissError: () => {},
+        onPreviewFile,
+      });
+      try {
+        const text = getText(mounted.root);
+        // Finding 4: stale prior-turn reply must NOT appear for w-a
+        expect(text).not.toContain("STALE PRIOR TURN REPLY");
+        // Finding 5: identical finishSummary/chatOutput renders once via MarkdownRenderer with clickable chip
+        expect(text.split("Rendered stem:").length - 1).toBe(1);
+        const mixChip = collectNodes(
+          mounted.root,
+          (n) => n.tag === "button" && getText(n).includes("mix.flac"),
+        )[0];
+        if (!mixChip) throw new Error("Expected clickable mix.flac chip in Summary");
+        (mixChip.props.onClick as () => void)();
+        expect(onPreviewFile).toHaveBeenCalledWith({
+          path: "/repo/mix.flac",
+          line: "",
+          githubUrl: null,
+        });
+      } finally {
+        mounted.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

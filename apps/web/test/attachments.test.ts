@@ -519,6 +519,7 @@ it("SentAttachment は音声添付で自動ダウンロードせずにインラ�
     byteLength: 8,
     mimeType: "audio/flac",
     kind: "file",
+    verifiedMediaKind: "audio",
     sha256: "d".repeat(64),
   };
   const send = vi.fn<Transfer>(async (req) => ({
@@ -551,4 +552,29 @@ it("SentAttachment は音声添付で自動ダウンロードせずにインラ�
     mounted.dispose();
   }
   expect(revokeUrl).toHaveBeenCalledWith("blob:audio-1");
+
+  // Unverified/legacy record with self-declared audio MIME (no verifiedMediaKind) must stay download-only
+  const legacyAudioItem: PromptAttachment = {
+    id: "att-legacy",
+    name: "legacy.flac",
+    byteLength: 8,
+    mimeType: "audio/flac",
+    kind: "file",
+    sha256: "e".repeat(64),
+  };
+  const mountedLegacy = mountSent(legacyAudioItem, send);
+  try {
+    expect(
+      collectNodes(mountedLegacy.root, (n) => n.props["data-attachment-play"] === "true"),
+    ).toHaveLength(0);
+    expect(collectNodes(mountedLegacy.root, (n) => n.tag === "audio")).toHaveLength(0);
+    const btn = findOne(mountedLegacy.root, (n) => n.tag === "button");
+    (btn.props.onClick as () => void)();
+    await vi.waitFor(() => expect(clicked).toHaveLength(2));
+    expect(createdBlobs[1]?.type).toBe("application/octet-stream");
+    expect(clicked[1]).toEqual({ href: "blob:audio-2", download: "legacy.flac" });
+  } finally {
+    mountedLegacy.dispose();
+  }
+  expect(revokeUrl).toHaveBeenCalledWith("blob:audio-2");
 });
