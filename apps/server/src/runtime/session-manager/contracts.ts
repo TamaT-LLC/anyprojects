@@ -20,6 +20,7 @@ export type {
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadDiffScope,
   ThreadRole,
   ThreadWorktreeInfo,
   TrustLevel,

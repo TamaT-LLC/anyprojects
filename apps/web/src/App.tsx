@@ -11,6 +11,7 @@ import {
   type SharedContextSection,
   type TaskStatus,
   type Thread,
+  type ThreadDiffScope,
   type Turn,
 } from "@anyprojects/contracts";
 import {
@@ -93,6 +94,7 @@ import {
   getUpdateBridge,
   reportDesktopUnsavedDraftState,
 } from "./desktop-bridge.js";
+import { canSendFeedback, type FeedbackActions, insertFeedback } from "./diff-feedback.js";
 import { buildEngineUsageFooterSummary } from "./engine-usage.js";
 import { createGithubFileResolver, type FilePreviewTarget } from "./file-references.js";
 import { HostLabelContext } from "./host-label.js";
@@ -477,6 +479,7 @@ function Workspace(props: {
     },
     commands: {
       pendingDraftSettlements,
+      feedbackDrafts,
       pendingEntryCountsByKey,
       setPendingEntryCountsByKey,
       setPendingSetupScriptCountsByProject,
@@ -909,9 +912,27 @@ function Workspace(props: {
     reportDesktopUnsavedDraftState(dirty);
   });
 
+  const [diffScope, setDiffScope] = createSignal<ThreadDiffScope>("all");
+  createEffect(
+    on(
+      [() => store.state.projectId, () => reviewThread()?.id, () => store.state.selectedThreadId],
+      () => {
+        setDiffScope("all");
+        store.clearScopedDiff();
+      },
+    ),
+  );
   const selectedDiff = createMemo(() => {
     const tid = reviewThread()?.id;
-    return tid ? store.state.diffs[tid] : undefined;
+    if (!tid) return undefined;
+    const partial = store.state.scopedDiff;
+    if (diffScope() !== "all")
+      return partial?.threadId === tid &&
+        partial.scope === diffScope() &&
+        partial.repoId === reviewRepository()?.id
+        ? partial
+        : undefined;
+    return store.state.diffs[tid];
   });
 
   const selectedDiffLoading = createMemo(() => {
@@ -1842,12 +1863,68 @@ function Workspace(props: {
     });
   };
 
-  const handleRequestDiff = () => {
+  const [feedbackReply, setFeedbackReply] = createSignal<{
+    threadId: string;
+    requestId: string | undefined;
+  }>();
+  const feedbackKey = () =>
+    buildPullRequestDraftKey(store.state.projectId, reviewThread()?.id ?? "");
+  const feedback: FeedbackActions = {
+    get draft() {
+      return feedbackDrafts.get(feedbackKey());
+    },
+    change(next) {
+      feedbackDrafts.change(feedbackKey(), next);
+    },
+    get canSend() {
+      const thread = reviewThread();
+      return (
+        !!thread &&
+        canSendFeedback(thread) &&
+        isWorkspaceCurrent() &&
+        !composerBlockedReason() &&
+        (!thread.requiresWorktree || !!reviewWorktree()?.branchName) &&
+        !isLiveTurn(store.state.turns[store.state.latestTurnIdByThread[thread.id] ?? ""]) &&
+        !Object.values(store.state.pendingCommands).some(
+          (c) => c.type === "SendPrompt" && c.threadId === thread.id,
+        )
+      );
+    },
+    send(text) {
+      const target = reviewThread();
+      if (!target || !feedback.canSend) return;
+      const key = feedbackKey();
+      const submitted = feedbackDrafts.get(key);
+      const result = sendPrompt({ projectId: target.projectId, threadId: target.id, text });
+      if (result.sent)
+        pendingDraftSettlements.set(result.commandId, { kind: "feedback", key, submitted });
+    },
+    insert(text) {
+      const target = reviewThread();
+      const active = composerThread();
+      if (!active || !target) return;
+      const next = insertFeedback(
+        currentThreadDraft(),
+        text,
+        active,
+        target,
+        activity().requests?.all ?? [],
+      );
+      handleDraftChange(next.text);
+      setFeedbackReply({ threadId: active.id, requestId: next.targetWorkRequestId });
+      space.close();
+      store.selectArena(null);
+      if (panels.right()) panels.close();
+      setFocusThreadId(active.id);
+    },
+  };
+
+  const handleRequestDiff = (scope: ThreadDiffScope = diffScope()) => {
     const threadId = reviewThread()?.id;
     if (!threadId || !reviewRepository()) {
       return;
     }
-    wsClient?.requestDiff(threadId);
+    if (wsClient?.requestDiff(threadId, scope)) setDiffScope(scope);
   };
 
   const handleRequestDiffForThread = (threadId: string): boolean => {
@@ -2781,6 +2858,8 @@ function Workspace(props: {
                       mobileSyncNotice={mobileSyncNotice()}
                       surfaceTarget={store.surfaceTarget()}
                       onSurfaceLocationEnd={store.clearSurfaceTarget}
+                      feedbackReply={feedbackReply()}
+                      onFeedbackReplyApplied={() => setFeedbackReply(undefined)}
                       focusComposer={!!focusThreadId() && focusThreadId() === composerThread()?.id}
                       onComposerFocused={() => setFocusThreadId(undefined)}
                       hasProjectGoal={!!projectContext().docs.goal?.sections.length}
@@ -3118,6 +3197,12 @@ function Workspace(props: {
               reviewWorktree={reviewWorktree()}
               onOpenThreadDiff={openThreadDiff}
               diffError={store.state.diffError[reviewThread()?.id ?? ""]}
+              feedback={feedback}
+              diffScope={diffScope()}
+              availableScopes={
+                selectedDiff()?.availableScopes ??
+                store.state.diffs[reviewThread()?.id ?? ""]?.availableScopes
+              }
               diff={selectedDiff()}
               diffLoading={selectedDiffLoading()}
               conflicts={selectedConflicts()}

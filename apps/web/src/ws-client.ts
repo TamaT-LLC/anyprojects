@@ -62,6 +62,7 @@ import {
   type SurfaceDraftRequest,
   type SurfaceTarget,
   type TaskStatus,
+  type ThreadDiffScope,
   type ThreadOrigin,
   type ThreadRole,
   type VerificationCommandSpec,
@@ -728,8 +729,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     pendingResumeRequestId = null;
     pendingResumeLegacyEligible = false;
   }
-  const latestDiffRequestIdByThread = new Map<string, string>();
+  const latestDiffByThread = new Map<string, { requestId: string; scope: ThreadDiffScope }>();
   let nextDiffRequestSeq = 0;
+  let scopedRequestId: string | undefined;
   const diffRequestTimeoutMs = options.diffRequestTimeoutMs ?? DEFAULT_DIFF_REQUEST_TIMEOUT_MS;
   let disposed = false;
   let activeProjectId = options.initialProjectId ?? "";
@@ -2378,16 +2380,36 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     diffTimeoutTimers.clear();
   }
 
-  function requestDiff(threadId: string): boolean {
+  function requestDiff(threadId: string, scope: ThreadDiffScope = "all"): boolean {
     const requestId = `diff-${++nextDiffRequestSeq}`;
-    const sent = sendFrame({ t: "requestDiff", threadId, requestId });
+    const frame: ClientFrame = {
+      t: "requestDiff",
+      threadId,
+      requestId,
+      ...(scope === "all" ? {} : { scope }),
+    };
+    const ctx = store.state.authContext;
+    if (
+      !isClientFrameAllowedForAuthContext(
+        frame,
+        ctx,
+        ctx.mode === "local"
+          ? "local"
+          : store.state.mediaDeliveryMode === "e2ee_chunk"
+            ? "e2ee"
+            : "direct_remote",
+      )
+    )
+      return false;
+    const sent = sendFrame(frame);
     if (sent) {
-      latestDiffRequestIdByThread.set(threadId, requestId);
+      if (scope !== "all") scopedRequestId = requestId;
+      latestDiffByThread.set(threadId, { requestId, scope });
       clearDiffTimer(threadId);
       store.markDiffLoading(threadId, true);
       const timer = setTimeout(() => {
         diffTimeoutTimers.delete(threadId);
-        if (!disposed && latestDiffRequestIdByThread.get(threadId) === requestId) {
+        if (!disposed && latestDiffByThread.get(threadId)?.requestId === requestId) {
           store.markDiffError(threadId, "Diff refresh timed out. Retry to fetch latest changes.");
         }
       }, diffRequestTimeoutMs);
@@ -2497,7 +2519,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
+      latestDiffByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
     });
@@ -2811,11 +2833,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "diff") {
         const tid = parsed.diff.threadId;
-        const latestId = latestDiffRequestIdByThread.get(tid);
-        if (parsed.requestId !== undefined && parsed.requestId !== latestId) {
+        const latest = latestDiffByThread.get(tid);
+        if (
+          (parsed.requestId !== undefined && parsed.requestId !== latest?.requestId) ||
+          (parsed.diff.scope ?? "all") !== (latest?.scope ?? "all") ||
+          (parsed.requestId === undefined && parsed.diff.scope !== undefined && latest)
+        ) {
           return;
         }
         clearDiffTimer(tid);
+        if (latest && latest.scope !== "all" && latest.requestId !== scopedRequestId) {
+          store.markDiffLoading(tid, false);
+          return;
+        }
       }
       if (parsed.t === "threadHistory") {
         const expectedReqId = inFlightThreadHistoryRequests.get(parsed.threadId);
@@ -2916,7 +2946,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       releaseChatCommands();
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
+      latestDiffByThread.clear();
       clearAllDiffTimers();
       if (disposed) {
         batch(() => {
@@ -3118,7 +3148,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearPendingStreams();
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
+      latestDiffByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
       store.clearThreadHistoryLoading();
@@ -3200,7 +3230,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       setStatus("disconnected");
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
+      latestDiffByThread.clear();
       clearAllDiffTimers();
       if (!duplicateOf()) store.clearDiffLoading();
     });

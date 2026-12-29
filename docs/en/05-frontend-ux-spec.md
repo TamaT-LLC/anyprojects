@@ -7,3 +7,13 @@ Press ⌘K or Ctrl+K or tap Quick actions to open Decisions, Evidence, Shared Co
 Blocking requests use amber and suggestions use a neutral tone. Expand asynchronous questions to answer them. Evidence lets you choose a target and inspect the plan, verification results, changes and formal verification in order. Work opens Evidence on mobile. Use the gear for management views. Subscriptions lists existing watches before the collapsed manual setup form.
 
 In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board. Formal verification loads when first expanded in Evidence or when opened through a direct verification link.
+
+## Review changes and return feedback
+
+Choose a target in Evidence. The branch panel offers All changes from the base commit, Latest turn from the most recent recorded turn start, and Since last review from the latest reviewed tree for that thread. The comparison includes uncommitted changes. Options without a recorded baseline are disabled. A missing Git tree shows a reason. Changing targets resets the scope to All changes. Only local connections and full access over E2EE can fetch diffs.
+
+Expand the finding count to see severity, location, message and suggestion. Select a file in the current diff to open it and highlight the referenced line when present. Reviews of older trees carry a warning. Add findings individually or together without duplicates.
+
+Use + on an added, deleted or context line to write a comment. Deleted lines use the original line number. Editing a comment renders all rows in that file. Drafts stay in memory for the 16 most recently edited project and thread pairs across file and tab changes.
+
+Remove unwanted items and optionally add notes. Send to Worker requires prompt permission and a writable Worker that is neither running, queued nor archived. Delivery confirmation clears the draft if it has stayed unchanged. Insert into chat remains available when direct delivery is unavailable. It appends Markdown to the current draft and focuses the composer. In a Coordinator conversation, the most recently updated open request linked to that Worker becomes the reply target.

@@ -300,7 +300,7 @@ export function handleClientRawMessage(
       void handleReviewGuide(gateway, client, parsed);
       return;
     case "requestDiff":
-      void handleRequestDiff(gateway, client, parsed.threadId, parsed.requestId);
+      void handleRequestDiff(gateway, client, parsed.threadId, parsed.requestId, parsed.scope);
       break;
     case "clientPresence":
       client.foreground = parsed.foreground;

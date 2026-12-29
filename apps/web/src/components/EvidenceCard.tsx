@@ -1,4 +1,9 @@
-import type { MediaArtifact, MediaDeliveryMode, ReviewVerdictKind } from "@anyprojects/contracts";
+import type {
+  MediaArtifact,
+  MediaDeliveryMode,
+  ReviewFinding,
+  ReviewVerdictKind,
+} from "@anyprojects/contracts";
 import { createMemo, For, Show } from "solid-js";
 import { type EvidenceStatus, shortEvidenceHash, type ThreadEvidenceState } from "../evidence.js";
 import { t as tr } from "../i18n/index.js";
@@ -54,6 +59,9 @@ function formatVerdictLabel(verdict: ReviewVerdictKind): string {
 }
 
 export interface EvidenceCardProps {
+  readonly canRevealFinding?: (finding: ReviewFinding) => boolean;
+  readonly onRevealFinding?: (finding: ReviewFinding) => void;
+  readonly onAddFindings?: ((findings: readonly ReviewFinding[]) => void) | undefined;
   readonly onOpenFormalVerification?: (() => void) | undefined;
   readonly threadId?: string | undefined;
   readonly evidence: ThreadEvidenceState;
@@ -506,11 +514,78 @@ export function EvidenceCard(props: EvidenceCardProps) {
             </div>
             <p class="text-xs leading-snug text-(--fg-default)">{v().summary}</p>
             <Show when={v().findings.length > 0}>
-              <p class="font-mono text-xs text-(--fg-muted)">
-                {tr(v().findings.length === 1 ? "{count} finding" : "{count} findings", {
-                  count: v().findings.length,
-                })}
-              </p>
+              <details data-review-findings="" class="space-y-2 text-xs">
+                <summary class="cursor-pointer font-mono text-(--fg-muted)">
+                  {tr(v().findings.length === 1 ? "{count} finding" : "{count} findings", {
+                    count: v().findings.length,
+                  })}
+                </summary>
+                <Show when={props.onAddFindings}>
+                  <Button
+                    size="sm"
+                    data-add-findings=""
+                    onClick={() => props.onAddFindings?.(v().findings)}
+                  >
+                    {tr("Add findings to feedback")}
+                  </Button>
+                </Show>
+                <For each={v().findings}>
+                  {(finding) => {
+                    const location = () => finding.file + (finding.line ? `:${finding.line}` : "");
+                    return (
+                      <div
+                        class="space-y-1 border-t border-(--border-subtle) pt-2 break-words"
+                        data-review-finding={finding.severity}
+                      >
+                        <div class="flex flex-wrap items-center gap-1">
+                          <Badge
+                            tone={
+                              finding.severity === "warning"
+                                ? "privileged"
+                                : finding.severity === "info"
+                                  ? "accent"
+                                  : "danger"
+                            }
+                          >
+                            {finding.severity}
+                          </Badge>
+                          <Show when={finding.file}>
+                            <Show
+                              when={props.canRevealFinding?.(finding)}
+                              fallback={<code>{location()}</code>}
+                            >
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                class="min-w-0 h-auto whitespace-normal break-all font-mono text-xs"
+                                data-reveal-finding={location()}
+                                onClick={() => props.onRevealFinding?.(finding)}
+                              >
+                                {location()}
+                              </Button>
+                            </Show>
+                          </Show>
+                        </div>
+                        <p class="whitespace-pre-wrap">{finding.message}</p>
+                        <Show when={finding.suggestion}>
+                          <p class="whitespace-pre-wrap text-(--fg-muted)">
+                            {tr("Suggestion")} · {finding.suggestion}
+                          </p>
+                        </Show>
+                        <Show when={props.onAddFindings}>
+                          <Button
+                            size="sm"
+                            data-add-finding=""
+                            onClick={() => props.onAddFindings?.([finding])}
+                          >
+                            {tr("+ Add to feedback")}
+                          </Button>
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </details>
             </Show>
           </div>
         )}

@@ -200,6 +200,7 @@ export interface WorkspaceStoreState {
   conflicts: Record<string, ThreadConflictInfo[]>;
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
+  scopedDiff: ThreadDiffPayload | null;
   diffLoading: Record<string, boolean>;
   diffError: Record<string, string | null>;
   diffReceivedCount: Record<string, number>;
@@ -955,6 +956,7 @@ function createInitialState(): WorkspaceStoreState {
     conflicts: {},
     prs: {},
     diffs: {},
+    scopedDiff: null,
     diffLoading: {},
     diffError: {},
     diffReceivedCount: {},
@@ -1768,6 +1770,8 @@ export function createWorkspaceStore(
         }
       }),
     );
+    // message.started が先に届くと、後続の ack では pending がもう存在しない。
+    for (const id of idsToDelete) callbacks.onCommandSettled?.(id, true);
   }
 
   function invalidateRepositoryDiffs(
@@ -2739,11 +2743,10 @@ export function createWorkspaceStore(
         if (projectId) disconnectedPrompts.delete(prompt.commandId);
       } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
-        if (
-          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) !== "confirmed"
-        ) {
-          undeliveredPrompt = prompt;
-        }
+        const confirmed =
+          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) === "confirmed";
+        if (!confirmed) undeliveredPrompt = prompt;
+        callbacks.onCommandSettled?.(prompt.commandId, confirmed);
       }
     }
 
@@ -2770,6 +2773,8 @@ export function createWorkspaceStore(
             !canDaemonAcceptNewTurns(nextDaemonStatus.phase))
         ) {
           settledCommandIds.push(pending.commandId);
+          if (pending.type === "SendPrompt")
+            callbacks.onCommandSettled?.(pending.commandId, promptDelivery === "confirmed");
         }
         if (
           pending.userMessageId &&
@@ -3042,6 +3047,7 @@ export function createWorkspaceStore(
           }),
         );
         diffAccessOrder.clear();
+        setState("scopedDiff", null);
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
         setState("diffError", reconcile({}, { merge: false }));
@@ -3542,13 +3548,24 @@ export function createWorkspaceStore(
         )
           return;
       }
-      setState("diffs", tid, cloneDiffPayload(frame.diff));
+      // Compare は常に全体差分を使う。部分差分はインスペクターの直近 1 件だけ保持する。
+      if (frame.diff.scope && frame.diff.scope !== "all") {
+        setState("scopedDiff", reconcile(cloneDiffPayload(frame.diff)));
+        setState("diffLoading", tid, false);
+        setState("diffError", tid, null);
+        return;
+      }
+      setState("diffs", tid, reconcile(cloneDiffPayload(frame.diff)));
       touchDiffAccess(tid);
       pruneDiffCache(tid);
       setState("diffLoading", tid, false);
       setState("diffError", tid, null);
       setState("diffReceivedCount", tid, (state.diffReceivedCount[tid] ?? 0) + 1);
     });
+  }
+
+  function clearScopedDiff() {
+    setState("scopedDiff", null);
   }
 
   function markDiffLoading(threadId: string, loading = true): void {
@@ -4057,6 +4074,7 @@ export function createWorkspaceStore(
     clearTimelinePageLoading,
     onDiff,
     markDiffLoading,
+    clearScopedDiff,
     markDiffError,
     clearDiffLoading,
     setPinnedDiffThread,

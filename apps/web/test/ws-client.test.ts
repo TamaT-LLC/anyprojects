@@ -1842,6 +1842,34 @@ describe("WorkspaceWsClient", () => {
     });
     expect(store.state.diffs["w-arena-1"]?.baseCommit).toBe("new-commit");
     expect(store.state.diffReceivedCount["w-arena-1"]).toBe(countAfterNew);
+    const tid = "w-arena-1";
+    const diff = store.state.diffs[tid];
+    if (!diff) throw new Error("全体差分がありません");
+    client.requestDiff(tid, "latest_turn");
+    const pending = ws1.sent.at(-1);
+    client.requestDiff(tid, "since_last_review");
+    const current = ws1.sent.at(-1);
+    if (current?.t !== "requestDiff" || pending?.t !== "requestDiff")
+      throw new Error("差分要求がありません");
+    expect(current.scope).toBe("since_last_review");
+    if (!current.requestId || !pending.requestId) throw new Error("差分要求の ID がありません");
+    for (const requestId of [pending.requestId, current.requestId]) {
+      ws1.simulateMessage({
+        t: "diff",
+        requestId,
+        diff: { ...diff, scope: "latest_turn" },
+      });
+    }
+    expect(store.state.diffLoading[tid]).toBe(true);
+    expect(store.state.scopedDiff).toBeNull();
+    ws1.simulateMessage({
+      t: "diff",
+      requestId: current.requestId,
+      diff: { ...diff, scope: "since_last_review", baseCommit: "review" },
+    });
+    expect(store.state.scopedDiff?.baseCommit).toBe("review");
+    expect(store.state.diffs[tid]?.baseCommit).toBe("new-commit");
+    expect(store.state.diffLoading[tid]).toBe(false);
 
     client.dispose();
   });

@@ -40,6 +40,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadDiffPayload,
+  type ThreadDiffScope,
   type ThreadWorktreeInfo,
   type Turn,
   type VerificationRun,
@@ -388,7 +389,10 @@ export interface RightInspectorProps {
   readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly modelHistory?: ModelHistory | undefined;
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
-  readonly onRequestDiff: () => void;
+  readonly feedback?: import("../diff-feedback.js").FeedbackActions | undefined;
+  readonly diffScope?: ThreadDiffScope | undefined;
+  readonly availableScopes?: readonly ThreadDiffScope[] | undefined;
+  readonly onRequestDiff: (scope?: ThreadDiffScope) => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
   readonly onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
   readonly onUpdateGoalDocument: (
@@ -1167,6 +1171,9 @@ export function RightInspector(props: RightInspectorProps) {
                       }
                       prDraft={props.prDraft}
                       onPrDraftChange={props.onPrDraftChange}
+                      feedback={props.feedback}
+                      diffScope={props.diffScope}
+                      availableScopes={props.availableScopes}
                       onRequestDiff={props.onRequestDiff}
                       onCreatePullRequest={props.onCreatePullRequest}
                       evidence={reviewThreadEvidence()}

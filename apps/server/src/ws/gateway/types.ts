@@ -22,9 +22,13 @@ import type {
   SystemClientCommandPayload,
   TailscaleStatus,
   ThreadDiffPayload,
+  ThreadDiffScope,
 } from "./protocol.js";
 
-export type ThreadDiffHandler = (threadId: string) => Promise<ThreadDiffPayload>;
+export type ThreadDiffHandler = (
+  threadId: string,
+  scope?: ThreadDiffScope,
+) => Promise<ThreadDiffPayload>;
 
 export type CreatePullRequestHandler = (
   commandId: string,

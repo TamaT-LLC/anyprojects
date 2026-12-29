@@ -605,7 +605,9 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
   });
 
   it("merges optimistic client ULID user messages atomically on delta/ack and rolls back on command.error", () => {
+    const onCommandSettled = vi.fn();
     const store = createWorkspaceStore({
+      onCommandSettled,
       resubscribe: vi.fn(),
       requestBody: vi.fn(),
     });
@@ -679,6 +681,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
     });
     expect(store.state.timeline["thread-coord"]).toHaveLength(1);
 
+    expect(onCommandSettled).toHaveBeenCalledExactlyOnceWith("cmd-1", true);
     // 2. Unconfirmed optimistic prompt rolls back on command.error
     store.addOptimisticUserMessage({
       commandId: "cmd-fail",

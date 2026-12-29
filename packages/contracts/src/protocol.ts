@@ -23,6 +23,7 @@ import type {
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadDiffScope,
   ThreadWorktreeInfo,
   TimelineItem,
   ToolCallItem,
@@ -743,6 +744,7 @@ export type ClientFrame =
     }
   | {
       readonly t: "requestDiff";
+      readonly scope?: ThreadDiffScope;
       readonly threadId: string;
       readonly requestId?: string;
     }
