@@ -144,7 +144,11 @@ import {
   decideRecordWorktreeRemoved,
   decideUpdateConflicts,
 } from "./state-machine/decide-worktrees.js";
-import { launchReadyPlanNodes, maybeFinalizePlan } from "./state-machine/plan-execution.js";
+import {
+  launchReadyPlanNodes,
+  maybeFinalizePlan,
+  takeOverPendingRepair,
+} from "./state-machine/plan-execution.js";
 import { getStateIndex } from "./state-machine/state-index.js";
 import { inboxSubscriptionId } from "./state-machine/subscriptions.js";
 import { decideThreadDelivery, settleThreadDelivery } from "./state-machine/thread-delivery.js";
@@ -357,8 +361,23 @@ function decideCommand(
       return decideUpdateThreadPermissionMode(state, command, ctx);
     case "SwitchEngine":
       return decideSwitchEngine(state, command, ctx);
-    case "SendPrompt":
-      return decideSendPrompt(state, command, ctx);
+    case "SendPrompt": {
+      const result = decideSendPrompt(state, command, ctx);
+      if (
+        !result.events.some(
+          (e) => e.eventType === "TurnRequested" && e.payload.turn.triggerKind === "user",
+        )
+      )
+        return result;
+      const takeover = takeOverPendingRepair(result.nextState, ctx, command.threadId);
+      return takeover
+        ? {
+            ...result,
+            events: [...result.events, takeover],
+            nextState: applyEventsToState(result.nextState, [takeover]),
+          }
+        : result;
+    }
     case "DispatchTurn":
       return decideDispatchTurn(state, command, ctx);
     case "StartTurnStreaming":
@@ -528,8 +547,16 @@ function decideCommand(
       return decideInterruptInflightVerifications(state, command, ctx);
     case "RecordReviewVerdict":
       return decideRecordReviewVerdict(state, command, ctx);
-    case "SteerWorker":
-      return decideSteerWorker(state, command, ctx);
+    case "SteerWorker": {
+      // 人間の直接操作だけが、予約済みの機械修復を引き継げる。
+      const takeover =
+        !command.coordinatorThreadId &&
+        !command.coordinatorTurnId &&
+        takeOverPendingRepair(state, ctx, command.workerThreadId);
+      if (!takeover) return decideSteerWorker(state, command, ctx);
+      const result = decideSteerWorker(applyEventsToState(state, [takeover]), command, ctx);
+      return { ...result, events: [takeover, ...result.events] };
+    }
     case "RequestIntegrationTrainApproval":
       return decideRequestIntegrationTrainApproval(state, command, ctx);
     case "RecordIntegrationTrain":

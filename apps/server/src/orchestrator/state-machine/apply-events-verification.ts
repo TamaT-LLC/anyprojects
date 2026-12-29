@@ -1,4 +1,4 @@
-import type { DomainEvent } from "@anyprojects/contracts";
+import type { DomainEvent, ExecutionPlanNode } from "@anyprojects/contracts";
 import type { EventDraft } from "./event-draft.js";
 export function applyRepositoryVerificationSpecUpdated(
   draft: EventDraft,
@@ -154,13 +154,18 @@ export function applyDecisionInvalidated(
   }
 }
 
+function normalizeRepairReservation(node: ExecutionPlanNode): ExecutionPlanNode {
+  const pendingRepairRunId = node.status === "ready" ? (node.pendingRepairRunId ?? null) : null;
+  return node.pendingRepairRunId === pendingRepairRunId ? node : { ...node, pendingRepairRunId };
+}
+
 export function applyExecutionPlan(
   draft: EventDraft,
   event: Extract<DomainEvent, { eventType: "ExecutionPlanSubmitted" | "ExecutionPlanPatched" }>,
 ): void {
   const { plan, nodes } = event.payload;
   draft.mutExecutionPlans()[plan.id] = plan;
-  draft.mutExecutionPlanNodes()[plan.id] = [...nodes];
+  draft.mutExecutionPlanNodes()[plan.id] = nodes.map(normalizeRepairReservation);
   for (const node of nodes) {
     if (node.assignedThreadId) {
       const existing = draft.threads[node.assignedThreadId];
@@ -197,10 +202,7 @@ export function applyExecutionPlanNodeUpdated(
   event: Extract<DomainEvent, { eventType: "ExecutionPlanNodeUpdated" }>,
 ): void {
   const { planId, node: updated, planStatus } = event.payload;
-  const node =
-    updated.status !== "ready" && updated.pendingRepairRunId
-      ? { ...updated, pendingRepairRunId: null }
-      : updated;
+  const node = normalizeRepairReservation(updated);
   const existingNodes = draft.executionPlanNodes[planId] ?? [];
   const idxFound = existingNodes.findIndex((n) => n.nodeId === node.nodeId);
   draft.mutExecutionPlanNodes()[planId] =

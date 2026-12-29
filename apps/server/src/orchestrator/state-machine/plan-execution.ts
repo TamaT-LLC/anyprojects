@@ -1117,6 +1117,23 @@ export function launchReviewRepair(
   return applyEventsToState(state, follow);
 }
 
+export function takeOverPendingRepair(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  threadId: string,
+) {
+  const thread = state.threads[threadId];
+  if (!thread?.planId) return;
+  const node = findPlanNode(state, thread.planId, thread.planNodeId);
+  if (node?.assignedThreadId !== threadId || node.status !== "ready" || !node.pendingRepairRunId)
+    return;
+  return reviewNodeUpdate(ctx, thread.projectId, {
+    ...node,
+    status: "running",
+    pendingRepairRunId: null,
+  });
+}
+
 export function handleVerificationFailure(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -1142,15 +1159,31 @@ export function handleVerificationFailure(
       latestTurn?.errorKind !== undefined &&
       isAvailabilityErrorKind(latestTurn.errorKind));
 
+  // 旧イベントの再生や再検証で予約より先に作業が進んだ場合、その結果を優先する。
+  if (resuming && planNode) {
+    const active = findActiveTurnForThread(state, thread.id);
+    const verifying = hasInflightVerificationForThread(state, thread.id);
+    const intervened =
+      latestTurn &&
+      (latestTurn.triggerKind === "user" || latestTurn.triggerKind === "coordinator_steer") &&
+      latestTurn.id !== recordedRun.turnId &&
+      latestTurn.startedAt >= recordedRun.startedAt;
+    if (active || verifying || intervened || hasNewerVerificationRunForThread(state, recordedRun)) {
+      events.push(
+        reviewNodeUpdate(ctx, project.id, {
+          ...planNode,
+          status: verifying && !active ? "verifying" : "running",
+          pendingRepairRunId: null,
+        }),
+      );
+      return;
+    }
+  }
+
   const stale =
     resuming &&
-    (recordedRun.status !== "failed" ||
-      recordedRun.threadId !== thread.id ||
-      !thread.latestCheckpointRef ||
+    (!thread.latestCheckpointRef ||
       thread.latestCheckpointRef !== recordedRun.checkpointRef ||
-      hasNewerVerificationRunForThread(state, recordedRun) ||
-      hasInflightVerificationForThread(state, thread.id) ||
-      findActiveTurnForThread(state, thread.id) ||
       ["archived", "failed", "awaiting_permission"].includes(thread.status) ||
       getRepoVerificationSpec(state, recordedRun.repoId)?.specHash !== recordedRun.specHash);
   const haltReason = stale
@@ -1169,9 +1202,9 @@ export function handleVerificationFailure(
     // 送信まで失敗した検証だけを予約し、修復回数を消費しない。
     if (
       planNode &&
-      plan?.status === "running" &&
-      (plan.hold ||
-        countRunningWorkers(state, project.id, thread.id) >= project.maxConcurrentWorkers)
+      (plan?.hold ||
+        (plan?.status === "running" &&
+          countRunningWorkers(state, project.id, thread.id) >= project.maxConcurrentWorkers))
     ) {
       if (!resuming)
         events.push(
@@ -1381,8 +1414,19 @@ export function launchReadyPlanNodes(
     if (node.status === "ready" && node.pendingRepairRunId) {
       const thread = node.assignedThreadId && workingState.threads[node.assignedThreadId];
       const run = workingState.verificationRuns[node.pendingRepairRunId];
-      if (!thread || !run || thread.planId !== planId || thread.planNodeId !== node.nodeId)
-        throw new OrchestratorError("INVALID_STATE", "Missing verification repair target");
+      // 参照が欠けた予約は送信せず、他の Worker の完了処理は続行する。
+      if (
+        !project ||
+        !thread ||
+        !run ||
+        thread.projectId !== projectId ||
+        thread.planId !== planId ||
+        thread.planNodeId !== node.nodeId ||
+        run.threadId !== thread.id ||
+        run.projectId !== projectId ||
+        run.status !== "failed"
+      )
+        continue;
       const follow: DomainEvent[] = [];
       handleVerificationFailure(workingState, ctx, thread, run, follow, outboxEffects, true);
       events.push(...follow);

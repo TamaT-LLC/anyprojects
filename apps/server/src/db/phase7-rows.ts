@@ -536,7 +536,7 @@ export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): Execution
     assignedThreadId: row.assigned_thread_id ?? null,
     status: row.status as ExecutionPlanNodeStatus,
     verifiedRunId: row.verified_run_id ?? null,
-    ...(row.pending_repair_run_id ? { pendingRepairRunId: row.pending_repair_run_id } : {}),
+    pendingRepairRunId: row.status === "ready" ? (row.pending_repair_run_id ?? null) : null,
     ...(row.synthesized_for_node_id
       ? {
           synthesizedForNodeId: row.synthesized_for_node_id,

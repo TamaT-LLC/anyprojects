@@ -4701,11 +4701,13 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     });
   });
 
-  function heldFailure(capped = false) {
+  function heldFailure({ capped = false, blocked = false } = {}) {
     const t = setupRunningAudit(false, ["b"], {});
     const { projectId, threadId, turnId } = t;
-    t.review(threadId, "old", "approve");
-    if (!capped) t.step({ type: "CompleteTurn", projectId, threadId, turnId });
+    if (!blocked) {
+      t.review(threadId, "old", "approve");
+      if (!capped) t.step({ type: "CompleteTurn", projectId, threadId, turnId });
+    }
     t.step({
       type: "UpdateProjectSettings",
       projectId,
@@ -4720,6 +4722,17 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       "検証",
     ).payload;
     holdPlan(t, true);
+    if (blocked) {
+      t.step({
+        type: "FailTurn",
+        projectId,
+        threadId,
+        turnId,
+        errorKind: "UnknownEngineError",
+        errorDetail: "監査失敗",
+      });
+      expect(t.state.executionPlans[t.planId]).toMatchObject({ status: "blocked", hold: true });
+    }
     const result = t.step({
       type: "RecordVerificationResult",
       projectId,
@@ -4745,6 +4758,107 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     return { t, worker: b.threadId };
   }
 
+  it.each([true, false])(
+    "保留中に別シャードの監査が停止しても機械修復は復帰と保留解除を待つ（先に解除=%s）",
+    (resumeFirst) => {
+      const { t, worker } = heldFailure({ blocked: true });
+      const decision = halt(t, "turn_failed");
+      if (resumeFirst) expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+      const recovery = t.step({
+        type: "ResolveDecision",
+        projectId: t.projectId,
+        decisionId: decision.id,
+        optionId: "steer",
+        responseNote: "監査対象を修正",
+      });
+      expect(t.state.executionPlans[t.planId]).toMatchObject({
+        status: "running",
+        hold: !resumeFirst,
+      });
+      const starts = findOutboxEffects(recovery.outboxEffects, "START_TURN").map((e) => e.payload);
+      expect(starts).toHaveLength(resumeFirst ? 2 : 1);
+      expect(starts[0]?.threadId).toBe(t.targetThreadId);
+      const repair = resumeFirst ? must(starts[1], "機械修復") : onlyStart(holdPlan(t, false));
+      expect(repair.threadId).toBe(worker);
+      expect(t.state.turns[repair.turnId]?.triggerKind).toBe("verification_repair");
+    },
+  );
+
+  it.each(["SendPrompt", "SteerWorker"] as const)(
+    "機械修復の予約を %s で引き継ぎ、解除後も人間のターンと検証を継続する",
+    (mode) => {
+      const { t, worker } = heldFailure();
+      const node = () => t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b");
+      const manual = onlyStart(
+        mode === "SendPrompt"
+          ? t.send(worker)
+          : t.step({
+              type: "SteerWorker",
+              projectId: t.projectId,
+              workerThreadId: worker,
+              turnId: "manual",
+              userMessageId: "manual-message",
+              feedbackPrompt: "手動で修正",
+            }),
+      );
+      expect(node()).toMatchObject({ status: "running", pendingRepairRunId: null });
+      t.reload();
+      expect(node()).toMatchObject({ status: "running", pendingRepairRunId: null });
+      expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+      holdPlan(t, true);
+      const verify = t.complete(manual, "cp-manual");
+      expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+      expect(node()).toMatchObject({ status: "verifying", pendingRepairRunId: null });
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+      expect(Object.values(t.state.decisions).some((d) => d.kind === "repair_exhausted")).toBe(
+        false,
+      );
+      const audit = onlyStart(t.pass(verify, "manual"));
+      expect(t.state.threads[audit.threadId]?.planNodeId).toBe("b__audit");
+    },
+  );
+
+  it("修復予約の参照が欠けても別 Worker の CompleteTurn は確定する", () => {
+    const { t } = heldFailure({ capped: true });
+    holdPlan(t, false);
+    const node = must(
+      t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b"),
+      "実装",
+    );
+    Object.assign(node, { pendingRepairRunId: "missing" });
+    const result = t.step({
+      type: "CompleteTurn",
+      projectId: t.projectId,
+      threadId: t.threadId,
+      turnId: t.turnId,
+    });
+    expect(result.outboxEffects).toHaveLength(0);
+    t.reload();
+    expect(t.state.turns[t.turnId]?.status).toBe("completed");
+  });
+
+  it.each(["running", "verifying"] as const)(
+    "旧状態に残った機械修復の予約を解除し後続の %s を優先する",
+    (status) => {
+      const { t, worker } = heldFailure();
+      const node = () =>
+        must(
+          t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b"),
+          "実装",
+        );
+      const pendingRepairRunId = must(node().pendingRepairRunId, "予約");
+      const manual = onlyStart(t.send(worker));
+      if (status === "verifying") t.complete(manual, "new-checkpoint");
+      Object.assign(node(), { status: "ready", pendingRepairRunId });
+      expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+      expect(node()).toMatchObject({ status, pendingRepairRunId: null });
+      expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+      expect(Object.values(t.state.decisions).some((d) => d.kind === "repair_exhausted")).toBe(
+        false,
+      );
+    },
+  );
+
   it("保留中の機械検証失敗は再読込後の解除で一度だけ修復する", () => {
     const { t, worker } = heldFailure();
     expect(planView(t)).toMatchObject({
@@ -4764,7 +4878,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
   });
 
   it("保留解除時に定員なら空きができた時点で機械検証の修復を送る", () => {
-    const { t, worker } = heldFailure(true);
+    const { t, worker } = heldFailure({ capped: true });
     expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
     const start = onlyStart(
       t.step({
