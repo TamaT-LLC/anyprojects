@@ -43,6 +43,17 @@ export function generatedAudit(state: OrchestratorState, parent: ExecutionPlanNo
   );
 }
 
+// 再監査で交代した古い担当や、判定提出後のターンは対象にしない。
+export function runningGeneratedAudit(state: OrchestratorState, threadId: string) {
+  const thread = state.threads[threadId];
+  const node = findPlanNode(state, thread?.planId, thread?.planNodeId);
+  return node?.synthesizedForNodeId != null &&
+    node.assignedThreadId === threadId &&
+    node.status === "running"
+    ? node
+    : undefined;
+}
+
 export function reviewNodeUpdate(
   ctx: DecisionContext,
   projectId: string,
@@ -117,26 +128,47 @@ export function repairFailure(
   return null;
 }
 
+export function stopUnfinishedReview(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  audit: ExecutionPlanNode,
+  reason: "turn_interrupted" | "turn_failed" | "review_missing_verdict",
+  events: DomainEvent[],
+  summary?: string,
+) {
+  const parent = findPlanNode(state, audit.planId, audit.synthesizedForNodeId);
+  if (!parent) throw new OrchestratorError("INVALID_STATE", "Generated audit requires a parent.");
+  // 再起動時に検証記録を復元できなくても、再開の対象は親の実装 Worker とする。
+  const run = parent.verifiedRunId ? state.verificationRuns[parent.verifiedRunId] : undefined;
+  stopReview(state, ctx, parent, audit, run ?? null, reason, events, summary);
+}
+
 export function stopReview(
   state: OrchestratorState,
   ctx: DecisionContext,
   parent: ExecutionPlanNode,
   audit: ExecutionPlanNode,
-  run: VerificationRun,
+  run: VerificationRun | null,
   reason: string,
   events: DomainEvent[],
-  verdict?: ReviewVerdict,
+  evidence?: ReviewVerdict | string,
 ) {
-  const thread = state.threads[run.threadId];
-  if (!thread) return;
+  const threadId = run?.threadId ?? parent.assignedThreadId;
+  const thread = threadId && state.threads[threadId];
+  if (!thread)
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Generated audit requires an implementation worker.",
+    );
+  const { projectId } = thread;
   for (const old of findPendingDecisionsByThreadAndKind(state, thread.id, "adopt")) {
     emitInvalidateDecision(ctx, old, "superseded", reason, events);
   }
   events.push(
-    reviewNodeUpdate(ctx, run.projectId, { ...parent, status: "blocked" }),
+    reviewNodeUpdate(ctx, projectId, { ...parent, status: "blocked" }),
     reviewNodeUpdate(
       ctx,
-      run.projectId,
+      projectId,
       { ...audit, status: "blocked", assignedThreadId: null },
       "blocked",
     ),
@@ -147,7 +179,7 @@ export function stopReview(
     (audit.assignedThreadId &&
       resolveThreadTrustLevel(state, audit.assignedThreadId) === "untrusted")
       ? "untrusted"
-      : resolveThreadTrustLevel(state, thread.id, run.turnId);
+      : resolveThreadTrustLevel(state, thread.id, run?.turnId);
   const halt = buildRepairExhaustedDecision(state, ctx, thread, run, reason, trustLevel);
   emitUpsertDecisionEvent(
     ctx,
@@ -156,8 +188,8 @@ export function stopReview(
       sourceRefId: `${audit.planId}:${audit.nodeId}`,
       evidence: {
         ...halt.evidence,
-        summary: verdict?.summary ?? reason,
-        ...(verdict ? { reviewVerdictId: verdict.id } : {}),
+        summary: typeof evidence === "string" ? evidence : (evidence?.summary ?? reason),
+        ...(typeof evidence === "object" ? { reviewVerdictId: evidence.id } : {}),
       },
       options: halt.options.map((o) =>
         o.id === "steer"
@@ -170,12 +202,13 @@ export function stopReview(
     },
     events,
   );
-  const coord = findPrimaryCoordinatorThread(state, run.projectId);
+  const detail = typeof evidence === "string" ? ` — ${evidence}` : "";
+  const coord = findPrimaryCoordinatorThread(state, projectId);
   if (!coord) return;
   const supersededItemIds = findCoalescableInboxIds(state, coord.id, "worker_failed", thread.id);
   events.push({
     eventId: ctx.nextId(),
-    projectId: run.projectId,
+    projectId,
     repoId: null,
     aggregateKind: "thread",
     aggregateId: coord.id,
@@ -186,7 +219,7 @@ export function stopReview(
     payload: {
       item: {
         id: ctx.nextId(),
-        projectId: run.projectId,
+        projectId,
         threadId: coord.id,
         kind: "worker_failed",
         refId: thread.id,
@@ -196,7 +229,7 @@ export function stopReview(
         status: "pending",
         deliveredTurnId: null,
         createdSeq: 0,
-        summary: `[review stopped] ${audit.nodeId}: ${reason}`,
+        summary: `[review stopped] ${audit.nodeId}: ${reason}${detail}`,
       },
       supersededItemIds,
       pendingCount: countPendingInboxForThread(state, coord.id, new Set(supersededItemIds)) + 1,

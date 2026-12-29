@@ -4786,10 +4786,88 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       );
       expect(isSupersededNotification(finish, result.events, t.state)).toBe(true);
       t.reload();
-      halt(t, "review_missing_verdict");
+      const decision = halt(t, "review_missing_verdict");
+      expect(decision.evidence?.summary).toBe("判定できません");
+      expect(Object.values(t.state.inboxItems)[0]?.summary).toContain("判定できません");
       expect(t.state.executionPlanNodes[t.planId]?.every((n) => n.status === "blocked")).toBe(true);
     },
   );
+
+  it.each([
+    { failure: "turn_failed", hasRun: true },
+    { failure: "turn_failed", hasRun: false },
+    { failure: "turn_interrupted", hasRun: true },
+    { failure: "turn_interrupted", hasRun: false },
+  ])(
+    "合成監査の $failure で親を停止し、人間の指示で親を再開する (検証記録=$hasRun)",
+    ({ failure, hasRun }) => {
+      const t = setupRunningAudit(false, [], {});
+      const { projectId, threadId, turnId, planId } = t;
+      const parent = must(
+        t.state.executionPlanNodes[planId]?.find((n) => n.nodeId === "a"),
+        "親",
+      );
+      const runId = must(parent.verifiedRunId, "検証");
+      if (!hasRun) Object.assign(parent, { verifiedRunId: null });
+      const result = t.step(
+        failure === "turn_failed"
+          ? {
+              type: "FailTurn",
+              projectId,
+              threadId,
+              turnId,
+              errorKind: "UnknownEngineError",
+              errorDetail: "監査失敗",
+            }
+          : { type: "InterruptTurn", projectId, threadId, turnId, reason: "daemon_restarted" },
+      );
+      expect(result.outboxEffects).toHaveLength(0);
+      expect(result.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(1);
+      expect(result.events.filter((e) => e.eventType === "DecisionUpserted")).toHaveLength(1);
+      const failed = result.events.find((e) => e.eventType === "TurnFailed");
+      if (failed) expect(isSupersededNotification(failed, result.events, t.state)).toBe(true);
+      t.reload();
+      const decision = halt(t, failure);
+      expect(decision.threadId).toBe(t.targetThreadId);
+      expect(decision.sourceRefId).toBe(`${planId}:a__audit`);
+      expect(decision.evidence?.verificationRunId).toBe(hasRun ? runId : undefined);
+      expect(t.state.executionPlanNodes[planId]?.every((n) => n.status === "blocked")).toBe(true);
+      expect(
+        onlyStart(
+          t.step({
+            type: "ResolveDecision",
+            projectId,
+            decisionId: decision.id,
+            optionId: "steer",
+            responseNote: "再開",
+          }),
+        ).threadId,
+      ).toBe(t.targetThreadId);
+      expect(t.state.executionPlans[planId]?.status).toBe("running");
+      expect(t.audit()?.status).toBe("pending");
+    },
+  );
+
+  it("合成監査の判定提出後に遅れて届く中断で承認を取り消さない", () => {
+    const t = setupRunningAudit(false, [], {});
+    const { projectId, threadId, turnId } = t;
+    t.review(threadId, "old", "approve");
+    const decision = t.pendingAdopt();
+    const result = t.step({
+      type: "InterruptTurn",
+      projectId,
+      threadId,
+      turnId,
+      reason: "daemon_restarted",
+    });
+    expect(
+      result.events.some(
+        (e) => e.eventType === "InboxItemEnqueued" || e.eventType === "DecisionUpserted",
+      ),
+    ).toBe(false);
+    expect(t.audit()?.status).toBe("verified");
+    expect(t.pendingAdopt().id).toBe(decision.id);
+  });
 
   it("finish_nudge のターンまで判定なしで終わった場合も needs_input で停止通知が届く", () => {
     const t = setupRunningAudit(false, [], {});

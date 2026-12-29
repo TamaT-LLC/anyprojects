@@ -5,6 +5,7 @@ import {
   ProcessCrashedError,
   QuotaExceededError,
 } from "@anyprojects/acp-adapters";
+import { runningGeneratedAudit } from "../../orchestrator/state-machine/review-baton.js";
 import { canDispatchEngine, isTurnActive } from "../../orchestrator/state-machine.js";
 import { waitForMcp } from "../mcp-readiness.js";
 import { resolvedModel } from "../model-catalog.js";
@@ -950,13 +951,11 @@ async function runTurn(
     runtime.safeUpdateOutboxStatus(outboxId, "done", null);
     runtime.engineUsageService?.notifyConsumptionChanged();
 
-    // Worker `finish` Auto-Nudge (docs/03 §2.3):
-    // If a Worker ends with `end_turn` without calling `finish`, dispatch ONE `finish_nudge` turn;
-    // if the nudge turn also ends without `finish`, mark `needs_input` and notify Coordinator.
-    // (Read-only `/btw --read-only` quick answers do not require calling `finish`.)
+    // 読み取り専用 Worker では、未判定の合成監査だけが再通知を必要とする。
     if (
       thread.role === "worker" &&
-      thread.readOnly !== true &&
+      (thread.readOnly !== true ||
+        runningGeneratedAudit(runtime.commandQueue.getState(), threadId)) &&
       !composed.skipFinishNudge &&
       runtime.udsMcpServer !== undefined &&
       runtime.enableWorkerFinishNudge &&

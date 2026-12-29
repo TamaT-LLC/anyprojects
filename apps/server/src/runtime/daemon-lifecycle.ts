@@ -530,8 +530,8 @@ export function isSupersededNotification(
       );
     });
   }
-  if (event.eventType !== "WorkerFinished") return false;
-  const { threadId, status } = event.payload;
+  if (event.eventType !== "WorkerFinished" && event.eventType !== "TurnFailed") return false;
+  const { threadId } = event.payload;
   const thread = state.threads[threadId];
   const node = findPlanNode(state, thread?.planId, thread?.planNodeId);
   if (
@@ -540,10 +540,13 @@ export function isSupersededNotification(
       (other) =>
         other.eventType === "DecisionUpserted" &&
         other.payload.decision.sourceRefId === `${node.planId}:${node.nodeId}` &&
-        other.payload.decision.reason === "review_missing_verdict",
+        other.payload.decision.reason ===
+          (event.eventType === "TurnFailed" ? "turn_failed" : "review_missing_verdict"),
     )
   )
     return true;
+  if (event.eventType === "TurnFailed") return false;
+  const { status } = event.payload;
   if (status === "blocked") return false;
   if (
     status === "done" &&

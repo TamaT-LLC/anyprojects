@@ -93,7 +93,10 @@ function createRepoWithBareRemote(
   return { baseDir, repoPath, remotePath, baseSha };
 }
 
-function writePhase78MockAcpScript(dir: string): string {
+function writePhase78MockAcpScript(
+  dir: string,
+  auditMode?: "silent" | "approve_on_nudge" | "approve_without_finish",
+): string {
   const scriptPath = join(dir, "mock-p78-acp.mjs");
   const script = `
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -107,6 +110,8 @@ let sessionCwd = process.cwd();
 let mcpSock = null;
 let mcpToken = null;
 let rpcCounter = 1;
+let auditTarget = null;
+const auditMode = ${JSON.stringify(auditMode)};
 
 function callMcpTool(name, args) {
   if (!mcpSock || !mcpToken) {
@@ -182,6 +187,25 @@ rl.on("line", async (line) => {
   }
   if (msg.method === "session/prompt") {
     const promptText = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+
+    // 合成監査では実装用の EDIT_FILE 指示を再実行しない。
+    if (auditMode && (auditTarget || promptText.includes("[Audit Target]"))) {
+      const nudged = auditTarget !== null;
+      auditTarget ??= {
+        targetThreadId: promptText.match(/Target Thread ID: (\\S+)/)?.[1],
+        targetTreeHash: promptText.match(/Target Tree Hash: (\\S+)/)?.[1],
+      };
+      if (auditMode === "approve_without_finish" || (nudged && auditMode === "approve_on_nudge")) {
+        await callMcpTool("submit_review", { ...auditTarget, verdict: "approve", summary: "監査承認" });
+        if (nudged) await callMcpTool("finish", { status: "done", summary: "監査完了" });
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: msg.params.sessionId,
+        update: {sessionUpdate:"agent_message_chunk", content:{type:"text", text:"監査の応答"}},
+      }});
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
 
     // Record prompt history for assertions
     const logMatch = promptText.match(/LOG_PROMPT:([^\\s]+)/);
@@ -816,6 +840,184 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
       await client.close();
     }
   }, 30_000);
+
+  it.each(["silent", "approve_on_nudge", "approve_without_finish"] as const)(
+    "合成監査の readOnly Worker が end_turn を返した後に判定を確認する (%s)",
+    async (mode) => {
+      const dataDir = makeShortTempDir("ap78-aud-");
+      const { repoPath } = createRepoWithBareRemote();
+      const acpScript = writePhase78MockAcpScript(dataDir, mode);
+      const server = await startAnyProjectsServer({
+        dataDir,
+        verifyRoot: makeShortTempDir("ap78-va-"),
+        port: 0,
+        e2eeLanPort: 0,
+        e2eeTunnelPort: 0,
+        inboxDebounceMs: 60_000,
+        engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+      });
+      activeServers.push(server);
+      const projectId = "audit-nudge";
+      const repoId = "audit-repo";
+      const primaryThreadId = "audit-coord";
+      const client = await WsClient.connect(server.wsUrl);
+      const stopAutoApprove = attachUnsandboxedAutoApprover(server, client, projectId);
+      try {
+        const create = await client.sendCommand("create", {
+          type: "CreateProject",
+          projectId,
+          repoId,
+          primaryThreadId,
+          name: "合成監査",
+          rootPath: repoPath,
+          defaultBaseBranch: "main",
+          defaultCoordinatorEngine: "claude",
+          defaultWorkerEngine: "codex",
+        });
+        expect(create.t).toBe("command.ack");
+        const spec = await client.sendCommand("spec", {
+          type: "UpdateRepositoryVerificationSpec",
+          projectId,
+          repoId,
+          commands: [
+            {
+              id: "check",
+              label: "構文検査",
+              executable: process.execPath,
+              args: ["--check", "app.js"],
+              stages: ["implement"],
+              networkMode: "none",
+            },
+          ],
+          surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+          testGlobs: DEFAULT_TEST_FILE_GLOBS,
+        });
+        expect(spec.t).toBe("command.ack");
+        const { mcpSockPath, udsMcpServer } = requireMcp(server);
+        const { token } = udsMcpServer.issueCapabilityToken({
+          projectId,
+          threadId: primaryThreadId,
+          role: "coordinator",
+        });
+        const submitted = await callUdsMcpTool(mcpSockPath, token, "submit_plan", {
+          title: "監査付き実装",
+          goal: "実装を独立監査する",
+          planVersion: 2,
+          nodesJson: JSON.stringify([
+            {
+              nodeId: "impl",
+              stage: "implement",
+              repoId,
+              title: "実装",
+              prompt: "EDIT_FILE:app.js=export const value = 2;",
+              review: {},
+            },
+          ]),
+        });
+        expect(submitted.isError).toBe(false);
+        const planId = String(submitted.payload.planId);
+        const approve = await client.sendCommand("approve", {
+          type: "ResolveDecision",
+          projectId,
+          decisionId: submitted.payload.decisionId,
+          optionId: "approve",
+        });
+        expect(approve.t).toBe("command.ack");
+        const state = () => server.commandQueue.getState();
+        const reviewer = await waitFor(
+          () =>
+            Object.values(state().threads).find(
+              (t) => t.planId === planId && t.planNodeId === "impl__audit",
+            ),
+          15_000,
+          "合成監査の担当",
+        );
+        expect(reviewer.readOnly).toBe(true);
+        const turns = () =>
+          Object.values(state().turns)
+            .filter((t) => t.threadId === reviewer.id)
+            .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
+        const first = await waitFor(
+          () => turns().find((t) => t.status === "completed"),
+          10_000,
+          "初回 end_turn",
+        );
+        expect(first.triggerKind).toBe("user");
+        if (mode !== "approve_without_finish") {
+          const nudge = await waitFor(
+            () => turns().find((t) => t.triggerKind === "finish_nudge" && t.status === "completed"),
+            6_000,
+            "監査の finish_nudge",
+          );
+          const prompt = server.mainDb
+            .listMessagesForThread(reviewer.id)
+            .find((m) => m.turnId === nudge.id && m.role === "user")?.text;
+          for (const name of ["submit_review", "approve", "request_changes", "finish"])
+            expect(prompt).toContain(name);
+        }
+        const decision = await waitFor(
+          () =>
+            Object.values(state().decisions).find(
+              (d) =>
+                d.status === "pending" && (d.kind === "adopt" || d.kind === "repair_exhausted"),
+            ),
+          6_000,
+          "監査の最終判断",
+        );
+        await server.sessionManager.waitForTurnSettled(reviewer.id);
+        const nodes = state().executionPlanNodes[planId] ?? [];
+        const parent = nodes.find((n) => n.nodeId === "impl");
+        const audit = nodes.find((n) => n.nodeId === "impl__audit");
+        expect(turns().map((t) => t.triggerKind)).toEqual(
+          mode === "approve_without_finish" ? ["user"] : ["user", "finish_nudge"],
+        );
+        expect(decision.threadId).toBe(parent?.assignedThreadId);
+        const inbox = Object.values(state().inboxItems).filter(
+          (i) => i.threadId === primaryThreadId,
+        );
+        if (mode === "silent") {
+          expect(state().executionPlans[planId]?.status).toBe("blocked");
+          expect(parent?.status).toBe("blocked");
+          expect(audit?.status).toBe("blocked");
+          expect(decision).toMatchObject({
+            kind: "repair_exhausted",
+            reason: "review_missing_verdict",
+            sourceRefId: `${planId}:impl__audit`,
+          });
+          expect(state().threads[reviewer.id]?.status).toBe("needs_input");
+          const summary = state().threads[reviewer.id]?.finishSummary;
+          expect(summary).toContain("submit_review");
+          expect(summary).toContain("監査の応答");
+          expect(decision.evidence?.summary).toBe(summary);
+          expect(inbox).toEqual([
+            expect.objectContaining({
+              kind: "worker_failed",
+              wakes: true,
+              refId: parent?.assignedThreadId,
+              summary: expect.stringContaining(summary ?? ""),
+            }),
+          ]);
+        } else {
+          expect(state().executionPlans[planId]?.status).toBe("completed");
+          expect(audit?.status).toBe("verified");
+          expect(decision.kind).toBe("adopt");
+          expect(Object.values(state().reviewVerdicts)).toEqual([
+            expect.objectContaining({
+              reviewerThreadId: reviewer.id,
+              verdict: "approve",
+              independence: "independent",
+            }),
+          ]);
+          if (mode === "approve_on_nudge")
+            expect(state().threads[reviewer.id]?.finishSummary).toBe("監査完了");
+        }
+      } finally {
+        stopAutoApprove();
+        await client.close();
+      }
+    },
+    40_000,
+  );
 
   it("AC-801: runs IntegrationTrain fan-in over parallel implement workers, audits combined tree, and merges atomically into base branch", async () => {
     const dataDir = makeShortTempDir("ap78-801-");

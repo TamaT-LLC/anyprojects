@@ -25,7 +25,7 @@ import {
 } from "../evidence.js";
 import { maybeEmitArenaReadyEvent, maybeReopenReadyArenaForThread } from "./adoption.js";
 import { finalizeDecision } from "./apply-events.js";
-import { generatedAudit, stopReview } from "./review-baton.js";
+import { generatedAudit, runningGeneratedAudit, stopUnfinishedReview } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   assertFolderWriterAvailable,
@@ -572,23 +572,14 @@ export function decideRecordWorkerFinished(
     makeThreadStatusEvent(ctx, command.projectId, worker.id, nextThreadStatus),
   );
 
-  const planNode = findPlanNode(state, worker.planId, worker.planNodeId);
-  if (
-    planNode?.synthesizedForNodeId != null &&
-    planNode.assignedThreadId === worker.id &&
-    planNode.status === "running"
-  ) {
+  const audit = runningGeneratedAudit(state, worker.id);
+  if (audit) {
     if (command.status === "done")
       throw new OrchestratorError(
         "INVALID_STATE",
         "Submit your review verdict with submit_review ('approve' or 'request_changes') before calling finish.",
       );
-    const parent = findPlanNode(state, planNode.planId, planNode.synthesizedForNodeId);
-    const run = parent?.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
-    if (!parent || !run)
-      throw new OrchestratorError("INVALID_STATE", "Generated audit requires a verified parent.");
-    // finish_nudge のエスカレーションも単一の停止判断と通知にまとめる。
-    stopReview(state, ctx, parent, planNode, run, "review_missing_verdict", events);
+    stopUnfinishedReview(state, ctx, audit, "review_missing_verdict", events, command.summary);
     return finalizeDecision(state, events, outboxEffects);
   }
 
@@ -635,6 +626,7 @@ export function decideRecordWorkerFinished(
 
   // Enqueue pointer notification into Coordinator's durable inbox (defer when VerificationSpec active)
   const coord = findPrimaryCoordinatorThread(state, command.projectId);
+  const planNode = findPlanNode(state, worker.planId, worker.planNodeId);
   const silentFinish =
     command.status === "done" &&
     (planNode?.synthesizedForNodeId != null || generatedAudit(state, planNode) != null);
