@@ -174,7 +174,8 @@ condition = { op = "eq", key = "phase", value = "source" }
 precisions = ["exact", "overapprox", "heuristic", "observed"]
 resolution_statuses = ["resolved", "candidates"]
 evidence = { kinds = ["source"], minimum_spans = 1, primary_only = false }
-source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine.ts", cardinality = "many" }
+# 単一の * は / を越えない。公開入口と配下の全モジュールを同じルールで検査する。
+source = { kind = "file", field = "path", match = "glob", value = "apps/server/src/orchestrator/state-machine**", cardinality = "many" }
 target = { kind = "file", field = "path", match = "glob", value = "**", cardinality = "many", exclude = [
     { field = "path", match = "glob", value = "apps/server/src/orchestrator/**" },
     { field = "path", match = "glob", value = "packages/contracts/**" },
