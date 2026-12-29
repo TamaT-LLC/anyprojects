@@ -13,7 +13,8 @@ import {
   resolvePermissionNotificationKind,
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
-import { hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import { findPlanNode, hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import { generatedAudit } from "../orchestrator/state-machine/review-baton.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
@@ -503,6 +504,20 @@ export function isSupersededNotification(
     return true;
   if (event.eventType === "VerificationRecorded") {
     const { run } = event.payload;
+    const thread = state.threads[run.threadId];
+    if (
+      generatedAudit(state, findPlanNode(state, thread?.planId, thread?.planNodeId)) != null &&
+      (run.status === "passed" ||
+        batch.some(
+          (other) =>
+            (other.eventType === "RepairTurnScheduled" &&
+              other.payload.verificationRunId === run.id) ||
+            (other.eventType === "DecisionUpserted" &&
+              other.payload.decision.kind === "repair_exhausted" &&
+              other.payload.decision.evidence?.verificationRunId === run.id),
+        ))
+    )
+      return true;
     return batch.some((other) => {
       if (other.eventType !== "DecisionUpserted") return false;
       const { decision } = other.payload;
@@ -515,9 +530,29 @@ export function isSupersededNotification(
       );
     });
   }
-  if (event.eventType !== "WorkerFinished" || event.payload.status === "blocked") return false;
-  const { threadId, status } = event.payload;
+  if (event.eventType !== "WorkerFinished" && event.eventType !== "TurnFailed") return false;
+  const { threadId } = event.payload;
   const thread = state.threads[threadId];
+  const node = findPlanNode(state, thread?.planId, thread?.planNodeId);
+  if (
+    node?.synthesizedForNodeId != null &&
+    batch.some(
+      (other) =>
+        other.eventType === "DecisionUpserted" &&
+        other.payload.decision.sourceRefId === `${node.planId}:${node.nodeId}` &&
+        other.payload.decision.reason ===
+          (event.eventType === "TurnFailed" ? "turn_failed" : "review_missing_verdict"),
+    )
+  )
+    return true;
+  if (event.eventType === "TurnFailed") return false;
+  const { status } = event.payload;
+  if (status === "blocked") return false;
+  if (
+    status === "done" &&
+    (node?.synthesizedForNodeId != null || generatedAudit(state, node) != null)
+  )
+    return true;
   const verifying =
     status === "done" &&
     ((!thread?.readOnly && !!thread?.pendingVerificationTurnId) ||

@@ -57,6 +57,7 @@ import {
   maybeCompletePlanAndEmitCrossRepoAdopt,
 } from "./plan-execution.js";
 import { auditChangeRequest, isAuditFixTarget, resumePlanNode } from "./plan-recovery.js";
+import { resetReviewBudget } from "./review-baton.js";
 import {
   emitAdoptedRoutingOutcomes,
   isApplyRoutingOption,
@@ -934,7 +935,14 @@ export function decideResolveDecision(
           },
         });
         if (planNode && targetThread.planId) {
-          const planReopened = resumePlanNode(state, ctx, planNode, "running", events);
+          if (action === "steer") resetReviewBudget(state, ctx, planNode, decision, events);
+          const planReopened = resumePlanNode(
+            applyEventsToState(state, events),
+            ctx,
+            planNode,
+            "running",
+            events,
+          );
           if (planReopened) {
             let workingState = applyEventsToState(state, events);
             workingState = launchReadyPlanNodes(
@@ -1927,6 +1935,7 @@ export function decideResolveDecision(
                 ? { lockUpstreamTests: n.lockUpstreamTests }
                 : {}),
               ...(n.requestedSlot !== undefined ? { requestedSlot: n.requestedSlot } : {}),
+              ...(n.review !== undefined ? { review: n.review } : {}),
               ...(n.proofMode !== undefined ? { proofMode: n.proofMode } : {}),
               ...(n.reproCommandIds !== undefined ? { reproCommandIds: n.reproCommandIds } : {}),
             })),

@@ -19,12 +19,14 @@ import {
   findPendingDecisionBySourceRef,
   findPendingDecisionsByThreadAndKind,
   findPlanNode,
+  getRepoVerificationSpec,
   hasInflightVerificationForThread,
   isIntegrationTrainRun,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { isThreadAdopted, maybeEmitArenaReadyEvent } from "./adoption.js";
+import { generatedAudit } from "./review-baton.js";
 import { findPrimaryCoordinatorThread } from "./state-helpers.js";
 import { countPendingInboxForThread, findCoalescableInboxIds } from "./subscriptions.js";
 import type { DecisionContext, OrchestratorState } from "./types.js";
@@ -320,6 +322,69 @@ export function invalidateAffectedIntegrationTrainsForThread(
   }
 }
 
+// Base 観測、監査承認、検証完了のどこで進行に気付いても同じ検証条件と証拠を引き継ぐ。
+export function queueBaseReverification(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  thread: Thread,
+  run: VerificationRun,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+  baseRef = run.baseRef,
+): boolean {
+  const { projectId, repoId, checkpointRef } = run;
+  const spec = getRepoVerificationSpec(state, repoId);
+  if (
+    !spec ||
+    resolveThreadTrustLevel(state, thread.id, run.turnId) !== "trusted" ||
+    run.testDelta.verificationSurfaceTouched ||
+    run.sandboxMode !== "os_sandbox" ||
+    hasInflightVerificationForThread(state, thread.id, run.id)
+  )
+    return false;
+  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+  const extras = resolvePlanVerificationPayloadExtras(state, thread, planNode);
+  const proof = resolveInheritedProofExtras(extras, run);
+  const runId = ctx.nextId();
+  const input = {
+    repoId,
+    threadId: thread.id,
+    turnId: null,
+    checkpointRef,
+    specHash: spec.specHash,
+    requestedScope: "full_adoptable" as const,
+    baseRef,
+    baseTarget: "local" as const,
+  };
+  const queued = buildQueuedVerificationRun({
+    id: runId,
+    projectId,
+    ...input,
+    ...proof,
+    startedAt: ctx.now,
+  });
+  events.push({
+    eventId: ctx.nextId(),
+    projectId,
+    repoId,
+    aggregateKind: "verification",
+    aggregateId: runId,
+    eventType: "VerificationQueued",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: { run: queued },
+  });
+  outboxEffects.push({
+    id: ctx.nextId(),
+    projectId,
+    effectType: "RUN_VERIFICATION",
+    idempotencyClass: "at-most-once",
+    payload: { runId, ...input, captureManualCheckpoint: false, ...extras, ...proof },
+  });
+  return true;
+}
+
 export function maybeEnqueueDeferredWorkerFinished(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -327,7 +392,14 @@ export function maybeEnqueueDeferredWorkerFinished(
   thread: Thread,
   run: VerificationRun,
   events: DomainEvent[],
+  approved = false,
 ): void {
+  if (
+    !approved &&
+    run.status === "passed" &&
+    generatedAudit(state, findPlanNode(state, thread.planId, thread.planNodeId)) != null
+  )
+    return;
   if (thread.role !== "worker" || thread.readOnly) {
     return;
   }

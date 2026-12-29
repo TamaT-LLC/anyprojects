@@ -25,6 +25,7 @@ import { maybeEmitArenaReadyEvent } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { maybeEmitPendingFailoverHandover } from "./failover.js";
 import { launchReadyPlansForProject } from "./plan-execution.js";
+import { runningGeneratedAudit, stopUnfinishedReview } from "./review-baton.js";
 import {
   assertTurnTransition,
   cancelPendingElicitationsForTurn,
@@ -197,6 +198,10 @@ export function decideCancelOrInterruptTurn(
     command.type === "InterruptTurn" && command.preservePendingHandover === true;
   const reason = isExplicitCancel ? (command.reason ?? "cancelled_by_user") : command.reason;
 
+  const audit =
+    reason === "superseded_by_reverification"
+      ? undefined
+      : runningGeneratedAudit(state, turn.threadId);
   const currentThreadStatus = state.threads[turn.threadId]?.status;
   const nextThreadStatus: ThreadStatus = currentThreadStatus === "archived" ? "archived" : "idle";
   const progress =
@@ -228,14 +233,15 @@ export function decideCancelOrInterruptTurn(
       threadId: turn.threadId,
       reason,
       endedAt: ctx.now,
-      ...(isExplicitCancel ? { clearPendingHandover: true } : {}),
+      ...(isExplicitCancel || audit ? { clearPendingHandover: true } : {}),
     },
   });
+  if (audit) stopUnfinishedReview(state, ctx, audit, "turn_interrupted", events);
   if (nextThreadStatus !== "archived") {
     const preTrailingCount = events.length;
     const postInterruptState = applyEventsToState(state, events);
     const handedOver =
-      isExplicitCancel || preservePendingHandover
+      isExplicitCancel || preservePendingHandover || audit
         ? false
         : maybeEmitPendingFailoverHandover(
             postInterruptState,
@@ -250,6 +256,7 @@ export function decideCancelOrInterruptTurn(
       events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "idle"));
       const interruptedThread = state.threads[turn.threadId];
       if (
+        !audit &&
         interruptedThread?.planId &&
         interruptedThread.planNodeId &&
         reason !== "superseded_by_reverification"
@@ -821,20 +828,24 @@ export function decideFailTurn(
       endedAt: ctx.now,
     },
   });
+  const audit = runningGeneratedAudit(state, turn.threadId);
+  if (audit) stopUnfinishedReview(state, ctx, audit, "turn_failed", events);
   if (nextThreadStatus !== "archived") {
-    const handedOver = maybeEmitPendingFailoverHandover(
-      state,
-      ctx,
-      command.projectId,
-      turn.threadId,
-      turn.id,
-      events,
-      outboxEffects,
-    );
+    const handedOver =
+      !audit &&
+      maybeEmitPendingFailoverHandover(
+        state,
+        ctx,
+        command.projectId,
+        turn.threadId,
+        turn.id,
+        events,
+        outboxEffects,
+      );
     if (!handedOver) {
       events.push(makeThreadStatusEvent(ctx, command.projectId, turn.threadId, "failed"));
       const failedThread = state.threads[turn.threadId];
-      if (failedThread?.planId && failedThread.planNodeId) {
+      if (!audit && failedThread?.planId && failedThread.planNodeId) {
         const pNode = findPlanNode(state, failedThread.planId, failedThread.planNodeId);
         if (
           pNode?.assignedThreadId === turn.threadId &&

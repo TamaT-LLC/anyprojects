@@ -172,6 +172,10 @@ export interface RawExecutionPlanNodeRow {
   verified_run_id: string | null;
   proof_mode?: string | null;
   repro_command_ids_json?: string | null;
+  synthesized_for_node_id?: string | null;
+  max_review_rounds?: number | null;
+  review_repair_remaining?: number | null;
+  rejected_head_tree_hashes_json?: string;
 }
 
 export interface RawIntegrationTrainRow {
@@ -522,6 +526,14 @@ export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): Execution
     assignedThreadId: row.assigned_thread_id ?? null,
     status: row.status as ExecutionPlanNodeStatus,
     verifiedRunId: row.verified_run_id ?? null,
+    ...(row.synthesized_for_node_id
+      ? {
+          synthesizedForNodeId: row.synthesized_for_node_id,
+          maxReviewRounds: row.max_review_rounds ?? null,
+          reviewRepairRemaining: row.review_repair_remaining ?? null,
+          rejectedHeadTreeHashes: parseStringArraySafe(row.rejected_head_tree_hashes_json ?? "[]"),
+        }
+      : {}),
     ...(proofMode !== undefined ? { proofMode } : {}),
     ...(reproCommandIds !== undefined ? { reproCommandIds } : {}),
   };

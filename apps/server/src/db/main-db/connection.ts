@@ -7,6 +7,7 @@ import {
   MAIN_DB_INDEXES_SQL,
   MAIN_DB_SCHEMA_SQL,
   REQUIRED_SCHEMA_COUNT_SQL,
+  REVIEW_COLUMNS_SQL,
 } from "../schema.js";
 import { slotRouteOverridesFromProfiles } from "./contracts.js";
 import { parseSlotProfileOverrides } from "./row-mappers.js";
@@ -105,6 +106,7 @@ export function openDatabase(dbPath: string): DbHandles {
     Number(
       (writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)?.cnt ?? 0,
     ) === 106 &&
+    writer.prepare(REVIEW_COLUMNS_SQL).get() !== undefined &&
     writer
       .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='worktree_copy_paths'")
       .get() !== undefined &&

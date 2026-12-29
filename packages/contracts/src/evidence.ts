@@ -311,6 +311,8 @@ export interface Decision {
 }
 
 export const MAX_PLAN_NODES = 8;
+export const MAX_SYNTHESIZED_AUDITS = 6;
+export const MAX_TOTAL_PLAN_NODES = MAX_PLAN_NODES + MAX_SYNTHESIZED_AUDITS;
 export const MAX_PLAN_DEPTH = 3;
 
 export type ExecutionPlanTemplate = "custom" | "parallel_implement" | "contract_separated";
@@ -362,6 +364,10 @@ export interface ExecutionPlan {
 }
 
 export interface ExecutionPlanNode {
+  readonly synthesizedForNodeId?: string | null;
+  readonly maxReviewRounds?: number | null;
+  readonly reviewRepairRemaining?: number | null;
+  readonly rejectedHeadTreeHashes?: readonly string[];
   readonly planId: string;
   readonly nodeId: string;
   readonly stage: PlanNodeStage;
@@ -381,6 +387,7 @@ export interface ExecutionPlanNode {
 }
 
 export interface ExecutionPlanPendingPatchNode {
+  readonly review?: { readonly maxRounds?: number } | null;
   readonly nodeId: string;
   readonly stage: PlanNodeStage;
   readonly title: string;

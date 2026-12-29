@@ -711,7 +711,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         nodesJson: {
           type: "string",
           description:
-            "JSON-encoded array of plan node definitions ({ nodeId, stage, title, prompt, repoId?, dependsOn?, scopeHints?, lockUpstreamTests?, requestedSlot?, proofMode?, reproCommandIds? }).",
+            "JSON-encoded array of plan node definitions ({ nodeId, stage, title, prompt, repoId?, dependsOn?, scopeHints?, lockUpstreamTests?, requestedSlot?, proofMode?, reproCommandIds?, review?: { maxRounds?: integer } | null }). Only implement nodes may request an independent audit with review (1–3 repairs, default 2). Up to 8 authored nodes and 6 generated audits (14 total).",
         },
         allowedRepoIds: {
           type: "array",
@@ -747,7 +747,7 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
         addNodesJson: {
           type: "string",
           description:
-            "Optional JSON-encoded array of new plan node definitions to append to the plan.",
+            "Optional JSON-encoded array of new submit_plan nodes to append. Implement nodes may include review: { maxRounds?: integer } (1–3 repairs, default 2). Cancelling a parent also cancels its generated audit.",
         },
         cancelNodeIds: {
           type: "array",

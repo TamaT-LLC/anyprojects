@@ -19,11 +19,13 @@ import {
   emitInvalidateDecision,
   emitUpsertDecisionEvent,
   findPendingDecisionsByThreadAndKind,
+  findPlanNode,
   getRepoVerificationSpec,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { maybeEmitArenaReadyEvent, maybeReopenReadyArenaForThread } from "./adoption.js";
 import { finalizeDecision } from "./apply-events.js";
+import { generatedAudit, runningGeneratedAudit, stopUnfinishedReview } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   assertFolderWriterAvailable,
@@ -570,6 +572,17 @@ export function decideRecordWorkerFinished(
     makeThreadStatusEvent(ctx, command.projectId, worker.id, nextThreadStatus),
   );
 
+  const audit = runningGeneratedAudit(state, worker.id);
+  if (audit) {
+    if (command.status === "done")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Submit your review verdict with submit_review ('approve' or 'request_changes') before calling finish.",
+      );
+    stopUnfinishedReview(state, ctx, audit, "review_missing_verdict", events, command.summary);
+    return finalizeDecision(state, events, outboxEffects);
+  }
+
   // Transition assigned task to "review" when worker reports done (unless VerificationSpec defers adoption)
   const assignedTask = findAssignedTask(state, command.projectId, worker.id);
   if (
@@ -613,7 +626,11 @@ export function decideRecordWorkerFinished(
 
   // Enqueue pointer notification into Coordinator's durable inbox (defer when VerificationSpec active)
   const coord = findPrimaryCoordinatorThread(state, command.projectId);
-  if (coord && !deferForVerification) {
+  const planNode = findPlanNode(state, worker.planId, worker.planNodeId);
+  const silentFinish =
+    command.status === "done" &&
+    (planNode?.synthesizedForNodeId != null || generatedAudit(state, planNode) != null);
+  if (coord && !deferForVerification && !silentFinish) {
     const isBtw = worker.origin === "btw";
     const inboxKind: InboxItemKind =
       command.status === "done" ? (isBtw ? "btw_finished" : "worker_finished") : "worker_question";
@@ -708,6 +725,14 @@ export function decideSteerWorker(
     );
   }
   assertFolderWriterAvailable(state, worker);
+  const node = findPlanNode(state, worker.planId, worker.planNodeId);
+  if (
+    node?.stage === "implement" &&
+    node.status === "ready" &&
+    node.assignedThreadId === worker.id
+  ) {
+    throw new OrchestratorError("INVALID_STATE", "This worker has a reserved plan turn.");
+  }
   if (worker.status === "archived" || worker.status === "awaiting_permission") {
     throw new OrchestratorError(
       "INVALID_STATE",

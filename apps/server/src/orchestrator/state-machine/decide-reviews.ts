@@ -23,7 +23,9 @@ import {
   findPlanNode,
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
+  hasInflightVerificationForThread,
   isIntegrationTrainRun,
+  isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { isMultiRepoExecutionPlan } from "../execution-plan.js";
@@ -32,15 +34,24 @@ import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import {
   collectCarriedOverCrossRepoAdoptedCommits,
   findLatestPassedVerificationRunForThread,
+  launchReadyPlanNodes,
+  launchReviewRepair,
   maybeCompletePlanAndEmitCrossRepoAdopt,
   trainMatchesAuditParents,
 } from "./plan-execution.js";
+import {
+  generatedAudit,
+  handleGeneratedReview,
+  hasManualFanIn,
+  stopReview,
+} from "./review-baton.js";
 import {
   collectThreadFamilyHistory,
   emitRoutingOutcomeUpdate,
   findLatestRoutingOutcome,
 } from "./routing.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
+import { maybeEnqueueDeferredWorkerFinished, queueBaseReverification } from "./verification.js";
 
 export function decideRecordReviewVerdict(
   state: OrchestratorState,
@@ -67,6 +78,27 @@ export function decideRecordReviewVerdict(
     );
   }
   const auditNode = findPlanNode(state, reviewerThread.planId, reviewerThread.planNodeId);
+  const targetNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
+  if (auditNode?.synthesizedForNodeId != null && command.verdict === "comment") {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Generated plan audit reviewers must submit 'approve' or 'request_changes' (not 'comment').",
+    );
+  }
+  const standalone = !reviewerThread.planId && !auditNode;
+  const targetAudit = generatedAudit(state, targetNode);
+  // 明示した複数親監査は既存の IntegrationTrain の判定経路を通す。
+  const generated =
+    standalone || (auditNode && auditNode.dependsOn.length > 1) ? undefined : targetAudit;
+  if (
+    (auditNode?.synthesizedForNodeId != null && !generated) ||
+    (generated && (auditNode !== generated || !["running", "verified"].includes(generated.status)))
+  ) {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Only the current generated audit can review this target.",
+    );
+  }
   let fanInMatchingTrain: IntegrationTrain | undefined;
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
     if (auditNode.assignedThreadId !== reviewerThread.id) {
@@ -144,6 +176,15 @@ export function decideRecordReviewVerdict(
           parentNode.verifiedRunId,
           parentNode.stage !== "contract",
         );
+        const reviewed = generated?.verifiedRunId
+          ? state.verificationRuns[generated.verifiedRunId]
+          : undefined;
+        if (reviewed && reviewed.mergedTreeHash !== command.targetTreeHash) {
+          throw new OrchestratorError(
+            "INVALID_STATE",
+            "An earlier reviewer cannot revise the verdict on a different merged tree.",
+          );
+        }
         if (!parentRun || parentRun.mergedTreeHash !== command.targetTreeHash) {
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -155,9 +196,13 @@ export function decideRecordReviewVerdict(
   }
 
   const targetFamilies = new Set<ModelFamily>(collectThreadFamilyHistory(targetThread));
-  const independence: ReviewIndependence = targetFamilies.has(command.reviewerFamily)
-    ? "degraded"
-    : "independent";
+  const independence: ReviewIndependence =
+    targetFamilies.has(command.reviewerFamily) ||
+    (generated &&
+      (command.independence === "degraded" ||
+        collectThreadFamilyHistory(reviewerThread).some((f) => targetFamilies.has(f))))
+      ? "degraded"
+      : "independent";
   const createdAt = command.createdAt ?? ctx.now;
   const verdict: ReviewVerdict = {
     id: command.verdictId,
@@ -203,8 +248,24 @@ export function decideRecordReviewVerdict(
     }
   }
 
+  // 単発 reviewOf は実績だけを記録し、Plan の判定や採用判断を代行しない。
+  if (standalone && targetAudit) return finalizeDecision(state, events, outboxEffects);
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
     const currentPlan = state.executionPlans[reviewerThread.planId];
+    if (generated) {
+      const outcome = handleGeneratedReview(state, ctx, generated, verdict, events);
+      if (outcome === "stopped") return finalizeDecision(state, events, outboxEffects);
+      if (outcome !== "approved") {
+        const nextState = launchReviewRepair(
+          applyEventsToState(state, events),
+          ctx,
+          outcome,
+          events,
+          outboxEffects,
+        );
+        return { events, outboxEffects, nextState };
+      }
+    }
     if (command.verdict === "approve") {
       if (auditNode.status !== "verified") {
         events.push({
@@ -219,7 +280,11 @@ export function decideRecordReviewVerdict(
           createdAt,
           payload: {
             planId: reviewerThread.planId,
-            node: { ...auditNode, status: "verified" },
+            node: {
+              ...auditNode,
+              status: "verified",
+              ...(generated ? { verifiedRunId: targetNode?.verifiedRunId ?? null } : {}),
+            },
           },
         });
       }
@@ -242,6 +307,33 @@ export function decideRecordReviewVerdict(
       });
     }
 
+    // 監査中の Base 進行は承認後に取り込む。古い候補では採用判断も完了通知も出さない。
+    if (generated && targetNode?.verifiedRunId && command.verdict === "approve") {
+      const run = state.verificationRuns[targetNode.verifiedRunId];
+      if (run && hasInflightVerificationForThread(state, targetThread.id))
+        return finalizeDecision(state, events, outboxEffects);
+      const observedBaseSha = run && state.repoBaseShaByRepoId[run.repoId];
+      if (
+        run?.baseSha &&
+        observedBaseSha &&
+        observedBaseSha !== run.baseSha &&
+        isLocalBaseRef(run.baseRef, run.baseTarget)
+      ) {
+        if (!queueBaseReverification(state, ctx, targetThread, run, events, outboxEffects)) {
+          stopReview(
+            state,
+            ctx,
+            targetNode,
+            generated,
+            run,
+            "review_base_reverification_unavailable",
+            events,
+            verdict,
+          );
+        }
+        return finalizeDecision(state, events, outboxEffects);
+      }
+    }
     let workingState = applyEventsToState(state, events);
     const planNodes = workingState.executionPlanNodes[reviewerThread.planId] ?? [];
     const multiRepo = isMultiRepoExecutionPlan(planNodes);
@@ -410,6 +502,7 @@ export function decideRecordReviewVerdict(
     isMultiRepoExecutionPlan(state.executionPlanNodes[targetThread.planId] ?? []);
   if (
     !planIsMultiRepo &&
+    !(generated && targetNode && hasManualFanIn(state, targetNode)) &&
     hasDownstreamAuditNode(state, targetThread.planId, targetThread.planNodeId) &&
     !isUnsettledArenaParticipant(state, targetThread)
   ) {
@@ -442,6 +535,16 @@ export function decideRecordReviewVerdict(
         ? latestRun
         : undefined;
     if (matchingRun) {
+      if (generated)
+        maybeEnqueueDeferredWorkerFinished(
+          state,
+          ctx,
+          command.projectId,
+          targetThread,
+          matchingRun,
+          events,
+          true,
+        );
       for (const prevAdopt of findPendingDecisionsByThreadAndKind(
         state,
         targetThread.id,
@@ -465,6 +568,16 @@ export function decideRecordReviewVerdict(
   }
   if (reviewerThread.planId && auditNode?.stage === "audit") {
     let workingState = applyEventsToState(state, events);
+    if (generated && targetNode && hasManualFanIn(state, targetNode)) {
+      workingState = launchReadyPlanNodes(
+        workingState,
+        ctx,
+        command.projectId,
+        reviewerThread.planId,
+        events,
+        outboxEffects,
+      );
+    }
     workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
       workingState,
       ctx,

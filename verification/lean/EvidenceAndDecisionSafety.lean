@@ -693,7 +693,7 @@ theorem static_plan_acyclic_single_parent_and_bounded
       exact hN.1.1
     · intro n hMem
       have hN := hAll n hMem
-      simp only [Bool.and_eq_true, Option.isSome_iff_exists] at hN
+      simp only [Option.isSome_iff_exists] at hN
       obtain ⟨d, hDepth⟩ := hN.2
       have hBounds := resolveDepth_le_fuel (first :: rest) maxPlanDepth n.id d hDepth
       exact ⟨d, hDepth, hBounds.1, hBounds.2⟩
@@ -708,13 +708,170 @@ theorem static_plan_acyclic_single_parent_and_bounded
           exact ⟨n, hMem, hId⟩
       obtain ⟨n, hMem, rfl⟩ := hStart
       have hN := hAll n hMem
-      simp only [Bool.and_eq_true, Option.isSome_iff_exists] at hN
+      simp only [Option.isSome_iff_exists] at hN
       obtain ⟨dx, hDx⟩ := hN.2
       obtain ⟨dx', hDx', hLt⟩ := dependsPlus_depth_lt hUniq hCycle hDx
       have hEq := resolveDepth_unique (first :: rest) maxPlanDepth maxPlanDepth n.id dx dx' hDx hDx'
       omega
 
-/-! ## 5. Composite Evidence & Decision Safety Contract -/
+/-! ## 5. 承認済み Plan の単親監査と Base 再検証 (INV-PLN-003) -/
+
+inductive ReviewVerdict where
+  | approve | requestChanges | comment
+  deriving DecidableEq
+
+inductive Independence where
+  | independent | degraded
+  deriving DecidableEq
+
+structure ReviewState where
+  reviewRepairRemaining : Nat
+  rejectedHeadTreeHashes : List String
+
+structure ReviewInput where
+  headTree : String
+  verdict : ReviewVerdict
+  independence : Independence
+  trust : TrustLevel
+  surfaceTouched : Bool
+  lockedTestsTouched : Bool
+  interrupted : Bool
+  activeTurn : Bool
+  adoptable : Bool
+
+/-- trust は実装・監査スレッドと対象ターンの信頼度を合わせたもの。 -/
+def stepReview (s : ReviewState) (r : ReviewInput) : Option ReviewState :=
+  if r.trust = .untrusted ∨ r.independence = .degraded ∨ r.surfaceTouched = true ∨
+     r.lockedTestsTouched = true ∨ r.interrupted = true ∨ r.activeTurn = true ∨
+     r.headTree ∈ s.rejectedHeadTreeHashes ∨ s.reviewRepairRemaining = 0 ∨
+     r.verdict ≠ .requestChanges ∨ r.adoptable = false then none
+  else some ⟨s.reviewRepairRemaining - 1, r.headTree :: s.rejectedHeadTreeHashes⟩
+
+theorem review_fuel_decreases (s next : ReviewState) (r : ReviewInput)
+    (h : stepReview s r = some next) :
+    next.reviewRepairRemaining < s.reviewRepairRemaining ∧
+    next.rejectedHeadTreeHashes = r.headTree :: s.rejectedHeadTreeHashes := by
+  unfold stepReview at h
+  split at h
+  · contradiction
+  · rename_i safe
+    have pos : s.reviewRepairRemaining ≠ 0 := by
+      intro hz
+      exact safe (by simp [hz])
+    cases h
+    exact ⟨Nat.sub_lt (Nat.pos_of_ne_zero pos) (by decide), rfl⟩
+
+def reviewBlocked (s : ReviewState) (r : ReviewInput) : Prop :=
+  r.trust = .untrusted ∨ r.independence = .degraded ∨ r.surfaceTouched = true ∨
+  r.lockedTestsTouched = true ∨ r.interrupted = true ∨ r.activeTurn = true ∨
+  r.headTree ∈ s.rejectedHeadTreeHashes ∨ s.reviewRepairRemaining = 0
+
+theorem review_stops_on_guard (s : ReviewState) (r : ReviewInput)
+    (h : reviewBlocked s r) : stepReview s r = none := by
+  unfold stepReview
+  unfold reviewBlocked at h
+  rcases h with h|h|h|h|h|h|h|h <;> simp [h]
+
+inductive ReviewAction where
+  | autoStep (r : ReviewInput)
+  | humanSteerReset (scope : RemoteScope) (maxRounds : Nat)
+
+/-- 監査再開の権限はローカル所有者も full として表す。却下履歴はリセットしない。 -/
+def applyReviewAction (s : ReviewState) : ReviewAction → Option ReviewState
+  | .autoStep r => stepReview s r
+  | .humanSteerReset .full n => some { s with reviewRepairRemaining := n }
+  | .humanSteerReset _ _ => none
+
+/-- 最初の停止で打ち切り、終了状態と実際に自動差し戻しした head の列を返す。 -/
+def runReviewTrace (s : ReviewState) : List ReviewAction → ReviewState × List String
+  | [] => (s, [])
+  | a :: rest =>
+    match applyReviewAction s a with
+    | none => (s, [])
+    | some next =>
+      let (last, heads) := runReviewTrace next rest
+      match a with
+      | .autoStep r => (last, r.headTree :: heads)
+      | .humanSteerReset _ _ => (last, heads)
+
+/-- 先頭の成功で消費した回数と却下済み head を帰納仮定に渡す。
+    どの長さの周期も許さず、開始前の却下履歴とも重ならない。 -/
+theorem review_trace_bounded (s : ReviewState) (actions : List ReviewAction)
+    (noReset : ∀ n, ReviewAction.humanSteerReset .full n ∉ actions) :
+    let (last, heads) := runReviewTrace s actions
+    heads.length + last.reviewRepairRemaining ≤ s.reviewRepairRemaining ∧
+    heads.length ≤ s.reviewRepairRemaining ∧ heads.Nodup ∧
+    ∀ h ∈ heads, h ∉ s.rejectedHeadTreeHashes := by
+  induction actions generalizing s with
+  | nil => simp [runReviewTrace]
+  | cons a rest ih =>
+    have tail := fun n => fun h => noReset n (List.mem_cons_of_mem a h)
+    cases a with
+    | humanSteerReset scope n =>
+      cases scope with
+      | full => exact False.elim (noReset n (by simp))
+      | «local» | supervisor => simp [runReviewTrace, applyReviewAction]
+    | autoStep r =>
+      cases step : stepReview s r with
+      | none => simp [runReviewTrace, applyReviewAction, step]
+      | some next =>
+        obtain ⟨decreased, history⟩ := review_fuel_decreases s next r step
+        have fresh : r.headTree ∉ s.rejectedHeadTreeHashes := by
+          intro dup
+          have stop := review_stops_on_guard s r (by unfold reviewBlocked; simp [dup])
+          simp [step] at stop
+        have inductionResult := ih next tail
+        simp only [runReviewTrace, applyReviewAction, step]
+        cases result : runReviewTrace next rest with
+        | mk last heads =>
+          rw [result] at inductionResult
+          obtain ⟨bound, _, unique, disjoint⟩ := inductionResult
+          rw [history] at disjoint
+          refine ⟨?_, ?_, List.nodup_cons.mpr ⟨?_, unique⟩, ?_⟩
+          · simp only [List.length_cons]; omega
+          · simp only [List.length_cons]; omega
+          · exact fun dup => disjoint _ dup (by simp)
+          · intro h mem
+            rcases List.mem_cons.mp mem with eq | old
+            · exact eq ▸ fresh
+            · exact fun dup => disjoint _ old (List.mem_cons_of_mem _ dup)
+
+/-- 途中で回数が増えた区間には必ず full の人間による再開が含まれる。
+    1 ステップの区間にも適用でき、supervisor は増加させられない。 -/
+theorem review_increase_requires_human (s : ReviewState) (actions : List ReviewAction)
+    (increased : (runReviewTrace s actions).1.reviewRepairRemaining > s.reviewRepairRemaining) :
+    ∃ n, ReviewAction.humanSteerReset .full n ∈ actions := by
+  induction actions generalizing s with
+  | nil => simp [runReviewTrace] at increased
+  | cons a rest ih =>
+    cases a with
+    | humanSteerReset scope n =>
+      cases scope with
+      | full => exact ⟨n, by simp⟩
+      | «local» | supervisor => simp [runReviewTrace, applyReviewAction] at increased
+    | autoStep r =>
+      cases step : stepReview s r with
+      | none => simp [runReviewTrace, applyReviewAction, step] at increased
+      | some next =>
+        have decreased := (review_fuel_decreases s next r step).1
+        simp only [runReviewTrace, applyReviewAction, step] at increased
+        obtain ⟨n, mem⟩ := ih next (Nat.lt_trans decreased increased)
+        exact ⟨n, List.mem_cons_of_mem _ mem⟩
+
+/-- ローカル Base 進行時、監査済みの head と同じ候補に限り承認を継承する。 -/
+def carryApproval (r : ReviewInput) (prevHeadTree prevSpec newSpec : String) : Bool :=
+  decide (r.headTree = prevHeadTree ∧ r.adoptable = true ∧ r.verdict = .approve ∧
+    r.independence = .independent ∧ prevSpec = newSpec ∧ r.trust = .trusted ∧
+    r.surfaceTouched = false ∧ r.lockedTestsTouched = false)
+
+theorem carry_requires_independent_approval (r : ReviewInput) (prevHeadTree prevSpec newSpec : String)
+    (h : carryApproval r prevHeadTree prevSpec newSpec = true) :
+    r.headTree = prevHeadTree ∧ r.adoptable = true ∧ r.verdict = .approve ∧
+    r.independence = .independent ∧ prevSpec = newSpec ∧ r.trust = .trusted ∧
+    r.surfaceTouched = false ∧ r.lockedTestsTouched = false := by
+  exact of_decide_eq_true h
+
+/-! ## 6. Composite Evidence & Decision Safety Contract -/
 
 /--
 Phase 7 / 7.5 Evidence Plane, Bounded Self-Healing, Decision Remote Scope, and
@@ -726,6 +883,8 @@ theorem evidenceAndDecisionSafety_invariants
     (repairState nextRepair : RepairState)
     (repairResult : RepairTriggerResult)
     (decisionCtx : DecisionResolutionContext)
+    (review next : ReviewState) (r : ReviewInput) (actions : List ReviewAction)
+    (prevHeadTree prevSpec newSpec : String)
     (planNodes : List PlanNode) :
     (repairState.autoRepairEnabled = false →
       (repairState.inFlightGoalActive = true → effectiveMaxRepairAttempts repairState = 1) ∧
@@ -785,17 +944,40 @@ theorem evidenceAndDecisionSafety_invariants
         authorizeDecisionResolution .supervisor decisionCtx = false) ∧
       (decisionCtx.kind = .contextProposal →
         authorizeDecisionResolution .supervisor decisionCtx = false)) ∧
+    (stepReview review r = some next →
+      next.reviewRepairRemaining < review.reviewRepairRemaining ∧
+      next.rejectedHeadTreeHashes = r.headTree :: review.rejectedHeadTreeHashes) ∧
+    (reviewBlocked review r → stepReview review r = none) ∧
+    ((∀ n, ReviewAction.humanSteerReset .full n ∉ actions) →
+      (runReviewTrace review actions).2.length ≤ review.reviewRepairRemaining ∧
+      (runReviewTrace review actions).2.Nodup) ∧
+    ((runReviewTrace review actions).1.reviewRepairRemaining > review.reviewRepairRemaining →
+      ∃ n, ReviewAction.humanSteerReset .full n ∈ actions) ∧
+    (carryApproval r prevHeadTree prevSpec newSpec = true →
+      r.headTree = prevHeadTree ∧ r.adoptable = true ∧ r.verdict = .approve ∧
+      r.independence = .independent ∧ prevSpec = newSpec ∧ r.trust = .trusted ∧
+      r.surfaceTouched = false ∧ r.lockedTestsTouched = false) ∧
     (validateExecutionPlan planNodes = true →
       (1 ≤ planNodes.length ∧ planNodes.length ≤ maxPlanNodes) ∧
       (∀ n ∈ planNodes, n.dependsOn.length ≤ 1) ∧
       (∀ first rest, planNodes = first :: rest → ∀ n ∈ planNodes, n.repoId = first.repoId) ∧
       (∀ n ∈ planNodes, ∃ d, resolveDepth planNodes maxPlanDepth n.id = some d ∧ 1 ≤ d ∧ d ≤ maxPlanDepth) ∧
       (∀ x : Nat, ¬ DependsPlus planNodes x x)) := by
-  refine ⟨implicit_repair_bound repairState, supervisor_cannot_approve_owner_proposal decisionCtx, ?adoptGate, ?repairLoop, ?supervisorScope, ?staticPlan⟩
+  refine ⟨implicit_repair_bound repairState, supervisor_cannot_approve_owner_proposal decisionCtx, ?adoptGate, ?repairLoop, ?supervisorScope, ?fuel, ?guards, ?trace, ?increase, ?carry, ?staticPlan⟩
   · intro hCan
     exact adopt_requires_full_scope_and_live_tree_match run adoptCtx hCan
   · exact repair_fuel_strictly_decreasing_and_race_free repairState nextRepair repairResult
   · exact supervisor_cannot_escalate_via_decision decisionCtx
+  · exact review_fuel_decreases review next r
+  · exact review_stops_on_guard review r
+  · intro noReset
+    have bounded := review_trace_bounded review actions noReset
+    cases result : runReviewTrace review actions with
+    | mk last heads =>
+      rw [result] at bounded
+      exact ⟨bounded.2.1, bounded.2.2.1⟩
+  · exact review_increase_requires_human review actions
+  · exact carry_requires_independent_approval r prevHeadTree prevSpec newSpec
   · intro hValid
     exact static_plan_acyclic_single_parent_and_bounded planNodes hValid
 
