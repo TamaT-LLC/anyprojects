@@ -1671,6 +1671,48 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       }
     });
 
+    it("未固定の perf は編集せずプレビューを開くだけで Neon の代替候補を表示する", async () => {
+      const ui = mount({}, true, {
+        antigravity: {
+          antigravity: {
+            routingAuthoritative: true,
+            models: [{ id: "gemini-3-pro-high", label: "Gemini 3 Pro" }],
+          },
+        },
+      });
+      try {
+        const preview = ui.find("data-routing-preview", "true");
+        expect(ui.load).not.toHaveBeenCalled();
+        (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+        const perf = () => getText(ui.find("data-routing-preview-slot", "perf"));
+        await vi.waitFor(() =>
+          expect(perf()).toContain("Fallback (antigravity: model_not_advertised)"),
+        );
+        expect(ui.load).toHaveBeenCalledExactlyOnceWith("antigravity", undefined, false);
+        expect(perf()).toContain("antigravity · gemini-4-neon-high (model_not_advertised)");
+        expect(perf()).toContain("antigravity · high");
+      } finally {
+        ui.dispose();
+      }
+    });
+
+    it.each(["strict", "fallback"] as const)(
+      "perf を固定した場合は %s の候補に必要な一覧だけを取得する",
+      async (onUnavailable) => {
+        const ui = mount({ slotRouteOverrides: { perf: { ...opusPin, onUnavailable } } });
+        try {
+          const preview = ui.find("data-routing-preview", "true");
+          (preview.props["onToggle"] as (e: unknown) => void)({ currentTarget: { open: true } });
+          await vi.waitFor(() => expect(ui.load).toHaveBeenCalledWith("claude", undefined, false));
+          expect(ui.load.mock.calls.map(([engine]) => engine)).toEqual(
+            onUnavailable === "strict" ? ["claude"] : ["claude", "antigravity"],
+          );
+        } finally {
+          ui.dispose();
+        }
+      },
+    );
+
     it("経路のプレビューに、一覧にないモデルのスキップ理由を表示する", async () => {
       const ui = mount({
         slotRouteOverrides: { implement: { ...opusPin, engine: "codex", model: "gpt-old" } },

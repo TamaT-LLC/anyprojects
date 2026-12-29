@@ -1396,9 +1396,14 @@ function determineSlot(
 
   const retry = input.retryOf;
   if (retry) {
-    if (retry.heldSlot && implementSlotRank(retry.heldSlot) > implementSlotRank(slot)) {
-      slot = retry.heldSlot;
-      slotReason = `retry_held:${retry.heldSlot}`;
+    const held = retry.heldSlot;
+    // 可用性エラーでは同順位の visual と perf を入れ替えない。高リスクパスの昇格は維持する。
+    const availabilityTie =
+      retry.failureKind === "availability" &&
+      ((held === "perf" && slot === "visual") || (held === "visual" && slot === "perf"));
+    if (held && (implementSlotRank(held) > implementSlotRank(slot) || availabilityTie)) {
+      slot = held;
+      slotReason = `retry_held:${held}`;
     }
     if (retry.failureKind === "quality" && !input.profileId) {
       if (retry.heldSlot === "implement_hard") {

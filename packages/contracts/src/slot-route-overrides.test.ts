@@ -228,6 +228,26 @@ describe('workClass: "perf"', () => {
     });
   });
 
+  it.each([
+    ["perf", "visual", "perf-agy"],
+    ["visual", "perf", "visual-claude-high"],
+  ] as const)(
+    "可用性エラー後の %s に %s を指定しても元の固定を維持する",
+    (heldSlot, workClass, profileId) => {
+      const input = {
+        workClass,
+        retryOf: { threadId: "t", heldSlot, failureKind: "availability" },
+        slotProfileOverrides: { perf: "perf-agy", visual: "visual-claude-high" },
+      } as const;
+      expect(route(input)).toMatchObject({
+        routing: { slot: heldSlot, slotReason: `retry_held:${heldSlot}`, profileId },
+      });
+      expect(route({ ...input, targetPaths: ["src/auth/login.ts"] })).toMatchObject({
+        routing: { slot: "implement_hard", slotReason: "path_rule:**/auth/**" },
+      });
+    },
+  );
+
   it("可用性による再試行で perf を維持し、高リスクのパスと品質失敗では昇格する", () => {
     const retry = { threadId: "t", heldSlot: "perf" } as const;
     expect(route({ retryOf: { ...retry, failureKind: "availability" } })).toMatchObject({
