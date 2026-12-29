@@ -12,7 +12,7 @@ In Coordinator and Worker threads, confirming `/compare` with Send or Enter open
 
 The request strip, expanded request list and right-pane plan cards show “Approved 3/6 · Rounds 1/2”. Count verified and total generated audits excluding cancelled ones. Show the largest number of rounds used by a single shard and the largest per-shard limit. Narrow rows keep the approval count and offer the details in a tooltip.
 
-Choose “Hold at next boundary” to see “Stopping at next boundary” while work drains and “Paused at boundary” once it stops. Choose “Resume” at either point. When Evidence has multiple reviews, show each verdict, model family, short target tree hash and summary in chronological order.
+Choose “Hold at next boundary” to see “Stopping at next boundary” while work drains and “Paused at boundary” once it stops. Choose “Resume” at either point. A blocked plan also allows clearing the hold. When Evidence has two or more approvals or change requests in total, show each verdict, model family, short target tree hash and summary in chronological order.
 
 ## Review changes and return feedback
 

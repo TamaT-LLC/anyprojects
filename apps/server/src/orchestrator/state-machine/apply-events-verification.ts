@@ -196,7 +196,11 @@ export function applyExecutionPlanNodeUpdated(
   draft: EventDraft,
   event: Extract<DomainEvent, { eventType: "ExecutionPlanNodeUpdated" }>,
 ): void {
-  const { planId, node, planStatus } = event.payload;
+  const { planId, node: updated, planStatus } = event.payload;
+  const node =
+    updated.status !== "ready" && updated.pendingRepairRunId
+      ? { ...updated, pendingRepairRunId: null }
+      : updated;
   const existingNodes = draft.executionPlanNodes[planId] ?? [];
   const idxFound = existingNodes.findIndex((n) => n.nodeId === node.nodeId);
   draft.mutExecutionPlanNodes()[planId] =
@@ -209,6 +213,7 @@ export function applyExecutionPlanNodeUpdated(
       draft.mutExecutionPlans()[planId] = {
         ...existingPlan,
         status: planStatus,
+        ...(planStatus === "completed" || planStatus === "cancelled" ? { hold: false } : {}),
         updatedAt: event.createdAt,
       };
     }

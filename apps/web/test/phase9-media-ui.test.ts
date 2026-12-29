@@ -582,7 +582,11 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
     );
     try {
       const setHold = vi.fn();
-      for (const hold of [false, true]) {
+      for (const [status, hold] of [
+        ["running", false],
+        ["running", true],
+        ["blocked", true],
+      ] as const) {
         const strip = harness.mountStrip(
           {
             id: "request",
@@ -596,9 +600,9 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
             subStatus: "worker",
             planSummary: {
               planId: "plan",
-              status: "running",
+              status,
               hold,
-              draining: hold,
+              draining: hold && status === "running",
               approvedShards: 3,
               totalShards: 6,
               usedReviewRounds: 1,
@@ -643,7 +647,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
           { ...approved, id: "z", createdAt: 1, verdict: "comment" },
         ],
       });
-      expect(evidence.verdictHistory.map((v) => v.id)).toEqual(["z", "a", "b"]);
+      expect(evidence.verdictHistory.map((v) => v.id)).toEqual(["a", "b"]);
       const card = harness.mountEvidenceCard({ evidence, isConnected: true });
       const history = collectNodes(
         card.root,
@@ -651,7 +655,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       )[0];
       if (!history) throw new Error("レビュー履歴がありません");
       expect(collectText(history)).toMatch(
-        /Round 1.*Round 2.*Request Changes.*anthropic.*abcd1234.*Fix.*Round 3.*Approve/s,
+        /Round 1.*Request Changes.*anthropic.*abcd1234.*Fix.*Round 2.*Approve/s,
       );
       card.dispose();
     } finally {

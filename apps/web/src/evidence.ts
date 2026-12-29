@@ -398,7 +398,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     observedBaseSha,
   } = input;
   const verdictHistory = verdicts
-    .filter((v) => v.targetThreadId === thread?.id)
+    .filter((v) => v.targetThreadId === thread?.id && v.verdict !== "comment")
     .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   const isNonGit = !thread || thread.role === "chat" || thread.repoId === null || !repository;
 

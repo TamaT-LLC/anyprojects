@@ -259,8 +259,6 @@ function isCommandAllowedForHarnessAuth(type, authContext) {
   if (!authContext || authContext.mode === "local") {
     return true;
   }
-  // このスタブはリモートに direct_http のみを提供する。
-  if (type === "SetExecutionPlanHold") return false;
   const access = REMOTE_COMMAND_ACCESS[type];
   if (access === "supervisor") return true;
   if (access === "full") return authContext.scope === "full";
@@ -3822,29 +3820,33 @@ export async function startHarnessServer(options = {}) {
         const ops = [{ op: "plan.upserted", plan, nodes }];
         for (const row of Object.values(state.workRequests)) {
           if (row.planSummary?.planId !== plan.id) continue;
-          const draining =
-            plan.hold && nodes.some((n) => n.status === "running" || n.status === "verifying");
-          Object.assign(row.planSummary, { hold: plan.hold, draining });
-          if (draining)
-            Object.assign(row, {
-              derivedStatus: "running",
-              statusReason: "worker",
-              subStatus: "worker",
-            });
-          else if (row.closeBlockers.some((key) => key.startsWith("permission:")))
-            Object.assign(row, {
-              derivedStatus: "waiting_on_user",
-              statusReason: "approval",
-              subStatus: "approval",
-            });
-          else {
-            const reason = plan.hold ? "held" : "next_step";
-            Object.assign(row, {
-              derivedStatus: plan.hold ? "waiting_on_user" : "waiting",
-              statusReason: reason,
-              subStatus: reason,
-            });
-          }
+          const approval = row.closeBlockers.some((key) => key.startsWith("permission:"));
+          const needsUser = ["compare", "decision", "reply", "stopped"].includes(row.statusReason);
+          const running =
+            nodes.some((n) => n.status === "running" || n.status === "verifying") ||
+            ["coordinator", "inbox"].includes(row.statusReason);
+          const reason = approval
+            ? "approval"
+            : needsUser
+              ? row.statusReason
+              : running
+                ? ["coordinator", "inbox"].includes(row.statusReason)
+                  ? row.statusReason
+                  : "worker"
+                : plan.hold
+                  ? "held"
+                  : "next_step";
+          const derivedStatus =
+            approval || needsUser || reason === "held"
+              ? "waiting_on_user"
+              : running
+                ? "running"
+                : "waiting";
+          Object.assign(row.planSummary, {
+            hold: plan.hold,
+            draining: plan.hold && derivedStatus === "running",
+          });
+          Object.assign(row, { derivedStatus, statusReason: reason, subStatus: reason });
           ops.push({ op: "workRequest.upserted", workRequest: row });
         }
         const seq = broadcastDelta(ops);

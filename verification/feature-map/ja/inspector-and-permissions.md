@@ -52,7 +52,7 @@
   3. `[data-privileged-owner="true"][data-privileged-phase="awaiting_secret"]` のときだけ `input[data-privileged-secret]` にテスト値を入力する。`data-privileged-action` の `submit` または `cancel` を選び、`data-privileged-status` の終端を確認して `dismiss` で閉じる。
 
 - シナリオ 4 — Plan の保留と再開
-  1. 依頼行または依頼一覧で `[data-request-swarm-progress]` を確認する。`[data-request-plan-hold]` を押し、実行中は「次の区切りで停止予定」と表示されることを確認する。
+  1. 依頼行または依頼一覧で `[data-request-swarm-progress]` を確認する。`[data-request-plan-hold]` を押し、権限待ちが優先表示されることを確認する。ほかに対応が不要な場合は、実行中に「次の区切りで停止予定」と表示される。
   2. `[data-execution-plan-card]` から同じ Plan を再開し、両方のボタンが切り替わることを確認する。証拠で Worker — Verify Streaming を選び、`[data-evidence-review-rounds]` のレビュー順を確認する。
 
 ### 不変条件と注意点

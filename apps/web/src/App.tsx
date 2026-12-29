@@ -1317,9 +1317,7 @@ function Workspace(props: {
   });
   const pairedDevicesList = createMemo(() => Object.values(store.state.pairedDevices));
   const canControlPlan = () =>
-    isWorkspaceCurrent() &&
-    store.isCommandAllowed("SetExecutionPlanHold") &&
-    (store.state.authContext.mode === "local" || store.state.mediaDeliveryMode === "e2ee_chunk");
+    isWorkspaceCurrent() && store.isCommandAllowed("SetExecutionPlanHold");
   const canPreviewFile = createMemo(() => {
     const ctx = store.state.authContext;
     return (

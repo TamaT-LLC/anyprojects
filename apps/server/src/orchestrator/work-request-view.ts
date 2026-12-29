@@ -101,10 +101,9 @@ export function deriveWorkRequestView(
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const plan =
     plans.find((p) => p.status === "running" && p.hold) ??
+    plans.find((p) => p.status === "blocked" && p.hold) ??
     plans.find((p) => p.status === "running") ??
     plans[0];
-  let active = false,
-    verification = false;
   const view = (
     derivedStatus: WorkRequestView["derivedStatus"],
     reason: WorkRequestReason,
@@ -115,7 +114,7 @@ export function deriveWorkRequestView(
           planSummary: summarizeExecutionPlan(
             plan,
             state.executionPlanNodes[plan.id] ?? [],
-            active || verification,
+            derivedStatus === "running",
           ),
         }
       : {}),
@@ -159,6 +158,8 @@ export function deriveWorkRequestView(
     decision = false,
     compare = false,
     stalled = false,
+    active = false,
+    verification = false,
     queued = false,
     reminded = false,
     watch = false;
@@ -324,11 +325,9 @@ export function deriveWorkRequestView(
       d.kind === "question";
   }
   const held = plan?.status === "running" && plan.hold;
-  if (held && (active || verification)) return view("running", active ? "worker" : "verification");
   if (approval) return view("waiting_on_user", "approval");
   if (compare) return view("waiting_on_user", "compare");
   if (decision) return view("waiting_on_user", "decision");
-  if (held) return view("waiting_on_user", "held");
   if (request.waits.some((w) => w.kind === "await_reply")) return view("waiting_on_user", "reply");
   if (
     stalled ||
@@ -346,6 +345,7 @@ export function deriveWorkRequestView(
   if (verification) return view("running", "verification");
   if (coordinatorActive) return view("running", "coordinator");
   if (pending) return view("running", "inbox");
+  if (held) return view("waiting_on_user", "held");
   return view(
     "waiting",
     watch ? "pr_watch" : queued ? "queued" : reminded ? "reminded" : "next_step",

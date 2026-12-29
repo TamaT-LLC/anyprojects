@@ -84,6 +84,14 @@ function prLink(r: WorkRequestView, prs: RequestActions["prs"]) {
   return urls.size === 1 ? [...urls][0] : undefined;
 }
 
+function canToggleHold(s: PlanSummary) {
+  return s.status === "running" || (s.status === "blocked" && s.hold);
+}
+
+function visibleSummary(s: PlanSummary | undefined) {
+  return s && (s.totalShards > 0 || canToggleHold(s)) ? s : undefined;
+}
+
 export function PlanControls(props: {
   projectId: string;
   summary: PlanSummary;
@@ -101,7 +109,7 @@ export function PlanControls(props: {
     });
   const label = () => tr(s().hold ? "Resume" : "Hold at next boundary");
   return (
-    <Show when={s().totalShards > 0 || s().status === "running"}>
+    <Show when={visibleSummary(s())}>
       <div class="flex min-w-0 flex-wrap items-center gap-1 text-xs">
         <Show when={s().totalShards > 0}>
           <Badge data-request-swarm-progress={s().planId} title={progress()} tone="accent">
@@ -112,7 +120,7 @@ export function PlanControls(props: {
             </span>
           </Badge>
         </Show>
-        <Show when={s().status === "running"}>
+        <Show when={canToggleHold(s())}>
           <Show when={s().hold}>
             <Badge tone="privileged">
               {tr(s().draining ? "Stopping at next boundary" : "Paused at boundary")}
@@ -197,7 +205,7 @@ export function WorkRequestStrip(props: StripProps) {
         class={
           expanded
             ? "min-w-0 space-y-2"
-            : r.planSummary
+            : visibleSummary(r.planSummary)
               ? "flex min-w-0 flex-wrap items-center gap-1 text-xs"
               : "flex min-w-0 items-center gap-1 text-xs"
         }
@@ -345,7 +353,7 @@ export function WorkRequestStrip(props: StripProps) {
             </Button>
           </div>
         </div>
-        <Show when={r.planSummary}>
+        <Show when={visibleSummary(r.planSummary)}>
           {(summary) => (
             <div class="min-w-0 basis-full">
               <PlanControls

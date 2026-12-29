@@ -194,6 +194,7 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["linked_pr_urls_json", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "execution_plan_nodes", [
+      ["pending_repair_run_id", "TEXT REFERENCES verification_runs(id)"],
       ["proof_mode", "TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green'))"],
       ["repro_command_ids_json", "TEXT"],
       ["synthesized_for_node_id", "TEXT"],

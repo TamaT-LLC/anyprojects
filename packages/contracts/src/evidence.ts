@@ -366,6 +366,8 @@ export interface ExecutionPlan {
 }
 
 export interface ExecutionPlanNode {
+  /** 保留または空き枠待ちの機械修復だけが持つ。レビュー差し戻しとは独立。 */
+  readonly pendingRepairRunId?: string | null;
   readonly synthesizedForNodeId?: string | null;
   readonly maxReviewRounds?: number | null;
   readonly reviewRepairRemaining?: number | null;

@@ -6,10 +6,12 @@ import {
   type ExecutionPlanNodeInput,
   type IntegrationTrain,
   type IntegrationTrainMember,
+  isAvailabilityErrorKind,
   type MessageItem,
   type ModelFamily,
   type OutboxEffect,
   type ReviewVerdict,
+  resolveThreadEvidenceFields,
   resolveWorkerRoute,
   type TaskItem,
   type Thread,
@@ -23,8 +25,12 @@ import { OrchestratorError } from "../errors.js";
 import {
   buildBlockingScope,
   buildCrossRepoAdoptDecision,
+  buildRepairExhaustedDecision,
+  effectiveMaxRepairAttempts,
   emitInvalidateDecision,
   emitUpsertDecisionEvent,
+  evaluateRepairHaltReason,
+  findLatestTurnForThread,
   findPendingDecisionBySourceRef,
   findPendingDecisionsByThreadAndKind,
   findPlanNode,
@@ -40,22 +46,30 @@ import {
   validateExecutionPlanSpec,
 } from "../execution-plan.js";
 import { upsertWorkRequest } from "../work-requests.js";
+import { maybeEmitArenaReadyEvent } from "./adoption.js";
 import { applyEventsToState } from "./apply-events.js";
 import { decideSteerWorker } from "./decide-workers-and-tasks.js";
 import { hasOtherPlanBlocker } from "./plan-recovery.js";
 import { generatedAudit, repairFailure, reviewNodeUpdate, stopReview } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
+  canDispatchEngine,
   closeRunningToolCallsForTurn,
   countRunningWorkers,
   executionRouteOf,
   findActiveTurnForThread,
   findPrimaryRepo,
+  getNextOrdinal,
+  getNextTurnOrdinal,
   makeThreadStatusEvent,
   orderedCandidateIds,
 } from "./state-helpers.js";
 import { getStateIndex } from "./state-index.js";
 import type { DecisionContext, OrchestratorState } from "./types.js";
+import {
+  hasNewerVerificationRunForThread,
+  maybeEnqueueDeferredWorkerFinished,
+} from "./verification.js";
 
 export function buildValidatedPlanPatchResult(params: {
   readonly state: OrchestratorState;
@@ -1103,6 +1117,240 @@ export function launchReviewRepair(
   return applyEventsToState(state, follow);
 }
 
+export function handleVerificationFailure(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  thread: Thread,
+  recordedRun: VerificationRun,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+  resuming = false,
+): void {
+  const project = state.projects[thread.projectId];
+  if (!project) throw new OrchestratorError("NOT_FOUND", "Project not found");
+  const threadEvidence = resolveThreadEvidenceFields(thread);
+  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+  const plan = thread.planId ? state.executionPlans[thread.planId] : undefined;
+  const effectiveTrust = resolveThreadTrustLevel(state, thread.id, recordedRun.turnId);
+  const latestTurn = findLatestTurnForThread(state, thread.id);
+  const runTurn = recordedRun.turnId ? state.turns[recordedRun.turnId] : undefined;
+  const hasAvailabilityError =
+    (runTurn?.errorKind !== null &&
+      runTurn?.errorKind !== undefined &&
+      isAvailabilityErrorKind(runTurn.errorKind)) ||
+    (latestTurn?.errorKind !== null &&
+      latestTurn?.errorKind !== undefined &&
+      isAvailabilityErrorKind(latestTurn.errorKind));
+
+  const stale =
+    resuming &&
+    (recordedRun.status !== "failed" ||
+      recordedRun.threadId !== thread.id ||
+      !thread.latestCheckpointRef ||
+      thread.latestCheckpointRef !== recordedRun.checkpointRef ||
+      hasNewerVerificationRunForThread(state, recordedRun) ||
+      hasInflightVerificationForThread(state, thread.id) ||
+      findActiveTurnForThread(state, thread.id) ||
+      ["archived", "failed", "awaiting_permission"].includes(thread.status) ||
+      getRepoVerificationSpec(state, recordedRun.repoId)?.specHash !== recordedRun.specHash);
+  const haltReason = stale
+    ? "verification_target_changed"
+    : evaluateRepairHaltReason({
+        state,
+        project,
+        thread,
+        run: recordedRun,
+        trustLevel: effectiveTrust,
+        engineCanDispatch: canDispatchEngine(state.engineCircuits, thread.preferredEngine, ctx.now),
+        hasAvailabilityError,
+      });
+
+  if (haltReason === null) {
+    // 送信まで失敗した検証だけを予約し、修復回数を消費しない。
+    if (
+      planNode &&
+      plan?.status === "running" &&
+      (plan.hold ||
+        countRunningWorkers(state, project.id, thread.id) >= project.maxConcurrentWorkers)
+    ) {
+      if (!resuming)
+        events.push(
+          reviewNodeUpdate(ctx, project.id, {
+            ...planNode,
+            status: "ready",
+            pendingRepairRunId: recordedRun.id,
+          }),
+        );
+      return;
+    }
+    const limit = effectiveMaxRepairAttempts(state, project, thread);
+    const attempt = threadEvidence.repairAttemptsSinceUser + 1;
+    const repairTurnId = ctx.nextId();
+    const repairMsgId = ctx.nextId();
+    const ordinal = getNextOrdinal(state, thread.id);
+    const repairPrompt =
+      `[Verification Repair Attempt ${attempt}/${limit}] ` +
+      `Verification run ${recordedRun.id} failed ` +
+      `(command=${recordedRun.failedCommandId ?? "unknown"}, exitCode=${recordedRun.exitCode ?? "unknown"}). ` +
+      `Fix the failing verification check and call finish({ status: "done", summary }) when ready.`;
+
+    const repairTurn: Turn = {
+      id: repairTurnId,
+      threadId: thread.id,
+      engineSessionId: null,
+      triggerKind: "verification_repair",
+      trustLevel: "trusted",
+      status: "requested",
+      ordinal: getNextTurnOrdinal(state, thread.id),
+      preambleBlobSha256: null,
+      startCheckpointRef: null,
+      endCheckpointRef: null,
+      errorKind: null,
+      errorDetail: null,
+      ...executionRouteOf(thread),
+      startedAt: ctx.now,
+      endedAt: null,
+    };
+    const repairMessage: MessageItem = {
+      kind: "message",
+      id: repairMsgId,
+      threadId: thread.id,
+      turnId: repairTurnId,
+      role: "user",
+      status: "complete",
+      text: repairPrompt,
+      ordinal,
+      createdAt: ctx.now,
+    };
+
+    events.push(
+      {
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: recordedRun.repoId,
+        aggregateKind: "verification",
+        aggregateId: recordedRun.id,
+        eventType: "RepairTurnScheduled",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: {
+          threadId: thread.id,
+          turnId: repairTurnId,
+          verificationRunId: recordedRun.id,
+          attempt,
+          maxAttempts: limit,
+          logDigest: recordedRun.logDigest,
+        },
+      },
+      {
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: repairTurnId,
+        eventType: "TurnRequested",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { turn: repairTurn, userMessage: repairMessage },
+      },
+      {
+        eventId: ctx.nextId(),
+        projectId: thread.projectId,
+        repoId: null,
+        aggregateKind: "turn",
+        aggregateId: repairTurnId,
+        eventType: "MessageStarted",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { item: repairMessage, ordinal },
+      },
+      makeThreadStatusEvent(ctx, thread.projectId, thread.id, "running"),
+    );
+    outboxEffects.push({
+      id: ctx.nextId(),
+      projectId: thread.projectId,
+      effectType: "START_TURN",
+      idempotencyClass: "at-most-once",
+      payload: {
+        threadId: thread.id,
+        turnId: repairTurnId,
+        userMessageId: repairMsgId,
+        text: repairPrompt,
+      },
+    });
+    if (planNode && thread.planId) {
+      events.push(
+        reviewNodeUpdate(ctx, thread.projectId, {
+          ...planNode,
+          status: "running",
+          pendingRepairRunId: null,
+        }),
+      );
+    }
+    return;
+  }
+
+  // Halt repair loop and emit human repair_exhausted decision
+  for (const prevHalt of findPendingDecisionsByThreadAndKind(
+    state,
+    thread.id,
+    "repair_exhausted",
+  )) {
+    emitInvalidateDecision(ctx, prevHalt, "superseded", "superseded_by_new_halt", events);
+  }
+  const haltDecision = buildRepairExhaustedDecision(
+    state,
+    ctx,
+    thread,
+    recordedRun,
+    haltReason,
+    effectiveTrust,
+  );
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: thread.projectId,
+    repoId: recordedRun.repoId,
+    aggregateKind: "verification",
+    aggregateId: thread.id,
+    eventType: "RepairLoopHalted",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      threadId: thread.id,
+      verificationRunId: recordedRun.id,
+      reason: haltReason,
+      attemptsUsed: threadEvidence.repairAttemptsSinceUser,
+      decisionId: haltDecision.id,
+    },
+  });
+  emitUpsertDecisionEvent(ctx, haltDecision, events);
+  if (planNode && thread.planId) {
+    events.push(
+      reviewNodeUpdate(
+        ctx,
+        thread.projectId,
+        { ...planNode, status: "blocked", pendingRepairRunId: null },
+        "blocked",
+      ),
+    );
+  }
+  maybeEmitArenaReadyEvent(
+    state,
+    ctx,
+    thread.projectId,
+    thread.id,
+    thread.status,
+    events,
+    undefined,
+    recordedRun.id,
+  );
+  maybeEnqueueDeferredWorkerFinished(state, ctx, thread.projectId, thread, recordedRun, events);
+}
+
 export function launchReadyPlanNodes(
   initialState: OrchestratorState,
   ctx: DecisionContext,
@@ -1130,6 +1378,17 @@ export function launchReadyPlanNodes(
   const project = workingState.projects[projectId];
   for (const node of nodes) {
     if (workingState.executionPlans[planId]?.status !== "running") break;
+    if (node.status === "ready" && node.pendingRepairRunId) {
+      const thread = node.assignedThreadId && workingState.threads[node.assignedThreadId];
+      const run = workingState.verificationRuns[node.pendingRepairRunId];
+      if (!thread || !run || thread.planId !== planId || thread.planNodeId !== node.nodeId)
+        throw new OrchestratorError("INVALID_STATE", "Missing verification repair target");
+      const follow: DomainEvent[] = [];
+      handleVerificationFailure(workingState, ctx, thread, run, follow, outboxEffects, true);
+      events.push(...follow);
+      workingState = applyEventsToState(workingState, follow);
+      continue;
+    }
     if (node.stage === "implement" && node.status === "ready" && node.assignedThreadId) {
       workingState = launchReviewRepair(workingState, ctx, node, events, outboxEffects);
       continue;

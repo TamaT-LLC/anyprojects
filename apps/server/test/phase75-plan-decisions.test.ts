@@ -4336,7 +4336,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     };
   }
 
-  it("同じスキーマ版の旧 DB に監査4列を追加し、turns と Plan のテーブルを維持する", () => {
+  it("同じスキーマ版の旧 DB に監査と修復待ちの列を追加し、turns と Plan のテーブルを維持する", () => {
     const file = join(makeTempDir("swarm-migration-"), "main.db");
     const old = new MainDb(file);
     const pages = (db: MainDb) =>
@@ -4349,6 +4349,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       "synthesized_for_node_id",
       "max_review_rounds",
       "review_repair_remaining",
+      "pending_repair_run_id",
       "rejected_head_tree_hashes_json",
     ];
     for (const column of columns)
@@ -4670,7 +4671,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       payload: { type: "SetExecutionPlanHold", projectId: "p", planId: "plan", hold: true },
     } as const;
     const full = { mode: "remote", scope: "full", deviceId: "d", deviceName: "d" } as const;
-    expect(isClientFrameAllowedForAuthContext(frame, full, "direct_remote")).toBe(false);
+    expect(isClientFrameAllowedForAuthContext(frame, full, "direct_remote")).toBe(true);
+    expect(
+      isClientFrameAllowedForAuthContext(frame, { ...full, scope: "supervisor" }, "direct_remote"),
+    ).toBe(false);
     expect(isClientFrameAllowedForAuthContext(frame, full, "e2ee")).toBe(true);
     expect(
       isClientFrameAllowedForAuthContext(frame, { ...full, scope: "supervisor" }, "e2ee"),
@@ -4678,10 +4682,114 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     const t = setupRunningAudit(false, [], {});
     holdPlan(t, true);
     t.review(t.threadId, "old", "approve");
-    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+    expect(t.state.executionPlans[t.planId]).toMatchObject({ status: "completed", hold: false });
+    t.reload();
+    expect(t.state.executionPlans[t.planId]?.hold).toBe(false);
     expect(() => holdPlan(t, true)).toThrow(expect.objectContaining({ code: "INVALID_STATE" }));
     expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
     expect(holdPlan(t, false).events).toHaveLength(0);
+  });
+
+  it("保留中も権限待ちは進行中や静止より優先する", () => {
+    const t = setupRunningAudit(false, [], {});
+    holdPlan(t, true);
+    Object.assign(must(t.state.threads[t.threadId], "監査"), { status: "awaiting_permission" });
+    expect(planView(t)).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      statusReason: "approval",
+      planSummary: { hold: true, draining: false },
+    });
+  });
+
+  function heldFailure(capped = false) {
+    const t = setupRunningAudit(false, ["b"], {});
+    const { projectId, threadId, turnId } = t;
+    t.review(threadId, "old", "approve");
+    if (!capped) t.step({ type: "CompleteTurn", projectId, threadId, turnId });
+    t.step({
+      type: "UpdateProjectSettings",
+      projectId,
+      autoRepairEnabled: true,
+      maxRepairAttempts: 2,
+      maxConcurrentWorkers: capped ? 1 : 2,
+    });
+    const b = t.root("b");
+    const verify = t.complete(b, "cp-b");
+    const { runId } = must(
+      findOutboxEffects(verify.outboxEffects, "RUN_VERIFICATION")[0],
+      "検証",
+    ).payload;
+    holdPlan(t, true);
+    const result = t.step({
+      type: "RecordVerificationResult",
+      projectId,
+      repoId: "repo-1",
+      threadId: b.threadId,
+      runId,
+      status: "failed",
+      failureKind: "command_exit",
+      failedCommandId: "test",
+      exitCode: 1,
+      baseSha: "base",
+      headTreeHash: "head-b",
+      mergedTreeHash: "tree-b",
+      logDigest: "failure",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+    });
+    expect(result.outboxEffects).toHaveLength(0);
+    expect(t.state.executionPlanNodes[t.planId]?.find((n) => n.nodeId === "b")).toMatchObject({
+      pendingRepairRunId: runId,
+      status: "ready",
+    });
+    t.reload();
+    return { t, worker: b.threadId };
+  }
+
+  it("保留中の機械検証失敗は再読込後の解除で一度だけ修復する", () => {
+    const { t, worker } = heldFailure();
+    expect(planView(t)).toMatchObject({
+      derivedStatus: "waiting_on_user",
+      statusReason: "held",
+      canClose: false,
+    });
+    expect(t.state.threads[worker]?.repairAttemptsSinceUser).toBe(0);
+    const start = onlyStart(holdPlan(t, false));
+    expect(start.threadId).toBe(worker);
+    expect(t.state.turns[start.turnId]?.triggerKind).toBe("verification_repair");
+    t.reload();
+    expect(t.state.threads[worker]?.repairAttemptsSinceUser).toBe(1);
+    expect(holdPlan(t, false).events).toHaveLength(0);
+    holdPlan(t, true);
+    expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+  });
+
+  it("保留解除時に定員なら空きができた時点で機械検証の修復を送る", () => {
+    const { t, worker } = heldFailure(true);
+    expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+    const start = onlyStart(
+      t.step({
+        type: "CompleteTurn",
+        projectId: t.projectId,
+        threadId: t.threadId,
+        turnId: t.turnId,
+      }),
+    );
+    expect(start.threadId).toBe(worker);
+    expect(t.state.turns[start.turnId]?.triggerKind).toBe("verification_repair");
+  });
+
+  it.each(["上限到達", "検証対象変更"])("保留中の%sは解除時に修復を停止する", (reason) => {
+    const { t, worker } = heldFailure();
+    const thread = must(t.state.threads[worker], "実装");
+    if (reason === "上限到達") {
+      Object.assign(thread, { repairAttemptsSinceUser: 1 });
+      t.step({ type: "UpdateProjectSettings", projectId: t.projectId, maxRepairAttempts: 1 });
+    } else Object.assign(thread, { latestCheckpointRef: "cp-changed" });
+    expect(holdPlan(t, false).outboxEffects).toHaveLength(0);
+    expect(t.state.executionPlans[t.planId]?.status).toBe("blocked");
+    expect(Object.values(t.state.decisions)).toContainEqual(
+      expect.objectContaining({ threadId: worker, kind: "repair_exhausted", status: "pending" }),
+    );
   });
 
   it("保留中の差し戻しは燃料を一度だけ予約し、再読込後も同じ Worker で修正と再監査を再開できる", () => {
