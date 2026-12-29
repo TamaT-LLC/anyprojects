@@ -10,7 +10,7 @@ Maintain 1 Host = 1 WebSocket = 1 active project subscription. Keep exactly two 
 
 ## 2. Spatial mapping (INV-SPC-007)
 
-Place Project Rooms on a fixed four-column grid. Pass the previous slots into each projection, reserve surviving IDs first and assign new IDs the lowest vacant indices in input order. Apply this rule to rooms and desks within each room. An amber beacon marks rooms needing attention. Attention changes and archiving adjacent Workers leave surviving positions intact.
+Project Rooms are ordered by slot indices shared by 2D and 3D. 3D always places those indices on a fixed four-column grid. 2D lays rooms out in index order on an equal-width grid of one to four columns, whose count depends only on the floor width. 2D always reserves the width of the vertical scrollbar, so its appearance never changes the column count. To assign indices, pass the previous slots into each projection, reserve surviving IDs first and assign new IDs the lowest vacant indices in input order. Apply this rule to rooms and desks within each room. An amber beacon marks rooms needing attention. Attention changes and archiving adjacent Workers leave surviving positions intact.
 
 Reserve the central Command Desk for the Coordinator. Give each git Worker a Worktree Desk. Project reviewOf for a reviewer (role: review) as reviewOfThreadId and place the reviewer beside the subject, for example Claude beside Codex. A running or ready ArenaGroup seats candidates side by side in order in a Compare Booth, without duplicate desks. YOU moves to the focused room and stands at the inspected desk in that room.
 
@@ -106,9 +106,9 @@ Completed & Chats `[data-space-shelved]` groups idle and completed Chats. When d
 
 The synchronized drawer groups Compare, changes and full thread actions in a row. Follow `[data-space-related-thread]` to visible review partners, lock holders and waiters, conflict peers and the Coordinator in the same room. A redacted holder shows only “In use by another writer”.
 
-In 2D, search and filters stay pinned above a solid floor. Each agent shows a bold task title with smaller engine and role labels. Empty Command Desks are omitted and empty rooms show Idle. Compare appears above the shelf. Returning from detail keeps closed shelves closed and opens a new shelf containing the selected agent.
+2D draws the floor as a plan: rooms partitioned on a grid, with search and filters pinned at the top. Rooms sit in equal columns, up to four, whose count depends only on the available width, so adding or removing desks and agents never moves a neighboring room to another row or column. Below the room number come the Command Desk, desks, folder studios, Compare and the shelf. The door lights up when a room needs attention. Each chair shows agent state through its color and backrest, beside a bold task title and smaller engine and role labels. Reviewer seats are wired to the desk under review, and agents waiting for a lock sit on the Waiting Sofa. Empty Command Desks are omitted and empty rooms show Idle. Compare appears above the shelf. Returning from detail keeps closed shelves closed and opens a new shelf containing the selected agent.
 
-Both views omit desk labels for blank branch names. In 3D the desk remains clickable. When the bottom controls `[data-space-hud]` wrap, their measured height determines the space reserved below nameplates. The header shows Avatars only in 3D.
+Both views omit branch labels for blank branch names. In 2D, every desk keeps its room and desk number, such as `01.03`. In 3D the desk remains clickable. When the bottom controls `[data-space-hud]` wrap, their measured height determines the space reserved below nameplates. The header shows Avatars only in 3D.
 
 ## View menu
 
