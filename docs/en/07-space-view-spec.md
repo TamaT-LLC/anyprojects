@@ -10,7 +10,7 @@ Maintain 1 Host = 1 WebSocket = 1 active project subscription. Keep exactly two 
 
 ## 2. Spatial mapping (INV-SPC-007)
 
-Place Project Rooms on a fixed four-column grid. Pass the previous slots into each projection, reserve surviving IDs first and assign new IDs the lowest vacant indices in input order. Apply this rule to rooms and desks within each room. An amber beacon marks rooms needing attention. Attention changes and archiving adjacent Workers leave surviving positions intact.
+Project Rooms are ordered by slot indices shared by 2D and 3D. 3D always places those indices on a fixed four-column grid. 2D lays rooms out in index order on an equal-width grid of one to four columns, whose count depends only on the floor width. 2D always reserves the width of the vertical scrollbar, so its appearance never changes the column count. To assign indices, pass the previous slots into each projection, reserve surviving IDs first and assign new IDs the lowest vacant indices in input order. Apply this rule to rooms and desks within each room. An amber beacon marks rooms needing attention. Attention changes and archiving adjacent Workers leave surviving positions intact.
 
 Reserve the central Command Desk for the Coordinator. Give each git Worker a Worktree Desk. Project reviewOf for a reviewer (role: review) as reviewOfThreadId and place the reviewer beside the subject, for example Claude beside Codex. A running or ready ArenaGroup seats candidates side by side in order in a Compare Booth, without duplicate desks. YOU moves to the focused room and stands at the inspected desk in that room.
 

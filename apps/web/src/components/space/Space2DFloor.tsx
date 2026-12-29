@@ -303,6 +303,8 @@ export function Space2DFloor(p: Space2DFloorProps) {
     if (typeof document === "undefined" || typeof window === "undefined") return;
     const scroller = root.parentElement;
     if (scroller) {
+      // 縦スクロールバーの出入りで床の幅と部屋の列数が変わらないようにする。
+      scroller.style.setProperty("scrollbar-gutter", "stable");
       const measure = () => {
         scroller.style.scrollPaddingTop = `${Math.ceil(toolbar.getBoundingClientRect().height) + 1}px`;
       };
@@ -312,6 +314,7 @@ export function Space2DFloor(p: Space2DFloorProps) {
       onCleanup(() => {
         observer.disconnect();
         scroller.style.removeProperty("scroll-padding-top");
+        scroller.style.removeProperty("scrollbar-gutter");
       });
     }
     focusInitialFloor(root);

@@ -417,14 +417,16 @@ for(const width of [300,390]){
 const plan=document.body.appendChild(document.createElement("div"))
 const desk=savedFloor.rooms[0].worktreeDesks[0]
 const [crew,setCrew]=createSignal(1)
-const layout=()=>[0,1,2,3,4].map(index=>({projectId:"plan"+index,name:"Room "+index,index,x:0,y:0,beacon:false,shelved:[],commandDesk:[],folderStudios:[],booths:[],worktreeDesks:Array.from({length:index?1:crew()},(_,i)=>({...desk,reviewers:[],index:i,threadId:["code","review","writer","queue","candidate"][i]??"code"}))}))
-render(()=><Space2DFloor {...props()} floor={{...savedFloor,rooms:layout()}}/>,plan)
+const [roomCount,setRoomCount]=createSignal(5)
+const layout=()=>Array.from({length:roomCount()},(_,i)=>i).map(index=>({projectId:"plan"+index,name:"Room "+index,index,x:0,y:0,beacon:false,shelved:[],commandDesk:[],folderStudios:[],booths:[],worktreeDesks:Array.from({length:index?1:crew()},(_,i)=>({...desk,reviewers:[],index:i,threadId:["code","review","writer","queue","candidate"][i]??"code"}))}))
+const closePlan=render(()=><Space2DFloor {...props()} floor={{...savedFloor,rooms:layout()}}/>,plan)
 const places=()=>{
- const boxes=[...plan.querySelectorAll("[data-space-project-id]")].map(el=>el.getBoundingClientRect())
- const rows=[...new Set(boxes.map(b=>b.top))].sort((a,b)=>a-b)
- return boxes.map(b=>[rows.indexOf(b.top),b.left,b.width].join()).join(" ")
+ const boxes=[...plan.querySelectorAll("[data-space-project-id]")].map(el=>[el.dataset.spaceProjectId,el.getBoundingClientRect()])
+ const rows=[...new Set(boxes.map(([,b])=>b.top))].sort((a,b)=>a-b)
+ return boxes.map(([id,b])=>[id,b.left,b.width,rows.indexOf(b.top)].join()).join(" ")
 }
-for(const [width,columns] of [[390,1],[1108,2],[1600,3]]){
+// 2800px は上限がなければ5列入る幅。
+for(const [width,columns] of [[390,1],[1108,2],[1600,3],[2200,4],[2800,4]]){
  plan.style.width=width+"px"
  setCrew(1)
  const before=places()
@@ -435,6 +437,26 @@ for(const [width,columns] of [[390,1],[1108,2],[1600,3]]){
   if(places()!==before)throw Error("rooms moved at "+width+" with "+count+": "+before+" -> "+places())
  }
 }
+// 2列に必要な幅は 940px。6px の縦スクロールバーが出入りしても列数を保つ。
+plan.className="ap-scroll"
+plan.style.height="450px"
+plan.style.overflow="auto"
+setRoomCount(2)
+for(const [width,columns] of [[942,1],[948,2]]){
+ plan.style.width=width+"px"
+ setCrew(1)
+ const before=places()
+ const scrolls=[1,5,1].map(count=>{
+  setCrew(count)
+  if(places()!==before)throw Error("rooms moved by scrollbar at "+width+" with "+count+": "+before+" -> "+places())
+  if(plan.offsetWidth-plan.clientWidth!==6)throw Error("scrollbar gutter at "+width+" with "+count+": "+(plan.offsetWidth-plan.clientWidth)+"px "+getComputedStyle(plan).scrollbarGutter+" "+plan.scrollHeight+"/"+plan.clientHeight)
+  return plan.scrollHeight>plan.clientHeight
+ })
+ if(new Set(before.split(" ").map(p=>p.split(",")[1])).size!==columns)throw Error("room columns at "+width+": "+before)
+ if(columns===2&&scrolls.join()!=="false,true,false")throw Error("scrollbar did not toggle: "+scrolls)
+}
+closePlan()
+if(plan.style.getPropertyValue("scrollbar-gutter"))throw Error("scrollbar gutter kept after leaving 2D")
 document.body.textContent="focus preserved"
 })
 `;
