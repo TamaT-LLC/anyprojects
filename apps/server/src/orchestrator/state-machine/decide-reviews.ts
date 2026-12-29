@@ -75,10 +75,28 @@ export function decideRecordReviewVerdict(
         `Audit review for plan node ${auditNode.nodeId} must come from assigned thread ${auditNode.assignedThreadId} (got ${reviewerThread.id}).`,
       );
     }
-    if (auditNode.status === "blocked" && command.verdict === "approve") {
+    if (auditNode.status === "blocked") {
       throw new OrchestratorError(
         "INVALID_STATE",
-        `Cannot approve blocked audit ${auditNode.nodeId} before it restarts.`,
+        `Cannot review blocked audit ${auditNode.nodeId} before it restarts.`,
+      );
+    }
+    if (
+      auditNode.status === "verified" &&
+      state.executionPlans[auditNode.planId]?.status === "completed" &&
+      !Object.values(state.decisions).some(
+        (d) =>
+          d.kind === "adopt" &&
+          d.status === "pending" &&
+          (d.sourceRefId === auditNode.planId ||
+            (d.evidence?.reviewVerdictId &&
+              state.reviewVerdicts[d.evidence.reviewVerdictId]?.reviewerThreadId ===
+                reviewerThread.id)),
+      )
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot revise audit ${auditNode.nodeId} without a pending adoption decision.`,
       );
     }
     const planNodes = state.executionPlanNodes[reviewerThread.planId] ?? [];
@@ -205,10 +223,7 @@ export function decideRecordReviewVerdict(
           },
         });
       }
-    } else if (
-      command.verdict === "request_changes" &&
-      (auditNode.status !== "blocked" || currentPlan?.status === "completed")
-    ) {
+    } else if (command.verdict === "request_changes") {
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,

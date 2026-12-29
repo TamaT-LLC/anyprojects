@@ -56,6 +56,7 @@ import {
   launchReadyPlanNodes,
   maybeCompletePlanAndEmitCrossRepoAdopt,
 } from "./plan-execution.js";
+import { auditChangeRequest, isAuditFixTarget, resumePlanNode } from "./plan-recovery.js";
 import {
   emitAdoptedRoutingOutcomes,
   isApplyRoutingOption,
@@ -642,24 +643,8 @@ export function decideResolveDecision(
               `Cannot re-run integration train ${trainId}: plan ${linkedTrain.planId} (status=${plan?.status ?? "missing"}) or node ${linkedTrain.targetNodeId} (status=${targetNode?.status ?? "missing"}) is terminal or cancelled.`,
             );
           }
-          const planWasBlocked = plan.status === "blocked";
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: targetNode.repoId,
-            aggregateKind: "plan",
-            aggregateId: linkedTrain.planId,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: linkedTrain.planId,
-              node: { ...targetNode, status: "verifying" },
-              planStatus: "running",
-            },
-          });
-          if (planWasBlocked) {
+          const planReopened = resumePlanNode(state, ctx, targetNode, "verifying", events);
+          if (planReopened) {
             let workingState = applyEventsToState(state, events);
             workingState = launchReadyPlanNodes(
               workingState,
@@ -682,6 +667,15 @@ export function decideResolveDecision(
         );
       }
       const planNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
+      if (
+        planNode?.stage === "audit" &&
+        (planNode.assignedThreadId !== targetThread.id || auditChangeRequest(state, planNode))
+      ) {
+        throw new OrchestratorError(
+          "INVALID_STATE",
+          "Cannot resume a superseded or rejected audit.",
+        );
+      }
       if (action === "rerun") {
         if (targetThread.planId) {
           const targetPlan = state.executionPlans[targetThread.planId];
@@ -815,24 +809,8 @@ export function decideResolveDecision(
         });
         maybeReopenReadyArenaForThread(state, ctx, command.projectId, targetThread.id, events);
         if (planNode && targetThread.planId) {
-          const planWasBlocked = state.executionPlans[targetThread.planId]?.status === "blocked";
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: planNode.repoId,
-            aggregateKind: "plan",
-            aggregateId: targetThread.planId,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: targetThread.planId,
-              node: { ...planNode, status: "verifying" },
-              planStatus: "running",
-            },
-          });
-          if (planWasBlocked) {
+          const planReopened = resumePlanNode(state, ctx, planNode, "verifying", events);
+          if (planReopened) {
             let workingState = applyEventsToState(state, events);
             workingState = launchReadyPlanNodes(
               workingState,
@@ -956,24 +934,8 @@ export function decideResolveDecision(
           },
         });
         if (planNode && targetThread.planId) {
-          const planWasBlocked = state.executionPlans[targetThread.planId]?.status === "blocked";
-          events.push({
-            eventId: ctx.nextId(),
-            projectId: command.projectId,
-            repoId: planNode.repoId,
-            aggregateKind: "plan",
-            aggregateId: targetThread.planId,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: targetThread.planId,
-              node: { ...planNode, status: "running" },
-              planStatus: "running",
-            },
-          });
-          if (planWasBlocked) {
+          const planReopened = resumePlanNode(state, ctx, planNode, "running", events);
+          if (planReopened) {
             let workingState = applyEventsToState(state, events);
             workingState = launchReadyPlanNodes(
               workingState,
@@ -1437,30 +1399,13 @@ export function decideResolveDecision(
           if (
             targetNode &&
             target.planId &&
+            targetNode.assignedThreadId === tid &&
             (targetNode.status === "blocked" ||
               workingState.executionPlans[target.planId]?.status === "blocked")
           ) {
-            const planWasBlocked =
-              workingState.executionPlans[target.planId]?.status === "blocked" &&
-              !restoredPlanIds.has(target.planId);
             restoredPlanIds.add(target.planId);
             restoredNodeKeys.add(`${target.planId}:${targetNode.nodeId}`);
-            turnEvents.push({
-              eventId: ctx.nextId(),
-              projectId: command.projectId,
-              repoId: targetNode.repoId,
-              aggregateKind: "plan",
-              aggregateId: target.planId,
-              eventType: "ExecutionPlanNodeUpdated",
-              eventVersion: 1,
-              commandId: ctx.commandId,
-              createdAt: ctx.now,
-              payload: {
-                planId: target.planId,
-                node: { ...targetNode, status: "running" },
-                ...(planWasBlocked ? { planStatus: "running" as const } : {}),
-              },
-            });
+            resumePlanNode(workingState, ctx, targetNode, "running", turnEvents);
           }
           maybeReopenReadyArenaForThread(workingState, ctx, command.projectId, tid, turnEvents);
           events.push(...turnEvents);
@@ -1515,27 +1460,12 @@ export function decideResolveDecision(
                   ? scopedNodeKeys.has(key)
                   : blockedNodeIdSet.has(pNode.nodeId);
               if (matchesTarget && pNode.status === "blocked" && !restoredNodeKeys.has(key)) {
-                const planWasBlocked = plan.status === "blocked" && !restoredPlanIds.has(planId);
                 restoredPlanIds.add(planId);
                 restoredNodeKeys.add(key);
-                const restoreEv: DomainEvent = {
-                  eventId: ctx.nextId(),
-                  projectId: command.projectId,
-                  repoId: pNode.repoId,
-                  aggregateKind: "plan",
-                  aggregateId: planId,
-                  eventType: "ExecutionPlanNodeUpdated",
-                  eventVersion: 1,
-                  commandId: ctx.commandId,
-                  createdAt: ctx.now,
-                  payload: {
-                    planId,
-                    node: { ...pNode, status: "running" },
-                    ...(planWasBlocked ? { planStatus: "running" as const } : {}),
-                  },
-                };
-                events.push(restoreEv);
-                workingState = applyEventsToState(workingState, [restoreEv]);
+                const restoreEvents: DomainEvent[] = [];
+                resumePlanNode(workingState, ctx, pNode, "running", restoreEvents);
+                events.push(...restoreEvents);
+                workingState = applyEventsToState(workingState, restoreEvents);
               }
             }
           }
@@ -1893,6 +1823,11 @@ export function decideResolveDecision(
         );
         const steerPlanNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
         if (
+          steerPlanNode?.assignedThreadId === targetThread.id &&
+          isAuditFixTarget(state, steerPlanNode)
+        ) {
+          resumePlanNode(state, ctx, steerPlanNode, "running", events);
+        } else if (
           steerPlanNode &&
           targetThread.planId &&
           state.executionPlans[targetThread.planId]?.status === "completed"

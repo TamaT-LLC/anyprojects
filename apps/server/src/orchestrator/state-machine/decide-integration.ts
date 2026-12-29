@@ -33,6 +33,7 @@ import {
   spawnPlanNodeWorker,
   trainMatchesAuditParents,
 } from "./plan-execution.js";
+import { auditChangeRequest } from "./plan-recovery.js";
 import { emitAdoptedRoutingOutcomes } from "./routing.js";
 import { countRunningWorkers, selectGitRepository } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
@@ -305,7 +306,12 @@ export function decideRecordIntegrationTrain(
         command.train.planId,
         command.train.targetNodeId,
       );
-      if (targetNode && targetNode.status !== "verified" && targetNode.status !== "cancelled") {
+      if (
+        targetNode &&
+        targetNode.status !== "verified" &&
+        targetNode.status !== "cancelled" &&
+        !auditChangeRequest(workingState, targetNode)
+      ) {
         events.push({
           eventId: ctx.nextId(),
           projectId: command.projectId,

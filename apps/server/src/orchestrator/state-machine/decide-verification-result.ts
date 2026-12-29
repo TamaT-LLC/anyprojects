@@ -46,6 +46,12 @@ import {
   spawnPlanNodeWorker,
 } from "./plan-execution.js";
 import {
+  auditChangeRequest,
+  hasOtherPlanBlocker,
+  hasVerifiedAuditFix,
+  retainAuditSteer,
+} from "./plan-recovery.js";
+import {
   findRoutingRecommendationTarget,
   isStaleRoutingRecommendation,
   pendingRoutingRecommendations,
@@ -314,6 +320,7 @@ export function decideRecordVerificationResult(
         });
       }
       for (const prevAdopt of findPendingDecisionsByThreadAndKind(state, thread.id, "adopt")) {
+        if (retainAuditSteer(state, ctx, prevAdopt, events)) continue;
         emitInvalidateDecision(
           ctx,
           prevAdopt,
@@ -595,6 +602,8 @@ export function decideRecordVerificationResult(
               ) {
                 continue;
               }
+              const rejection = auditChangeRequest(workingState, auditNode);
+              if (rejection && !hasVerifiedAuditFix(workingState, auditNode, rejection)) continue;
               const supersededEvents: DomainEvent[] = [];
               interruptSupersededPlanAuditTurn(
                 workingState,
@@ -705,9 +714,7 @@ export function decideRecordVerificationResult(
                   );
                 } else {
                   const refreshedPlan = workingState.executionPlans[currentPlan.id] ?? currentPlan;
-                  const hasOtherBlocked = latestNodes.some(
-                    (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
-                  );
+                  const hasOtherBlocked = hasOtherPlanBlocker(workingState, auditNode);
                   const resetEv: DomainEvent = {
                     eventId: ctx.nextId(),
                     projectId: command.projectId,

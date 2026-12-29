@@ -144,7 +144,7 @@ sequenceDiagram
   * `adoptable`: `requestedScope === "full_adoptable"` かつ `status === "passed"` かつ `upstreamLockedTestsTouched === false` のときにのみ `true`（SQLite 上 `1`）となる採用資格フラグ。`contract_partial` の合格では `adoptable = false` となり、後続 `implement` ノードの起動バリア解放にのみ有効で、Adopt / PR による採用は決して許可されない。
 * `VerificationRun` 終端状態・Turn 中断と Plan ノード・Decision の完全遷移規則（デッドロック防止）
   * `passed`: プランノードを `verified` へ進め、依存が揃った後続ノードを起動する。ただし `run.baseRef` がローカル base（`refs/heads/<baseBranch>`）であり、かつ完了時点で既に `run.baseSha !== currentLocalBaseSha` に進んでいた場合は、§2.4 の信頼条件を満たす限り新 `baseSha` での `RUN_VERIFICATION` を再スケジュールする。
-    * 通常の採用判断では、後続に `audit` がない単独 Worker または終端 `implement` の `adoptable === true` 合格時に `Decision(kind: "adopt")` を発行する。手動で記述した `audit` があれば、最新の `mergedTreeHash`（fan-in では `combinedTreeHash`）に対する `ReviewVerdictRecorded` まで待つ。`verdict === "request_changes"` なら監査だけを `blocked` にし、親 Plan は `running` を維持する。すでに `completed` なら `running` に戻す。指摘を前面に出し、`recommendedOptionId: null` で `Steer implement worker` を含む `adopt` を発行する。上流の修正・再検証後は §5.4 に従って再監査する。`INV-PLN-003` の自動差し戻し中は個別の `adopt` を発行しない。
+    * 通常の採用判断では、後続に `audit` がない単独 Worker または終端 `implement` の `adoptable === true` 合格時に `Decision(kind: "adopt")` を発行する。手動で記述した `audit` があれば、最新の `mergedTreeHash`（fan-in では `combinedTreeHash`）に対する `ReviewVerdictRecorded` まで待つ。`verdict === "request_changes"` なら監査だけを `blocked` にし、親 Plan は `running` を維持する。`approve` 後も対応する `adopt` が未決の間は、同じ監査 Worker の差し戻しで `audit` を `verified` から `blocked` に、Plan を `completed` から `running` に戻す。指摘を前面に出し、`recommendedOptionId: null` で `Steer implement worker` を含む `adopt` を発行する。差し戻し時点から上流の `headTreeHash`（fan-in では少なくとも 1 メンバー）が変わり、再検証に合格した場合に限り §5.4 に従って再監査し、`baseSha` の進行だけで `mergedTreeHash` が変わっても `blocked` を保ち、未決の `adopt` には `steer` だけを残す。`INV-PLN-003` の自動差し戻し中は個別の `adopt` を発行しない。
     * 通常の監査では `implement` の後続に `audit` ノードが存在するとき、ローカル `baseSha` が進行して `implement` の自動再検証で新しい `mergedTreeHash`（T2）が `passed` した場合、`audit` が `running` 中であれば旧ツリー（T1）の監査ターンに `cancelReason: "superseded_by_reverification"`（および `supersededTurnId`）を付与して `session/cancel` で中断する。`audit` が既に `verified`（完了済み）であった場合も、同一トランザクション内で旧 T1 を指す未決 `Decision(kind: "adopt")` を `DecisionInvalidated` で `superseded` に失効させた上で `audit` ノードを `running` に戻す。いずれの場合も新しい `verified_commit_sha`（T2）に対する再監査ターンを自動起動し、T2 への `ReviewVerdictRecorded` 到達時に新 `adopt` Decision を発行する。置換キャンセルによる旧ターンの遅延 `TurnInterrupted` は `supersededTurnId` と `cancelReason` で識別し、現行 `audit` ノードや親プランを `blocked` にしない。 Swarm 拡張で独立承認を引き継げる条件は §5.4 に限る。
   * `failed`（`failureKind` による厳密分岐）
     * `failureKind === "command_exit"`（`failedCommandId !== null && exitCode !== null && exitCode !== 0 && !upstreamLockedTestsTouched`）: §3 の条件をすべて満たせば自動修復ターンを発行し、停止条件に該当すればプランノードと親プランを `blocked` に遷移させて `Decision(kind: "repair_exhausted")` を発行する。
@@ -363,9 +363,11 @@ macOS の `request_privileged_command` は毎回人が判断する。`Permission
 
 #### 通常の監査での差し戻しと再開
 
-1. `ReviewVerdictRecorded(verdict === "request_changes")` で当該 `audit` を `blocked` にする。監査 Worker の完了後もこの状態を保ち、再起動前に旧 Worker が送る `approve` は拒否する。並行シャードを止めず、親 Plan は `running` を維持し、`completed` なら `running` に戻す。
-2. 人間が `Steer implement worker`（`ResolveDecision` の `steer`）または `SendPrompt` で上流の `implement` に修正を指示する。新しいチェックポイントの `VerificationRecorded(adoptable: true)` で旧ツリーの未決 `adopt` を `superseded` にする。fan-in では全親の検証合格を待ち、修正したメンバーを含む `IntegrationTrain` を再実行する。
+1. `ReviewVerdictRecorded(verdict === "request_changes")` で当該 `audit` を `blocked` にする。監査 Worker の完了後もこの状態を保つ。差し戻し済みの Worker や交代した旧 Worker からの遅延判定は拒否する。並行シャードを止めず、親 Plan は `running` を維持する。`completed` からの差し戻しは §2.2 の未決期間に限る。
+2. 人間が `Steer implement worker`（`ResolveDecision` の `steer`）または `SendPrompt` で上流の `implement` に修正を指示し、当該ノードを `running` に戻す。`steer` を選択した場合はその場で判断を解決し、直接の `SendPrompt` では未決の判断に修正指示だけを残す。修正で `headTreeHash` が変わったチェックポイントの `VerificationRecorded(adoptable: true)` で旧ツリーの未決 `adopt` を `superseded` にする。fan-in では全親の検証合格を待ち、修正したメンバーを含む `IntegrationTrain` を再実行する。
 3. 単親の再検証または fan-in の統合検証に合格したら、新しい合成コミットから `audit` を自動起動して `running` に戻す。`maxConcurrentWorkers` の上限では `ready` で待ち、枠が空き次第起動する。新しい対象への `approve` で `audit` は `verified` になり、全有効ノードが検証済みで検証中の処理がなければ Plan は `completed` になる。
+
+障害や中断による `blocked` は差し戻し待ちと区別する。現在の監査 Worker が対象ツリーを差し戻していなければ、人間が `SendPrompt` または `ResolveDecision` で同じ Worker を再開すると `audit` は `running` に戻り、そのツリーへの `approve` を受け付ける。最後の障害が解消した時点で、差し戻し待ちの `audit` が残っていても親 Plan は `running` に戻る。
 
 #### Swarm 拡張の自動差し戻しと停止条件（`INV-PLN-003`）
 
@@ -628,7 +630,7 @@ CREATE TABLE routing_outcomes (
        * `SupersededVerificationNeverTriggersRepair`: 古い checkpoint に対する遅延失敗結果がアクティブターンや新 checkpoint に対して修復ターンを発火しないこと。
        * `NoGhostPermissionDecisionAfterRecovery`: リカバリ完了後に `expired` Permission を指す `pending` Decision が 0 件であること。
    * `execution-plan-barrier/ExecutionPlanBarrier.tla`
-     * 検査性質: `DownstreamNeverStartsBeforeUpstreamStageVerified`、`NonBlockedBranchesContinueDuringDecision`、`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`（`running` 中のクラッシュ・ターン失敗・検証承認拒否・`audit` 実行中および完了後の Base 追従再監査と旧 `adopt` 失効の遷移網羅）、`BlockedNodeRecoversOrCancelsViaDecision`（`blocked` からのノード `verifying` / `running`・プラン `running` 復帰と `cancelled` 遷移）、`AuditRejectWaitsForReverification` と `AuditRestartRequiresVerifiedFix`（通常監査の差し戻し、上流修正、再検証後の旧判断失効と再監査）、`NoDeadlock`（検証可能リポ制約により全ノードが終端到達可能）。
+     * 検査性質: `DownstreamNeverStartsBeforeUpstreamStageVerified`、`NonBlockedBranchesContinueDuringDecision`、`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`（`running` 中のクラッシュ・ターン失敗・検証承認拒否・`audit` 実行中および完了後の Base 追従再監査と旧 `adopt` 失効の遷移網羅）、`BlockedNodeRecoversOrCancelsViaDecision`（`blocked` からのノード `verifying` / `running`・プラン `running` 復帰と `cancelled` 遷移）、`AuditRejectWaitsForReverification` と `AuditRestartRequiresVerifiedFix`（通常監査の差し戻し、未修正での Base 追従時の待機、上流修正の再検証後の旧判断失効と再監査）、`CrashOrRejectTransitionValid`（採用判断が未決の間の承認撤回と障害停止の区別）、`NoDeadlock`（検証可能リポ制約により全ノードが終端到達可能）。
 3. Layer 3 (`verification/lean/`)：新規 `EvidenceAndDecisionSafety.lean`（`sorry`・カスタム公理ゼロ）
    * `adopt_requires_full_scope_and_live_tree_match`: `canAdopt` 成功から `run.adoptable = true ∧ run.headTreeHash = some liveWorktreeTreeHash ∧ run.mergedTreeHash = some targetTree ∧ ¬isStale run current` を導出する定理。
    * `repair_fuel_strictly_decreasing_and_race_free`: 最新 checkpoint 一致・アクティブターン不在時のみ遷移し、試行燃料が単調減少、同一 `logDigest`・`surfaceTouched`・`untrusted` で即停止する定理。

@@ -43,7 +43,9 @@ export function state(v) {
   if (v.nodeStatus.audit === "blocked") {
     if (v.nodeStatus.impl1 === "verified") return "監査差し戻し (修正指示待ち)";
     if (v.decisionPending) return "Impl1 修正中 (判断待ち)";
-    return v.nodeStatus.impl1 === "running" ? "Impl1 修正中" : "Impl1 再検証中";
+    if (v.nodeStatus.impl1 === "running")
+      return v.implHeadChanged ? "Impl1 修正済み" : "Impl1 修正中";
+    return v.implHeadChanged ? "Impl1 再検証中" : "Impl1 再検証中 (変更なし)";
   }
   if (v.nodeStatus.impl1 === "verified" && v.nodeStatus.impl2 === "verified") {
     return "Impl 完了 (Audit 待機)";
@@ -80,6 +82,14 @@ export function step(action) {
       return "Audit 開始";
     case "AuditRequestChanges":
       return "監査差し戻し";
+    case "AuditRequestChangesAfterApproval":
+      return "採用前に承認を差し戻し";
+    case "EditRejectedImpl":
+      return "Impl1 ツリー変更";
+    case "BaseAdvanceWhileAwaitingFix":
+      return "差し戻し中の Base 進行";
+    case "ReverifyUnchangedImpl":
+      return "未修正のため再監査待機";
     case "SteerImplAfterAuditReject":
       return "人間が Impl1 に修正指示";
     case "ReverifyImplAfterAuditReject":

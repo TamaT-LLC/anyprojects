@@ -39,6 +39,7 @@ import {
 } from "../execution-plan.js";
 import { upsertWorkRequest } from "../work-requests.js";
 import { applyEventsToState } from "./apply-events.js";
+import { hasOtherPlanBlocker } from "./plan-recovery.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   closeRunningToolCallsForTurn,
@@ -352,7 +353,11 @@ export function spawnPlanNodeWorker(
   });
 
   if (!routeResult.ok) {
-    const blockedNode: ExecutionPlanNode = { ...node, status: "blocked" };
+    const blockedNode: ExecutionPlanNode = {
+      ...node,
+      status: "blocked",
+      ...(node.stage === "audit" ? { assignedThreadId: null } : {}),
+    };
     const haltDecision: Decision = {
       id: ctx.nextId(),
       projectId,
@@ -644,7 +649,10 @@ export function spawnPlanNodeWorker(
       payload: {
         planId: plan.id,
         node: updatedNode,
-        ...(plan.status === "completed" ? { planStatus: "running" as const } : {}),
+        ...(plan.status === "completed" ||
+        (plan.status === "blocked" && !hasOtherPlanBlocker(workingState, node))
+          ? { planStatus: "running" as const }
+          : {}),
       },
     },
     {
@@ -829,10 +837,7 @@ export function queueIntegrationTrainForPlanAuditNode(
           verifiedRunId: null,
         },
         ...(plan.status === "completed" ||
-        (plan.status === "blocked" &&
-          !(workingState.executionPlanNodes[plan.id] ?? []).some(
-            (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
-          ))
+        (plan.status === "blocked" && !hasOtherPlanBlocker(workingState, auditNode))
           ? { planStatus: "running" as const }
           : {}),
       },
@@ -885,10 +890,7 @@ export function markPlanNodeReady(
   events: DomainEvent[],
 ): OrchestratorState {
   const reopen =
-    (plan.status === "completed" || plan.status === "blocked") &&
-    !state.executionPlanNodes[plan.id]?.some(
-      (n) => n.nodeId !== node.nodeId && n.status === "blocked",
-    );
+    (plan.status === "completed" || plan.status === "blocked") && !hasOtherPlanBlocker(state, node);
   if (node.status === "ready" && !reopen) return state;
   const ready: DomainEvent = {
     eventId: ctx.nextId(),
