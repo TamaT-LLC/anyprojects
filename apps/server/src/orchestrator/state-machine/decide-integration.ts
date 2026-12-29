@@ -28,7 +28,11 @@ import {
 import { emitThreadsAndTasksMerged } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { emitMediaArtifactsRecorded } from "./media-events.js";
-import { spawnPlanNodeWorker } from "./plan-execution.js";
+import {
+  markPlanNodeReady,
+  spawnPlanNodeWorker,
+  trainMatchesAuditParents,
+} from "./plan-execution.js";
 import { emitAdoptedRoutingOutcomes } from "./routing.js";
 import { countRunningWorkers, selectGitRepository } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
@@ -233,6 +237,7 @@ export function decideRecordIntegrationTrain(
         targetNode.stage === "audit" &&
         targetNode.assignedThreadId === null &&
         parentsReady &&
+        trainMatchesAuditParents(workingState, targetNode, command.train) &&
         (targetNode.status === "pending" ||
           targetNode.status === "ready" ||
           targetNode.status === "verifying")
@@ -255,6 +260,8 @@ export function decideRecordIntegrationTrain(
               train: command.train,
             },
           );
+        } else {
+          workingState = markPlanNodeReady(workingState, ctx, plan, targetNode, events);
         }
       }
     } else {

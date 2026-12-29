@@ -37,14 +37,15 @@ flowchart LR
 * `INV-EVD-002`（完全検証済み1段合成ツリーの同一性採用契約）: ローカルマージおよび PR 作成で採用できる対象は、最新 `baseSha` と Worker checkpoint の `headTreeHash` を `git merge-tree --write-tree` で合成し、かつ `requestedScope === "full_adoptable"` で全必須コマンドに合格（`adoptable === true`）した `mergedTreeHash` そのものに限定する。`contract_partial`（先行契約ステージの部分検証）のみを通過したツリーや、採用直前の live worktree 再計算ハッシュが `headTreeHash` から1文字でも異なるツリーは決して採用できない。
 * `INV-EVD-003`（即時 Stale 失効と Base 追従自動再検証）: `liveWorktreeTreeHash`（未コミット追加編集を含む）・比較対象の `baseSha`（ローカルマージ時はローカル `baseBranch`、PR 時は対象リモート `baseBranch`）・`specHash` のいずれかが変化した時点で、既存の合格証拠は `stale` となり採用は許可されなくなる。他スレッド採用によりローカル `baseSha` のみが進行した場合、`adoptable === true` で待機中の信頼済み（`trusted` かつ検証面変更なし）候補に限り、新 `baseSha` に対してバックグラウンドで自動再検証をスケジュールし、人間の手動再検証操作を不要にする（既に後続ノードを起動済みの `contract` ノードは固定し再検証しない）。
 * `INV-EVD-004`（検証 RCE 境界・OS サンドボックス隔離・検証面変更ガード）: `verifyCommands` は Worker の worktree ではなくデーモン管理下の信頼済みリポジトリ設定から解決し、ネットワーク遮断・書込先限定の OS サンドボックス内で実行する。`untrusted` 起因のスレッド、OS サンドボックス利用不能環境、またはワークスペース全階層を含む検証面（`verificationSurfaceGlobs`）に diff が存在するツリーでは、検証コマンドの自動実行および自動修正ループを禁止し、人間の明示承認を必須とする。
-* `INV-EVD-005`（有界自己修復・レース遮断・再起動非再送）: 自律修正ループはプロジェクト単位の明示オプトイン（有効時は既定 2 回・上限 3 回）とする。発火条件は ① 最新 `latestCheckpointRef` に対する機械検証の非0終了コードかつアクティブターン不在時のみとする（古い run の遅延結果や LLM レビューの `request_changes` では発火しない）。また、② 同一 `logDigest` の反復、③ 検証面 diff 検知、④ `TurnInterrupted`（デーモン再起動・ユーザー中断）、⑤ 上限到達のいずれかに該当した場合は即座に停止する。
+* `INV-EVD-005`（有界自己修復・レース遮断・再起動非再送）: 自律修正ループはプロジェクト単位の明示オプトイン（有効時は既定 2 回・上限 3 回）とする。発火条件は ① 最新 `latestCheckpointRef` に対する機械検証の非0終了コードかつアクティブターン不在時のみとする（古い run の遅延結果や LLM レビューの `request_changes` では発火しない）。また、② 同一 `logDigest` の反復、③ 検証面 diff 検知、④ `TurnInterrupted`（デーモン再起動・ユーザー中断）、⑤ 上限到達のいずれかに該当した場合は即座に停止する。 なお、人間が `Decision(kind: "plan_approval")` で明示承認した `ExecutionPlan` 内で、独立レビューの `request_changes` を受けて自動で差し戻せる範囲と回数は `INV-PLN-003` に従う。
 * `INV-EVD-006`（保証強度の非混同）: Git リポジトリを持たない Non-Git Workspace は `unverifiable` と明示し、擬似ハッシュによって Git の `verified` と同じバッジを表示したり採用を許可したりしない（Phase 7 / 7.5）。
 
 #### Decision & Plan 不変条件（`INV-DEC` / `INV-PLN`）
 * `INV-DEC-001`（単一 `Decision` 正規化と `@chats` 互換）: 未所属チャット（`@chats`, `projectId = null`）および全プロジェクト内で人間に求めるすべての判断（計画承認・権限承認・仕様質問・修正ループ打切り・成果物採用・エンジン引き継ぎ・共有情報提案）を、単一の構造化 `Decision` 型へ正規化する。デーモン再起動時は失効した `Permission` や中断された `VerificationRun` に紐づく未決 `Decision` を同一リカバリトランザクション内で `expired` へ失効させる。
 * `INV-DEC-002`（権限スコープ非拡張・Remote Scope 厳守）: 仕様上の質問（`question`）は意味重複の集約と回答伝播を行ってよいが、セキュリティ権限（`permission` および `untrusted` 承認）は対象操作または承認済み `PermissionEnvelope` 内に厳密限定し、意味的類似で自動拡張しない。またリモート `supervisor` スコープは既存の [remote.ts](../packages/contracts/src/remote.ts#L84-L129) 境界を越えて自由テキスト指示（`SendPrompt` 相当）や `SharedContext` 変更・マージ採用を行ってはならない。
-* `INV-PLN-001`（検証可能リポジトリ限定の浅い静的 Execution Plan）: Phase 7.5 の `ExecutionPlan` は任意深さの動的グラフや再帰的サブプランを禁止し、`VerificationSpec` 設定済み Git リポジトリを対象とする非巡回・単階層・ノード数上限（`MAX_PLAN_NODES = 8`, `MAX_PLAN_DEPTH = 3`）・単一先行チェックポイント継承の静的プランに限定する。
-* `INV-PLN-002`（Verified Fan-in Barrier）: 依存先 `dependsOn` を持つ後続ノードは、先行ノードが自己申告 `done` ではなく該当ステージの `verified`（`contract` なら `contract_partial` 以上の合格、`implement` なら `full_adoptable` 合格、`audit` なら `ReviewVerdictRecorded`）に到達するまで絶対に起動しない。
+* `INV-PLN-001`（検証可能な浅い静的プラン） `ExecutionPlan` は `VerificationSpec` 設定済みの Git リポジトリを対象とする単階層の非巡回グラフとし、動的なグラフ拡張や再帰的サブプランを禁止する。Phase 7.5 では先行チェックポイントを最大1件継承する。記述上限は `MAX_PLAN_NODES = 8`、深さは `MAX_PLAN_DEPTH = 3` とする。§5.1 の Swarm 拡張でサーバーが合成する単親 `audit` は別枠とし、合成後は最大14ノードとする。
+* `INV-PLN-002`（Verified Fan-in Barrier） `dependsOn` の全先行ノードが `verified` に達するまで後続を起動しない。自己申告の `done` ではバリアを開かない。`contract` は `contract_partial` 以上、`implement` は `full_adoptable` の合格を要する。`audit` の完了には対象ツリーに対する `ReviewVerdictRecorded(verdict === "approve")` を要する。通常の `request_changes` は監査だけを `blocked` にする（§2.2、§5.4）。
+* `INV-PLN-003`（承認済み Plan 内の独立レビューによる有界自動差し戻し） 人間が `Decision(kind: "plan_approval")` で明示承認した `ExecutionPlan` のうち、`review` を指定した `implement` シャードだけを対象とする。異なるモデルファミリーによる独立 `audit` の `request_changes` を担当の `implement` Worker へ自動で差し戻せる。シャードごとの `reviewRepairRemaining`（既定2回、最大3回）は機械検証の `repairAttemptsSinceUser` から独立し、明示的にリセットできるのは人間だけとする。停止条件と Base 進行時の承認引き継ぎは §5.4 に従う。
 
 チャットの HTML は検証証跡に含めない。`MediaKind` と Media CAS は従来の対象に限定し、HTML の保存量と実行可否は独立して扱う。
 
@@ -143,8 +144,8 @@ sequenceDiagram
   * `adoptable`: `requestedScope === "full_adoptable"` かつ `status === "passed"` かつ `upstreamLockedTestsTouched === false` のときにのみ `true`（SQLite 上 `1`）となる採用資格フラグ。`contract_partial` の合格では `adoptable = false` となり、後続 `implement` ノードの起動バリア解放にのみ有効で、Adopt / PR による採用は決して許可されない。
 * `VerificationRun` 終端状態・Turn 中断と Plan ノード・Decision の完全遷移規則（デッドロック防止）
   * `passed`: プランノードを `verified` へ進め、依存が揃った後続ノードを起動する。ただし `run.baseRef` がローカル base（`refs/heads/<baseBranch>`）であり、かつ完了時点で既に `run.baseSha !== currentLocalBaseSha` に進んでいた場合は、§2.4 の信頼条件を満たす限り新 `baseSha` での `RUN_VERIFICATION` を再スケジュールする。
-    * `adopt` Decision 発行タイミング: 後続 `audit` ノードを持たない単独 Worker または `implement` 終端ノードでは、`adoptable === true` 合格時点で `Decision(kind: "adopt")` を発行する。後続 `audit` ノードを持つ `implement` ノードでは監査完了まで `adopt` 発行を保留し、`audit` が当該 `implement` の最新 `mergedTreeHash` に対する `ReviewVerdictRecorded` を記録した時点で `Decision(kind: "adopt")` を発行する（`verdict === "request_changes"` の場合も発行するが、`recommendedOptionId: null` として監査指摘を前面表示し、`Steer implement worker` を選択肢に含める）。
-    * 後続 `audit`（実行中および完了済み）と Base 追従再検証の連動: `implement` の後続に `audit` ノードが存在するとき、ローカル `baseSha` が進行して `implement` の自動再検証で新しい `mergedTreeHash`（T2）が `passed` した場合、`audit` が `running` 中であれば旧ツリー（T1）の監査ターンに `cancelReason: "superseded_by_reverification"`（および `supersededTurnId`）を付与して `session/cancel` で中断する。`audit` が既に `verified`（完了済み）であった場合も、同一トランザクション内で旧 T1 を指す未決 `Decision(kind: "adopt")` を `DecisionInvalidated` で `superseded` に失効させた上で `audit` ノードを `running` に戻す。いずれの場合も新しい `verified_commit_sha`（T2）に対する再監査ターンを自動起動し、T2 への `ReviewVerdictRecorded` 到達時に新 `adopt` Decision を発行する。置換キャンセルによる旧ターンの遅延 `TurnInterrupted` は `supersededTurnId` と `cancelReason` で識別し、現行 `audit` ノードや親プランを `blocked` にしない。
+    * 通常の採用判断では、後続に `audit` がない単独 Worker または終端 `implement` の `adoptable === true` 合格時に `Decision(kind: "adopt")` を発行する。手動で記述した `audit` があれば、最新の `mergedTreeHash`（fan-in では `combinedTreeHash`）に対する `ReviewVerdictRecorded` まで待つ。`verdict === "request_changes"` なら監査だけを `blocked` にし、親 Plan は `running` を維持する。すでに `completed` なら `running` に戻す。指摘を前面に出し、`recommendedOptionId: null` で `Steer implement worker` を含む `adopt` を発行する。上流の修正・再検証後は §5.4 に従って再監査する。`INV-PLN-003` の自動差し戻し中は個別の `adopt` を発行しない。
+    * 通常の監査では `implement` の後続に `audit` ノードが存在するとき、ローカル `baseSha` が進行して `implement` の自動再検証で新しい `mergedTreeHash`（T2）が `passed` した場合、`audit` が `running` 中であれば旧ツリー（T1）の監査ターンに `cancelReason: "superseded_by_reverification"`（および `supersededTurnId`）を付与して `session/cancel` で中断する。`audit` が既に `verified`（完了済み）であった場合も、同一トランザクション内で旧 T1 を指す未決 `Decision(kind: "adopt")` を `DecisionInvalidated` で `superseded` に失効させた上で `audit` ノードを `running` に戻す。いずれの場合も新しい `verified_commit_sha`（T2）に対する再監査ターンを自動起動し、T2 への `ReviewVerdictRecorded` 到達時に新 `adopt` Decision を発行する。置換キャンセルによる旧ターンの遅延 `TurnInterrupted` は `supersededTurnId` と `cancelReason` で識別し、現行 `audit` ノードや親プランを `blocked` にしない。 Swarm 拡張で独立承認を引き継げる条件は §5.4 に限る。
   * `failed`（`failureKind` による厳密分岐）
     * `failureKind === "command_exit"`（`failedCommandId !== null && exitCode !== null && exitCode !== 0 && !upstreamLockedTestsTouched`）: §3 の条件をすべて満たせば自動修復ターンを発行し、停止条件に該当すればプランノードと親プランを `blocked` に遷移させて `Decision(kind: "repair_exhausted")` を発行する。
     * `failureKind IN ("timeout", "signal", "locked_tests_touched")`（コマンドタイムアウト・シグナル終了・先行ロック済みテスト改変）: 自動修復ループは一切発火せず、即座にプランノードと親プランを `blocked` に遷移させて `Decision(kind: "repair_exhausted", reason: failureKind)` を発行する。
@@ -234,7 +235,7 @@ sequenceDiagram
 
 * 入力: `{ targetThreadId, targetTreeHash, verdict: "approve" | "request_changes" | "comment", summary, findingsJson? }`
 * 記録: `ReviewVerdictRecorded` イベントとして永続化し、レビュアーのモデルファミリーと対象スレッドの `usedFamilies` から `independence: "independent" | "degraded"` を自動刻印する。
-* Phase 7 での境界: `submit_review` の結果は Evidence Card 上で機械検証とは独立した第2軸として表示し、自動修正ループの自動発火源にはしない。
+* Phase 7 での境界: `submit_review` の結果は Evidence Card 上で機械検証とは独立した第2軸として表示し、§3 の機械検証の自己修復を発火させない。
 
 ---
 
@@ -284,8 +285,8 @@ Inbox・Permission Tray・Failover バナー・Arena 選択・Context Proposal �
 | `plan_approval` | Coordinator `submit_plan` / `propose_plan_patch` | `Approve plan & envelope` / `Reject` | 標準エンベロープは `supervisor` 可。`extraAllowedCommands` 付きは `full` / `local` 限定 |
 | `permission` | ACP 権限要求 / `untrusted` spawn・検証実行承認 | `Approve once` / `Deny` | `supervisor` 可（ただし `human_approved_unsandboxed` 検証承認は `full` / `local` 限定。集約・自動拡張禁止。`untrusted` / `verificationSurfaceTouched` / `networkMode === "full"` / `!osSandboxAvailable` はロック画面クイック承認不可） |
 | `question` | Worker `finish(needs_input)` / Coordinator `escalate_decision` / ACP `elicitation/create` (`reason: "elicitation"`) | 構造化選択肢 A / B（＋任意補足メモ）、または `reason === "elicitation"` 時はスレッド内 `ElicitationPromptDock` 誘導＋`Skip question` (`decline`) | `supervisor` は事前定義 `optionId` の選択のみ可（自由記述 `responseNote` 付き、`SharedContext` 自動追記、および `hasSecretField` / `untrusted` / `dialog` Elicitation は `full` / `local` 限定。`reason === "elicitation"` のフォーム回答は `ResolveElicitation` で処理し、`ResolveDecision` は `optionId: "decline"` のみ委譲許可） |
-| `adopt` | `adoptable === true` 合格完了（後続 `audit` がある場合は `ReviewVerdictRecorded` 到達時） / Arena 比較準備完了 | `Merge into <base>` / `Create PR` / `Steer` / `Discard` | `full` / `local` 限定（[remote.ts](../packages/contracts/src/remote.ts#L99-L109) の `CreatePullRequest` / `AdoptArenaWinner` と一致） |
-| `repair_exhausted` | 自己修復ループ停止 | `Steer worker` / `Escalate` / `Dismiss` | `full` / `local` 限定 |
+| `adopt` | `adoptable === true` 合格完了（通常の後続 `audit` は `ReviewVerdictRecorded` 到達時、Swarm 拡張は §5.4 の統合合格時） / Arena 比較準備完了 | `Merge into <base>` / `Create PR` / `Steer` / `Discard` | `full` / `local` 限定（[remote.ts](../packages/contracts/src/remote.ts#L99-L109) の `CreatePullRequest` / `AdoptArenaWinner` と一致） |
+| `repair_exhausted` | 自己修復または `INV-PLN-003` の自動差し戻しの停止 | `Steer worker` / `Escalate` / `Dismiss` | `full` / `local` 限定 |
 | `failover` | `QuotaExceededError` Circuit Breaker 作動 | `Continue with <Fallback>` / `Dismiss` | `full` / `local` 限定（`AcceptFailover` と一致） |
 | `context_proposal` | Worker `propose_context_update` | `Accept` / `Reject` | `full` / `local` 限定（`ReviewContextProposal` と一致） |
 
@@ -306,21 +307,25 @@ Inbox・Permission Tray・Failover バナー・Arena 選択・Context Proposal �
 
 ---
 
-## 5. 制限付き静的 Execution Plan v1（Phase 7.5 オーケストレーター進化）
+## 5. 静的 Execution Plan とマルチエンジン・ガードレール付き Swarm
+
+人間向けの依頼台帳には `WorkRequest`、実行単位には `ExecutionPlan` を使う。独立した `Swarm` 集約は設けない。PR-1 の実装対象は通常の監査の差し戻しと再監査である。以下の Swarm 拡張は承認済みの仕様であり、自動監査と有界差し戻しは PR-2、スコープ検査と自動統合は PR-3、`hold` と進捗表示は PR-4 で導入する。
 
 ### 5.1 構造制約（「デバッグ不要・デッドロック不能な浅いプラン」の強制）
 
 Coordinator が発行できる `ExecutionPlan` は、人間が一目で把握でき TLA+ で全状態検査可能な **浅い静的プラン** に制限する。`decide()` は `submit_plan` / `propose_plan_patch` 時に以下を機械検証し、1つでも違反すれば即拒否する。
 
 * 検証可能 Git リポジトリ限定＆`contract` コマンド存在検査（デッドロック防止）: プラン内の全ノードは `repoId !== null` かつ有効な `VerificationSpec`（`commands.length > 0`）が設定済みの接続中 Git リポジトリを対象としなければならない。Non-Git Workspace や `VerificationSpec` 未設定リポジトリを含む場合は `PLAN_REQUIRES_VERIFIABLE_REPO` で拒否する。さらにテンプレート種別（`custom` を含む）にかかわらず、`stage === "contract"` のノードを1件でも含むプランでは、対象リポジトリの `VerificationSpec` に `stages` が `"contract"` を含むコマンドが1件以上定義されていなければ `CONTRACT_STAGE_REQUIRES_VERIFICATION_COMMAND` で登録・パッチを即拒否する。
-* ノード数・深さ上限: `1 <= nodes.length <= 8`（`MAX_PLAN_NODES = 8`）、最長依存パス長 `<= 3`（`MAX_PLAN_DEPTH = 3`）。
+* Coordinator が記述するノードは `1 <= nodes.length <= 8`（`MAX_PLAN_NODES = 8`）とする。合成後も最長依存パスは `MAX_PLAN_DEPTH = 3` を超えない。
+* Swarm 拡張では最大6件の並列 `implement` シャードを扱う。`implement` に `review?: { maxRounds?: number }` を指定すると、サーバーはそのノードだけを親とする `audit` を1件ずつ決定論的に合成する。`maxRounds` は既定2回、上限3回とする。手動 `audit` は記述枠に数え、合成分は最大6件、合計は最大14件とする。例えば先行 `contract` 1件とレビュー付き `implement` 6件なら、記述は7件、合成後は13件となる。
+* Swarm 拡張では登録・パッチ時に並列 `implement` 間の `scopeHints` の重複を拒否する。各シャードの検証完了時にも実際の変更パスを宣言と照合する。範囲外の変更があれば自動差し戻しも統合も行わず停止する。
 * 非巡回（DAG）・単階層・単一リポジトリ＆単一先行チェックポイント継承（Phase 7.5 制約）
   * Worker ノードからの再帰的サブプラン生成は不可。
   * Cross-Repo 連動プラン（Phase 8 `AC-802`）および多段ツリー合成（Phase 8 `AC-801`）導入前の Phase 7.5 では、同一プラン内の全ノード（または `dependsOn` で結ばれる全連結成分）は同一の `repoId` を共有し、かつ各ノードが `dependsOn` に指定できる先行ノードは最大1件とする（異なる `repoId` 間の `dependsOn` は `CROSS_REPO_DEPENDENCY_UNSUPPORTED_IN_V1` で拒否）。
 * ステージ種別（`PlanNodeStage`）と完了バリア条件
   1. `contract`（任意・先頭段）: 共有型・インターフェース・先行テスト定義を作成して編集コミット／チェックポイントを生成する Worker。完了バリアは `VerificationRun(status === "passed", requestedScope IN ("contract_partial", "full_adoptable"))`。
   2. `implement`（中核段・並列 Fan-out 可）: 先行 `contract` の検証済みチェックポイント（先行なしならリポジトリの `baseBranch`）から分岐して実装する Worker。完了バリアは `VerificationRun(status === "passed", adoptable === true)`。
-  3. `audit`（任意・終端段）: 依存する単一 `implement` ノードの `authorFamilies` とは異なるモデルファミリーが強制割り当てされる Read-Only `review` Worker。完了バリアは対象 `implement` の `mergedTreeHash` に対する `ReviewVerdictRecorded`。
+  3. `audit`（任意・終端段） 先行 `implement` の全 `authorFamilies` と異なるモデルファミリーの読み取り専用 `review` Worker が、単親では `mergedTreeHash`、Phase 8 の手動 fan-in では合格した `IntegrationTrain` の `combinedTreeHash` を監査する。対象ツリーの `approve` でのみ `verified` に進む。
 
 ### 5.2 組み込みプランテンプレートと職務分離（Goodhart の構造的解消）
 
@@ -352,9 +357,33 @@ macOS の `request_privileged_command` は毎回人が判断する。`Permission
   先行ノードが §5.1 のステージ別完了バリアを満たした時点で、`decide()` は Coordinator LLM ターンを消費せず、後続ノードのステージに応じて以下の `fromCommit` で Worktree と `START_TURN` Outbox を直接発行する。
   * `contract` ノード（先行依存なし）: リポジトリの `baseBranch` 現在 SHA。
   * `implement` ノード: 先行 `contract` ノードがある場合はその検証合格した `checkpointRef` コミット SHA、先行依存がない場合は `baseBranch` 現在 SHA。
-  * `audit` ノード: 依存する先行 `implement` ノードの `adoptable === true` な `VerificationRun` が生成した `mergedTreeHash` の合成コミット SHA（detached Read-Only worktree として展開し、実際に採用対象となる合成ツリーそのものを監査させる）。
-  * Blocked からの復帰遷移（ノード状態とプラン状態の分離）: `blocked` に遷移した場合、人間が対応する `Decision` で再検証・修復再開を選んだときにノードは `verifying`（または `running`）へ復帰し、親プランは `running` へ復帰する（`execution_plans.status` は `verifying` を持たず、配下ノードが `running` または `verifying` の間は `running` を維持する）。破棄を選んだときは `cancelled` へ終端遷移する。
+  * `audit` ノードは単親なら `adoptable === true` の `VerificationRun` が生成した `mergedTreeHash`、fan-in なら合格した `IntegrationTrain` の `combinedTreeHash` に対応する合成コミット SHA を使う。採用候補のツリーを detached の読み取り専用 Worktree に展開する。
+  * 障害や検証拒否で親プランも `blocked` に遷移した場合、人間が対応する `Decision` で再検証・修復再開を選んだときにノードは `verifying`（または `running`）へ復帰し、親プランは `running` へ復帰する（`execution_plans.status` は `verifying` を持たず、配下ノードが `running` または `verifying` の間は `running` を維持する）。破棄を選んだときは `cancelled` へ終端遷移する。
 * UI の4点サマリ原則: 画面には複雑な DAG 図を常時出さず、① Goal（目的1行）、② Progress（現在ステージ & `Verified X / Y`）、③ Blockers（停止理由または自律稼働中表示）、④ Next Decision（最優先判断1件）の4点のみを常時表示する（グラフは `Inspect plan` 展開時のみ）。
+
+#### 通常の監査での差し戻しと再開
+
+1. `ReviewVerdictRecorded(verdict === "request_changes")` で当該 `audit` を `blocked` にする。監査 Worker の完了後もこの状態を保ち、再起動前に旧 Worker が送る `approve` は拒否する。並行シャードを止めず、親 Plan は `running` を維持し、`completed` なら `running` に戻す。
+2. 人間が `Steer implement worker`（`ResolveDecision` の `steer`）または `SendPrompt` で上流の `implement` に修正を指示する。新しいチェックポイントの `VerificationRecorded(adoptable: true)` で旧ツリーの未決 `adopt` を `superseded` にする。fan-in では全親の検証合格を待ち、修正したメンバーを含む `IntegrationTrain` を再実行する。
+3. 単親の再検証または fan-in の統合検証に合格したら、新しい合成コミットから `audit` を自動起動して `running` に戻す。`maxConcurrentWorkers` の上限では `ready` で待ち、枠が空き次第起動する。新しい対象への `approve` で `audit` は `verified` になり、全有効ノードが検証済みで検証中の処理がなければ Plan は `completed` になる。
+
+#### Swarm 拡張の自動差し戻しと停止条件（`INV-PLN-003`）
+
+独立監査が `request_changes` を返すたびに、却下した `headTreeHash` を当該ループの `rejectedHeadTreeHashes[]` に記録する。次の差し戻しを開始できる場合だけ `reviewRepairRemaining` を1減らし、担当 Worker の修正、機械再検証、独立再監査の順に進める。次のいずれかに該当したら直ちに当該処理を `blocked` にし、`Decision(kind: "repair_exhausted")` を1件だけ発行する。
+
+1. 修正後の `headTreeHash` が `rejectedHeadTreeHashes[]` のいずれかと一致する。同じツリーの再提出と `A -> B -> A` の振動を含む。
+2. スレッドまたはターンが `untrusted` になった、`verificationSurfaceGlobs` に一致する変更があった（`INV-EVD-004`）、または先行ノードがロックしたテストを改変した。
+3. 異なるモデルファミリーの独立レビュアーを確保できない（`NO_INDEPENDENT_REVIEWER` または `independence !== "independent"`）。
+4. 差し戻しが必要な時点で `reviewRepairRemaining === 0` である。
+5. デーモン再起動や人間による停止で `TurnInterrupted` が発生した、回復不能な `TurnFailed` が発生した、またはターン・検証完了の境界で Plan の `hold === true` を検出した。中断したターンは自動再送しない。
+
+ローカル `baseSha` だけが進み、シャードの `headTreeHash` が不変で、新しい `baseSha` での `git merge-tree` と検証コマンドがすべて合格した場合に限り、既存の独立 `approve` を引き継ぐ。最大6シャードの LLM 再監査を避けつつ、採用には新しい合成ツリーの検証結果を使う。
+
+#### Swarm 拡張の統合、通知、人間による保留
+
+* 自動処理中の中間完了や差し戻しは Plan と Evidence のイベント履歴にだけ記録する。`coordinator_inbox` に積まず、OS/Push 通知とシャード別の中間 `adopt` を抑止する。統合完了または停止時に限り、同じ `decide()` 内で終端通知と該当する `Decision` を発行する。
+* 全シャードが独立 `approve` と `full_adoptable` 合格の両方を得たら、チェックポイント群を固定し、`IntegrationTrain` で1段ずつ `merge-tree` と機械検証を自動実行する。統合用の LLM 監査は追加しない。全段合格後に人間向けの最終 `adopt` を1件だけ発行する。
+* Plan ごとに `hold`（「次の区切りで止める」）を1つ設ける。実行中の処理は中断せず、次のターンまたは検証の完了時に新しい自動起動を止める。`WorkRequestStrip` に「承認 3/6 · 差し戻し 1/2」のように進捗を示し、`EvidenceCard` に各往復の履歴を表示する。
 
 ---
 
@@ -599,7 +628,7 @@ CREATE TABLE routing_outcomes (
        * `SupersededVerificationNeverTriggersRepair`: 古い checkpoint に対する遅延失敗結果がアクティブターンや新 checkpoint に対して修復ターンを発火しないこと。
        * `NoGhostPermissionDecisionAfterRecovery`: リカバリ完了後に `expired` Permission を指す `pending` Decision が 0 件であること。
    * `execution-plan-barrier/ExecutionPlanBarrier.tla`
-     * 検査性質: `DownstreamNeverStartsBeforeUpstreamStageVerified`、`NonBlockedBranchesContinueDuringDecision`、`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`（`running` 中のクラッシュ・ターン失敗・検証承認拒否・`audit` 実行中および完了後の Base 追従再監査と旧 `adopt` 失効の遷移網羅）、`BlockedNodeRecoversOrCancelsViaDecision`（`blocked` からのノード `verifying` / `running`・プラン `running` 復帰と `cancelled` 遷移）、`NoDeadlock`（検証可能リポ制約により全ノードが終端到達可能）。
+     * 検査性質: `DownstreamNeverStartsBeforeUpstreamStageVerified`、`NonBlockedBranchesContinueDuringDecision`、`RunningOrVerifyingCrashAndRejectionTransitionToBlocked`（`running` 中のクラッシュ・ターン失敗・検証承認拒否・`audit` 実行中および完了後の Base 追従再監査と旧 `adopt` 失効の遷移網羅）、`BlockedNodeRecoversOrCancelsViaDecision`（`blocked` からのノード `verifying` / `running`・プラン `running` 復帰と `cancelled` 遷移）、`AuditRejectWaitsForReverification` と `AuditRestartRequiresVerifiedFix`（通常監査の差し戻し、上流修正、再検証後の旧判断失効と再監査）、`NoDeadlock`（検証可能リポ制約により全ノードが終端到達可能）。
 3. Layer 3 (`verification/lean/`)：新規 `EvidenceAndDecisionSafety.lean`（`sorry`・カスタム公理ゼロ）
    * `adopt_requires_full_scope_and_live_tree_match`: `canAdopt` 成功から `run.adoptable = true ∧ run.headTreeHash = some liveWorktreeTreeHash ∧ run.mergedTreeHash = some targetTree ∧ ¬isStale run current` を導出する定理。
    * `repair_fuel_strictly_decreasing_and_race_free`: 最新 checkpoint 一致・アクティブターン不在時のみ遷移し、試行燃料が単調減少、同一 `logDigest`・`surfaceTouched`・`untrusted` で即停止する定理。

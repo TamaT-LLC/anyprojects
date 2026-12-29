@@ -30,9 +30,14 @@ stateDiagram-v2
   s15: 並列 Impl (verifying / verified)
   s16: Impl 完了 (Audit 待機)
   s17: Audit 実行中
-  s18: 再監査中 (旧ターン中断)
-  s19: 監査完了 (採用待ち)
-  s20: 採用解決済 (完了)
+  s18: 監査完了 (採用待ち)
+  s19: 監査差し戻し (修正指示待ち)
+  s20: 再監査中 (旧ターン中断)
+  s21: 採用解決済 (完了)
+  s22: Impl1 修正中
+  s23: 再監査中 (旧採用失効)
+  s24: Impl1 修正中 (判断待ち)
+  s25: Impl1 再検証中
   [*] --> s0
   s0 --> s1: 計画承認
   s1 --> s2: クラッシュ/検証拒否
@@ -84,12 +89,28 @@ stateDiagram-v2
   s15 --> s16: Impl1 合格
   s16 --> s17: Audit 開始
   s17 --> s2: クラッシュ/検証拒否
-  s17 --> s18: Base 進行#12539;再監査
-  s17 --> s19: Audit 完了
+  s17 --> s18: 監査承認
+  s17 --> s19: 監査差し戻し
+  s17 --> s20: Base 進行#12539;再監査
   s2 --> s17: Blocked 復帰
-  s18 --> s17: 旧 Audit 中断回収
-  s19 --> s20: 採用 Decision 解決
-  s19 --> s17: Base 進行#12539;再監査
+  s18 --> s21: 採用 Decision 解決
+  s18 --> s23: Base 進行#12539;再監査
+  s19 --> s22: 人間が Impl1 に修正指示
+  s20 --> s17: 旧 Audit 中断回収
+  s22 --> s2: クラッシュ/検証拒否
+  s22 --> s24: Impl1 判断停止
+  s22 --> s25: 独立検証開始
+  s23 --> s18: 監査承認
+  s23 --> s19: 監査差し戻し
+  s23 --> s2: クラッシュ/検証拒否
+  s23 --> s20: Base 進行#12539;再監査
+  s2 --> s22: Blocked 復帰
+  s2 --> s25: Blocked 復帰
+  s2 --> s23: Blocked 復帰
+  s24 --> s22: Impl1 判断解決
+  s25 --> s23: 再検証合格#12539;再監査開始
+  s25 --> s2: クラッシュ/検証拒否
+  s20 --> s23: 旧 Audit 中断回収
   class s0 blue
   class s1 blue
   class s2 orange
@@ -108,6 +129,11 @@ stateDiagram-v2
   class s15 purple
   class s16 purple
   class s17 teal
-  class s18 teal
-  class s19 orange
-  class s20 orange
+  class s18 orange
+  class s19 teal
+  class s20 teal
+  class s21 orange
+  class s22 teal
+  class s23 teal
+  class s24 teal
+  class s25 teal

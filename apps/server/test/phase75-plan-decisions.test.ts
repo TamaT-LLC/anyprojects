@@ -4079,6 +4079,210 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     expect(findOutboxEffects(unblockC.outboxEffects, "START_TURN")).toHaveLength(1);
   });
 
+  it.each([
+    { fanIn: false, capped: false },
+    { fanIn: false, capped: true },
+    { fanIn: true, capped: false },
+    { fanIn: true, capped: true },
+  ])(
+    "監査の差し戻し後に上流を修正し、新しいツリーの再監査で完了する (fanIn=$fanIn, 枠待ち=$capped)",
+    ({ fanIn, capped }) => {
+      const nextId = makeSeqIds("reaudit");
+      const { sink, state: initial, now } = seedProject(nextId);
+      const projectId = "proj-1";
+      const planId = "plan-reaudit";
+      let state = initial;
+      const step = (command: Parameters<typeof decide>[1]) => {
+        const result = commitDecide(sink, state, command, nextId(), now(), nextId);
+        state = result.nextState;
+        return result;
+      };
+      const audit = () => state.executionPlanNodes[planId]?.find((n) => n.stage === "audit");
+      const parents = fanIn ? ["a", "b"] : ["a"];
+      const roots = capped ? [...parents, "sibling"] : parents;
+      step({
+        type: "SubmitExecutionPlan",
+        projectId,
+        planId,
+        coordinatorThreadId: "coord-1",
+        title: "再監査",
+        goal: "差し戻しから復帰する",
+        planVersion: 2,
+        decisionId: "approval",
+        nodes: [
+          ...roots.map((nodeId) => ({
+            nodeId,
+            stage: "implement" as const,
+            title: nodeId,
+            prompt: nodeId,
+          })),
+          { nodeId: "audit", stage: "audit", title: "監査", prompt: "監査", dependsOn: parents },
+        ],
+      });
+      const approved = step({
+        type: "ResolveDecision",
+        projectId,
+        decisionId: "approval",
+        optionId: "approve",
+      });
+      const turns = findOutboxEffects(approved.outboxEffects, "START_TURN");
+      const root = (id: string) =>
+        must(
+          turns.find((t) => state.threads[t.payload.threadId]?.planNodeId === id),
+          id,
+        ).payload;
+      const targetThreadId = root("a").threadId;
+      const complete = (turn: { threadId: string; turnId: string }, checkpoint: string) => {
+        const result = completeDecidedTurn(
+          sink,
+          state,
+          turn.threadId,
+          turn.turnId,
+          now,
+          nextId,
+          checkpoint,
+        );
+        state = result.nextState;
+        return result;
+      };
+      const pass = (result: ReturnType<typeof complete>, version: string) => {
+        const { runId, threadId } = must(
+          findOutboxEffects(result.outboxEffects, "RUN_VERIFICATION")[0],
+          "検証",
+        ).payload;
+        return step({
+          type: "RecordVerificationResult",
+          projectId,
+          repoId: "repo-1",
+          runId,
+          threadId,
+          status: "passed",
+          baseSha: "base",
+          headTreeHash: `head-${version}`,
+          mergedTreeHash: `merged-${version}`,
+          verifiedCommitSha: `sha-${version}`,
+          testDelta: EMPTY_TEST_DELTA_SUMMARY,
+        });
+      };
+      const integrate = (result: ReturnType<typeof pass>, version: string) => {
+        if (!fanIn) return result;
+        const trainEffect = must(
+          findOutboxEffects(result.outboxEffects, "RUN_INTEGRATION_TRAIN")[0],
+          "統合検証",
+        );
+        const train = must(state.integrationTrains[trainEffect.payload.trainId], "train");
+        expect(train.members.map((m) => m.checkpointRef)).toEqual([`cp-${version}`, "cp-b"]);
+        return step({
+          type: "RecordIntegrationTrain",
+          projectId,
+          train: {
+            ...train,
+            status: "passed",
+            adoptable: true,
+            combinedTreeHash: `combined-${version}`,
+            verifiedCommitSha: `combined-sha-${version}`,
+            updatedAt: now(),
+          },
+        });
+      };
+      const review = (
+        reviewerThreadId: string,
+        version: string,
+        verdict: "request_changes" | "approve",
+      ) =>
+        step({
+          type: "RecordReviewVerdict",
+          projectId,
+          verdictId: nextId(),
+          reviewerThreadId,
+          targetThreadId,
+          targetTreeHash: `${fanIn ? "combined" : "merged"}-${version}`,
+          verdict,
+          independence: "independent",
+          reviewerFamily: must(state.threads[reviewerThreadId]?.routing, "routing").family,
+          findings: [],
+          summary: verdict,
+        });
+
+      if (fanIn) pass(complete(root("b"), "cp-b"), "b");
+      const first = integrate(pass(complete(root("a"), "cp-old"), "old"), "old");
+      const { threadId, turnId } = must(
+        findOutboxEffects(first.outboxEffects, "START_TURN")[0],
+        "初回監査",
+      ).payload;
+      step({ type: "DispatchTurn", projectId, threadId, turnId, engineSessionId: null });
+      expect(audit()?.status).toBe("running");
+      review(threadId, "old", "request_changes");
+      expect(audit()?.status).toBe("blocked");
+      expect(() => review(threadId, "old", "approve")).toThrow(/blocked/);
+      expect(
+        review(threadId, "old", "request_changes").events.some(
+          (e) => e.eventType === "ExecutionPlanNodeUpdated",
+        ),
+      ).toBe(false);
+      step({
+        type: "RecordWorkerFinished",
+        projectId,
+        workerThreadId: threadId,
+        turnId,
+        status: "done",
+        summary: "差し戻し",
+      });
+      step({ type: "CompleteTurn", projectId, threadId, turnId });
+      expect(state.threads[threadId]?.status).toBe("completed");
+      expect(audit()?.status).toBe("blocked");
+      expect(state.executionPlans[planId]?.status).toBe("running");
+      const decision = must(
+        Object.values(state.decisions).find((d) => d.kind === "adopt" && d.status === "pending"),
+        "差し戻し判断",
+      );
+      expect(decision.recommendedOptionId).toBeNull();
+      const steer = fanIn
+        ? step({
+            type: "ResolveDecision",
+            projectId,
+            decisionId: decision.id,
+            optionId: "steer",
+            responseNote: "修正",
+          })
+        : step({
+            type: "SendPrompt",
+            projectId,
+            threadId: targetThreadId,
+            turnId: nextId(),
+            userMessageId: nextId(),
+            text: "修正",
+          });
+      const fix = must(findOutboxEffects(steer.outboxEffects, "START_TURN")[0], "修正").payload;
+      expect(fix.threadId).toBe(targetThreadId);
+      const fixed = complete(fix, "cp-new");
+      expect(audit()?.status).toBe("blocked");
+      if (capped) step({ type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 1 });
+      let restart = integrate(pass(fixed, "new"), "new");
+      expect(state.decisions[decision.id]?.status).toBe(fanIn ? "resolved" : "superseded");
+      if (capped) {
+        expect(findOutboxEffects(restart.outboxEffects, "START_TURN")).toHaveLength(0);
+        expect(audit()?.status).toBe("ready");
+        expect(() => review(threadId, "old", "approve")).toThrow(/assigned thread/);
+        restart = complete(root("sibling"), "cp-sibling");
+        pass(restart, "sibling");
+      }
+      expect(audit()?.status).toBe("running");
+      expect(
+        findOutboxEffects(restart.outboxEffects, "CREATE_WORKTREE")[0]?.payload.fromCommit,
+      ).toBe(fanIn ? "combined-sha-new" : "sha-new");
+      const reviewer = must(audit()?.assignedThreadId, "再監査");
+      expect(reviewer).not.toBe(threadId);
+      expect(() => review(reviewer, "old", "approve")).toThrow(/targetTreeHash/);
+      review(reviewer, "new", "approve");
+      expect(audit()?.status).toBe("verified");
+      expect(state.executionPlans[planId]?.status).toBe("completed");
+      review(reviewer, "new", "request_changes");
+      expect(audit()?.status).toBe("blocked");
+      expect(state.executionPlans[planId]?.status).toBe("running");
+    },
+  );
+
   it("emits non-recommended adopt+steer Decisions on audit request_changes, interrupts queued train run on early failure, and refreshes train specHash across rerun + approval", () => {
     const nextId = makeSeqIds("r3fix");
     const { sink, state, now } = seedProject(nextId);
@@ -4255,6 +4459,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       nextId,
     );
     expect(reqChanges.nextState.executionPlans["plan-r3-audit"]?.status).toBe("running");
+    expect(
+      reqChanges.nextState.executionPlanNodes["plan-r3-audit"]?.find((n) => n.nodeId === "audit")
+        ?.status,
+    ).toBe("blocked");
     const adoptAfterReqChanges = Object.values(reqChanges.nextState.decisions).find(
       (d) => d.kind === "adopt" && d.status === "pending" && d.sourceRefId === train1Obj.id,
     );

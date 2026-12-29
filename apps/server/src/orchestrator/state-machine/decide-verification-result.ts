@@ -40,6 +40,7 @@ import { emitMediaArtifactsRecorded } from "./media-events.js";
 import {
   interruptSupersededPlanAuditTurn,
   launchReadyPlanNodes,
+  markPlanNodeReady,
   maybeCompletePlanAndEmitCrossRepoAdopt,
   queueIntegrationTrainForPlanAuditNode,
   spawnPlanNodeWorker,
@@ -587,6 +588,7 @@ export function decideRecordVerificationResult(
                 auditNode.stage !== "audit" ||
                 !auditNode.dependsOn.includes(planNode.nodeId) ||
                 (auditNode.status !== "running" &&
+                  auditNode.status !== "ready" &&
                   auditNode.status !== "verifying" &&
                   auditNode.status !== "verified" &&
                   auditNode.status !== "blocked")
@@ -630,36 +632,13 @@ export function decideRecordVerificationResult(
                   countRunningWorkers(workingState, command.projectId) >=
                     projectForCap.maxConcurrentWorkers
                 ) {
-                  const hasOtherBlocked = currentNodes.some(
-                    (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
+                  workingState = markPlanNodeReady(
+                    workingState,
+                    ctx,
+                    currentPlan,
+                    { ...auditNode, assignedThreadId: null, verifiedRunId: null },
+                    events,
                   );
-                  const readyEv: DomainEvent = {
-                    eventId: ctx.nextId(),
-                    projectId: command.projectId,
-                    repoId: auditNode.repoId,
-                    aggregateKind: "plan",
-                    aggregateId: currentPlan.id,
-                    eventType: "ExecutionPlanNodeUpdated",
-                    eventVersion: 1,
-                    commandId: ctx.commandId,
-                    createdAt: ctx.now,
-                    payload: {
-                      planId: currentPlan.id,
-                      node: {
-                        ...auditNode,
-                        status: "ready",
-                        assignedThreadId: null,
-                        verifiedRunId: null,
-                      },
-                      ...((currentPlan.status === "completed" ||
-                        currentPlan.status === "blocked") &&
-                      !hasOtherBlocked
-                        ? { planStatus: "running" as const }
-                        : {}),
-                    },
-                  };
-                  events.push(readyEv);
-                  workingState = applyEventsToState(workingState, [readyEv]);
                 } else {
                   workingState = spawnPlanNodeWorker(
                     workingState,

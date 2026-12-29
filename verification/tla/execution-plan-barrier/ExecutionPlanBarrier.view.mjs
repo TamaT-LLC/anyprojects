@@ -37,7 +37,13 @@ export function state(v) {
     return `Contract (${v.nodeStatus.contract})`;
   }
   if (v.nodeStatus.audit === "running") {
-    return v.supersededCancelInflight ? "再監査中 (旧ターン中断)" : "Audit 実行中";
+    if (v.supersededCancelInflight) return "再監査中 (旧ターン中断)";
+    return v.adoptDecisionStatus === "superseded" ? "再監査中 (旧採用失効)" : "Audit 実行中";
+  }
+  if (v.nodeStatus.audit === "blocked") {
+    if (v.nodeStatus.impl1 === "verified") return "監査差し戻し (修正指示待ち)";
+    if (v.decisionPending) return "Impl1 修正中 (判断待ち)";
+    return v.nodeStatus.impl1 === "running" ? "Impl1 修正中" : "Impl1 再検証中";
   }
   if (v.nodeStatus.impl1 === "verified" && v.nodeStatus.impl2 === "verified") {
     return "Impl 完了 (Audit 待機)";
@@ -72,8 +78,14 @@ export function step(action) {
       return "Blocked 計画取消";
     case "StartAudit":
       return "Audit 開始";
+    case "AuditRequestChanges":
+      return "監査差し戻し";
+    case "SteerImplAfterAuditReject":
+      return "人間が Impl1 に修正指示";
+    case "ReverifyImplAfterAuditReject":
+      return "再検証合格・再監査開始";
     case "AuditComplete":
-      return "Audit 完了";
+      return "監査承認";
     case "BaseAdvanceReverifyImpl1":
       return "Base 進行・再監査";
     case "SupersededAuditTurnInterrupted":
