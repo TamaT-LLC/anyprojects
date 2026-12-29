@@ -63,6 +63,7 @@ App Store Connect で同じ Bundle ID のアプリを作成します。自動送
 GitHub Actions で **Store Publish**（`.github/workflows/store-publish.yml`、`workflow_dispatch`）を `main` から実行します。リリースタグ（例 `v0.6.0`）と対象（`both`、`ios`、`android`）を選び、`docs/store/play-store-and-app-store.md` のリリースノートがタグと一致するか確認します。既定では App Review に提出して承認後に自動公開し、Google Play は製品版トラックに `completed` で送信します。
 
 - **iOS** — `tools/publish-app-store.mjs` は既存の Secrets `APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID` で App Store Connect のバージョンを作成・更新し、更新時のみ提出キットから `ja` と `en-US` の「新機能」を設定して、処理済みの TestFlight ビルドを割り当てます。保存だけなら `ios_submit_for_review` をオフにし、承認後に手動公開する場合は `MANUAL` を選びます。`ios_uses_non_exempt_encryption` が `unset` なら輸出申告は変更しません。
+  - `ios_supersede_pending_review`（既定オン）は、ほかの審査項目を含まない場合に限り、審査待ち・審査中の旧版や同じ版の別ビルドを取り下げ、編集可能な下書きを再利用します。保存時に現在の審査を維持するには、`ios_submit_for_review` とこの設定の両方をオフにしてください。
 - **Android** — サービスアカウントの JSON を Base64 に変換し、`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64` に設定します。GitHub Release から `AnyProjects-<version>-android.aab` を取得し、`SHA256SUMS.txt` と SHA-256 を照合してから、`tools/publish-google-play.mjs` で指定のトラックと状態に送信します。Play がドラフトを要求した場合は Play Console で保存済みのドラフトを確認します。Secret 未設定時は `both` なら Android をスキップし、`android` なら失敗します。署名済み AAB の手動アップロードも引き続き利用できます。
 
 ## データの申告

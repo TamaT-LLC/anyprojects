@@ -83,6 +83,8 @@ function appleMock({
   attachedBuild = null,
   submissions = [],
   included = [],
+  polledVersions = [],
+  reviewItems = [],
   failure,
 } = {}) {
   const calls = [];
@@ -121,6 +123,10 @@ function appleMock({
         });
       case "GET /v1/apps/app/appStoreVersions":
         return Response.json({ data: versions });
+      case "GET /v1/appStoreVersions/v":
+        return Response.json({ data: polledVersions.shift() });
+      case "GET /v1/reviewSubmissions/pending/items":
+        return Response.json({ data: reviewItems });
       case "POST /v1/appStoreVersions":
         return Response.json({ data: { id: "v" } });
       case "GET /v1/appStoreVersions/v/relationships/build":
@@ -299,6 +305,186 @@ test("公開済みの版があれば別バージョンの下書きも輸出申�
     await assert.rejects(run({ usesNonExemptEncryption: false }), /別.*下書き/);
     assert.ok(calls.every((c) => c.route.startsWith("GET")));
   }
+});
+
+function pendingReview(state = "WAITING_FOR_REVIEW", extra = []) {
+  const item = {
+    type: "reviewSubmissionItems",
+    id: "version",
+    relationships: { appStoreVersion: { data: { type: "appStoreVersions", id: "v" } } },
+  };
+  const included = [item, ...extra];
+  const refs = included.map(({ type, id }) => ({ type, id }));
+  return {
+    submissions: [
+      { id: "pending", attributes: { state }, relationships: { items: { data: refs } } },
+    ],
+    included,
+  };
+}
+
+test("旧版の審査を取り下げ、編集可能になってから同じ版 ID で更新・初回提出する", async () => {
+  for (const published of [true, false]) {
+    const pending = storeVersion("0.5.0", "WAITING_FOR_REVIEW");
+    const removed = {
+      type: "reviewSubmissionItems",
+      id: "removed",
+      attributes: { state: "REMOVED" },
+    };
+    const { run, calls } = appleMock({
+      versions: published ? [prior, pending] : [pending],
+      ...pendingReview("WAITING_FOR_REVIEW", [removed]),
+      polledVersions: [pending, storeVersion("0.5.0", "DEVELOPER_REJECTED")],
+      attachedBuild: { type: "builds", id: "build-9" },
+    });
+    await run({ supersedePendingReview: true, submitForReview: true });
+    assert.deepEqual(calls[3].query, { "filter[platform]": "IOS", include: "items" });
+    assert.deepEqual(
+      calls.slice(3, 8).map((c) => c.route),
+      [
+        "GET /v1/apps/app/reviewSubmissions",
+        "PATCH /v1/reviewSubmissions/pending",
+        "GET /v1/appStoreVersions/v",
+        "GET /v1/appStoreVersions/v",
+        "PATCH /v1/appStoreVersions/v",
+      ],
+    );
+    assert.deepEqual(calls[4].data, {
+      type: "reviewSubmissions",
+      id: "pending",
+      attributes: { canceled: true },
+    });
+    assert.deepEqual(calls[7].data, {
+      type: "appStoreVersions",
+      id: "v",
+      attributes: { versionString: version, releaseType: "AFTER_APPROVAL" },
+    });
+    assert.ok(!calls.some((c) => c.route === "POST /v1/appStoreVersions"));
+    const localized = calls.flatMap((c) => c.data?.attributes?.whatsNew ?? []);
+    assert.deepEqual(
+      localized,
+      published ? [notes["ja-JP"], notes["en-US"], notes["en-US"], notes["en-US"]] : [],
+    );
+    assert.deepEqual(
+      calls.slice(-5).map((c) => c.route),
+      [
+        "PATCH /v1/appStoreVersions/v/relationships/build",
+        "GET /v1/apps/app/reviewSubmissions",
+        "POST /v1/reviewSubmissions",
+        "POST /v1/reviewSubmissionItems",
+        "PATCH /v1/reviewSubmissions/s",
+      ],
+    );
+    assert.deepEqual(calls.at(-5).data, { type: "builds", id: "b" });
+    assert.equal(calls.at(-2).data.relationships.appStoreVersion.data.id, "v");
+    assert.equal(calls.at(-2).data.relationships.reviewSubmission.data.id, "s");
+    assert.deepEqual(calls.at(-1).data.attributes, { submitted: true });
+  }
+});
+
+test("審査中の同一版は同じビルドなら何もせず、別ビルドなら差し替える", async () => {
+  for (const id of ["b", "build-9"]) {
+    const { run, calls } = appleMock({
+      versions: [storeVersion(version, "IN_REVIEW")],
+      attachedBuild: { type: "builds", id },
+      ...pendingReview("IN_REVIEW"),
+      polledVersions: [storeVersion(version, "DEVELOPER_REJECTED")],
+    });
+    await run({ supersedePendingReview: true });
+    if (id === "b") {
+      assert.equal(calls.length, 4);
+      assert.ok(calls.every((c) => c.route.startsWith("GET")));
+    } else {
+      assert.deepEqual(calls[5].data.attributes, { canceled: true });
+      assert.deepEqual(
+        calls.find((c) => c.route === "PATCH /v1/appStoreVersions/v/relationships/build").data,
+        { type: "builds", id: "b" },
+      );
+      assert.deepEqual(calls.at(-1).data.attributes, { submitted: true });
+    }
+  }
+});
+
+test("審査の取り下げ中は再送せず、期限までに編集可能にならなければ書き込まない", async () => {
+  const pending = storeVersion("0.5.0", "IN_REVIEW");
+  const { run, calls } = appleMock({
+    versions: [pending],
+    ...pendingReview("CANCELING"),
+    polledVersions: [pending, pending],
+  });
+  await assert.rejects(
+    run({ supersedePendingReview: true, waitSeconds: 1 }),
+    /取り下げ待ち.*タイムアウト/,
+  );
+  assert.equal(calls.filter((c) => c.route === "GET /v1/appStoreVersions/v").length, 2);
+  assert.ok(calls.every((c) => c.route.startsWith("GET")));
+});
+
+test("別の審査項目が同じ提出に含まれる場合は一覧が省略されていても取り下げない", async () => {
+  for (const partial of [false, true]) {
+    const review = pendingReview("IN_REVIEW", [
+      {
+        type: "reviewSubmissionItems",
+        id: "event",
+        relationships: { appEvent: { data: { id: "event" } } },
+      },
+    ]);
+    const items = review.submissions[0].relationships.items;
+    if (partial) {
+      items.data.pop();
+      items.meta = { paging: { total: 2 } };
+    }
+    const { run, calls } = appleMock({
+      versions: [prior, storeVersion("0.5.0", "IN_REVIEW")],
+      ...review,
+      reviewItems: review.included,
+    });
+    await assert.rejects(
+      run({ supersedePendingReview: true, usesNonExemptEncryption: true }),
+      /別の審査項目/,
+    );
+    assert.ok(calls.every((c) => c.route.startsWith("GET")));
+    assert.equal(
+      calls.some((c) => c.route.endsWith("/pending/items")),
+      partial,
+    );
+  }
+});
+
+test("取り下げ対象が別の版、削除済み、または複数の提出に該当するときは変更しない", async () => {
+  for (const kind of ["other", "removed", "duplicate"]) {
+    const review = pendingReview();
+    if (kind === "other") review.included[0].relationships.appStoreVersion.data.id = "other";
+    if (kind === "removed") review.included[0].attributes = { state: "REMOVED" };
+    if (kind === "duplicate") review.submissions.push({ ...review.submissions[0], id: "second" });
+    const { run, calls } = appleMock({
+      versions: [storeVersion("0.5.0", "WAITING_FOR_REVIEW")],
+      ...review,
+    });
+    await assert.rejects(run({ supersedePendingReview: true }), /一意に特定/);
+    assert.ok(calls.every((c) => c.route.startsWith("GET")));
+  }
+});
+
+test("上書き指定でも公開済みの版やビルド未確認の同一版は取り下げない", async () => {
+  for (const state of ["READY_FOR_SALE", "IN_REVIEW"]) {
+    const { run, calls } = appleMock({
+      versions: [storeVersion(version, state)],
+      attachedBuild: state === "IN_REVIEW" ? null : { type: "builds", id: "build-9" },
+      ...pendingReview(),
+    });
+    await assert.rejects(run({ supersedePendingReview: true }), /提出済み.*ビルド/);
+    assert.ok(calls.every((c) => c.route.startsWith("GET")));
+  }
+});
+
+test("上書き指定時は公開済みの版があっても既存の下書きを再利用する", async () => {
+  const { run, calls } = appleMock({ versions: [prior, draft] });
+  await run({ supersedePendingReview: true, submitForReview: false });
+  assert.equal(calls[3].route, "PATCH /v1/appStoreVersions/v");
+  assert.equal(calls[3].data.attributes.versionString, version);
+  assert.ok(calls.some((c) => c.data?.attributes?.whatsNew === notes["ja-JP"]));
+  assert.ok(!calls.some((c) => c.route.includes("reviewSubmission")));
 });
 
 test("メタデータ却下後は同じ版・ビルドと提出待ちの審査項目を再利用する", async () => {
