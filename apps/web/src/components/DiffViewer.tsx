@@ -1158,13 +1158,18 @@ export function DiffViewer(props: DiffViewerProps) {
   const [selectedFinding, setSelectedFinding] = createSignal<ReviewFinding | undefined>(undefined, {
     equals: false,
   });
-  function resolveFinding(finding: ReviewFinding) {
+  // Evidence の再計算だけでジャンプを繰り返さないよう、比較元との一致だけを追跡する。
+  const reviewMatchesBase = createMemo(() => {
     const diff = props.diff;
-    if (!diff || !finding.file) return;
-    const reviewedBase =
-      diff.scope === "since_last_review" &&
+    return (
+      diff?.scope === "since_last_review" &&
       !!diff.baseCommit &&
-      diff.baseCommit === props.evidence?.latestVerdict?.targetTreeHash;
+      diff.baseCommit === props.evidence?.latestVerdict?.targetTreeHash
+    );
+  });
+  function resolveFinding(finding: ReviewFinding) {
+    if (!finding.file) return;
+    const reviewedBase = reviewMatchesBase();
     const file = files().find((entry) =>
       reviewedBase
         ? entry.status !== "added" && (entry.oldPath ?? entry.path) === finding.file

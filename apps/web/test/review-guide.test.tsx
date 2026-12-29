@@ -81,6 +81,7 @@ let mount: (
   store: ReturnType<typeof createWorkspaceStore>;
   dispose: () => void;
   setConnected: (connected: boolean) => void;
+  refreshEvidence: () => void;
 };
 let locale: (value: string) => void;
 let dispose: (() => void) | undefined;
@@ -112,11 +113,12 @@ beforeAll(async () => {
        files:[{path:test.renamedTo??"file.txt",oldPath:test.renamedTo?"file.txt":undefined,status:test.renamedTo?"renamed":"modified",binary:false,patch:test.patch,additions:1,deletions:1}]},
      evidence:{status:"unconfigured",verdictMatchesLatestTree:!test.reviewBase,latestVerdict:{targetTreeHash:"a".repeat(40),verdict:"comment",independence:"independent",findings:[{file:"file.txt",line:181,message:"Review this change",severity:"warning",suggestion:"Check the input"}]}}
    }:{};
-   const props={...extra,projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
+   const [evidence,setEvidence]=createSignal(extra.evidence);
+   const props={...extra,get evidence(){return evidence()},projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
      prs:[${JSON.stringify(first)},${JSON.stringify(second)}].map(prUrl=>({threadId:"w",repoId:"r",prUrl,title:prUrl,branchName:"dev"})),
      defaultBaseBranch:"main",canCreatePr:false,reviewGuides:{...client,subscribe:store.subscribeReviewGuide},canGenerateGuide:canGenerate,highlightClient:{}};
    const dispose=render(()=>createComponent(Suspense,{fallback:"suspended",get children(){return createComponent(DiffViewer,props)}}),root);
-   return {root,store,dispose(){dispose();store.dispose()},setConnected};
+   return {root,store,dispose(){dispose();store.dispose()},setConnected,refreshEvidence:()=>setEvidence(prev=>({...prev}))};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -671,6 +673,35 @@ it("指摘から仮想化された181行目に移動し、コメントを保持�
   expect(rows()).toBeLessThan(120);
   click("data-remove-feedback");
   expect(collectNodes(ui.root, (n) => hasProp(n, "data-diff-feedback"))).toHaveLength(0);
+});
+
+it("前回レビュー以降の指摘は Evidence 更新でスクロールを戻さず、再クリックで同じ行へ戻る", async () => {
+  const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+    patch,
+    reviewBase: "a".repeat(40),
+    send: vi.fn(),
+    insert: vi.fn(),
+  });
+  dispose = ui.dispose;
+  const jump = async () => {
+    const link = findOne(ui.root, (n) => hasProp(n, "data-reveal-finding", "file.txt:181"));
+    (link.props["onClick"] as () => void)();
+    await Promise.resolve();
+    return findOne(ui.root, (n) => hasProp(n, "data-diff-revealed", "old"));
+  };
+  const pane = (await jump()).parent;
+  if (!pane) throw new Error("差分のスクロール領域がありません");
+  expect(pane).toMatchObject({ scrollTop: 181 * 20 });
+  const scrollIntoView = vi.fn();
+  Object.assign(pane, { scrollTop: 200, scrollIntoView });
+  (pane.props["onScroll"] as (event: { currentTarget: TestNode }) => void)({ currentTarget: pane });
+  ui.refreshEvidence();
+  await Promise.resolve();
+  expect(pane).toMatchObject({ scrollTop: 200 });
+  expect(scrollIntoView).not.toHaveBeenCalled();
+  expect((await jump()).parent).toBe(pane);
+  expect(pane).toMatchObject({ scrollTop: 181 * 20 });
+  expect(scrollIntoView).toHaveBeenCalledTimes(1);
 });
 
 it.each([
