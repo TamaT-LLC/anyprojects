@@ -697,7 +697,7 @@ Git の `reviewOf` は対象の停止を確認し、起動前に作業ツリー�
 | `idle` | `wakes = 1` の Worker / System 通知 | 先着から500ms（兄弟実装 Worker が稼働中の通常完了だけは最大10秒、最後の兄弟停止時に即配送）で、trusted の起床通知がある場合のみ trusted 項目をまとめる。外部の untrusted 項目は隔離トリアージに送り、主 Coordinator にはポインタも渡さない（連続する同一 `ref_id` の通知は最新 `ref_rev` に畳み込む） |
 | `idle` | ユーザー発話 | デバウンスなしで即座に `trusted` な `pending` 項目のみをマージしてターン起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず、保留する） |
 | `running` (`trigger_kind != 'user'`) | ユーザー発話 | 現ターンを `session/cancel` し、そのターンで配送中だった inbox 項目をすべて `pending` に戻した上で、`trusted` な `pending` 項目のみをマージしユーザー発話を末尾に置いた統合プロンプト（「まずユーザーの発話に回答せよ」と明示）で即座に新ターンを起動（`untrusted` 項目は信頼済みユーザーターンへ混在させず保留する。待機中に daemon が drain へ入った場合はターンを開始せずキューへ保留） |
-| `running` (`trigger_kind == 'user'`) | ユーザー発話 | キューに積み、現ターン完了直後に次ターンを起動（UI に明示的な `[Interrupt & Send Now]` ボタンも併設） |
+| `running` (`trigger_kind == 'user'`) | ユーザー発話 | 1件を永続化して即時に受領を返し、正常完了後にだけ自動送信する。 |
 | `running`（任意） | Worker / System 通知 | `pending` に積む。さらにそのターン中に Coordinator が任意の MCP ツールを呼んだ際、レスポンス JSON の `_pendingNotifications` フィールドにポインタ要約を相乗りさせて次ターンを待たずに認知させる |
 
 ### 暴走防止ガード
@@ -784,3 +784,13 @@ Project ごとに非表示の読み取り専用 Chat 行でターン履歴を管
 有効な ignore は観察済みとする。briefing は低リスクの助言、エンジン利用不可は購読ごとに未解決の中リスク助言1件に集約し、要対応・形式不正は決裁が必要な Decision にする。どちらも証拠を untrusted とし、推奨選択肢は設定しない。所有者が引き継ぐと、検証済み参照と本人のメモだけを送る。外部本文とモデルが作った見出しは Coordinator の入力や Shared Context に含めない。
 
 自動修復が無効でも、実行中の計画または本文のある目標があれば、直近のユーザー発話から Worker ごとに最大1回修復できる。信頼、チェックポイント、検証に関する既存の制限を維持し、再失敗は人間の判断に委ねる。push やマージの権限は与えない。
+
+## スレッドごとの次回送信と起動状態
+
+スキーマ v29 は `threads` に NULL 許容の `queued_prompt_json` と `startup_json` を追加する。v1 の `ThreadNextPromptChanged` と `ThreadStartupChanged` を記録し、値が null なら投影を消す。アーカイブとゴミ箱への移動でも消去する。
+
+Worker・Chat・Coordinator の人間による通常発話は1件だけ予約できる。実行枠待ちの Worker も対象とする。Coordinator の自律ターンには既存の中断と Inbox 再配送を優先する。予約は `waiting` で保存し、正常完了時に `ready`、中断・失敗時に `held` とする。再起動で中断した場合も `held` を自動送信しない。枠や書き込みロックの解放後に再評価し、予約 ID の照合、消費、次の `TurnRequested` を直列キュー内で一括確定する。Coordinator は信頼済みの未配送通知だけを統合し、返信先を発話受付に引き継ぐ。`session/prompt` は再試行しない。
+
+自動送信が `THREAD_BUSY` で待たされた場合は `ready` を維持する。それ以外のエラーは警告に記録し、予約 ID が一致する `ready` の予約を `held` に戻す。Coordinator は待機中の Inbox を再評価する。自律ターン中に保留した予約を「今すぐ送信」すると、自律ターンを中断して Inbox を再配送し、人間への応答を優先する。Worker では `ready` の予約だけが `finish` の呼び出しを促す再通知を抑止する。
+
+Worktree の作成に成功していれば、セットアップの非ゼロ終了を Coordinator に通知し、終了コードを記録して Worker の起動を続ける。リポジトリ不在、Worktree 作成失敗、エンジン起動失敗では起動を中止する。

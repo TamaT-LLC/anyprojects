@@ -33,6 +33,8 @@ export const THREAD_COLUMNS_SQL = `
     'reminded', 'needs_input', 'blocked', 'completed', 'failed', 'archived'
   )),
   permission_mode ${THREAD_PERMISSION_SQL},
+  queued_prompt_json TEXT,
+  startup_json TEXT,
   read_only INTEGER NOT NULL DEFAULT 0,
  additional_write_repo_ids_json TEXT,
   requires_worktree INTEGER NOT NULL DEFAULT 0,
@@ -1018,7 +1020,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT COUNT(*) FROM pragma_table_info('projects')
                   WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'slot_profile_overrides_json', 'slot_route_overrides_json', 'auto_repair_enabled', 'max_repair_attempts', 'max_autonomous_turns')) +
                  (SELECT COUNT(*) FROM pragma_table_info('threads')
-                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'repo_id', 'arena_group_id', 'additional_write_repo_ids_json', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
+                  WHERE name IN ('permission_mode','library_status', 'library_changed_at', 'library_version', 'queued_prompt_json','startup_json','repo_id', 'arena_group_id', 'additional_write_repo_ids_json', 'requires_worktree', 'repair_attempts_since_user', 'pending_verification_turn_id', 'plan_id', 'plan_node_id')) +
                  (SELECT COUNT(*) FROM pragma_table_info('project_repositories')
                   WHERE name IN ('attached', 'checkout_identity', 'kind', 'shared_write')) +
                  (SELECT COUNT(*) FROM pragma_table_info('permissions') WHERE name IN ('privileged','escalation_reason_json')) +

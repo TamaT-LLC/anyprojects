@@ -516,11 +516,11 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
     } as const;
     expect(canSubmitPrompt(ready)).toBe(true);
     expect(canSubmitPrompt({ ...ready, turnPending: true })).toBe(false);
-    expect(canSubmitPrompt({ ...ready, turnActive: true })).toBe(false);
+    expect(canSubmitPrompt({ ...ready, turnActive: true })).toBe(true);
     const interrupt = {
       ...ready,
       role: "coordinator",
-      turnPending: true,
+      turnPending: false,
       turnActive: true,
     } as const;
     expect(canSubmitPrompt(interrupt)).toBe(true);

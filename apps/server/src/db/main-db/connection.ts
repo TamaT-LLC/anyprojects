@@ -13,7 +13,7 @@ import { parseSlotProfileOverrides } from "./row-mappers.js";
 
 export type { Database };
 
-const MAIN_DB_SCHEMA_VERSION = 28;
+const MAIN_DB_SCHEMA_VERSION = 29;
 
 /** v23: 承認済みの `profileId` 指定を `slotRouteOverrides` へ写す。変換済みの行は変更しない。 */
 function backfillSlotRouteOverrides(db: Database.Database): void {
@@ -104,7 +104,7 @@ export function openDatabase(dbPath: string): DbHandles {
     currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
     Number(
       (writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)?.cnt ?? 0,
-    ) === 104 &&
+    ) === 106 &&
     writer
       .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
       .get() !== undefined;
@@ -113,6 +113,10 @@ export function openDatabase(dbPath: string): DbHandles {
     migratePhase7Schema(writer);
     const libraryEntries = Object.entries(LIBRARY_COLUMNS) as Array<[string, string]>;
     writer.transaction(() => {
+      ensureColumns(writer, "threads", [
+        ["queued_prompt_json", "TEXT"],
+        ["startup_json", "TEXT"],
+      ]);
       ensureColumns(writer, "tool_calls", [["failure_attribution_json", "TEXT"]]);
       ensureColumns(writer, "shared_context_entries", [
         ["status", "TEXT NOT NULL DEFAULT 'active'"],

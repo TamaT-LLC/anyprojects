@@ -43,6 +43,7 @@ export interface GitWorktreeServiceOptions {
 }
 
 export interface CreateWorktreeOptions {
+  readonly onStartup?: (phase: "waiting_on_lock" | "running_setup" | null) => Promise<void>;
   readonly repoPath: string;
   readonly repoId?: string;
   readonly worktreesRoot: string;
@@ -81,6 +82,7 @@ export interface CreateCoordinatorReadOnlyWorktreeOptions {
 }
 
 export interface CreateDetachedReadOnlyWorktreeOptions {
+  readonly onStartup?: (phase: "waiting_on_lock" | "running_setup" | null) => Promise<void>;
   readonly refresh?: boolean;
   readonly repoPath: string;
   readonly repoId?: string;

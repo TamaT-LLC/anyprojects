@@ -11,7 +11,12 @@ import {
 } from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import type { MainDb } from "../db/main-db.js";
-import { backgroundDelay, OrchestratorError } from "../orchestrator/state-machine.js";
+import {
+  backgroundDelay,
+  countRunningWorkers,
+  folderWriterBusy,
+  OrchestratorError,
+} from "../orchestrator/state-machine.js";
 import { GuideFailure } from "../review-guide/failure.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
@@ -50,14 +55,6 @@ export interface InboxSchedulerOptions {
   readonly nextId?: () => string;
 }
 
-interface QueuedUserPrompt {
-  readonly commandId: string;
-  readonly payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>;
-  readonly priorityDirective: string | null;
-  readonly resolve: (result: ExecutedCommandResult) => void;
-  readonly reject: (error: unknown) => void;
-}
-
 /**
  * Formats a pointer summary object for `_pendingNotifications` piggybacking and turn preambles.
  */
@@ -88,6 +85,7 @@ export function formatInboxPointerLine(item: CoordinatorInboxItem): string {
  * - Autonomous guard -> halts auto-wake when autonomousTurnsSinceUser >= maxAutonomousTurns until user resume.
  */
 export class InboxScheduler {
+  private readonly mainDb: MainDb;
   private readonly commandQueue: CommandQueue;
   private readonly debounceMs: number;
   private readonly completionWindowMs: number;
@@ -100,7 +98,8 @@ export class InboxScheduler {
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly wakeDeadlines = new Map<string, number>();
   private readonly completionTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly queuedUserPrompts = new Map<string, QueuedUserPrompt[]>();
+  private readonly readyThreads = new Set<string>();
+  private readonly sendingNext = new Set<string>();
   private readonly priorityDirectiveByTurn = new Map<string, string>();
   private readonly turnDeliveryPromises = new Map<string, Promise<void>>();
   private readonly schedulerManagedTurns = new Set<string>();
@@ -124,6 +123,7 @@ export class InboxScheduler {
     this.triage = options.triage;
     this.commentMs = options.commentCoalesceMs ?? 0;
     this.failureMs = options.failureCoalesceMs ?? 0;
+    this.mainDb = options.mainDb;
     this.commandQueue = options.commandQueue;
     this.debounceMs = options.debounceMs ?? DEFAULT_INBOX_DEBOUNCE_MS;
     this.completionWindowMs = Math.max(
@@ -159,6 +159,10 @@ export class InboxScheduler {
   }
 
   resumeSubscriptionWindows(): void {
+    for (const thread of Object.values(this.commandQueue.getState().threads)) {
+      if (thread.queuedPrompt?.phase === "ready") this.readyThreads.add(thread.id);
+    }
+    this.sendReadyPrompts();
     for (const thread of this.commandQueue.getCoordinatorThreads()) {
       if (
         this.getPendingInboxItems(thread.id).some(
@@ -179,6 +183,7 @@ export class InboxScheduler {
     if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
       return;
     }
+    this.sendReadyPrompts();
     const state = this.commandQueue.getState();
     for (const thread of this.commandQueue.getCoordinatorThreads()) {
       if (isHidden(state.projects[thread.projectId])) {
@@ -257,7 +262,7 @@ export class InboxScheduler {
   }
 
   getQueuedUserPromptCount(threadId: string): number {
-    return this.queuedUserPrompts.get(threadId)?.length ?? 0;
+    return this.commandQueue.getState().threads[threadId]?.queuedPrompt ? 1 : 0;
   }
 
   /**
@@ -277,9 +282,27 @@ export class InboxScheduler {
         throw new OrchestratorError("THREAD_BUSY", "Coordinator は実行中です");
       return this.commandQueue.enqueueClientCommand(commandId, payload);
     }
-    this.clearDebounceTimer(threadId);
-
+    if (this.mainDb.getCommandReceipt(commandId))
+      return this.commandQueue.enqueueClientCommand(commandId, payload);
+    const thread = this.commandQueue.getState().threads[threadId];
+    const queued = thread?.queuedPrompt;
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
+    if (payload.consumeQueuedPromptId) {
+      // 古いピルからの操作で自律ターンを中断しない。
+      if (thread?.projectId !== projectId || queued?.id !== payload.consumeQueuedPromptId)
+        throw new OrchestratorError("INVALID_STATE", "予約が変更されました");
+      if (
+        activeTurn &&
+        (activeTurn.triggerKind === "user" ||
+          queued.phase !== "held" ||
+          thread.status === "awaiting_permission" ||
+          this.commandQueue.hasPendingSyncElicitationForThread(threadId))
+      )
+        throw new OrchestratorError("THREAD_BUSY", "実行中です");
+    } else if (queued) {
+      throw new OrchestratorError("ALREADY_EXISTS", "予約済みです");
+    }
+    this.clearDebounceTimer(threadId);
 
     // Case 1: Idle -> immediately merge all pending inbox items with the user message (no debounce)
     if (!activeTurn) {
@@ -318,17 +341,31 @@ export class InboxScheduler {
         throw new Error("InboxScheduler closed before queued user prompt could run");
       }
 
-      if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
-        return new Promise<ExecutedCommandResult>((resolve, reject) => {
-          const queue = this.queuedUserPrompts.get(threadId) ?? [];
-          queue.push({
-            commandId,
-            payload,
-            priorityDirective: RESPOND_TO_USER_FIRST_DIRECTIVE,
-            resolve,
-            reject,
-          });
-          this.queuedUserPrompts.set(threadId, queue);
+      if (
+        this.canDispatchAutonomousTurn?.() === false ||
+        this.commandQueue.hasActiveTurnForThread(threadId)
+      ) {
+        if (payload.consumeQueuedPromptId)
+          throw new OrchestratorError("THREAD_BUSY", "予約を保持しました。再度送信してください");
+        return this.commandQueue.enqueue({
+          commandId,
+          source: "external",
+          command: {
+            type: "SendPrompt",
+            threadId,
+            projectId,
+            text: payload.text,
+            userMessageId: payload.userMessageId,
+            ...(payload.attachments ? { attachments: payload.attachments } : {}),
+            ...(payload.targetWorkRequestId !== undefined
+              ? { targetWorkRequestId: payload.targetWorkRequestId }
+              : {}),
+            turnId: payload.turnId ?? this.nextId(),
+            queueIfBusy: true,
+            deferAfterInterrupt: true,
+            triggerKind: "user",
+            trustLevel: "trusted",
+          },
         });
       }
 
@@ -351,11 +388,7 @@ export class InboxScheduler {
         `Coordinator thread ${threadId} is awaiting user interaction before accepting a new prompt`,
       );
     }
-    return new Promise<ExecutedCommandResult>((resolve, reject) => {
-      const queue = this.queuedUserPrompts.get(threadId) ?? [];
-      queue.push({ commandId, payload, priorityDirective: null, resolve, reject });
-      this.queuedUserPrompts.set(threadId, queue);
-    });
+    return this.dispatchUserPromptWithPendingInbox(commandId, payload, null);
   }
 
   /**
@@ -383,12 +416,7 @@ export class InboxScheduler {
     }
     this.completionTimers.clear();
     this.wakeDeadlines.clear();
-    for (const queue of this.queuedUserPrompts.values()) {
-      for (const entry of queue) {
-        entry.reject(new Error("InboxScheduler closed before queued user prompt could run"));
-      }
-    }
-    this.queuedUserPrompts.clear();
+    this.readyThreads.clear();
     this.priorityDirectiveByTurn.clear();
     this.turnDeliveryPromises.clear();
     this.schedulerManagedTurns.clear();
@@ -399,6 +427,7 @@ export class InboxScheduler {
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
     priorityDirective: string | null,
+    autoConsume = false,
   ): Promise<ExecutedCommandResult> {
     const turnId = payload.turnId ?? this.nextId();
     if (priorityDirective) {
@@ -427,6 +456,11 @@ export class InboxScheduler {
         source: "external",
         command: {
           type: "SendPrompt",
+          queueIfBusy: true,
+          autoConsume,
+          ...(payload.consumeQueuedPromptId
+            ? { consumeQueuedPromptId: payload.consumeQueuedPromptId }
+            : {}),
           projectId: payload.projectId,
           threadId: payload.threadId,
           turnId,
@@ -441,6 +475,15 @@ export class InboxScheduler {
         },
       });
 
+      if (!sendResult.events.some((e) => e.eventType === "TurnRequested")) {
+        if (pendingIds.length) {
+          resolveDelivery();
+          this.turnDeliveryPromises.delete(turnId);
+        }
+        this.schedulerManagedTurns.delete(turnId);
+        this.priorityDirectiveByTurn.delete(turnId);
+        return sendResult;
+      }
       if (pendingIds.length > 0) {
         try {
           await this.commandQueue.enqueue({
@@ -573,6 +616,17 @@ export class InboxScheduler {
         }
       }
     }
+    for (const event of result.events) {
+      if (event.eventType !== "ThreadNextPromptChanged") continue;
+      if (event.payload.queuedPrompt?.phase === "ready")
+        this.readyThreads.add(event.payload.threadId);
+      else if (this.readyThreads.delete(event.payload.threadId)) {
+        const thread = result.state.threads[event.payload.threadId];
+        if (thread?.role === "coordinator" && !this.commandQueue.hasActiveTurnForThread(thread.id))
+          this.onCoordinatorIdle(event.projectId, thread.id);
+      }
+    }
+    if (this.readyThreads.size) this.sendReadyPrompts();
     // finish、失敗、キャンセル、アーカイブのどの経路でも最後の兄弟を検出する。
     for (const id of this.completionTimers.keys()) {
       const project = result.state.threads[id]?.projectId;
@@ -586,31 +640,91 @@ export class InboxScheduler {
     }
   }
 
+  private sendReadyPrompts(): void {
+    if (this.closed || this.canDispatchAutonomousTurn?.() === false) return;
+    for (const threadId of this.readyThreads) {
+      const state = this.commandQueue.getState();
+      const thread = state.threads[threadId];
+      const queued = thread?.queuedPrompt;
+      if (!thread || queued?.phase !== "ready") {
+        this.readyThreads.delete(threadId);
+        continue;
+      }
+      if (
+        this.sendingNext.has(threadId) ||
+        (thread.role === "worker" &&
+          (folderWriterBusy(state, thread) ||
+            countRunningWorkers(state, thread.projectId, threadId) >=
+              (state.projects[thread.projectId]?.maxConcurrentWorkers ?? Infinity))) ||
+        thread.status === "awaiting_permission" ||
+        thread.status === "queued" ||
+        this.commandQueue.hasActiveTurnForThread(threadId) ||
+        this.commandQueue.hasPendingSyncElicitationForThread(threadId)
+      )
+        continue;
+      this.sendingNext.add(threadId);
+      const payload = {
+        type: "SendPrompt" as const,
+        projectId: thread.projectId,
+        threadId,
+        turnId: queued.turnId,
+        userMessageId: queued.userMessageId,
+        text: queued.text,
+        consumeQueuedPromptId: queued.id,
+      };
+      const sent =
+        thread.role === "coordinator"
+          ? this.dispatchUserPromptWithPendingInbox(
+              this.nextId(),
+              payload,
+              queued.respondFirst ? RESPOND_TO_USER_FIRST_DIRECTIVE : null,
+              true,
+            )
+          : this.commandQueue.enqueue({
+              source: "runtime",
+              command: { ...payload, autoConsume: true },
+            });
+      void sent
+        .catch(async (error: unknown) => {
+          // 枠・フォルダの解放は次の確定時に再評価する。
+          if (error && typeof error === "object" && "code" in error && error.code === "THREAD_BUSY")
+            return;
+          const current = this.commandQueue.getState().threads[threadId]?.queuedPrompt;
+          if (current?.id !== queued.id || current.phase !== "ready") return;
+          const reason =
+            error instanceof OrchestratorError
+              ? error.code
+              : error instanceof Error
+                ? error.name
+                : "unknown";
+          console.warn("予約プロンプトの自動送信に失敗しました", { threadId, reason });
+          try {
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "HoldQueuedThreadPrompt",
+                projectId: current.projectId,
+                threadId,
+                queuedPromptId: queued.id,
+              },
+            });
+          } catch (holdError) {
+            console.warn("予約プロンプトの保留を記録できませんでした", {
+              threadId,
+              reason: holdError instanceof Error ? holdError.name : "unknown",
+            });
+          }
+        })
+        .finally(() => this.sendingNext.delete(threadId));
+    }
+  }
+
   private onCoordinatorIdle(projectId: string, threadId: string): void {
     if (this.closed) {
       return;
     }
 
-    // Drain any queued user message first (no debounce), respecting daemon drain phase
-    const queue = this.queuedUserPrompts.get(threadId);
-    if (queue && queue.length > 0) {
-      if (this.canDispatchAutonomousTurn && !this.canDispatchAutonomousTurn()) {
-        return;
-      }
-      const next = queue.shift();
-      if (queue.length === 0) {
-        this.queuedUserPrompts.delete(threadId);
-      }
-      if (next) {
-        void this.dispatchUserPromptWithPendingInbox(
-          next.commandId,
-          next.payload,
-          next.priorityDirective,
-        ).then(next.resolve, next.reject);
-        return;
-      }
-    }
-
+    if (this.commandQueue.getState().threads[threadId]?.queuedPrompt?.phase === "ready") return;
     // Otherwise check if waking pending inbox items arrived during the turn
     this.scheduleOrEvaluateCoordinator(projectId, threadId);
   }
@@ -851,7 +965,10 @@ export class InboxScheduler {
         return null;
       }
 
-      if (this.commandQueue.hasActiveTurnForThread(threadId)) {
+      if (
+        thread.queuedPrompt?.phase === "ready" ||
+        this.commandQueue.hasActiveTurnForThread(threadId)
+      ) {
         return null;
       }
 

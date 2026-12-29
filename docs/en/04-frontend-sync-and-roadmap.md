@@ -202,3 +202,7 @@ Tailwind v4 disables its default palette with `@theme { --color-*: initial; }`. 
 The shell uses a narrow layout below 640px and drawers for both panels below 1060px. Coarse pointers get touch targets of at least 44px at any viewport width. The main pane and Inspector each define a `workspace` container with breakpoints at 400, 600 and 800px.
 
 `pnpm verify:ui` checks `threePaneShellIntegrity` in English and Japanese at 1280×800, 800×800 and 390×844.
+
+## Queue and startup synchronization
+
+Both `snapshot` and `thread.upserted` carry `Thread.queuedPrompt` and `Thread.startup`. During a turn, ordinary `SendPrompt` receives `command.ack` once the reservation is durable. The timeline gains a message only on dispatch. Reject overwrites. Check the reservation ID through `ClearQueuedThreadPrompt.queuedPromptId` for cancel and edit or `SendPrompt.consumeQueuedPromptId` for manual sending. For both unfiled Chat threads (`projectId = "@chats"`) and project threads, allow local and `full` clients and reject `supervisor`. Surface submissions and slash actions bypass the queue.

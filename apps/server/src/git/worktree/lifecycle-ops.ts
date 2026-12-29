@@ -143,7 +143,10 @@ export async function createWorktree(
   ctx.inFlightCreations.set(worktreePath, creationBarrier);
 
   try {
+    const waiting = ctx.semaphores.get(lockKey).busy;
+    if (waiting) void options.onStartup?.("waiting_on_lock");
     return await ctx.semaphores.runExclusive(lockKey, async () => {
+      if (waiting) await options.onStartup?.(null);
       await ensureGcAutoDisabled(ctx, repoPath, lockKey);
 
       const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);
@@ -430,6 +433,7 @@ export async function createWorktree(
         // Intentionally executed inside the per-repo Semaphore(1) because user setup scripts
         // may mutate shared `.git` state (e.g. git hooks, submodules, config) alongside
         // `recordSetupArtifacts`, preserving AGENTS.md Invariant #3.
+        await options.onStartup?.("running_setup");
         const setupRes = await ctx.runWorktreeSetupScript(
           createdResult.worktreePath,
           repoPath,
@@ -479,7 +483,10 @@ export async function createDetachedReadOnlyWorktree(
   const lockKey = await resolveLockKey(repoPath, options.repoId);
   const worktreePath = resolve(options.worktreesRoot, options.projectId, directoryName);
 
+  const waiting = ctx.semaphores.get(lockKey).busy;
+  if (waiting) void options.onStartup?.("waiting_on_lock");
   return ctx.semaphores.runExclusive(lockKey, async () => {
+    if (waiting) await options.onStartup?.(null);
     await ensureGcAutoDisabled(ctx, repoPath, lockKey);
 
     const hasFromCommit = Boolean(fromCommitArg && fromCommitArg.length > 0);

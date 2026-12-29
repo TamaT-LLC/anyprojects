@@ -1287,14 +1287,31 @@ describe("Phase 5 server end-to-end integration", () => {
     ).toBe(false);
     expect(server.commandQueue.getState().permissions[permId]?.status).toBe("approved");
 
-    // 4. Cancel drain -> BOTH queued prompt B AND approved worker resume cleanly!
+    // Stop 後は drain を解除しても予約だけを残す。
     const cancelRes = await udsClient.request("d-cancel", "drain.cancel");
     expect(cancelRes.ok).toBe(true);
 
+    const held = server.commandQueue.getState().threads["c-q"]?.queuedPrompt;
+    if (!held) throw new Error("予約が消えています");
+    expect(held.phase).toBe("held");
+    expect(server.commandQueue.getState().turns["turn-b"]).toBeUndefined();
+    ws.send({
+      t: "command",
+      commandId: "send-now-b",
+      payload: {
+        type: "SendPrompt",
+        threadId: "c-q",
+        projectId: "p-q",
+        text: "QUEUED_PROMPT_B",
+        turnId: "turn-b",
+        userMessageId: "um-b",
+        consumeQueuedPromptId: held.id,
+      },
+    });
     await waitFor(
       () => server.commandQueue.getState().turns["turn-b"]?.status === "completed",
       8_000,
-      "queued user prompt B resumed after drain.cancel",
+      "queued user prompt B sent manually",
     );
     await waitFor(
       () => readLog(logPath).some((e) => e.event === "session/prompt" && e.threadId === workerId),
@@ -1687,7 +1704,7 @@ describe("Phase 5 server end-to-end integration", () => {
       scheduler.resumePendingInboxes();
       await promptPromise;
 
-      expect(queue.getState().turns["t-user-case2"]).toBeDefined();
+      await waitFor(() => !!queue.getState().turns["t-user-case2"], 2000, "drain 解除後の自動送信");
       expect(scheduler.consumePriorityDirective("t-user-case2")).toBe(
         RESPOND_TO_USER_FIRST_DIRECTIVE,
       );

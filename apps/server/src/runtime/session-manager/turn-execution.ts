@@ -25,6 +25,7 @@ import {
   refreshIdleSessions,
   trackSessionDisposal,
 } from "./session-pool.js";
+import { recordStartup } from "./startup.js";
 import { PausableBudgetTimer, resolveDefaultPromptTimeoutMs } from "./timers-and-locks.js";
 import { composePromptForTurn } from "./turn-prompt.js";
 import type { ActiveTurnContext } from "./types.js";
@@ -85,11 +86,17 @@ export function startTurnExecution(
     refreshIdleSessions(runtime);
   }
   const run = () => runTurn(runtime, turnCtx, text, userMessageId);
+  const waiting =
+    roots.length > 0 && roots.some((root) => runtime.folderWriters.snapshot().has(root));
+  if (waiting) void recordStartup(runtime, threadId, { phase: "waiting_on_lock" });
   turnCtx.completionPromise = (
     roots.length
       ? runtime.folderWriters
           .acquire(turnId, roots, turnCtx.folderWait.signal, "start", threadId)
-          .then(run)
+          .then(async () => {
+            if (waiting && !turnCtx.cancelled) await recordStartup(runtime, threadId, null);
+            return run();
+          })
       : run()
   ).finally(async () => {
     turnCtx.folderWait.abort();
@@ -204,6 +211,22 @@ async function runTurn(
       return;
     }
 
+    if (thread.startup?.phase === "launch_failed" && thread.startup.reason === "worktree") {
+      const detail = "Worktree creation failed";
+      await runtime.commandQueue.enqueue({
+        source: "runtime",
+        command: {
+          type: "FailTurn",
+          projectId,
+          threadId,
+          turnId,
+          errorKind: "UnknownEngineError",
+          errorDetail: detail,
+        },
+      });
+      runtime.safeUpdateOutboxStatus(outboxId, "failed", detail);
+      return;
+    }
     // Circuit Breaker gate: never dispatch turns to an engine whose circuit breaker is open!
     if (!canDispatchEngine(state.engineCircuits, thread.preferredEngine, runtime.now())) {
       const circuit = state.engineCircuits[thread.preferredEngine];

@@ -16,6 +16,7 @@ import { existsSync, join } from "./filesystem.js";
 import { clearPendingPermissionsForTurn } from "./permission-routing.js";
 import type { SessionRuntime } from "./runtime.js";
 import { trackSessionDisposal, waitForSessionDisposal } from "./session-pool.js";
+import { recordStartup, startupReporter } from "./startup.js";
 import { resolveVerificationGateContext } from "./verification-gate.js";
 import { notifyLaunchFailure } from "./worker-launch.js";
 import { runReadOnlyGit } from "./workspace.js";
@@ -303,6 +304,7 @@ export function startWorktreeCreation(
             })
           : detached
             ? await runtime.gitWorktree.createDetachedReadOnlyWorktree({
+                onStartup: startupReporter(runtime, threadId),
                 repoPath: repo.rootPath,
                 repoId: repo.id,
                 worktreesRoot: runtime.worktreesRoot,
@@ -316,6 +318,7 @@ export function startWorktreeCreation(
                     : {}),
               })
             : await runtime.gitWorktree.createWorktree({
+                onStartup: startupReporter(runtime, threadId),
                 repoPath: repo.rootPath,
                 repoId: repo.id,
                 worktreesRoot: runtime.worktreesRoot,
@@ -352,12 +355,18 @@ export function startWorktreeCreation(
           worktree,
         },
       });
-      if ("setupExitCode" in created && created.setupExitCode !== 0) {
+      if (
+        "setupExitCode" in created &&
+        created.setupExitCode !== undefined &&
+        created.setupExitCode !== 0
+      ) {
         const setupDetail = `worktree setup script exited with code ${created.setupExitCode}`;
         runtime.safeUpdateOutboxStatus(effect.id, "failed", setupDetail);
         await notifyLaunchFailure(runtime, projectId, threadId, created.setupExitCode);
         return worktree;
       }
+      if (runtime.commandQueue.getState().threads[threadId]?.startup?.phase === "running_setup")
+        await recordStartup(runtime, threadId, null);
       runtime.safeUpdateOutboxStatus(effect.id, "done", null);
       return worktree;
     } catch (err) {

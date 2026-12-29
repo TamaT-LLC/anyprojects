@@ -673,6 +673,83 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
     }
   }, 20_000);
 
+  it("Compare はセットアップ失敗後も起動を続け、終了コードを再接続後も表示する", async () => {
+    const dir = makeTempDir("ap-startup-");
+    const repoPath = createTempGitRepo(dir);
+    const server = await startAnyProjectsServer({
+      dataDir: join(dir, "data"),
+      port: 0,
+      enableControlSocket: false,
+      enableWorkerFinishNudge: false,
+      scanThreadMarkersOnStartup: false,
+      engineSpecFactory: buildEngineSpecFactory(writePhase4MockAcp(dir, join(dir, "mock.log"))),
+    });
+    activeServers.push(server);
+    const projectId = "startup";
+    const queue = server.commandQueue;
+    await queue.enqueueClientCommand("create", {
+      type: "CreateProject",
+      projectId,
+      primaryThreadId: "coord",
+      name: "startup",
+      repoId: "repo",
+      rootPath: repoPath,
+      defaultBaseBranch: "main",
+    });
+    await queue.enqueueClientCommand("settings", {
+      type: "UpdateProjectSettings",
+      projectId,
+      worktreeSetupScript: process.platform === "win32" ? "exit /b 7" : "exit 7",
+    });
+    const phases = new Map<string, string[]>();
+    const off = queue.onCommitted(({ ops }) => {
+      for (const op of ops) {
+        if (op.op !== "thread.upserted" || !op.thread.startup) continue;
+        const list = phases.get(op.thread.id) ?? [];
+        list.push(op.thread.startup.phase);
+        phases.set(op.thread.id, list);
+      }
+    });
+    try {
+      const arena = await server.sessionManager.startArena("compare", {
+        type: "StartArena",
+        projectId,
+        sourceThreadId: "coord",
+        title: "test",
+        engines: ["claude", "codex"],
+        prompt: "test",
+      });
+      const ids = Object.values(arena.state.arenas)[0]?.workerThreadIds ?? [];
+      expect(ids).toHaveLength(2);
+      await vi.waitFor(
+        () => {
+          const snapshot = server.mainDb.readWorkspaceSnapshot(projectId).state;
+          for (const id of ids) {
+            expect(snapshot.threads[id]?.startup).toEqual({
+              phase: "launch_failed",
+              reason: "setup",
+              exitCode: 7,
+            });
+            expect(server.mainDb.listTurnsForThread(id).map((t) => t.status)).toEqual([
+              "completed",
+            ]);
+            expect(server.mainDb.getThreadWorktree(id)).not.toBeNull();
+            expect(queue.hasActiveTurnForThread(id)).toBe(false);
+            expect(phases.get(id)).toContain("running_setup");
+            expect(phases.get(id)?.at(-1)).toBe("launch_failed");
+          }
+        },
+        { timeout: 10000 },
+      );
+      expect(
+        [...phases.values()].some(
+          (list) => list[0] === "waiting_on_lock" && list.includes("running_setup"),
+        ),
+      ).toBe(true);
+    } finally {
+      off();
+    }
+  }, 20000);
   it("E2E 2: StartArena executes worktreeSetupScript with identical baseCommit/contextVersion, AdoptArenaWinner merges winner + removes loser worktree + rejects double adopt, and /fork rehydrates cross-engine", async () => {
     const dir = makeTempDir("anyprojects-p4-e2e-arena-");
     const repoPath = createTempGitRepo(dir);
@@ -782,6 +859,10 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
 
       const winnerId = workerIds[1] ?? ""; // codex
       const loserId = workerIds[0] ?? ""; // claude
+      for (const id of workerIds)
+        expect(
+          server.mainDb.readWorkspaceSnapshot("proj-arena").state.threads[id]?.startup,
+        ).toBeNull();
       const wtWinner = server.mainDb.getThreadWorktree(winnerId);
       const wtLoser = server.mainDb.getThreadWorktree(loserId);
       expect(wtWinner).not.toBeNull();

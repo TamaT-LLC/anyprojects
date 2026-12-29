@@ -2007,16 +2007,36 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "c-wb");
 
-      client.send({
-        t: "command",
-        commandId: "c-wb-p",
-        payload: {
+      // 中断で保留された予約は、後続ターンの finish 確認も通知も妨げない。
+      const worker = { projectId: "proj-nudge", threadId: "th-w-miss" };
+      const queue = server.commandQueue;
+      await queue.enqueueClientCommand("hold-start", {
+        type: "SendPrompt",
+        ...worker,
+        turnId: "hold-turn",
+        userMessageId: "hold-message",
+        text: "起動前に取り消すターン",
+      });
+      await queue.enqueueClientCommand("hold-next", {
+        type: "SendPrompt",
+        ...worker,
+        turnId: "reserved",
+        userMessageId: "reserved-msg",
+        text: "保留",
+      });
+      await queue.enqueueClientCommand("hold-stop", { type: "CancelTurn", ...worker });
+      await server.sessionManager.waitForTurnSettled(worker.threadId);
+      expect(queue.getState().threads[worker.threadId]?.queuedPrompt?.phase).toBe("held");
+      await queue.enqueue({
+        source: "runtime",
+        command: {
           type: "SendPrompt",
-          projectId: "proj-nudge",
-          threadId: "th-w-miss",
+          ...worker,
           turnId: "t-wb-1",
           userMessageId: "u-wb-1",
           text: "SCENARIO:WORKER_NEVER_FINISH",
+          triggerKind: "user",
+          trustLevel: "trusted",
         },
       });
 
@@ -2032,8 +2052,9 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
       );
 
       const turnsB = server.mainDb.listTurnsForThread("th-w-miss");
-      expect(turnsB).toHaveLength(2);
-      expect(turnsB.map((t) => t.triggerKind)).toEqual(["user", "finish_nudge"]);
+      expect(turnsB.map((t) => t.triggerKind)).toEqual(["user", "user", "finish_nudge"]);
+      expect(queue.getState().threads[worker.threadId]?.queuedPrompt?.phase).toBe("held");
+      expect(queue.getState().turns.reserved).toBeUndefined();
 
       const inboxItems = server.mainDb.listInboxItems("th-coord", "pending");
       expect(
@@ -2117,7 +2138,7 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     // ロック取得前に DB 移行だけが確定し、リスナー起動前に終了した場合。
     const aborted = new MainDb(join(dir, "data", "main.db"));
     try {
-      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(28);
+      expect(aborted.writer.pragma("user_version", { simple: true })).toBe(29);
       expect(aborted.listPendingV21Wakeups()).toEqual([projectId]);
     } finally {
       aborted.close();

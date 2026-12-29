@@ -697,7 +697,7 @@ For Git `reviewOf`, require an idle target and resolve its worktree or checkpoin
 | `idle` | `wakes = 1` Worker / System notice | Debounce for 500 ms from first receipt (up to 10 seconds for ordinary Worker completions while implementation siblings run, flushing when the last stops) and batch only trusted items when a trusted item wakes. External untrusted items go to isolated triage. The primary Coordinator receives no external pointers. Collapse consecutive matching `ref_id` notices to the latest `ref_rev`. |
 | `idle` | User message | Immediately merge only `trusted` `pending` items without debounce. Keep untrusted items pending. |
 | `running` (`trigger_kind != 'user'`) | User message | Issue `session/cancel` and return all in-delivery Inbox items to `pending`. Immediately start a combined prompt with only `trusted` `pending` items and the user message last, explicitly instructing the agent to answer it first. Keep untrusted items pending. Queue without starting if the daemon enters drain while waiting. |
-| `running` (`trigger_kind == 'user'`) | User message | Queue and start immediately after completion. Also provide `[Interrupt & Send Now]` in the UI. |
+| `running` (`trigger_kind == 'user'`) | User message | Persist one prompt, acknowledge immediately and dispatch only after normal completion. |
 | `running` (any) | Worker / System notice | Queue as `pending`. During this turn piggyback pointer summaries in `_pendingNotifications` on any Coordinator MCP JSON response for immediate awareness. |
 
 ### Runaway protection
@@ -784,3 +784,13 @@ Triage uses validated references saved on receipt and retains separate excerpts 
 A valid ignore verdict counts as an observation. Briefings produce low-risk advisory Decisions. An unavailable runner produces one pending medium-risk advisory per subscription. Requests for action and invalid output require a blocking Decision. Both cards carry untrusted evidence and no recommendation. Owner handoff sends only validated references and the owner's note. External text and model headlines stay out of Coordinator prompts and Shared Context.
 
 With automatic repair disabled, a running plan or a nonblank goal permits one repair per Worker since the last user turn. The existing trust, checkpoint and verification guards still apply. A second failure requires human review. Repair grants no push or merge permission.
+
+## Per-thread next prompt and startup state
+
+Schema v29 adds nullable `queued_prompt_json` and `startup_json` columns to `threads`. Version 1 events `ThreadNextPromptChanged` and `ThreadStartupChanged` clear the projection when their value is null. Archiving or moving to Trash clears both fields.
+
+One ordinary human prompt can wait on a Worker, Chat or Coordinator thread, including a Worker waiting for capacity. An autonomous Coordinator turn still yields to a user message and requeues its Inbox. A prompt starts as `waiting`. Normal completion makes it `ready`. Failure or interruption, including restart recovery, leaves it `held` for manual action. Recheck capacity and writer locks when released. Validate the queue ID, consume it and commit the next `TurnRequested` together in the serialized queue. The Coordinator combines only trusted pending notifications and preserves the reply target at intake. Never retry `session/prompt`.
+
+When automatic dispatch returns `THREAD_BUSY`, keep the reservation `ready`. For other errors, log a warning and move the matching `ready` reservation to `held`. The Coordinator rechecks its pending Inbox. Send now on a held reservation interrupts an autonomous turn, requeues its Inbox and prioritizes the user. Only a `ready` reservation suppresses a Worker’s `finish` reminder.
+
+If worktree creation succeeds but setup exits with a nonzero code, notify the Coordinator, record the exit code and continue launching the Worker. A missing repository, failed worktree creation or failed engine startup stops the launch.

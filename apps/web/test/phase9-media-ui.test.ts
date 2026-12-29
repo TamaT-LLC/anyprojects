@@ -1679,7 +1679,9 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       try {
         const button = collectNodes(chat.root, (n) => n.props["aria-label"] === "Send")[0];
         if (!button) throw new Error("送信ボタンなし");
-        expect(button.props["disabled"]).toBe(true);
+        const canQueue = "activeTurn" in busy;
+        expect(button.props["disabled"]).toBe(!canQueue);
+        if (canQueue) expect(button.props["data-send-mode"]).toBe("queue");
         invokePropOrEvent(button, "onClick", {});
         const textarea = collectNodes(chat.root, (n) => n.tag === "textarea")[0];
         if (!textarea) throw new Error("入力欄なし");
@@ -1692,7 +1694,8 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
         const preventDefault = vi.fn();
         invokePropOrEvent(textarea, "onKeyDown", { key: "Enter", preventDefault });
         expect(preventDefault).toHaveBeenCalled();
-        expect(send).not.toHaveBeenCalled();
+        if (canQueue) expect(send).toHaveBeenCalledWith("Draft a travel itinerary");
+        else expect(send).not.toHaveBeenCalled();
       } finally {
         chat.dispose();
       }
@@ -1703,7 +1706,7 @@ describe("Phase 9 Web Store, WS Client, MediaSessionManager, and UI", () => {
       ...baseTimelineProps,
       thread: { ...thread, role: "coordinator" },
       activeTurn: { id: "busy", threadId: thread.id, status: "streaming" },
-      turnPending: true,
+      turnPending: false,
       draft: "Change the plan",
       onSendPrompt: interrupt,
     });

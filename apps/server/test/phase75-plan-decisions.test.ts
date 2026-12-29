@@ -604,11 +604,10 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         text: turnId,
       });
     await prompt("first");
-    const queued = prompt("second");
+    await prompt("second");
     expect(scheduler.getQueuedUserPromptCount(threadId)).toBe(1);
     await completeQueuedTurn(queue, threadId, "first");
-    await queued;
-    expect(queue.getActiveTurnForThread(threadId)?.id).toBe("second");
+    await vi.waitFor(() => expect(queue.getActiveTurnForThread(threadId)?.id).toBe("second"));
     expect(scheduler.getQueuedUserPromptCount(threadId)).toBe(0);
   });
 

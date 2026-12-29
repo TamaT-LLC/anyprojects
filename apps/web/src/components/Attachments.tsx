@@ -39,7 +39,7 @@ export interface Target {
 }
 interface Entry {
   scopeKey: string;
-  file: File;
+  file?: File;
   preview?: string;
   item?: PromptAttachment;
   failed?: boolean;
@@ -218,7 +218,7 @@ export function createAttachmentState({
     try {
       while (ready()) {
         const entry = entries().find((e) => !e.item && !e.failed);
-        if (!entry) break;
+        if (!entry?.file) break;
         const scope = target();
         const send = transfer();
         if (!scope || !send) break;
@@ -259,13 +259,16 @@ export function createAttachmentState({
       send = transfer();
     if (!scope || !send || !files.length) return;
     try {
-      validateAttachments(
-        [...entries().map((e) => e.file), ...files].map((f) => ({
-          byteLength: f.size,
-          // MIME が空でも画像の上限を適用する。実際の形式はサーバーが判定する。
-          mimeType: validationMimeType(f),
-        })),
-      );
+      validateAttachments([
+        ...entries().flatMap((e) => (e.item ? [e.item] : [])),
+        ...[...entries().flatMap((e) => (!e.item && e.file ? [e.file] : [])), ...files].map(
+          (f) => ({
+            byteLength: f.size,
+            // MIME が空でも画像の上限を適用する。実際の形式はサーバーが判定する。
+            mimeType: validationMimeType(f),
+          }),
+        ),
+      ]);
     } catch (e) {
       setError(String(e));
       return;
@@ -298,6 +301,9 @@ export function createAttachmentState({
       setEntries((all) => [...all]);
     },
     add,
+    restore(items: readonly PromptAttachment[]) {
+      setEntries(items.map((item) => ({ item, scopeKey: key() })));
+    },
     clear,
     items: () => entries().flatMap((e) => e.item ?? []),
     busy: () => entries().some((e) => !e.item),
@@ -406,8 +412,8 @@ export function createAttachmentView(state: AttachmentState, enabled: () => bool
               <Show when={e.preview} fallback={<span>▤</span>}>
                 {(url) => <img alt="" src={url()} class="size-10 rounded object-cover" />}
               </Show>
-              <span class="truncate">{e.file.name}</span>
-              <span class="shrink-0">{size(e.file.size)}</span>
+              <span class="truncate">{e.item?.name ?? e.file?.name ?? ""}</span>
+              <span class="shrink-0">{size(e.item?.byteLength ?? e.file?.size ?? 0)}</span>
               <Show when={!entries().find((x) => x === e)?.item}>
                 <Show
                   when={entries().find((x) => x === e)?.failed}
@@ -424,7 +430,7 @@ export function createAttachmentView(state: AttachmentState, enabled: () => bool
               </Show>
               <button
                 type="button"
-                aria-label={tr("Remove {p0}", { p0: e.file.name })}
+                aria-label={tr("Remove {p0}", { p0: e.item?.name ?? e.file?.name ?? "" })}
                 class="size-9 shrink-0"
                 onClick={() => remove(e)}
               >
@@ -443,6 +449,7 @@ export function createAttachmentView(state: AttachmentState, enabled: () => bool
     Tray,
     over,
     clear: state.clear,
+    restore: state.restore,
     items: state.items,
     busy: state.busy,
     hasEntries: state.hasEntries,

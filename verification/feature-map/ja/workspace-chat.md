@@ -4,6 +4,7 @@
 
 ## 機能の詳細
 
+- 実行中の `[data-send-mode="queue"]` から送信し、`[data-queued-next-prompt="true"]` の「編集」「取消」と、停止後の「今すぐ送信」を確認する。Coordinator の自律ターン中も保留した予約を「今すぐ送信」できる。Worker の起動状態は `[data-thread-startup]` に表示する。
 - Coordinator の入力欄の上にある `[data-request-strip]` は優先順に3行まで表示する。直近の完了は ✓ で残る。`[data-request-all]` で全件、`[data-request-closed]` で完了履歴を開く。モバイルでは `[data-request-summary]` から `[data-request-dialog]` を開く。各 `[data-request-id]` で返信先を選び、`[data-request-target]` で解除する。`[data-request-toggle]` で閉じる・再開、`[data-request-jump]` で履歴を移動する。起点の `[data-request-status]` と次の操作の `[data-action-request]` で所属を確認する。PR リンクは現行の監視世代と一致する PR を開く。複数の監視が有効な場合は表示しない。
 - 未読行は `[data-unread]`、折りたたんだプロジェクトの未読件数は `[data-project-unread]` で確認する。件数を押すと最初の未読スレッドが開く。履歴を遡っているときは `[data-unread-jump]` で下端へ移動できる。最初の新着を示す `[data-unread-divider]` は送信またはスレッド切り替えまで残る。
 - 初回起動時または「新規チャット」を選んだ後に `main [data-welcome="true"] textarea[aria-label="Message"]` へ入力できる。最初の送信で履歴が作成される。選択中の会話は `main[data-thread-id]` で識別する。

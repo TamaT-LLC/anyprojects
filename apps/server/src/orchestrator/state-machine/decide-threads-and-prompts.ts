@@ -45,6 +45,7 @@ import {
 } from "./state-helpers.js";
 import { getOrchestratorStateIndex, getStateIndex } from "./state-index.js";
 import { countPendingInboxForThread, findCoalescableInboxIds } from "./subscriptions.js";
+import { promptChanged } from "./thread-delivery.js";
 import { backgroundDelay, hasActiveBackgroundChild, progressSnapshot } from "./turn-attention.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
@@ -264,7 +265,6 @@ export function decideSendPrompt(
     );
   }
   threadRepository(state, thread);
-  assertFolderWriterAvailable(state, thread);
   if (thread.status === "archived") {
     throw new OrchestratorError(
       "INVALID_STATE",
@@ -272,6 +272,71 @@ export function decideSendPrompt(
     );
   }
   const activeTurn = findActiveTurnForThread(state, command.threadId);
+  const waitingWorker =
+    thread.role === "worker" &&
+    thread.status === "queued" &&
+    !command.promoteQueued &&
+    !command.promoteTaskId;
+  const queued = thread.queuedPrompt;
+  if (command.consumeQueuedPromptId !== undefined) {
+    if (
+      !queued ||
+      queued.id !== command.consumeQueuedPromptId ||
+      (command.autoConsume && queued.phase !== "ready") ||
+      submission
+    )
+      throw new OrchestratorError("INVALID_STATE", "予約が変更されました");
+    if (activeTurn || waitingWorker) throw new OrchestratorError("THREAD_BUSY", "実行中です");
+    events.push(promptChanged(ctx, thread, null));
+  } else if (command.queueIfBusy && !submission) {
+    if (queued)
+      throw new OrchestratorError(
+        "ALREADY_EXISTS",
+        "予約済みのメッセージを編集または取消してください",
+      );
+    if (thread.status === "awaiting_permission")
+      throw new OrchestratorError(activeTurn ? "THREAD_BUSY" : "INVALID_STATE", "承認待ちです");
+    if (
+      command.deferAfterInterrupt ||
+      waitingWorker ||
+      (activeTurn && (thread.role !== "coordinator" || activeTurn.triggerKind === "user"))
+    ) {
+      if (/^\s*\/(?:compare|arena|btw|fork|ask)(?:\s|$)/i.test(command.text))
+        throw new OrchestratorError("THREAD_BUSY", "操作は予約できません");
+      if (state.turns[command.turnId] || state.messages[command.userMessageId])
+        throw new OrchestratorError("ALREADY_EXISTS", "Duplicate prompt");
+      if (
+        command.targetWorkRequestId &&
+        (thread.role !== "coordinator" ||
+          state.workRequests[command.targetWorkRequestId]?.projectId !== thread.projectId)
+      )
+        throw new OrchestratorError("INVALID_INPUT", "Unknown work request");
+      return finalizeDecision(
+        state,
+        [
+          promptChanged(ctx, thread, {
+            id: ctx.nextId(),
+            threadId: thread.id,
+            projectId: thread.projectId,
+            text: command.text,
+            turnId: command.turnId,
+            userMessageId: command.userMessageId,
+            ...(command.attachments?.length ? { attachments: command.attachments } : {}),
+            ...(command.targetWorkRequestId !== undefined
+              ? { targetWorkRequestId: command.targetWorkRequestId }
+              : {}),
+            phase: command.deferAfterInterrupt && !activeTurn ? "ready" : "waiting",
+            ...(command.deferAfterInterrupt ? { respondFirst: true } : {}),
+            createdAt: ctx.now,
+            updatedAt: ctx.now,
+          }),
+        ],
+        [],
+      );
+    }
+  }
+  assertFolderWriterAvailable(state, thread);
+  if (waitingWorker && submission) throw new OrchestratorError("THREAD_BUSY", "起動待ちです");
   if (activeTurn) {
     throw new OrchestratorError(
       "THREAD_BUSY",

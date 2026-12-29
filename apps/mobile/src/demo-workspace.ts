@@ -392,6 +392,21 @@ export function createDemoWorkspace() {
                 },
               },
             };
+          } else if (p.type === "ClearQueuedThreadPrompt") {
+            const current = scope === CHAT_SCOPE ? chats : state;
+            const target = current.threads[p.threadId];
+            if (
+              !target ||
+              target.projectId !== p.projectId ||
+              target.queuedPrompt?.id !== p.queuedPromptId
+            )
+              return reject();
+            const next = {
+              ...current,
+              threads: { ...current.threads, [target.id]: { ...target, queuedPrompt: null } },
+            };
+            if (scope === CHAT_SCOPE) chats = next;
+            else state = next;
           } else if (p.type === "SendPrompt" || p.type === "StartChat") {
             const current = scope === CHAT_SCOPE ? chats : state;
             const { threadId, userMessageId: id, text } = p;
@@ -399,7 +414,34 @@ export function createDemoWorkspace() {
               p.type === "StartChat"
                 ? thread(threadId, text.slice(0, 48), "chat", scope)
                 : current.threads[threadId];
-            if (!target) return reject();
+            if (!target || target.status === "awaiting_permission") return reject();
+            if (p.type === "SendPrompt") {
+              if (
+                p.projectId !== target.projectId ||
+                p.consumeQueuedPromptId !== target.queuedPrompt?.id
+              )
+                return reject();
+              if (target.status === "running" || target.status === "queued") {
+                if (target.queuedPrompt || p.surfaceSubmission) return reject();
+                const queuedPrompt = {
+                  ...p,
+                  turnId: p.turnId ?? id,
+                  id: commandId,
+                  phase: "waiting" as const,
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                const next = {
+                  ...current,
+                  threads: { ...current.threads, [threadId]: { ...target, queuedPrompt } },
+                };
+                if (scope === CHAT_SCOPE) chats = next;
+                else state = next;
+                emit({ t: "command.ack", commandId, seq: seq + 1, ok: true });
+                snapshot();
+                return;
+              }
+            }
             const reply = `reply-${id}`;
             const base = {
               kind: "message",
@@ -410,7 +452,7 @@ export function createDemoWorkspace() {
             } as const;
             const next: WorkspaceProjectionSnapshot = {
               ...current,
-              threads: { ...current.threads, [threadId]: target },
+              threads: { ...current.threads, [threadId]: { ...target, queuedPrompt: null } },
               timeline: {
                 ...current.timeline,
                 [threadId]: [...(current.timeline[threadId] ?? []), id, reply],

@@ -325,11 +325,7 @@ export function canSubmitPrompt(input: {
   readonly turnPending: boolean;
   readonly turnActive: boolean;
 }): boolean {
-  return (
-    input.workspaceCurrent &&
-    !input.blockedReason &&
-    !(input.role === "chat" && (input.turnPending || input.turnActive))
-  );
+  return input.workspaceCurrent && !input.blockedReason && !input.turnPending;
 }
 
 export function createResumeActions(
@@ -2906,6 +2902,15 @@ function Workspace(props: {
                       canPromoteRule={canPromoteRule}
                       onPromoteRule={promoteRule}
                       onSendPrompt={handleSendPrompt}
+                      onClearQueuedPrompt={(prompt) => wsClient.clearQueuedPrompt(prompt).sent}
+                      onSendQueuedPrompt={(prompt) =>
+                        sendPrompt({
+                          projectId: prompt.projectId,
+                          threadId: prompt.threadId,
+                          text: prompt.text,
+                          consumeQueuedPromptId: prompt.id,
+                        })
+                      }
                       requestActions={{
                         get canManage() {
                           return isWorkspaceCurrent() && store.isCommandAllowed("CloseWorkRequest");

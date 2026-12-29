@@ -87,6 +87,7 @@ import type { MediaSessionManager } from "../media-session.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
 import type { CommandErrorNotice } from "../store.js";
+import { startupStatus } from "../thread-startup.js";
 import { ArenaDecision } from "./ArenaDecision.js";
 import { ArenaPreview, createPreviewBridge } from "./ArenaPreview.js";
 import { UnifiedFilePatch } from "./DiffViewer.js";
@@ -98,6 +99,7 @@ import { Icon } from "./Icon.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { repositoryName } from "./RepositoryControls.js";
+import { Badge } from "./ui/index.js";
 
 const EMPTY_TOOL_CALLS: readonly ToolCallItem[] = [];
 
@@ -1454,7 +1456,19 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           </For>
                         </select>
                       </Show>
-                      <span class="ap-version-state">{stateLabel(entry())}</span>
+                      <Show
+                        when={startupStatus(entry().thread)}
+                        fallback={<span class="ap-version-state">{stateLabel(entry())}</span>}
+                      >
+                        {(status) => (
+                          <Badge
+                            data-thread-startup={status().phase}
+                            tone={status().phase === "launch_failed" ? "danger" : "accent"}
+                          >
+                            {status().label}
+                          </Badge>
+                        )}
+                      </Show>
                       <button
                         type="button"
                         class="ap-icon"
@@ -1505,6 +1519,11 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           )}
                         </For>
                       </div>
+                    </Show>
+                    <Show when={startupStatus(entry().thread) && view() === "code"}>
+                      <p role="status" class="px-3 py-2 text-sm">
+                        {outcome(entry())}
+                      </p>
                     </Show>
                     <div class="ap-version-view" hidden={view() !== "preview"}>
                       <Show when={!isFinalized()}>
@@ -1570,7 +1589,14 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                               }}
                             >
                               <strong>{tr("Isolated Workspace")}</strong>
-                              <Show when={entry().thread?.finishSummary}>
+                              <Show when={startupStatus(entry().thread)}>
+                                <p>{outcome(entry())}</p>
+                              </Show>
+                              <Show
+                                when={
+                                  !startupStatus(entry().thread) && entry().thread?.finishSummary
+                                }
+                              >
                                 <p class="whitespace-pre-wrap">{entry().thread?.finishSummary}</p>
                               </Show>
                             </div>

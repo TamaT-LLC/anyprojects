@@ -339,9 +339,20 @@ export function normalizeClientCommand(
         projectId: payload.projectId,
         workRequestId: payload.workRequestId,
       };
+    case "ClearQueuedThreadPrompt":
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        threadId: payload.threadId,
+        queuedPromptId: payload.queuedPromptId,
+      };
     case "SendPrompt": {
       return {
         type: "SendPrompt",
+        queueIfBusy: true,
+        ...(payload.consumeQueuedPromptId
+          ? { consumeQueuedPromptId: payload.consumeQueuedPromptId }
+          : {}),
         ...(payload.targetWorkRequestId !== undefined
           ? { targetWorkRequestId: payload.targetWorkRequestId }
           : {}),
@@ -1547,6 +1558,8 @@ export class CommandQueue {
         case "TaskUpserted":
         case "ArenaStarted":
         case "ChatLeft":
+        case "ThreadNextPromptChanged":
+        case "ThreadStartupChanged":
         case "ThreadPermissionModeUpdated":
         case "ThreadEngineSwitched":
         case "MessageStarted":
@@ -1764,6 +1777,24 @@ export class CommandQueue {
     return undefined;
   }
   private validatePrompt(command: Command): Command {
+    if (command.type === "SendPrompt" && (command.queueIfBusy || command.consumeQueuedPromptId)) {
+      if (this.hasPendingSyncElicitationForThread(command.threadId))
+        throw new OrchestratorError("THREAD_BUSY", "この会話は回答待ちです");
+      if (command.consumeQueuedPromptId) {
+        const queued = this.state.threads[command.threadId]?.queuedPrompt;
+        if (!queued || queued.id !== command.consumeQueuedPromptId || command.surfaceSubmission)
+          throw new OrchestratorError("INVALID_STATE", "予約が変更されました");
+        const { attachments: _attachments, targetWorkRequestId: _target, ...rest } = command;
+        command = {
+          ...rest,
+          text: queued.text,
+          ...(queued.attachments ? { attachments: queued.attachments } : {}),
+          ...(queued.targetWorkRequestId
+            ? { targetWorkRequestId: queued.targetWorkRequestId }
+            : {}),
+        };
+      }
+    }
     if (
       (command.type !== "StartChat" && command.type !== "SendPrompt") ||
       command.attachments === undefined

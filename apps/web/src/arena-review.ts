@@ -10,6 +10,8 @@ import type {
 import { t as tr } from "./i18n/index.js";
 import { parseSlashCommand } from "./slash-commands.js";
 
+import { startupStatus } from "./thread-startup.js";
+
 /** Only consume the draft that the user actually sent, regardless of checkbox order. */
 export function matchesArenaDraft(
   draft: string,
@@ -185,6 +187,18 @@ export function buildArenaWorkerEntries(
 }
 
 export function outcome(entry: ArenaWorkerEntry) {
+  const startup = startupStatus(entry.thread);
+  if (startup) {
+    // セットアップに失敗しても Worker は実行を続けるため、成果も併記する。
+    const status = entry.thread?.startup;
+    const summary =
+      status?.phase === "launch_failed" && status.reason === "setup"
+        ? entry.thread?.finishSummary?.trim() ||
+          entry.thread?.latestCheckpointSummary?.trim() ||
+          entry.latestTurn?.errorDetail
+        : undefined;
+    return [startup.label, startup.detail, summary].filter(Boolean).join(" · ");
+  }
   return (
     entry.thread?.finishSummary?.trim() ||
     entry.thread?.latestCheckpointSummary?.trim() ||

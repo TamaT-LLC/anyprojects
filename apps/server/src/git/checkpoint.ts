@@ -941,6 +941,10 @@ export class AsyncSemaphore {
     this.permits = permits;
   }
 
+  get busy(): boolean {
+    return this.permits === 0;
+  }
+
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error("Semaphore acquire aborted");

@@ -3801,10 +3801,57 @@ export async function startHarnessServer(options = {}) {
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
+      case "ClearQueuedThreadPrompt": {
+        const thread = state.threads[payload.threadId];
+        if (
+          !thread ||
+          thread.projectId !== payload.projectId ||
+          !thread.queuedPrompt ||
+          thread.queuedPrompt.id !== payload.queuedPromptId
+        )
+          return rejectRepository("Queue changed", "INVALID_STATE");
+        state.threads[thread.id] = { ...thread, queuedPrompt: null };
+        const seq = broadcastDelta([{ op: "thread.upserted", thread: state.threads[thread.id] }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
       case "StartChat":
       case "SendPrompt": {
-        if (hasActiveTurn(payload.threadId))
-          return rejectRepository("Turn in progress", "THREAD_BUSY");
+        const current = state.threads[payload.threadId];
+        const queued = current?.queuedPrompt;
+        if (payload.type === "SendPrompt" && current?.projectId !== payload.projectId)
+          return rejectRepository("Wrong project");
+        if (payload.consumeQueuedPromptId) {
+          if (queued?.id !== payload.consumeQueuedPromptId || hasActiveTurn(payload.threadId))
+            return rejectRepository("Queue changed", "THREAD_BUSY");
+          payload = {
+            ...payload,
+            text: queued.text,
+            attachments: queued.attachments,
+            targetWorkRequestId: queued.targetWorkRequestId,
+          };
+        } else if (queued) return rejectRepository("Already queued", "ALREADY_EXISTS");
+        if (hasActiveTurn(payload.threadId) || current?.status === "queued") {
+          if (
+            payload.type !== "SendPrompt" ||
+            payload.surfaceSubmission ||
+            current.status === "awaiting_permission"
+          )
+            return rejectRepository("Turn in progress", "THREAD_BUSY");
+          const queuedPrompt = {
+            ...payload,
+            id: commandId,
+            phase: "waiting",
+            createdAt: now,
+            updatedAt: now,
+          };
+          state.threads[current.id] = { ...current, queuedPrompt };
+          const seq = broadcastDelta([
+            { op: "thread.upserted", thread: state.threads[current.id] },
+          ]);
+          safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+          return;
+        }
         if (state.turns[payload.turnId] || state.items[payload.userMessageId])
           return rejectRepository("Turn or message already exists", "ALREADY_EXISTS");
         if (payload.type === "StartChat") {
@@ -3910,6 +3957,7 @@ export async function startHarnessServer(options = {}) {
 
         const updatedThread = {
           ...thread,
+          queuedPrompt: null,
           status: "running",
           updatedAt: now,
         };
@@ -4077,6 +4125,13 @@ export async function startHarnessServer(options = {}) {
             { op: "turn.upserted", turn: completedTurn },
             { op: "thread.upserted", thread: settledThread },
           ]);
+          const next = settledThread.queuedPrompt;
+          if (next?.phase === "waiting" && settledThread.status !== "awaiting_permission")
+            handleCommand(ws, nextId("auto"), {
+              ...next,
+              type: "SendPrompt",
+              consumeQueuedPromptId: next.id,
+            });
         }, finishDelayMs);
         turnControl.timers.push(finishTimer);
         return;
@@ -4248,6 +4303,7 @@ export async function startHarnessServer(options = {}) {
         const nextThread = {
           ...thread,
           status: statusAfterTurn(thread),
+          queuedPrompt: thread.queuedPrompt ? { ...thread.queuedPrompt, phase: "held" } : null,
           updatedAt: now,
         };
         state.threads[thread.id] = nextThread;

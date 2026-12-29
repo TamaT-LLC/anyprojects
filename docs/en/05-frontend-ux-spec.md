@@ -17,3 +17,9 @@ Expand the finding count to see severity, location, message and suggestion. Sele
 Use + on an added, deleted or context line to write a comment. Deleted lines use the original line number. Editing a comment renders all rows in that file. Drafts stay in memory for the 16 most recently edited project and thread pairs across file and tab changes.
 
 Remove unwanted items and optionally add notes. Send to Worker requires prompt permission and a writable Worker that is neither running, queued nor archived. Delivery confirmation clears the draft if it has stayed unchanged. Insert into chat remains available when direct delivery is unavailable. It appends Markdown to the current draft and focuses the composer. In a Coordinator conversation, the most recently updated open request linked to that Worker becomes the reply target.
+
+## Send next
+
+The accessible button name stays “Send” while its tooltip offers “Send next”. Above the composer, show “Queued next”, a preview, attachment count and reply target. Disable Edit when a draft exists. With an empty composer, Edit restores the text, attachments and reply target when it requests cancellation. Sending stays disabled until the server clears the reservation. Cancel removes only the reservation. Send now becomes available after Stop, failure or restart interruption. Send now can interrupt an autonomous Coordinator turn to deliver a held reservation.
+
+Each Compare candidate and the Worker timeline distinguish “Waiting on lock” for Git, folders or capacity, “Running setup” for a setup script and “Launch failed” with a reason. When only the script fails, show “Setup failed” and its exit code while launch continues. Clear transient states when waiting or setup ends.

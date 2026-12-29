@@ -11,6 +11,7 @@ import { ActiveReviewTargetError, resolveReviewTarget } from "../review-target.j
 import type { ProjectRepository, Thread, ThreadWorktreeInfo, TrustLevel } from "./contracts.js";
 import { existsSync } from "./filesystem.js";
 import type { SessionRuntime } from "./runtime.js";
+import { recordStartup, startupReporter } from "./startup.js";
 import type { BtwLaunchMeta } from "./types.js";
 import { resumeDeferredWorkerNudges } from "./worker-finish.js";
 
@@ -241,6 +242,7 @@ async function ensureApprovedWorkerWorktree(
       const baseBranch = request.baseBranch ?? repo.defaultBaseBranch;
       const created = worker.requiresDetachedWorktree
         ? await runtime.gitWorktree.createDetachedReadOnlyWorktree({
+            onStartup: startupReporter(runtime, request.workerThreadId),
             repoPath: repo.rootPath,
             repoId: repo.id,
             worktreesRoot: runtime.worktreesRoot,
@@ -254,6 +256,7 @@ async function ensureApprovedWorkerWorktree(
                 : {}),
           })
         : await runtime.gitWorktree.createWorktree({
+            onStartup: startupReporter(runtime, request.workerThreadId),
             repoPath: repo.rootPath,
             repoId: repo.id,
             worktreesRoot: runtime.worktreesRoot,
@@ -342,6 +345,8 @@ async function ensureApprovedWorkerWorktree(
           request.reason === "untrusted_approval" ? "untrusted" : request.trustLevel,
         );
       }
+      if (runtime.commandQueue.getState().threads[worker.id]?.startup?.phase === "running_setup")
+        await recordStartup(runtime, worker.id, null);
       return { worktree, outcome: "ready" };
     } catch (err) {
       if (err instanceof ActiveReviewTargetError) {
@@ -787,7 +792,11 @@ async function markWorkerTaskFailed(
   projectId: string,
   taskId: string | null | undefined,
 ): Promise<void> {
-  if (runtime.shuttingDown || !taskId) {
+  if (
+    runtime.shuttingDown ||
+    !taskId ||
+    runtime.commandQueue.getState().tasks[taskId]?.status === "cancelled"
+  ) {
     return;
   }
   try {
@@ -818,6 +827,19 @@ export async function notifyLaunchFailure(
   const state = runtime.commandQueue.getState();
   const worker = state.threads[threadId];
   if (worker?.role !== "worker" || worker.projectId !== projectId) return;
+  await recordStartup(
+    runtime,
+    threadId,
+    exitCode === null
+      ? { phase: "launch_failed", reason: "worktree" }
+      : { phase: "launch_failed", reason: "setup", exitCode },
+  );
+  if (exitCode === null && worker.status === "queued") {
+    const task = Object.values(state.tasks).find(
+      (t) => t.assignedThreadId === threadId && t.status === "queued",
+    );
+    await markWorkerTaskFailed(runtime, projectId, task?.id);
+  }
   const coord = runtime.commandQueue.getCoordinatorThreadForProject(projectId);
   if (!coord) {
     return;

@@ -279,13 +279,15 @@ export function createTimelineComposer(
 
   const submissionBlockedReason = () =>
     props.composerBlockedReason ??
-    (hasPendingSyncElicitation()
-      ? tr("Answer or skip the pending question above before sending a new message.")
-      : draftRepository().needsReconnect
-        ? tr(
-            "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task.",
-          )
-        : null);
+    (props.thread?.status === "awaiting_permission"
+      ? tr("Resolve the pending permission before sending.")
+      : hasPendingSyncElicitation()
+        ? tr("Answer or skip the pending question above before sending a new message.")
+        : draftRepository().needsReconnect
+          ? tr(
+              "Reconnect this repository in Settings to continue this worker, or use /btw or /ask to start a new task.",
+            )
+          : null);
 
   const canAttach = () =>
     !!props.thread &&
@@ -317,6 +319,7 @@ export function createTimelineComposer(
     ),
   );
   const sendWithAttachments = (text: string) => {
+    if (promptBlocked()) return false;
     const items = attachments.items();
     const target = replyTarget();
     const sent = target
@@ -329,9 +332,23 @@ export function createTimelineComposer(
     if (items.length && !props.newChat) attachments.clear();
     return true;
   };
-  // Coordinator は実行中も割り込み可能。Chat では応答待ちの間も下書きは編集できる。
-  const chatBusy = () =>
-    isChat() && (props.newChat ? props.startingChat : props.turnPending || isTurnActive());
+  const queued = () => props.thread?.queuedPrompt;
+  const waiting = () => props.thread?.status === "queued" || isTurnActive();
+  const queueMode = () =>
+    waiting() && (props.thread?.role !== "coordinator" || props.activeTurn?.triggerKind === "user");
+  const hasOtherDraft = () => !!draft() || attachments.hasEntries() || !!replyTarget();
+  const promptBlocked = () => !!props.startingChat || !!props.turnPending || !!queued();
+  const editQueued = () => {
+    const prompt = queued();
+    if (!prompt || hasOtherDraft()) return;
+    // 応答前にスレッドを切り替えても、取り出した本文を元の下書きに残す。
+    // サーバーで取消が確定するまで予約ピルが再送を防ぐ。
+    if (!props.onClearQueuedPrompt?.(prompt)) return;
+    setDraft(prompt.text);
+    setReplyId(prompt.targetWorkRequestId ?? undefined);
+    if (prompt.attachments) attachments.restore(prompt.attachments);
+    queueMicrotask(() => composerTextarea?.focus());
+  };
 
   const submitPrompt = () => {
     const text = draft().trim();
@@ -346,7 +363,6 @@ export function createTimelineComposer(
       return;
     }
     if (isChat()) {
-      if (chatBusy()) return;
       if (!sendWithAttachments(text)) return;
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
@@ -545,6 +561,67 @@ export function createTimelineComposer(
             />
           )}
         </Show>
+        <Show when={canControlThread() && queued()} keyed>
+          {(prompt) => (
+            <div
+              data-queued-next-prompt="true"
+              class="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-2 px-2 text-xs"
+            >
+              <Badge tone="accent">{tr("Queued next")}</Badge>
+              <span class="min-w-0 flex-1 truncate" title={prompt.text}>
+                {prompt.text}
+              </span>
+              <Show when={prompt.attachments?.length}>
+                {(count) => <span>{tr("{p0} attachments", { p0: count() })}</span>}
+              </Show>
+              <Show when={prompt.targetWorkRequestId}>
+                {(id) => (
+                  <span class="truncate">
+                    ↩ {props.activity.requests?.all.find((r) => r.id === id())?.title ?? id()}
+                  </span>
+                )}
+              </Show>
+              <Show
+                when={
+                  !waiting() ||
+                  (prompt.phase === "held" &&
+                    props.thread?.role === "coordinator" &&
+                    props.activeTurn &&
+                    props.activeTurn.triggerKind !== "user")
+                }
+              >
+                <Button
+                  size="sm"
+                  disabled={!props.isConnected || !!submissionBlockedReason() || props.turnPending}
+                  onClick={() => props.onSendQueuedPrompt?.(prompt)}
+                >
+                  {tr("Send now")}
+                </Button>
+              </Show>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!props.isConnected || hasOtherDraft()}
+                title={
+                  hasOtherDraft()
+                    ? tr("Clear the draft before editing the queued message.")
+                    : undefined
+                }
+                onClick={editQueued}
+              >
+                {tr("Edit")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!props.isConnected}
+                onClick={() => props.onClearQueuedPrompt?.(prompt)}
+              >
+                {tr("Cancel queued prompt")}
+              </Button>
+            </div>
+          )}
+        </Show>
         <div class="ap-composer" hidden={!canControlThread()}>
           <Show when={hostLabel()}>
             {(host) => (
@@ -731,13 +808,15 @@ export function createTimelineComposer(
                 type="button"
                 class="ap-send"
                 aria-label={tr("Send")}
-                title={tr("Send (Enter) · New line (Shift + Enter)")}
+                data-send-mode={queueMode() ? "queue" : "send"}
+                title={
+                  queueMode() ? tr("Send next") : tr("Send (Enter) · New line (Shift + Enter)")
+                }
                 disabled={
                   !props.thread ||
                   !props.isConnected ||
                   !!submissionBlockedReason() ||
-                  !!props.startingChat ||
-                  !!chatBusy() ||
+                  (promptBlocked() && (isChat() || draftRepository().parsed.kind === "prompt")) ||
                   attachments.busy() ||
                   (!hasDraftText() && !attachments.items().length)
                 }
