@@ -824,25 +824,56 @@ export function queuePlanIntegrationTrain(
   }
 
   const baseSha = members[0]?.baseSha ?? observed ?? null;
-  // Avoid duplicate in-flight or already-matching passed train for the same member runs
-  const memberSignature = members
-    .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
-    .join("|");
-  for (const train of Object.values(workingState.integrationTrains)) {
-    if (
-      train.projectId === projectId &&
-      train.planId === plan.id &&
-      train.targetNodeId === targetNodeId &&
-      (auditNode || (train.baseSha === baseSha && train.specHash === spec?.specHash)) &&
-      (train.status === "queued" || train.status === "running" || train.status === "passed")
-    ) {
-      const sig = train.members
-        .map((m) => `${m.threadId}:${m.verificationRunId ?? m.checkpointRef}`)
-        .join("|");
-      if (sig === memberSignature) {
-        return workingState;
-      }
+  const existing = Object.values(workingState.integrationTrains).filter(
+    (t) => t.projectId === projectId && t.planId === plan.id && t.targetNodeId === targetNodeId,
+  );
+  // 再読込でノードの順序が変わっても同じ検証・チェックポイントの組は再投入しない。
+  const matching = existing.filter(
+    (t) =>
+      t.members.length === members.length &&
+      members.every((m) =>
+        t.members.some(
+          (other) =>
+            other.threadId === m.threadId &&
+            other.verificationRunId === m.verificationRunId &&
+            other.checkpointRef === m.checkpointRef,
+        ),
+      ) &&
+      (auditNode ||
+        t.status === "adopted" ||
+        (t.baseSha === baseSha && t.specHash === spec?.specHash)),
+  );
+  if (
+    matching.some(
+      (t) =>
+        (t.status === "passed" && (auditNode || t.adoptable)) ||
+        (!auditNode && t.status === "adopted"),
+    )
+  )
+    return workingState;
+
+  const trainEvents: DomainEvent[] = [];
+  if (!auditNode) {
+    // 旧版で completed のまま残った Plan も、現在のメンバー全員の承認が揃えば再開する。
+    if (plan.status === "completed") {
+      const first = nodeById.get(deps[0] ?? "");
+      if (first) trainEvents.push(reviewNodeUpdate(ctx, projectId, first, "running"));
     }
+    for (const old of existing) {
+      const pending = findPendingDecisionBySourceRef(workingState, "adopt", old.id);
+      if (pending)
+        emitInvalidateDecision(
+          ctx,
+          pending,
+          "superseded",
+          "superseded_by_reverification",
+          trainEvents,
+        );
+    }
+  }
+  if (matching.some((t) => t.status === "queued" || t.status === "running")) {
+    events.push(...trainEvents);
+    return applyEventsToState(workingState, trainEvents);
   }
 
   const trainId = ctx.nextId();
@@ -869,20 +900,18 @@ export function queuePlanIntegrationTrain(
     updatedAt: ctx.now,
   };
 
-  const trainEvents: DomainEvent[] = [
-    {
-      eventId: ctx.nextId(),
-      projectId,
-      repoId,
-      aggregateKind: "verification",
-      aggregateId: trainId,
-      eventType: "IntegrationTrainUpdated",
-      eventVersion: 1,
-      commandId: ctx.commandId,
-      createdAt: ctx.now,
-      payload: { train },
-    },
-  ];
+  trainEvents.push({
+    eventId: ctx.nextId(),
+    projectId,
+    repoId,
+    aggregateKind: "verification",
+    aggregateId: trainId,
+    eventType: "IntegrationTrainUpdated",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: { train },
+  });
   if (auditNode)
     trainEvents.push({
       eventId: ctx.nextId(),
@@ -1311,7 +1340,7 @@ export function maybeFinalizePlan(
   const plan = workingState.executionPlans[planId];
   const nodes = workingState.executionPlanNodes[planId] ?? [];
   const automatic = isAutoIntegrationPlan(nodes);
-  if (automatic && plan?.status === "running") {
+  if (automatic && (plan?.status === "running" || plan?.status === "completed")) {
     const invalidations: DomainEvent[] = [];
     for (const node of nodes) {
       if (node.stage !== "implement" || !node.assignedThreadId || node.status === "cancelled")
@@ -1349,7 +1378,7 @@ export function maybeFinalizePlan(
   }
 
   if (automatic) {
-    return plan.status === "running"
+    return plan.status === "running" || plan.status === "completed"
       ? queuePlanIntegrationTrain(workingState, ctx, projectId, plan, null, events, outboxEffects)
       : workingState;
   }

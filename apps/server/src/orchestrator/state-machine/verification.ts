@@ -22,13 +22,14 @@ import {
   findPlanNode,
   getRepoVerificationSpec,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
   isIntegrationTrainRun,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { isAutoIntegrationPlan } from "../execution-plan.js";
 import { isThreadAdopted, maybeEmitArenaReadyEvent } from "./adoption.js";
-import { generatedAudit } from "./review-baton.js";
+import { generatedAudit, reviewNodeUpdate } from "./review-baton.js";
 import { findPrimaryCoordinatorThread } from "./state-helpers.js";
 import { countPendingInboxForThread, findCoalescableInboxIds } from "./subscriptions.js";
 import type { DecisionContext, OrchestratorState } from "./types.js";
@@ -296,6 +297,57 @@ export function cancelIntegrationTrain(
   });
 }
 
+// 採用判断の threadId は先頭の Worker だけを指す。全メンバーから失効できるようにする。
+export function invalidateAutoIntegrationForMember(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  threadId: string,
+  reason: string,
+  events: DomainEvent[],
+) {
+  const thread = state.threads[threadId];
+  const node = findPlanNode(state, thread?.planId, thread?.planNodeId);
+  if (
+    node?.stage !== "implement" ||
+    node.assignedThreadId !== threadId ||
+    !isAutoIntegrationPlan(state.executionPlanNodes[node.planId] ?? [])
+  )
+    return;
+  const plan = state.executionPlans[node.planId];
+  if (!plan || plan.status === "cancelled") return;
+  let reopen = false;
+  for (const train of Object.values(state.integrationTrains)) {
+    if (
+      train.planId !== plan.id ||
+      train.targetNodeId != null ||
+      !train.members.some((m) => m.threadId === threadId)
+    )
+      continue;
+    if (train.status === "queued" || train.status === "running") {
+      cancelIntegrationTrain(state, ctx, train, reason, events);
+    } else if (train.status === "passed") {
+      const pending = findPendingDecisionBySourceRef(state, "adopt", train.id);
+      if (!pending) continue;
+      emitInvalidateDecision(ctx, pending, "superseded", reason, events);
+    } else continue;
+    reopen = plan.status === "completed";
+  }
+  // 新ターン中に兄弟が承認されても旧チェックポイントを統合しない。
+  const updating =
+    (reason === "new_turn_started" || reason === "worker_steered") &&
+    node.status === "verified" &&
+    (plan.status === "running" || reopen);
+  if (reopen || updating)
+    events.push(
+      reviewNodeUpdate(
+        ctx,
+        plan.projectId,
+        updating ? { ...node, status: "running" } : node,
+        reopen ? "running" : undefined,
+      ),
+    );
+}
+
 export function invalidateAffectedIntegrationTrainsForThread(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -303,8 +355,12 @@ export function invalidateAffectedIntegrationTrainsForThread(
   reason: string,
   events: DomainEvent[],
 ): void {
+  invalidateAutoIntegrationForMember(state, ctx, threadId, reason, events);
   for (const train of Object.values(state.integrationTrains)) {
-    if (train.status !== "queued" && train.status !== "running") {
+    if (
+      isAutoIntegrationTrain(state, train) ||
+      (train.status !== "queued" && train.status !== "running")
+    ) {
       continue;
     }
     if (!train.members.some((m) => m.threadId === threadId)) {

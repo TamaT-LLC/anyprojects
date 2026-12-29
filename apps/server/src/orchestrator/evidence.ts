@@ -259,6 +259,16 @@ export function emitInvalidateDecision(
   reason: string,
   events: DomainEvent[],
 ): void {
+  // Train の先頭 Worker はメンバー経由とスレッド経由の両方で同じ採用判断に到達する。
+  if (
+    decision.kind === "adopt" &&
+    decision.reason === "integration_train_passed" &&
+    events.some(
+      (event) =>
+        event.eventType === "DecisionInvalidated" && event.payload.decisionId === decision.id,
+    )
+  )
+    return;
   events.push({
     eventId: ctx.nextId(),
     projectId: decision.projectId ?? CHAT_SCOPE,

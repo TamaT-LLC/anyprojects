@@ -106,7 +106,8 @@ async function executeIntegrationTrainRun(
   for (const threadId of threadIds) {
     const thread = state.threads[threadId];
     const existingMember = existingTrain.members.find((m) => m.threadId === threadId);
-    if (!thread || (!thread.latestCheckpointRef && !existingTrain.planId)) {
+    const fromPlan = existingTrain.planId != null;
+    if (!thread || (!thread.latestCheckpointRef && !fromPlan)) {
       await runtime.commandQueue
         .enqueue({
           source: "runtime",
@@ -137,7 +138,7 @@ async function executeIntegrationTrainRun(
       thread.planId && thread.planNodeId
         ? state.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
         : undefined;
-    const pinnedId = existingTrain.planId && existingMember?.verificationRunId;
+    const pinnedId = fromPlan ? existingMember?.verificationRunId : null;
     const verificationRun = pinnedId
       ? (runtime.mainDb.getVerificationRun(pinnedId) ?? state.verificationRuns[pinnedId])
       : resolveVerificationGateContext(
@@ -146,7 +147,7 @@ async function executeIntegrationTrainRun(
           repoId,
           existingMember?.verificationRunId ?? planNode?.verifiedRunId ?? null,
         ).verificationRun;
-    const checkpointRef = existingTrain.planId
+    const checkpointRef = fromPlan
       ? (existingMember?.checkpointRef ??
         verificationRun?.checkpointRef ??
         thread.latestCheckpointRef)

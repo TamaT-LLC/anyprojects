@@ -44,7 +44,10 @@ import {
   recordBackgroundProgress,
 } from "./turn-attention.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
-import { resolvePlanVerificationPayloadExtras } from "./verification.js";
+import {
+  invalidateAutoIntegrationForMember,
+  resolvePlanVerificationPayloadExtras,
+} from "./verification.js";
 
 export function decideCancelOrInterruptTurn(
   state: OrchestratorState,
@@ -500,6 +503,8 @@ export function decideCompleteTurn(
       endedAt: ctx.now,
     },
   });
+  if (command.endCheckpointRef && command.endCheckpointRef !== thread?.latestCheckpointRef)
+    invalidateAutoIntegrationForMember(state, ctx, turn.threadId, "checkpoint_changed", events);
   const handedOver = maybeEmitPendingFailoverHandover(
     state,
     ctx,
@@ -828,6 +833,11 @@ export function decideFailTurn(
       endedAt: ctx.now,
     },
   });
+  if (
+    command.endCheckpointRef &&
+    command.endCheckpointRef !== state.threads[turn.threadId]?.latestCheckpointRef
+  )
+    invalidateAutoIntegrationForMember(state, ctx, turn.threadId, "checkpoint_changed", events);
   const audit = runningGeneratedAudit(state, turn.threadId);
   if (audit) stopUnfinishedReview(state, ctx, audit, "turn_failed", events);
   if (nextThreadStatus !== "archived") {

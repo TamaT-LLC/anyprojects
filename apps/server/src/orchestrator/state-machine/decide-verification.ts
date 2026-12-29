@@ -46,6 +46,7 @@ import {
   cancelIntegrationTrain,
   emitVerificationInterrupted,
   hasNewerVerificationRunForThread,
+  invalidateAutoIntegrationForMember,
   invalidatePendingVerificationApprovals,
   queueBaseReverification,
   requeueOrSettleSpecChangedVerification,
@@ -381,6 +382,13 @@ export function decideRunVerification(
     createdAt: ctx.now,
     payload: { run },
   });
+  invalidateAutoIntegrationForMember(
+    state,
+    ctx,
+    thread.id,
+    "manual_verification_requested",
+    events,
+  );
   invalidatePendingVerificationApprovals(
     state,
     ctx,
@@ -591,6 +599,14 @@ export function decideRecordVerificationStarted(
     );
   }
   const startedAt = command.startedAt ?? ctx.now;
+  if (!isIntegrationTrainRun(existing))
+    invalidateAutoIntegrationForMember(
+      state,
+      ctx,
+      existing.threadId,
+      "verification_started",
+      events,
+    );
   if (command.manualCheckpointCaptured && command.checkpointRef) {
     events.push({
       eventId: ctx.nextId(),

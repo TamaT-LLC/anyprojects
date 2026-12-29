@@ -74,6 +74,7 @@ import {
 } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
+  invalidateAutoIntegrationForMember,
   maybeEnqueueDeferredWorkerFinished,
   queueBaseReverification,
   requeueOrSettleSpecChangedVerification,
@@ -117,14 +118,18 @@ export function decideRecordVerificationResult(
     throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
   }
 
+  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+  const generated = generatedAudit(state, planNode);
   const testDelta = command.testDelta ?? existing.testDelta;
+  const outOfScopePaths =
+    generated && planNode?.assignedThreadId === thread.id ? testDelta.outOfScopePaths : undefined;
   const mergedTreeHash =
     command.mergedTreeHash !== undefined ? command.mergedTreeHash : existing.mergedTreeHash;
   const adoptable =
     command.status === "passed" &&
     existing.requestedScope === "full_adoptable" &&
     mergedTreeHash !== null &&
-    !testDelta.outOfScopePaths?.length &&
+    !outOfScopePaths?.length &&
     !testDelta.upstreamLockedTestsTouched;
   const endedAt = command.endedAt ?? ctx.now;
   const recordedRun: VerificationRun = {
@@ -264,15 +269,9 @@ export function decideRecordVerificationResult(
     );
     return finalizeDecision(state, events, outboxEffects);
   }
+  invalidateAutoIntegrationForMember(state, ctx, thread.id, "verification_updated", events);
   const effectiveTrust = resolveThreadTrustLevel(state, thread.id, recordedRun.turnId);
-  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
-
-  const generated = generatedAudit(state, planNode);
-  if (
-    planNode?.stage === "implement" &&
-    planNode.assignedThreadId === thread.id &&
-    recordedRun.testDelta.outOfScopePaths?.length
-  ) {
+  if (planNode && generated && outOfScopePaths?.length) {
     stopReview(
       state,
       ctx,
@@ -281,7 +280,7 @@ export function decideRecordVerificationResult(
       recordedRun,
       "scope_violation",
       events,
-      recordedRun.testDelta.outOfScopePaths.join(", "),
+      outOfScopePaths.join(", "),
     );
     return finalizeDecision(state, events, outboxEffects);
   }

@@ -362,7 +362,7 @@ export function validateExecutionPlanSpec(
     if (!scopeHints)
       return fail(
         "INVALID_PLAN_SPEC",
-        `Invalid scopeHints for "${nodeId}" (no traversal or controls, maximum 512 characters).`,
+        `Invalid scopeHints for "${nodeId}" (no traversal or controls, up to 16 patterns of 256 characters and 24 segments each).`,
       );
     resolvedNodes.push({
       raw: rawNode,
@@ -550,24 +550,29 @@ export function validateExecutionPlanSpec(
 
   for (const repoId of usedRepoIds) {
     const shards = resolvedNodes.filter((n) => n.repoId === repoId && n.raw.stage === "implement");
-    const hasReview = shards.some((n) => n.raw.review != null);
+    if (!shards.some((n) => n.raw.review != null)) continue;
+    const coveringFanIn = resolvedNodes.some(
+      (n) =>
+        n.repoId === repoId &&
+        n.raw.stage === "audit" &&
+        n.dependsOn.length > 1 &&
+        shards.every((shard) => n.dependsOn.includes(shard.nodeId)),
+    );
+    const unreviewed = shards.find((n) => n.raw.review == null);
+    if (unreviewed && !coveringFanIn)
+      return fail(
+        "INVALID_PLAN_SPEC",
+        `All implement nodes in repository "${repoId}" require review without a covering fan-in audit (missing on "${unreviewed.nodeId}").`,
+      );
     for (const [i, a] of shards.entries()) {
       for (const b of shards.slice(i + 1)) {
         if (ancestors.get(a.nodeId)?.has(b.nodeId) || ancestors.get(b.nodeId)?.has(a.nodeId))
           continue;
-        if (hasReview && (!a.scopeHints.length || !b.scopeHints.length)) {
-          const covered = resolvedNodes.some(
-            (n) =>
-              n.raw.stage === "audit" &&
-              n.dependsOn.includes(a.nodeId) &&
-              n.dependsOn.includes(b.nodeId),
+        if ((a.raw.review || b.raw.review) && (!a.scopeHints.length || !b.scopeHints.length))
+          return fail(
+            "INVALID_PLAN_SPEC",
+            `Parallel implement nodes "${a.nodeId}" and "${b.nodeId}" require non-empty scopeHints.`,
           );
-          if (!covered || a.raw.review || b.raw.review)
-            return fail(
-              "INVALID_PLAN_SPEC",
-              `Parallel implement nodes "${a.nodeId}" and "${b.nodeId}" require non-empty scopeHints.`,
-            );
-        }
         for (const left of a.scopeHints) {
           for (const right of b.scopeHints) {
             if (scopeHintsIntersect(left, right))
@@ -677,10 +682,13 @@ export function areAllActivePlanNodesVerified(nodes: readonly ExecutionPlanNode[
 
 export function isAutoIntegrationPlan(nodes: readonly ExecutionPlanNode[]): boolean {
   const active = nodes.filter((n) => n.status !== "cancelled");
+  const shards = active.filter((n) => n.stage === "implement");
   return (
     !isMultiRepoExecutionPlan(active) &&
-    active.filter((n) => n.stage === "implement").length >= 2 &&
-    active.some((n) => n.synthesizedForNodeId != null) &&
+    shards.length >= 2 &&
+    shards.every((shard) =>
+      active.some((n) => n.stage === "audit" && n.synthesizedForNodeId === shard.nodeId),
+    ) &&
     !active.some((n) => n.stage === "audit" && n.dependsOn.length > 1)
   );
 }

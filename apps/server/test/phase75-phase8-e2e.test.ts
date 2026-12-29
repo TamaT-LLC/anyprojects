@@ -1042,7 +1042,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
     expect(result).toMatchObject({ ok: true, testDelta: { outOfScopePaths: ["README.md"] } });
   });
 
-  it.each(["統合", "逸脱", "再監査"] as const)(
+  it.each(["統合", "逸脱", "再監査", "再編集"] as const)(
     "Swarm 自動合流で契約を継承しシャードの変更だけを検査する（%s）",
     async (mode) => {
       const dataDir = makeShortTempDir("ap78-swarm-");
@@ -1229,6 +1229,30 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         expect(Object.values(state().decisions).filter((d) => d.kind === "adopt")).toHaveLength(1);
         expect(Object.values(state().reviewVerdicts)).toHaveLength(mode === "再監査" ? 3 : 2);
         expect(inbox().filter((i) => i.kind === "worker_finished")).toHaveLength(1);
+        if (mode === "再編集") {
+          const second = train?.members[1];
+          if (!second) throw new Error("2番目のシャードがありません");
+          expect(
+            (
+              await client.sendCommand("edit-b", {
+                type: "SendPrompt",
+                projectId,
+                threadId: second.threadId,
+                text: "EDIT_FILE:b/updated.js=updated",
+              })
+            ).t,
+          ).toBe("command.ack");
+          expect(state().decisions[decision.id]?.status).toBe("superseded");
+          expect(state().executionPlans[planId]?.status).toBe("running");
+          decision = await waitFor(pending, 20_000, "再編集後の統合");
+          expect(decision.kind).toBe("adopt");
+          expect(decision.sourceRefId).not.toBe(train?.id);
+          expect(
+            state().integrationTrains[decision.sourceRefId]?.members[1]?.checkpointRef,
+          ).not.toBe(second.checkpointRef);
+          expect(Object.values(state().reviewVerdicts)).toHaveLength(3);
+          expect(inbox().filter((i) => i.kind === "worker_finished")).toHaveLength(2);
+        }
         if (mode === "統合" && train) {
           writeFileSync(join(repoPath, "upstream.txt"), "新しい Base");
           runGit(repoPath, ["add", "upstream.txt"]);
@@ -1278,6 +1302,8 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
         ).toBe("command.ack");
         expect(readFileSync(join(repoPath, "a/x.js"), "utf8")).toBe("alpha");
         expect(readFileSync(join(repoPath, "b/y.js"), "utf8")).toBe("beta");
+        if (mode === "再編集")
+          expect(readFileSync(join(repoPath, "b/updated.js"), "utf8")).toBe("updated");
         expect(readFileSync(join(repoPath, "packages/contracts/foo.ts"), "utf8")).toContain(
           "shared",
         );
@@ -1362,6 +1388,8 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
             stage: "implement",
             repoId: "repo-801",
             title: "Feature A",
+            // 従来の手動 fan-in ではスコープは助言。重複と宣言外の実変更を許容する。
+            scopeHints: ["shared"],
             prompt: "EDIT_FILE:feature-a.txt=alpha",
           },
           {
@@ -1369,6 +1397,7 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
             stage: "implement",
             repoId: "repo-801",
             title: "Feature B",
+            scopeHints: ["shared"],
             prompt: "EDIT_FILE:feature-b.txt=beta",
           },
           {

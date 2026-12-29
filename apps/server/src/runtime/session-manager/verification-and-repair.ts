@@ -1,6 +1,7 @@
 import { normalizeBranchName } from "../../git/worktree.js";
 import { isAutoIntegrationTrain, resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../../orchestrator/routing-recommendations.js";
+import { generatedAudit } from "../../orchestrator/state-machine/review-baton.js";
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import { composeDecisionResolutionPreamble } from "../../prompt/composer.js";
 import type { ApprovedVerificationSnapshot } from "../../verification/runner.js";
@@ -347,7 +348,8 @@ async function executeVerificationRun(
       : undefined;
   // implement の祖先は単親の鎖。承認した run の参照だけを古い順で使う。
   const scopeParentRefs: string[] = [];
-  if (planNode?.stage === "implement" && planNode.scopeHints.length) {
+  const scopeHints = generatedAudit(state, planNode) ? planNode?.scopeHints : undefined;
+  if (planNode && scopeHints?.length) {
     const nodes = state.executionPlanNodes[planNode.planId] ?? [];
     let parentId = planNode.dependsOn[0];
     while (parentId) {
@@ -446,9 +448,7 @@ async function executeVerificationRun(
       spec,
       requestedScope,
       planStage: planNode?.stage ?? null,
-      ...(planNode?.stage === "implement" && planNode.scopeHints.length
-        ? { scopeHints: planNode.scopeHints, scopeParentRefs }
-        : {}),
+      ...(scopeHints?.length ? { scopeHints, scopeParentRefs } : {}),
       trustLevel,
       ...(effectiveProofMode !== undefined ? { proofMode: effectiveProofMode } : {}),
       ...(effectiveReproCommandIds !== undefined

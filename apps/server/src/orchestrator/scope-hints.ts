@@ -1,15 +1,21 @@
+const MAX_SCOPE_HINTS_PER_NODE = 16;
+const MAX_SCOPE_PATTERN_LENGTH = 256;
+const MAX_SCOPE_SEGMENTS = 24;
+
 // スコープ宣言の正規化は登録時と旧 Plan の実行時で共有する。Git の実パスは加工しない。
 export function normalizeScopeHints(hints: readonly string[]): string[] | null {
+  if (!Array.isArray(hints) || hints.length > MAX_SCOPE_HINTS_PER_NODE) return null;
   const normalized = new Set<string>();
   for (const hint of hints) {
-    if (typeof hint !== "string" || hint.length > 512 || /\p{Cc}/u.test(hint)) return null;
+    if (typeof hint !== "string" || hint.length > MAX_SCOPE_PATTERN_LENGTH || /\p{Cc}/u.test(hint))
+      return null;
     const path = hint.trim().replaceAll("\\", "/");
     const parts = path.split("/").filter((p) => p && p !== ".");
     if (parts.includes("..")) return null;
     if (!parts.length) continue;
     if (path.endsWith("/")) parts.push("**");
     const pattern = parts.join("/");
-    if (pattern.length > 512) return null;
+    if (parts.length > MAX_SCOPE_SEGMENTS || pattern.length > MAX_SCOPE_PATTERN_LENGTH) return null;
     normalized.add(pattern);
   }
   return [...normalized];
@@ -20,7 +26,8 @@ type Edge = readonly [label: string, to: number];
 type Machine = Edge[][];
 function compile(pattern: string): Machine {
   const states: Machine = [];
-  for (const token of pattern.match(/\*\*\/?|./gsu) ?? []) {
+  // セグメント先頭の **/ だけが区切りごと省略できる。a**/b の / は必須。
+  for (const token of pattern.match(/(?<![^/])\*\*\/|\*\*|./gsu) ?? []) {
     const i = states.length;
     if (token === "**/") {
       states.push(

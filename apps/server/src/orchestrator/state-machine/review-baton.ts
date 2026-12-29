@@ -150,7 +150,7 @@ export function stopReview(
   state: OrchestratorState,
   ctx: DecisionContext,
   parent: ExecutionPlanNode,
-  audit: ExecutionPlanNode | undefined,
+  audit: ExecutionPlanNode,
   run: VerificationRun | null,
   reason: string,
   events: DomainEvent[],
@@ -168,26 +168,18 @@ export function stopReview(
     emitInvalidateDecision(ctx, old, "superseded", reason, events);
   }
   events.push(
+    reviewNodeUpdate(ctx, projectId, { ...parent, status: "blocked" }),
     reviewNodeUpdate(
       ctx,
       projectId,
-      { ...parent, status: "blocked" },
-      audit ? undefined : "blocked",
+      { ...audit, status: "blocked", assignedThreadId: null },
+      "blocked",
     ),
   );
-  if (audit)
-    events.push(
-      reviewNodeUpdate(
-        ctx,
-        projectId,
-        { ...audit, status: "blocked", assignedThreadId: null },
-        "blocked",
-      ),
-    );
   if (findPendingDecisionsByThreadAndKind(state, thread.id, "repair_exhausted").length) return;
   const trustLevel =
     reason === "untrusted_thread" ||
-    (audit?.assignedThreadId &&
+    (audit.assignedThreadId &&
       resolveThreadTrustLevel(state, audit.assignedThreadId) === "untrusted")
       ? "untrusted"
       : resolveThreadTrustLevel(state, thread.id, run?.turnId);
@@ -196,14 +188,14 @@ export function stopReview(
     ctx,
     {
       ...halt,
-      sourceRefId: audit ? `${audit.planId}:${audit.nodeId}` : halt.sourceRefId,
+      sourceRefId: `${audit.planId}:${audit.nodeId}`,
       evidence: {
         ...halt.evidence,
         summary: typeof evidence === "string" ? evidence : (evidence?.summary ?? reason),
         ...(typeof evidence === "object" ? { reviewVerdictId: evidence.id } : {}),
       },
       options: halt.options.map((o) =>
-        audit && o.id === "steer"
+        o.id === "steer"
           ? {
               ...o,
               consequenceSummary: "Resume with manual guidance and reset the review repair budget",
@@ -220,7 +212,7 @@ export function stopReview(
     thread,
     trustLevel,
     "worker_failed",
-    `[review stopped] ${audit?.nodeId ?? parent.nodeId}: ${reason}${detail}`,
+    `[review stopped] ${audit.nodeId}: ${reason}${detail}`,
     events,
   );
 }
