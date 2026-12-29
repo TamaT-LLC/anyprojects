@@ -26,6 +26,7 @@ import {
 import { THREAD_LABEL } from "../src/project-activity.js";
 import { formatCommandFailureMessage } from "../src/store.js";
 import { buildUiMap } from "../src/ui-map.js";
+import { closeExplanation } from "../src/work-requests.js";
 
 it.each(["en", "ja"] as const)("perf の名前と用途を表示する (%s)", (lang) => {
   setLocalePreference(lang);
@@ -61,6 +62,30 @@ it.each(["en", "ja"] as const)("依頼の終了を妨げる項目と整理件数
   expect(t("Clear stopped PR watches ({p0})", { p0: 32 })).toBe(
     lang === "ja" ? "停止済みの単発監視を整理 (32)" : "Clear stopped PR watches (32)",
   );
+});
+
+it.each(["en", "ja"] as const)("依頼を閉じられない理由に内部 ID を表示しない (%s)", (lang) => {
+  setLocalePreference(lang);
+  const threadId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const turnId = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+  const closeBlockers = [
+    `worker_turn:${threadId}:${turnId}`,
+    `future_blocker:${threadId}:${turnId}`,
+    `constructor:${turnId}`,
+    threadId,
+  ];
+  const expected =
+    lang === "ja"
+      ? "まだ閉じられません。確認が必要な項目：稼働中の Worker · その他の未完了項目"
+      : "Cannot close yet: Active Worker · Other pending work";
+  expect(closeExplanation(closeBlockers)).toBe(expected);
+  expect(
+    formatCommandFailureMessage({
+      code: "INVALID_STATE",
+      message: closeBlockers.join(", "),
+      closeBlockers,
+    }),
+  ).toBe(expected);
 });
 
 afterEach(() => {

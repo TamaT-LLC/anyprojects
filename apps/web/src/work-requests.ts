@@ -32,6 +32,7 @@ const blockers = {
   decision: "Decision",
   arena: "Compare",
   worker: "Worker",
+  worker_turn: "Active Worker",
   plan: "Execution plan",
   verification: "Verifying",
   workspace_verification: "Verifying",
@@ -44,7 +45,7 @@ export function closeExplanation(reasons: readonly string[]) {
   const labels = reasons.map((reason) => {
     const kind = reason.split(":")[0] ?? "";
     const key = Object.hasOwn(blockers, kind) ? blockers[kind as keyof typeof blockers] : undefined;
-    return key ? tr(key) : reason;
+    return tr(key ?? "Other pending work");
   });
   return tr("Cannot close yet: {p0}", { p0: [...new Set(labels)].join(" · ") });
 }

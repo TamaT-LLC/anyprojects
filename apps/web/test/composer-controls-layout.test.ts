@@ -126,7 +126,8 @@ function FixtureApp() {
    id:"r"+i, projectId:baseProject.id,title:"Request "+i+"x".repeat(120),derivedStatus,
    subStatus:["pr_watch","verification","reply","closed","closed"][i],closedSinceLastUserPrompt:i===3,
    waits:i===0?[{kind:"pr_watch",repo:"test/app",prNumber:1}]:[],threadIds:i===0?["w"]:i===2?["resumed"]:[],closure:derivedStatus==="closed"?{closedBy:"user",closedAt:1}:null,arenaIds:[],
-   originMessageId:"origin",latestReportMessageId:"msg-1",planIds:[],updatedAt:100-i,canClose:i===2,closeBlockers:i===2?[]:["worker:w"],next:i===0?"Review":null
+   originMessageId:"origin",latestReportMessageId:"msg-1",planIds:[],updatedAt:100-i,canClose:i===2,
+   closeBlockers:i===2?[]:i===1?["worker_turn:w:turn","future_blocker:internal"]:["worker:w"],next:i===0?"Review":null
  })));
  const toggle=(id,close)=>setRequests(rs=>rs.map(r=>r.id===id?{...r,closure:close?{closedBy:"user",closedAt:1}:null,derivedStatus:close?"closed":"waiting_on_user",closedSinceLastUserPrompt:close,subStatus:close?"closed":"reply"}:r));
  const config={source:"github_pr",repo:"test/app",events:[],oneShot:{prNumber:42,expiresAt:1000}};
@@ -1009,6 +1010,13 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             '[...document.querySelectorAll("[data-request-id]")].map(el=>el.dataset.requestId)',
           );
         expect(await rows()).toEqual(["r2", "r1", "r0"]);
+        const blocked =
+          "まだ閉じられません。確認が必要な項目：稼働中の Worker · その他の未完了項目";
+        expect(
+          await chrome.evaluate(
+            'document.querySelector("[data-request-id=r1] [data-request-toggle]").title',
+          ),
+        ).toBe(blocked);
         await snap("requests-desktop");
         await chrome.evaluate(
           'window.__composerFixture.setPanels({left:true,right:true,panel:"diff"})',
@@ -1029,6 +1037,11 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             'document.querySelectorAll("dialog[open] [data-request-id]").length',
           ),
         ).toBe(5);
+        expect(
+          await chrome.evaluate(
+            'document.querySelector("dialog[open] [data-request-id=r1] .ap-help").textContent',
+          ),
+        ).toBe(blocked);
         await click("dialog [data-request-id=r2] [data-request-reply]");
         expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
           true,
