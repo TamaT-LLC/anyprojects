@@ -90,6 +90,8 @@ STATECHART_MISE_DATA_DIR="$HOME/.cache/anyprojects-statechart-mise/lean" pnpm ve
 | `EvidenceDecision.static_plan_acyclic_single_parent_and_bounded` | Primary 配下                 | `validateExecutionPlan` 通過プランは `1 ≤ nodes.length ≤ 8`・単一先行親 (`dependsOn.length ≤ 1`)・単一リポジトリ一致・深さ `≤ 3`・非巡回 (`¬ DependsPlus nodes x x`) を満たす |
 | `EvidenceDecision.review_fuel_decreases` | Primary 配下 | 差し戻しごとに残り回数が厳密に減り、却下した head が履歴に加わる |
 | `EvidenceDecision.review_stops_on_guard` | Primary 配下 | 未信頼、独立性欠如、検証面またはロック済みテストの変更、中断、実行中、却下済み head、残り 0 回のいずれでも即座に `none` を返す |
+| `EvidenceDecision.review_trace_bounded` | Primary 配下 | 人間の再開を含まない任意の列で、実際の自動差し戻し回数は初期予算以下となる。差し戻した head は重複せず、開始前の却下履歴とも重ならない。 |
+| `EvidenceDecision.review_increase_requires_human` | Primary 配下 | 回数が増えた任意の区間には必ず `full` の人間の再開が含まれる。ローカル所有者を `full` として扱い、`supervisor` は補充できない。 |
 | `EvidenceDecision.carry_requires_independent_approval` | Primary 配下 | Base 進行後の承認継承には head・仕様の一致、採用可能な再検証結果、信頼済みの独立承認、検証面とロック済みテストの不変が必要 |
 | `EvidenceDecision.contractPartial_never_adoptable`           | Auxiliary 監査                   | `computeAdoptable` は `contractPartial` スコープに対して常に `false` を返す                                                                |
 

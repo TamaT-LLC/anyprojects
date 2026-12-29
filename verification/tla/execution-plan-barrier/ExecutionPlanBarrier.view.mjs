@@ -27,7 +27,9 @@ export function state(v) {
   if (phase === "blocked") return "差し戻し停止・人間の判断待ち";
   if (phase === "verified") return "独立承認済み・採用待ち";
   if (phase === "base") return "Base 再検証中";
+  if (v.baton.deferredBase) return `監査中・Base 再検証待ち・残り ${fuel} 回`;
   if (phase === "audit") return `独立監査中・残り ${fuel} 回`;
+  if (phase === "steer") return "人間の指示による修正";
   if (phase === "repair") return `修正と再検証・残り ${fuel} 回`;
   if (v.planStatus === "awaiting_approval") {
     return "計画承認待ち";
@@ -68,6 +70,10 @@ export function step(action) {
   switch (action) {
     case "ApproveReviewedPlan":
       return "合成監査付き Plan 承認";
+    case "HumanSteerResetBaton":
+      return "人間の再開指示で残り回数を補充";
+    case "DeferBaseDuringAudit":
+      return "監査中の Base 進行";
     case "IndependentReject":
       return "差し戻し";
     case "RepairVerified":

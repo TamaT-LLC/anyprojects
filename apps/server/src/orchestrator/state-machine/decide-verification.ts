@@ -43,8 +43,8 @@ import {
   emitVerificationInterrupted,
   hasNewerVerificationRunForThread,
   invalidatePendingVerificationApprovals,
+  queueBaseReverification,
   requeueOrSettleSpecChangedVerification,
-  resolveInheritedProofExtras,
   resolvePlanVerificationPayloadExtras,
 } from "./verification.js";
 
@@ -295,10 +295,15 @@ export function decideRunVerification(
 
   const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
   const generated = generatedAudit(state, planNode);
-  if (generated && (planNode?.status === "ready" || generated.status === "blocked")) {
+  if (
+    generated &&
+    (planNode?.status === "ready" ||
+      generated.status === "blocked" ||
+      generated.status === "running")
+  ) {
     throw new OrchestratorError(
       "INVALID_STATE",
-      "Cannot replace a queued repair or resume a stopped audit through verification.",
+      "Cannot replace a queued repair, running audit or stopped audit through verification.",
     );
   }
   if (
@@ -466,7 +471,6 @@ export function decideObserveRepositoryBase(
     },
   });
 
-  const repoSpec = getRepoVerificationSpec(state, repo.id);
   const threadIds = Object.keys(state.threads).sort();
   for (const tid of threadIds) {
     const thread = state.threads[tid];
@@ -486,7 +490,7 @@ export function decideObserveRepositoryBase(
     const audit = generatedAudit(state, planNode);
     if (
       planNode?.stage === "contract" ||
-      (audit && (planNode?.status !== "verified" || audit.status === "blocked"))
+      (audit && (planNode?.status !== "verified" || audit.status !== "verified"))
     ) {
       continue;
     }
@@ -527,67 +531,15 @@ export function decideObserveRepositoryBase(
       emitInvalidateDecision(ctx, dec, "superseded", "base_advanced", events);
     }
 
-    const effectiveTrust = resolveThreadTrustLevel(state, tid, latestMatchingRun.turnId);
-    const qualifiesForAutoReverify =
-      repoSpec !== undefined &&
-      effectiveTrust === "trusted" &&
-      !latestMatchingRun.testDelta.verificationSurfaceTouched &&
-      latestMatchingRun.sandboxMode === "os_sandbox";
-
-    if (qualifiesForAutoReverify) {
-      const runId = ctx.nextId();
-      const planVerificationExtras = resolvePlanVerificationPayloadExtras(state, thread, planNode);
-      const inheritedProof = resolveInheritedProofExtras(planVerificationExtras, latestMatchingRun);
-      const newRun = buildQueuedVerificationRun({
-        id: runId,
-        projectId: command.projectId,
-        repoId: repo.id,
-        threadId: tid,
-        turnId: null,
-        checkpointRef: thread.latestCheckpointRef,
-        specHash: repoSpec.specHash,
-        requestedScope: "full_adoptable",
-        baseRef: command.baseRef,
-        baseTarget: "local",
-        ...(inheritedProof.proofMode !== undefined ? { proofMode: inheritedProof.proofMode } : {}),
-        ...(inheritedProof.reproCommandIds !== undefined
-          ? { reproCommandIds: inheritedProof.reproCommandIds }
-          : {}),
-        startedAt: ctx.now,
-      });
-      events.push({
-        eventId: ctx.nextId(),
-        projectId: command.projectId,
-        repoId: repo.id,
-        aggregateKind: "verification",
-        aggregateId: runId,
-        eventType: "VerificationQueued",
-        eventVersion: 1,
-        commandId: ctx.commandId,
-        createdAt: ctx.now,
-        payload: { run: newRun },
-      });
-      outboxEffects.push({
-        id: ctx.nextId(),
-        projectId: command.projectId,
-        effectType: "RUN_VERIFICATION",
-        idempotencyClass: "at-most-once",
-        payload: {
-          runId,
-          repoId: repo.id,
-          threadId: tid,
-          turnId: null,
-          checkpointRef: thread.latestCheckpointRef,
-          specHash: repoSpec.specHash,
-          requestedScope: "full_adoptable",
-          baseTarget: "local",
-          baseRef: command.baseRef,
-          captureManualCheckpoint: false,
-          ...planVerificationExtras,
-          ...inheritedProof,
-        },
-      });
-    }
+    queueBaseReverification(
+      state,
+      ctx,
+      thread,
+      latestMatchingRun,
+      events,
+      outboxEffects,
+      command.baseRef,
+    );
   }
   return finalizeDecision(state, events, outboxEffects);
 }

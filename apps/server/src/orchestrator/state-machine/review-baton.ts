@@ -2,11 +2,11 @@ import type {
   Decision,
   DomainEvent,
   ExecutionPlanNode,
-  OutboxEffect,
   ReviewVerdict,
   Thread,
   VerificationRun,
 } from "@anyprojects/contracts";
+import { OrchestratorError } from "../errors.js";
 import {
   buildRepairExhaustedDecision,
   emitInvalidateDecision,
@@ -18,13 +18,12 @@ import {
   isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
-import { applyEventsToState } from "./apply-events.js";
-import { decideSteerWorker } from "./decide-workers-and-tasks.js";
 import {
-  countRunningWorkers,
   findActiveTurnForThread,
+  findPrimaryCoordinatorThread,
   makeThreadStatusEvent,
 } from "./state-helpers.js";
+import { countPendingInboxForThread, findCoalescableInboxIds } from "./subscriptions.js";
 import type { DecisionContext, OrchestratorState } from "./types.js";
 
 export function hasManualFanIn(state: OrchestratorState, parent: ExecutionPlanNode) {
@@ -44,7 +43,7 @@ export function generatedAudit(state: OrchestratorState, parent: ExecutionPlanNo
   );
 }
 
-function nodeUpdate(
+export function reviewNodeUpdate(
   ctx: DecisionContext,
   projectId: string,
   node: ExecutionPlanNode,
@@ -79,7 +78,7 @@ export function reviewSafetyFailure(
   return null;
 }
 
-function repairFailure(
+export function repairFailure(
   state: OrchestratorState,
   thread: Thread,
   run: VerificationRun,
@@ -102,9 +101,10 @@ function repairFailure(
   )
     return "review_interrupted";
   if (
-    findPendingDecisionsByThreadAndKind(state, thread.id, "repair_exhausted").length ||
-    findActiveTurnForThread(state, thread.id) ||
-    hasInflightVerificationForThread(state, thread.id)
+    verdict.verdict === "request_changes" &&
+    (findPendingDecisionsByThreadAndKind(state, thread.id, "repair_exhausted").length ||
+      findActiveTurnForThread(state, thread.id) ||
+      hasInflightVerificationForThread(state, thread.id))
   )
     return "review_target_busy";
   if (
@@ -133,8 +133,8 @@ export function stopReview(
     emitInvalidateDecision(ctx, old, "superseded", reason, events);
   }
   events.push(
-    nodeUpdate(ctx, run.projectId, { ...parent, status: "blocked" }),
-    nodeUpdate(
+    reviewNodeUpdate(ctx, run.projectId, { ...parent, status: "blocked" }),
+    reviewNodeUpdate(
       ctx,
       run.projectId,
       { ...audit, status: "blocked", assignedThreadId: null },
@@ -142,14 +142,13 @@ export function stopReview(
     ),
   );
   if (findPendingDecisionsByThreadAndKind(state, thread.id, "repair_exhausted").length) return;
-  const halt = buildRepairExhaustedDecision(
-    state,
-    ctx,
-    thread,
-    run,
-    reason,
-    reason === "untrusted_thread" ? "untrusted" : resolveThreadTrustLevel(state, thread.id),
-  );
+  const trustLevel =
+    reason === "untrusted_thread" ||
+    (audit.assignedThreadId &&
+      resolveThreadTrustLevel(state, audit.assignedThreadId) === "untrusted")
+      ? "untrusted"
+      : resolveThreadTrustLevel(state, thread.id, run.turnId);
+  const halt = buildRepairExhaustedDecision(state, ctx, thread, run, reason, trustLevel);
   emitUpsertDecisionEvent(
     ctx,
     {
@@ -171,68 +170,38 @@ export function stopReview(
     },
     events,
   );
-}
-
-// ready の既存 Worker は新規 spawn せず、永続化済みの判定から同じ修正指示を復元する。
-export function launchReviewRepair(
-  state: OrchestratorState,
-  ctx: DecisionContext,
-  parent: ExecutionPlanNode,
-  events: DomainEvent[],
-  outboxEffects: OutboxEffect[],
-): OrchestratorState {
-  const audit = generatedAudit(state, parent);
-  const thread = parent.assignedThreadId && state.threads[parent.assignedThreadId];
-  const run = parent.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
-  const plan = state.executionPlans[parent.planId];
-  if (!thread || !run || !audit || audit.status !== "pending" || plan?.status !== "running")
-    return state;
-  const verdict = Object.values(state.reviewVerdicts).find(
-    (v) =>
-      v.reviewerThreadId === audit.assignedThreadId &&
-      v.verdict === "request_changes" &&
-      v.targetThreadId === thread.id &&
-      v.targetTreeHash === run.mergedTreeHash,
-  );
-  const follow: DomainEvent[] = [];
-  const reason = verdict && repairFailure(state, thread, run, verdict);
-  if (!verdict || reason) {
-    stopReview(state, ctx, parent, audit, run, reason ?? "review_target_changed", follow, verdict);
-  } else {
-    if (
-      countRunningWorkers(state, plan.projectId) >=
-      (state.projects[plan.projectId]?.maxConcurrentWorkers ?? 0)
-    )
-      return state;
-    const feedbackPrompt = [
-      "独立レビューの指摘を確認し、この作業範囲で修正して finish を呼んでください。",
-      verdict.summary,
-      ...verdict.findings.map(
-        (f) =>
-          `[${f.severity}] ${f.file ?? ""}${f.line != null ? `:${f.line}` : ""} ${f.message}${f.suggestion ? `\n提案: ${f.suggestion}` : ""}`,
-      ),
-    ].join("\n");
-    follow.push(
-      nodeUpdate(ctx, plan.projectId, { ...parent, status: "running" }),
-      nodeUpdate(ctx, plan.projectId, { ...audit, assignedThreadId: null }),
-    );
-    const repair = decideSteerWorker(
-      applyEventsToState(state, follow),
-      {
-        type: "SteerWorker",
-        projectId: plan.projectId,
-        workerThreadId: thread.id,
-        turnId: ctx.nextId(),
-        userMessageId: ctx.nextId(),
-        feedbackPrompt,
+  const coord = findPrimaryCoordinatorThread(state, run.projectId);
+  if (!coord) return;
+  const supersededItemIds = findCoalescableInboxIds(state, coord.id, "worker_failed", thread.id);
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: run.projectId,
+    repoId: null,
+    aggregateKind: "thread",
+    aggregateId: coord.id,
+    eventType: "InboxItemEnqueued",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      item: {
+        id: ctx.nextId(),
+        projectId: run.projectId,
+        threadId: coord.id,
+        kind: "worker_failed",
+        refId: thread.id,
+        refRev: thread.revision,
+        wakes: true,
+        trustLevel,
+        status: "pending",
+        deliveredTurnId: null,
+        createdSeq: 0,
+        summary: `[review stopped] ${audit.nodeId}: ${reason}`,
       },
-      ctx,
-    );
-    follow.push(...repair.events);
-    outboxEffects.push(...repair.outboxEffects);
-  }
-  events.push(...follow);
-  return applyEventsToState(state, follow);
+      supersededItemIds,
+      pendingCount: countPendingInboxForThread(state, coord.id, new Set(supersededItemIds)) + 1,
+    },
+  });
 }
 
 export function handleGeneratedReview(
@@ -241,15 +210,15 @@ export function handleGeneratedReview(
   audit: ExecutionPlanNode,
   verdict: ReviewVerdict,
   events: DomainEvent[],
-  outboxEffects: OutboxEffect[],
-): boolean {
+): "approved" | "stopped" | ExecutionPlanNode {
   const parent = findPlanNode(state, audit.planId, audit.synthesizedForNodeId);
   const thread = state.threads[verdict.targetThreadId];
   const run = parent?.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
-  if (!parent || !thread || !run || verdict.verdict === "comment") return true;
+  if (!parent || !thread || !run)
+    throw new OrchestratorError("INVALID_STATE", "Generated audit requires a verified parent.");
   const plan = state.executionPlans[audit.planId];
   const reason = repairFailure(state, thread, run, verdict);
-  if (verdict.verdict === "approve" && !reason) return false;
+  if (verdict.verdict === "approve" && !reason) return "approved";
   const rejected = audit.rejectedHeadTreeHashes ?? [];
   const remaining = audit.reviewRepairRemaining ?? 0;
   const stop =
@@ -270,7 +239,7 @@ export function handleGeneratedReview(
   };
   if (stop) {
     stopReview(state, ctx, parent, nextAudit, run, stop, events, verdict);
-    return true;
+    return "stopped";
   }
   // 判定の受領と燃料の予約を同じトランザクションに含める。実行中の ACP ターンは終了まで枠を占める。
   for (const old of findPendingDecisionsByThreadAndKind(state, thread.id, "adopt")) {
@@ -279,16 +248,15 @@ export function handleGeneratedReview(
   const ready = { ...parent, status: "ready" as const };
   events.push(
     makeThreadStatusEvent(ctx, run.projectId, verdict.reviewerThreadId, "completed"),
-    nodeUpdate(ctx, run.projectId, ready),
-    nodeUpdate(ctx, run.projectId, {
+    reviewNodeUpdate(ctx, run.projectId, ready),
+    reviewNodeUpdate(ctx, run.projectId, {
       ...nextAudit,
       status: "pending",
       verifiedRunId: null,
       reviewRepairRemaining: remaining - 1,
     }),
   );
-  launchReviewRepair(applyEventsToState(state, events), ctx, ready, events, outboxEffects);
-  return true;
+  return ready;
 }
 
 export function resetReviewBudget(
@@ -306,7 +274,7 @@ export function resetReviewBudget(
   )
     return;
   events.push(
-    nodeUpdate(ctx, decision.projectId, {
+    reviewNodeUpdate(ctx, decision.projectId, {
       ...audit,
       status: "pending",
       assignedThreadId: null,

@@ -23,7 +23,9 @@ import {
   findPlanNode,
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
+  hasInflightVerificationForThread,
   isIntegrationTrainRun,
+  isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { isMultiRepoExecutionPlan } from "../execution-plan.js";
@@ -33,17 +35,23 @@ import {
   collectCarriedOverCrossRepoAdoptedCommits,
   findLatestPassedVerificationRunForThread,
   launchReadyPlanNodes,
+  launchReviewRepair,
   maybeCompletePlanAndEmitCrossRepoAdopt,
   trainMatchesAuditParents,
 } from "./plan-execution.js";
-import { generatedAudit, handleGeneratedReview, hasManualFanIn } from "./review-baton.js";
+import {
+  generatedAudit,
+  handleGeneratedReview,
+  hasManualFanIn,
+  stopReview,
+} from "./review-baton.js";
 import {
   collectThreadFamilyHistory,
   emitRoutingOutcomeUpdate,
   findLatestRoutingOutcome,
 } from "./routing.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
-import { maybeEnqueueDeferredWorkerFinished } from "./verification.js";
+import { maybeEnqueueDeferredWorkerFinished, queueBaseReverification } from "./verification.js";
 
 export function decideRecordReviewVerdict(
   state: OrchestratorState,
@@ -71,9 +79,17 @@ export function decideRecordReviewVerdict(
   }
   const auditNode = findPlanNode(state, reviewerThread.planId, reviewerThread.planNodeId);
   const targetNode = findPlanNode(state, targetThread.planId, targetThread.planNodeId);
+  if (auditNode?.synthesizedForNodeId != null && command.verdict === "comment") {
+    throw new OrchestratorError(
+      "INVALID_STATE",
+      "Generated plan audit reviewers must submit 'approve' or 'request_changes' (not 'comment').",
+    );
+  }
+  const standalone = !reviewerThread.planId && !auditNode;
+  const targetAudit = generatedAudit(state, targetNode);
   // 明示した複数親監査は既存の IntegrationTrain の判定経路を通す。
   const generated =
-    auditNode && auditNode.dependsOn.length > 1 ? undefined : generatedAudit(state, targetNode);
+    standalone || (auditNode && auditNode.dependsOn.length > 1) ? undefined : targetAudit;
   if (
     (auditNode?.synthesizedForNodeId != null && !generated) ||
     (generated && (auditNode !== generated || !["running", "verified"].includes(generated.status)))
@@ -232,10 +248,23 @@ export function decideRecordReviewVerdict(
     }
   }
 
+  // 単発 reviewOf は実績だけを記録し、Plan の判定や採用判断を代行しない。
+  if (standalone && targetAudit) return finalizeDecision(state, events, outboxEffects);
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
     const currentPlan = state.executionPlans[reviewerThread.planId];
-    if (generated && handleGeneratedReview(state, ctx, generated, verdict, events, outboxEffects)) {
-      return finalizeDecision(state, events, outboxEffects);
+    if (generated) {
+      const outcome = handleGeneratedReview(state, ctx, generated, verdict, events);
+      if (outcome === "stopped") return finalizeDecision(state, events, outboxEffects);
+      if (outcome !== "approved") {
+        const nextState = launchReviewRepair(
+          applyEventsToState(state, events),
+          ctx,
+          outcome,
+          events,
+          outboxEffects,
+        );
+        return { events, outboxEffects, nextState };
+      }
     }
     if (command.verdict === "approve") {
       if (auditNode.status !== "verified") {
@@ -278,6 +307,33 @@ export function decideRecordReviewVerdict(
       });
     }
 
+    // 監査中の Base 進行は承認後に取り込む。古い候補では採用判断も完了通知も出さない。
+    if (generated && targetNode?.verifiedRunId && command.verdict === "approve") {
+      const run = state.verificationRuns[targetNode.verifiedRunId];
+      if (run && hasInflightVerificationForThread(state, targetThread.id))
+        return finalizeDecision(state, events, outboxEffects);
+      const observedBaseSha = run && state.repoBaseShaByRepoId[run.repoId];
+      if (
+        run?.baseSha &&
+        observedBaseSha &&
+        observedBaseSha !== run.baseSha &&
+        isLocalBaseRef(run.baseRef, run.baseTarget)
+      ) {
+        if (!queueBaseReverification(state, ctx, targetThread, run, events, outboxEffects)) {
+          stopReview(
+            state,
+            ctx,
+            targetNode,
+            generated,
+            run,
+            "review_base_reverification_unavailable",
+            events,
+            verdict,
+          );
+        }
+        return finalizeDecision(state, events, outboxEffects);
+      }
+    }
     let workingState = applyEventsToState(state, events);
     const planNodes = workingState.executionPlanNodes[reviewerThread.planId] ?? [];
     const multiRepo = isMultiRepoExecutionPlan(planNodes);

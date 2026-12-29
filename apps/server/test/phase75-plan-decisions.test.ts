@@ -4216,7 +4216,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     const review = (
       reviewerThreadId: string,
       version: string,
-      verdict: "request_changes" | "approve",
+      verdict: "request_changes" | "approve" | "comment",
     ) =>
       step({
         type: "RecordReviewVerdict",
@@ -4495,7 +4495,7 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       threadId: reviewer.threadId,
       turnId: reviewer.turnId,
     });
-    expect(Object.values(t.state.inboxItems)).toHaveLength(0);
+    if (t.audit()?.status !== "blocked") expect(Object.values(t.state.inboxItems)).toHaveLength(0);
     expect(Object.values(t.state.decisions).filter((d) => d.kind === "adopt")).toHaveLength(0);
     return result.outboxEffects.length ? result : end;
   }
@@ -4505,6 +4505,17 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
     expect(pending[0]).toMatchObject({ kind: "repair_exhausted", reason });
     expect(t.state.executionPlans[t.planId]?.status).toBe("blocked");
     expect(t.audit()?.status).toBe("blocked");
+    expect(Object.values(t.state.inboxItems)).toEqual([
+      expect.objectContaining({
+        kind: "worker_failed",
+        refId: t.targetThreadId,
+        threadId: "coord-1",
+        status: "pending",
+        wakes: true,
+        trustLevel: pending[0]?.trustLevel,
+        summary: expect.stringContaining(reason),
+      }),
+    ]);
     return must(pending[0], "停止");
   }
   function round(t: AuditFixture, version: string, next: string) {
@@ -4623,7 +4634,9 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
       });
     if (reason === "review_target_busy") t.send(t.targetThreadId);
     expect(t.review(t.threadId, "old", "request_changes").outboxEffects).toHaveLength(0);
-    halt(t, reason);
+    expect(halt(t, reason).trustLevel).toBe(
+      reason === "untrusted_thread" ? "untrusted" : "trusted",
+    );
   });
   it("差し戻しターン中断後は再送も Base 追従による自動再開もしない", () => {
     const t = setupRunningAudit(false, [], {});
@@ -4652,6 +4665,210 @@ describe("Phase 7.5 & 8 Orchestrator, Inbox Compression, MCP, and Recovery", () 
         .map((d) => d.kind),
     ).toEqual(["repair_exhausted"]);
     expect(t.advance("next")).toHaveLength(0);
+  });
+
+  it("監査中は手動検証を拒否し、承認後に最新の Base で一度だけ再検証して承認を引き継ぐ", () => {
+    const t = setupRunningAudit(false, [], {});
+    expect(t.advance("next")).toHaveLength(0);
+    expect(t.advance("newest")).toHaveLength(0);
+    expect(() =>
+      t.step({
+        type: "RunVerification",
+        projectId: t.projectId,
+        threadId: t.targetThreadId,
+      }),
+    ).toThrow(/running audit/);
+    t.reload();
+    const approval = t.review(t.threadId, "old", "approve");
+    const queued = findOutboxEffects(approval.outboxEffects, "RUN_VERIFICATION");
+    expect(queued).toHaveLength(1);
+    const { runId } = must(queued[0], "再検証").payload;
+    expect(t.audit()?.status).toBe("verified");
+    expect(Object.values(t.state.decisions).filter((d) => d.status === "pending")).toEqual([]);
+    expect(Object.values(t.state.inboxItems)).toEqual([]);
+    const verdict = must(Object.values(t.state.reviewVerdicts)[0], "判定");
+    const result = t.step({
+      type: "RecordVerificationResult",
+      projectId: t.projectId,
+      repoId: "repo-1",
+      runId,
+      threadId: t.targetThreadId,
+      status: "passed",
+      baseSha: "newest",
+      headTreeHash: "head-old",
+      mergedTreeHash: "merged-newest",
+      verifiedCommitSha: "sha-newest",
+      sandboxMode: "os_sandbox",
+      testDelta: EMPTY_TEST_DELTA_SUMMARY,
+    });
+    t.reload();
+    expect(result.outboxEffects).toHaveLength(0);
+    expect(t.pendingAdopt().evidence).toMatchObject({
+      reviewVerdictId: verdict.id,
+      verificationRunId: runId,
+      mergedTreeHash: "merged-newest",
+    });
+    expect(t.audit()).toMatchObject({ status: "verified", assignedThreadId: t.threadId });
+    expect(t.state.executionPlans[t.planId]?.status).toBe("completed");
+    expect(Object.values(t.state.inboxItems).map((i) => i.kind)).toEqual(["worker_finished"]);
+  });
+
+  it("既に親の再検証が走っていても承認は記録し、再検証を二重に予約しない", () => {
+    const t = setupRunningAudit(false, [], {});
+    const prior = must(Object.values(t.state.verificationRuns)[0], "検証");
+    // 更新前のデーモンが監査中に Base 追従を起動済みの状態を再現する。
+    Object.assign(t.state.verificationRuns, {
+      inflight: { ...prior, id: "inflight", status: "running", startedAt: prior.startedAt + 1 },
+    });
+    const res = t.review(t.threadId, "old", "approve");
+    expect(res.outboxEffects).toHaveLength(0);
+    expect(t.audit()?.status).toBe("verified");
+    expect(t.state.executionPlans[t.planId]?.status).toBe("running");
+    expect(Object.values(t.state.decisions).filter((d) => d.status === "pending")).toHaveLength(0);
+    expect(Object.values(t.state.inboxItems)).toHaveLength(0);
+  });
+
+  it.each(["pending", "ready"] as const)("合成監査が %s の間も Base 再検証を保留する", (status) => {
+    const t = setupRunningAudit(false, [], {});
+    Object.assign(must(t.audit(), "監査"), { status, assignedThreadId: null });
+    expect(t.advance("next")).toHaveLength(0);
+  });
+
+  it("監査中に Base が進んでも差し戻しを開始し、修正後の新 Base で再監査する", () => {
+    const t = setupRunningAudit(false, [], {});
+    expect(t.advance("next")).toHaveLength(0);
+    const repair = onlyStart(reject(t, "old"));
+    expect(repair.threadId).toBe(t.targetThreadId);
+    const audit = onlyStart(t.pass(t.complete(repair, "cp-B"), "B", "next"));
+    expect(audit.threadId).not.toBe(t.threadId);
+    expect(t.audit()?.status).toBe("running");
+    expect(Object.values(t.state.inboxItems)).toEqual([]);
+    t.review(audit.threadId, "B", "approve");
+    expect(t.pendingAdopt().evidence?.mergedTreeHash).toBe("merged-B");
+  });
+
+  it("合成監査では comment と未判定の finish(done) を拒否し、再提出を受け付ける", () => {
+    const t = setupRunningAudit(false, [], {});
+    expect(() => t.review(t.threadId, "old", "comment")).toThrow(/'approve' or 'request_changes'/);
+    expect(() =>
+      t.step({
+        type: "RecordWorkerFinished",
+        projectId: t.projectId,
+        workerThreadId: t.threadId,
+        turnId: t.turnId,
+        status: "done",
+        summary: "未判定",
+      }),
+    ).toThrow(/submit_review/);
+    expect(Object.values(t.state.reviewVerdicts)).toEqual([]);
+    expect(Object.values(t.state.inboxItems)).toEqual([]);
+    t.review(t.threadId, "old", "approve");
+    expect(t.audit()?.status).toBe("verified");
+  });
+
+  it.each(["needs_input", "blocked"] as const)(
+    "判定のない finish(%s) を単一の停止判断と通知にまとめる",
+    (status) => {
+      const t = setupRunningAudit(false, [], {});
+      const result = t.step({
+        type: "RecordWorkerFinished",
+        projectId: t.projectId,
+        workerThreadId: t.threadId,
+        turnId: t.turnId,
+        status,
+        summary: "判定できません",
+      });
+      expect(result.events.filter((e) => e.eventType === "InboxItemEnqueued")).toHaveLength(1);
+      expect(result.events.filter((e) => e.eventType === "DecisionUpserted")).toHaveLength(1);
+      const finish = must(
+        result.events.find((e) => e.eventType === "WorkerFinished"),
+        "完了",
+      );
+      expect(isSupersededNotification(finish, result.events, t.state)).toBe(true);
+      t.reload();
+      halt(t, "review_missing_verdict");
+      expect(t.state.executionPlanNodes[t.planId]?.every((n) => n.status === "blocked")).toBe(true);
+    },
+  );
+
+  it("finish_nudge のターンまで判定なしで終わった場合も needs_input で停止通知が届く", () => {
+    const t = setupRunningAudit(false, [], {});
+    const { projectId, threadId, turnId } = t;
+    t.step({ type: "CompleteTurn", projectId, threadId, turnId });
+    const nudge = onlyStart(
+      t.step({
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: "nudge",
+        triggerKind: "finish_nudge",
+        userMessageId: "nudge-msg",
+        text: "finish",
+      }),
+    );
+    t.complete(nudge, "cp-nudge");
+    t.step({
+      type: "RecordWorkerFinished",
+      projectId,
+      workerThreadId: threadId,
+      turnId: nudge.turnId,
+      status: "needs_input",
+      summary: "再通知後も完了報告なし",
+    });
+    t.reload();
+    halt(t, "review_missing_verdict");
+  });
+
+  it("手動監査の上流は検証合格時の完了通知を維持する", () => {
+    const t = setupRunningAudit(false);
+    expect(Object.values(t.state.inboxItems)).toEqual([
+      expect.objectContaining({ kind: "worker_finished", refId: t.targetThreadId, wakes: true }),
+    ]);
+    const event = must(
+      t.first.events.find((e) => e.eventType === "VerificationRecorded"),
+      "合格",
+    );
+    expect(isSupersededNotification(event, t.first.events, t.state)).toBe(false);
+  });
+
+  it("Plan 外の reviewOf は記録し、合成監査の代わりに差し戻しや採用判断を発行しない", () => {
+    const t = setupRunningAudit(false, [], {});
+    const routing = must(t.state.threads[t.threadId]?.routing, "監査の経路");
+    t.step({
+      type: "SpawnWorkerFromMcp",
+      projectId: t.projectId,
+      repoId: "repo-1",
+      coordinatorThreadId: "coord-1",
+      coordinatorTurnId: "coord-turn",
+      callerRole: "coordinator",
+      trustLevel: "trusted",
+      workerThreadId: "external",
+      taskId: "task-external",
+      initialTurnId: "turn-external",
+      initialUserMessageId: "msg-external",
+      taskTitle: "単発監査",
+      prompt: "確認",
+      promptHash: "hash-external",
+      readOnly: true,
+      routing: { ...routing, reviewOfThreadId: t.targetThreadId },
+    });
+    for (const verdict of ["approve", "request_changes", "comment"] as const) {
+      const result = t.review("external", "old", verdict);
+      expect(result.events.some((e) => e.eventType === "ReviewVerdictRecorded")).toBe(true);
+      expect(result.outboxEffects).toHaveLength(0);
+    }
+    t.reload();
+    expect(Object.values(t.state.reviewVerdicts)).toHaveLength(3);
+    expect(t.audit()).toMatchObject({
+      status: "running",
+      assignedThreadId: t.threadId,
+      reviewRepairRemaining: 2,
+    });
+    expect(Object.values(t.state.decisions).filter((d) => d.status === "pending")).toEqual([]);
+    expect(Object.values(t.state.inboxItems)).toEqual([]);
+    t.review(t.threadId, "old", "approve");
+    const id = must(t.pendingAdopt().evidence?.reviewVerdictId, "判定");
+    expect(t.state.reviewVerdicts[id]?.reviewerThreadId).toBe(t.threadId);
   });
 
   it("検証仕様が変わった場合は同じ head でも承認を引き継がない", () => {

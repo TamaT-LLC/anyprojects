@@ -13,11 +13,8 @@ import {
   resolvePermissionNotificationKind,
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
-import {
-  findPlanNode,
-  hasDownstreamAuditNode,
-  hasInflightVerificationForThread,
-} from "../orchestrator/evidence.js";
+import { findPlanNode, hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import { generatedAudit } from "../orchestrator/state-machine/review-baton.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
 import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
@@ -509,7 +506,7 @@ export function isSupersededNotification(
     const { run } = event.payload;
     const thread = state.threads[run.threadId];
     if (
-      hasDownstreamAuditNode(state, thread?.planId, thread?.planNodeId) &&
+      generatedAudit(state, findPlanNode(state, thread?.planId, thread?.planNodeId)) != null &&
       (run.status === "passed" ||
         batch.some(
           (other) =>
@@ -533,13 +530,24 @@ export function isSupersededNotification(
       );
     });
   }
-  if (event.eventType !== "WorkerFinished" || event.payload.status === "blocked") return false;
+  if (event.eventType !== "WorkerFinished") return false;
   const { threadId, status } = event.payload;
   const thread = state.threads[threadId];
+  const node = findPlanNode(state, thread?.planId, thread?.planNodeId);
+  if (
+    node?.synthesizedForNodeId != null &&
+    batch.some(
+      (other) =>
+        other.eventType === "DecisionUpserted" &&
+        other.payload.decision.sourceRefId === `${node.planId}:${node.nodeId}` &&
+        other.payload.decision.reason === "review_missing_verdict",
+    )
+  )
+    return true;
+  if (status === "blocked") return false;
   if (
     status === "done" &&
-    (findPlanNode(state, thread?.planId, thread?.planNodeId)?.synthesizedForNodeId != null ||
-      hasDownstreamAuditNode(state, thread?.planId, thread?.planNodeId))
+    (node?.synthesizedForNodeId != null || generatedAudit(state, node) != null)
   )
     return true;
   const verifying =

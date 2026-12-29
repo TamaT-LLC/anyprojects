@@ -90,6 +90,8 @@ Target: `docs/05-evidence-and-decision-plane-spec.md` (§1.2, §2.2–§2.4, §3
 | `EvidenceDecision.static_plan_acyclic_single_parent_and_bounded` | Primary subtree | Passing `validateExecutionPlan` implies `1 ≤ nodes.length ≤ 8`, at most one parent (`dependsOn.length ≤ 1`), one repository, depth `≤ 3` and no cycle (`¬ DependsPlus nodes x x`). |
 | `EvidenceDecision.review_fuel_decreases` | Primary dependency | Every repair strictly reduces the remaining rounds and records the rejected head. |
 | `EvidenceDecision.review_stops_on_guard` | Primary dependency | An untrusted or degraded review, changed verification surface or locked tests, interruption, active turn, repeated head or zero budget returns `none`. |
+| `EvidenceDecision.review_trace_bounded` | Primary dependency | Without a human reset, the initial budget bounds the number of automatic repairs. Their heads are distinct and disjoint from the initial rejection history. |
+| `EvidenceDecision.review_increase_requires_human` | Primary dependency | Every interval in which the budget increases contains a human reset with `full` scope. Local owners are represented by `full`. A `supervisor` cannot refill the budget. |
 | `EvidenceDecision.carry_requires_independent_approval` | Primary dependency | Carrying approval across a base advance requires matching head and spec, an adoptable result, trusted independent approval and unchanged verification surface and locked tests. |
 | `EvidenceDecision.contractPartial_never_adoptable` | Auxiliary audit | `computeAdoptable` always returns `false` for `contractPartial`. |
 

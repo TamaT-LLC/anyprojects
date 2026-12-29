@@ -17,175 +17,197 @@ stateDiagram-v2
   s0: 計画承認待ち
   s1: 独立監査中#12539;残り 2 回
   s2: Contract (running)
-  s3: 差し戻し停止#12539;人間の判断待ち
-  s4: 修正と再検証#12539;残り 1 回
+  s3: ノード停止 (Blocked)
+  s4: 差し戻し停止#12539;人間の判断待ち
   s5: 独立承認済み#12539;採用待ち
-  s6: ノード停止 (Blocked)
-  s7: Contract (verifying)
-  s8: 独立監査中#12539;残り 1 回
-  s9: Base 再検証中
-  s10: 計画キャンセル確定
-  s11: 並列 Impl (running / running)
-  s12: 修正と再検証#12539;残り 0 回
-  s13: Impl1 判断待ち / Impl2 (running)
-  s14: 並列 Impl (running / verifying)
-  s15: 並列 Impl (verifying / running)
-  s16: 独立監査中#12539;残り 0 回
-  s17: 並列 Impl (running / verified)
-  s18: Impl1 判断待ち / Impl2 (verifying)
-  s19: 並列 Impl (verified / running)
-  s20: 並列 Impl (verifying / verifying)
-  s21: Impl1 判断待ち / Impl2 (verified)
-  s22: 並列 Impl (verified / verifying)
-  s23: 並列 Impl (verifying / verified)
-  s24: Impl 完了 (Audit 待機)
-  s25: Audit 実行中
-  s26: 監査完了 (採用待ち)
-  s27: 監査差し戻し (修正指示待ち)
-  s28: 再監査中 (旧ターン中断)
-  s29: 採用解決済 (完了)
-  s30: Impl1 修正中
-  s31: Impl1 再検証中 (変更なし)
-  s32: 再監査中 (旧採用失効)
-  s33: Impl1 修正済み
-  s34: Impl1 修正中 (判断待ち)
-  s35: Impl1 再検証中
+  s6: 監査中#12539;Base 再検証待ち#12539;残り 2 回
+  s7: 修正と再検証#12539;残り 1 回
+  s8: Contract (verifying)
+  s9: 計画キャンセル確定
+  s10: Base 再検証中
+  s11: 独立監査中#12539;残り 1 回
+  s12: 人間の指示による修正
+  s13: 並列 Impl (running / running)
+  s14: 監査中#12539;Base 再検証待ち#12539;残り 1 回
+  s15: 修正と再検証#12539;残り 0 回
+  s16: Impl1 判断待ち / Impl2 (running)
+  s17: 並列 Impl (running / verifying)
+  s18: 並列 Impl (verifying / running)
+  s19: 独立監査中#12539;残り 0 回
+  s20: 並列 Impl (running / verified)
+  s21: Impl1 判断待ち / Impl2 (verifying)
+  s22: 並列 Impl (verified / running)
+  s23: 並列 Impl (verifying / verifying)
+  s24: 監査中#12539;Base 再検証待ち#12539;残り 0 回
+  s25: Impl1 判断待ち / Impl2 (verified)
+  s26: 並列 Impl (verified / verifying)
+  s27: 並列 Impl (verifying / verified)
+  s28: Impl 完了 (Audit 待機)
+  s29: Audit 実行中
+  s30: 監査完了 (採用待ち)
+  s31: 監査差し戻し (修正指示待ち)
+  s32: 再監査中 (旧ターン中断)
+  s33: 採用解決済 (完了)
+  s34: Impl1 修正中
+  s35: Impl1 再検証中 (変更なし)
+  s36: 再監査中 (旧採用失効)
+  s37: Impl1 修正済み
+  s38: Impl1 修正中 (判断待ち)
+  s39: Impl1 再検証中
   [*] --> s0
   s0 --> s1: 合成監査付き Plan 承認
   s0 --> s2: 計画承認
-  s1 --> s3: 安全条件違反#12539;中断
-  s1 --> s4: 差し戻し
+  s1 --> s4: 安全条件違反#12539;中断
   s1 --> s5: 独立承認
-  s2 --> s6: クラッシュ/検証拒否
-  s2 --> s7: 独立検証開始
-  s4 --> s8: 修正後の検証合格
-  s4 --> s3: 修正後の検証合格 or 安全条件違反#12539;中断
-  s5 --> s9: Base 進行
-  s6 --> s2: Blocked 復帰
-  s6 --> s7: Blocked 復帰
-  s6 --> s10: Blocked 計画取消
-  s7 --> s6: クラッシュ/検証拒否
-  s7 --> s11: Contract 合格
-  s8 --> s3: 安全条件違反#12539;中断
-  s8 --> s12: 差し戻し
-  s8 --> s5: 独立承認
-  s9 --> s1: Base 検証合格
-  s9 --> s3: 安全条件違反#12539;中断 or Base 検証合格
-  s9 --> s5: Base 検証合格
-  s11 --> s6: クラッシュ/検証拒否
-  s11 --> s13: Impl1 判断停止
-  s11 --> s14: 独立検証開始
-  s11 --> s15: 独立検証開始
-  s12 --> s16: 修正後の検証合格
-  s12 --> s3: 修正後の検証合格 or 安全条件違反#12539;中断
-  s6 --> s11: Blocked 復帰
-  s6 --> s15: Blocked 復帰
-  s6 --> s14: Blocked 復帰
-  s13 --> s11: Impl1 判断解決
-  s13 --> s6: クラッシュ/検証拒否
+  s1 --> s6: 監査中の Base 進行
+  s1 --> s7: 差し戻し
+  s2 --> s3: クラッシュ/検証拒否
+  s2 --> s8: 独立検証開始
+  s3 --> s2: Blocked 復帰
+  s3 --> s8: Blocked 復帰
+  s3 --> s9: Blocked 計画取消
+  s4 --> s12: 人間の再開指示で残り回数を補充
+  s5 --> s10: Base 進行
+  s6 --> s4: 安全条件違反#12539;中断
+  s6 --> s7: 差し戻し
+  s6 --> s10: 独立承認
+  s7 --> s4: 修正後の検証合格 or 安全条件違反#12539;中断
+  s7 --> s11: 修正後の検証合格
+  s8 --> s3: クラッシュ/検証拒否
+  s8 --> s13: Contract 合格
+  s10 --> s1: Base 検証合格
+  s10 --> s4: 安全条件違反#12539;中断 or Base 検証合格
+  s10 --> s5: Base 検証合格
+  s11 --> s4: 安全条件違反#12539;中断
+  s11 --> s5: 独立承認
+  s11 --> s14: 監査中の Base 進行
+  s11 --> s15: 差し戻し
+  s12 --> s4: 安全条件違反#12539;中断 or 修正後の検証合格
+  s12 --> s1: 修正後の検証合格
+  s13 --> s3: クラッシュ/検証拒否
+  s13 --> s16: Impl1 判断停止
+  s13 --> s17: 独立検証開始
   s13 --> s18: 独立検証開始
-  s14 --> s6: クラッシュ/検証拒否
-  s14 --> s17: Impl2 合格
-  s14 --> s18: Impl1 判断停止
-  s14 --> s20: 独立検証開始
-  s15 --> s6: クラッシュ/検証拒否
-  s15 --> s19: Impl1 合格
-  s15 --> s20: 独立検証開始
-  s16 --> s3: 差し戻し or 安全条件違反#12539;中断
-  s16 --> s5: 独立承認
-  s9 --> s8: Base 検証合格
-  s6 --> s20: Blocked 復帰
-  s6 --> s13: Blocked 復帰
-  s6 --> s18: Blocked 復帰
-  s17 --> s6: クラッシュ/検証拒否
+  s3 --> s13: Blocked 復帰
+  s3 --> s18: Blocked 復帰
+  s3 --> s17: Blocked 復帰
+  s14 --> s4: 安全条件違反#12539;中断
+  s14 --> s15: 差し戻し
+  s14 --> s10: 独立承認
+  s15 --> s4: 修正後の検証合格 or 安全条件違反#12539;中断
+  s15 --> s19: 修正後の検証合格
+  s16 --> s13: Impl1 判断解決
+  s16 --> s3: クラッシュ/検証拒否
+  s16 --> s21: 独立検証開始
+  s17 --> s3: クラッシュ/検証拒否
+  s17 --> s20: Impl2 合格
   s17 --> s21: Impl1 判断停止
   s17 --> s23: 独立検証開始
-  s18 --> s14: Impl1 判断解決
-  s18 --> s6: クラッシュ/検証拒否
-  s18 --> s21: Impl2 合格
-  s19 --> s6: クラッシュ/検証拒否
-  s19 --> s22: 独立検証開始
-  s20 --> s6: クラッシュ/検証拒否
-  s20 --> s22: Impl1 合格
-  s20 --> s23: Impl2 合格
-  s6 --> s17: Blocked 復帰
-  s6 --> s23: Blocked 復帰
-  s6 --> s19: Blocked 復帰
-  s6 --> s22: Blocked 復帰
+  s18 --> s3: クラッシュ/検証拒否
+  s18 --> s22: Impl1 合格
+  s18 --> s23: 独立検証開始
+  s3 --> s23: Blocked 復帰
+  s3 --> s16: Blocked 復帰
+  s3 --> s21: Blocked 復帰
+  s10 --> s11: Base 検証合格
+  s19 --> s4: 差し戻し or 安全条件違反#12539;中断
+  s19 --> s5: 独立承認
+  s19 --> s24: 監査中の Base 進行
+  s20 --> s3: クラッシュ/検証拒否
+  s20 --> s25: Impl1 判断停止
+  s20 --> s27: 独立検証開始
   s21 --> s17: Impl1 判断解決
-  s22 --> s6: クラッシュ/検証拒否
-  s22 --> s24: Impl2 合格
-  s23 --> s6: クラッシュ/検証拒否
-  s23 --> s24: Impl1 合格
-  s9 --> s16: Base 検証合格
-  s24 --> s25: Audit 開始
-  s25 --> s6: クラッシュ/検証拒否
-  s25 --> s26: 監査承認
-  s25 --> s27: 監査差し戻し
-  s25 --> s28: Base 進行#12539;再監査
-  s6 --> s25: Blocked 復帰
-  s26 --> s27: 採用前に承認を差し戻し
-  s26 --> s29: 採用 Decision 解決
-  s26 --> s32: Base 進行#12539;再監査
-  s27 --> s30: 人間が Impl1 に修正指示
-  s27 --> s31: 差し戻し中の Base 進行
-  s28 --> s25: 旧 Audit 中断回収
-  s30 --> s31: 独立検証開始
-  s30 --> s6: クラッシュ/検証拒否
-  s30 --> s33: Impl1 ツリー変更
-  s30 --> s34: Impl1 判断停止
-  s31 --> s27: 未修正のため再監査待機
-  s31 --> s6: クラッシュ/検証拒否
-  s32 --> s26: 監査承認
-  s32 --> s27: 監査差し戻し
-  s32 --> s6: クラッシュ/検証拒否
-  s32 --> s28: Base 進行#12539;再監査
-  s6 --> s30: Blocked 復帰
-  s6 --> s31: Blocked 復帰
-  s6 --> s32: Blocked 復帰
-  s33 --> s6: クラッシュ/検証拒否
-  s33 --> s34: Impl1 判断停止
-  s33 --> s35: 独立検証開始
-  s34 --> s30: Impl1 判断解決
-  s28 --> s32: 旧 Audit 中断回収
-  s6 --> s33: Blocked 復帰
-  s6 --> s35: Blocked 復帰
-  s34 --> s33: Impl1 判断解決
-  s35 --> s32: 再検証合格#12539;再監査開始
-  s35 --> s6: クラッシュ/検証拒否
+  s21 --> s3: クラッシュ/検証拒否
+  s21 --> s25: Impl2 合格
+  s22 --> s3: クラッシュ/検証拒否
+  s22 --> s26: 独立検証開始
+  s23 --> s3: クラッシュ/検証拒否
+  s23 --> s26: Impl1 合格
+  s23 --> s27: Impl2 合格
+  s3 --> s20: Blocked 復帰
+  s3 --> s27: Blocked 復帰
+  s3 --> s22: Blocked 復帰
+  s3 --> s26: Blocked 復帰
+  s24 --> s4: 差し戻し or 安全条件違反#12539;中断
+  s24 --> s10: 独立承認
+  s25 --> s20: Impl1 判断解決
+  s26 --> s3: クラッシュ/検証拒否
+  s26 --> s28: Impl2 合格
+  s27 --> s3: クラッシュ/検証拒否
+  s27 --> s28: Impl1 合格
+  s10 --> s19: Base 検証合格
+  s28 --> s29: Audit 開始
+  s29 --> s3: クラッシュ/検証拒否
+  s29 --> s30: 監査承認
+  s29 --> s31: 監査差し戻し
+  s29 --> s32: Base 進行#12539;再監査
+  s3 --> s29: Blocked 復帰
+  s30 --> s31: 採用前に承認を差し戻し
+  s30 --> s33: 採用 Decision 解決
+  s30 --> s36: Base 進行#12539;再監査
+  s31 --> s34: 人間が Impl1 に修正指示
+  s31 --> s35: 差し戻し中の Base 進行
+  s32 --> s29: 旧 Audit 中断回収
+  s34 --> s35: 独立検証開始
+  s34 --> s3: クラッシュ/検証拒否
+  s34 --> s37: Impl1 ツリー変更
+  s34 --> s38: Impl1 判断停止
+  s35 --> s31: 未修正のため再監査待機
+  s35 --> s3: クラッシュ/検証拒否
+  s36 --> s30: 監査承認
+  s36 --> s31: 監査差し戻し
+  s36 --> s3: クラッシュ/検証拒否
+  s36 --> s32: Base 進行#12539;再監査
+  s3 --> s34: Blocked 復帰
+  s3 --> s35: Blocked 復帰
+  s3 --> s36: Blocked 復帰
+  s37 --> s3: クラッシュ/検証拒否
+  s37 --> s38: Impl1 判断停止
+  s37 --> s39: 独立検証開始
+  s38 --> s34: Impl1 判断解決
+  s32 --> s36: 旧 Audit 中断回収
+  s3 --> s37: Blocked 復帰
+  s3 --> s39: Blocked 復帰
+  s38 --> s37: Impl1 判断解決
+  s39 --> s36: 再検証合格#12539;再監査開始
+  s39 --> s3: クラッシュ/検証拒否
   class s0 blue
   class s1 blue
   class s2 blue
-  class s3 blue
+  class s3 orange
   class s4 blue
   class s5 blue
-  class s6 orange
+  class s6 blue
   class s7 blue
   class s8 blue
-  class s9 blue
-  class s10 orange
-  class s11 purple
+  class s9 orange
+  class s10 blue
+  class s11 blue
   class s12 blue
   class s13 purple
-  class s14 purple
-  class s15 purple
-  class s16 blue
+  class s14 blue
+  class s15 blue
+  class s16 purple
   class s17 purple
   class s18 purple
-  class s19 purple
+  class s19 blue
   class s20 purple
   class s21 purple
   class s22 purple
   class s23 purple
-  class s24 purple
-  class s25 teal
-  class s26 orange
-  class s27 teal
-  class s28 teal
-  class s29 orange
-  class s30 teal
+  class s24 blue
+  class s25 purple
+  class s26 purple
+  class s27 purple
+  class s28 purple
+  class s29 teal
+  class s30 orange
   class s31 teal
   class s32 teal
-  class s33 teal
+  class s33 orange
   class s34 teal
   class s35 teal
+  class s36 teal
+  class s37 teal
+  class s38 teal
+  class s39 teal

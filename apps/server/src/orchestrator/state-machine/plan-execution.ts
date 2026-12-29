@@ -39,8 +39,9 @@ import {
 } from "../execution-plan.js";
 import { upsertWorkRequest } from "../work-requests.js";
 import { applyEventsToState } from "./apply-events.js";
+import { decideSteerWorker } from "./decide-workers-and-tasks.js";
 import { hasOtherPlanBlocker } from "./plan-recovery.js";
-import { generatedAudit, launchReviewRepair } from "./review-baton.js";
+import { generatedAudit, repairFailure, reviewNodeUpdate, stopReview } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   closeRunningToolCallsForTurn,
@@ -941,6 +942,68 @@ export function markPlanNodeReady(
   };
   events.push(ready);
   return applyEventsToState(state, [ready]);
+}
+
+// ready の既存 Worker は新規 spawn せず、永続化済みの判定から同じ修正指示を復元する。
+export function launchReviewRepair(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  parent: ExecutionPlanNode,
+  events: DomainEvent[],
+  outboxEffects: OutboxEffect[],
+): OrchestratorState {
+  const audit = generatedAudit(state, parent);
+  const thread = parent.assignedThreadId && state.threads[parent.assignedThreadId];
+  const run = parent.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
+  const plan = state.executionPlans[parent.planId];
+  if (!thread || !run || !audit || audit.status !== "pending" || plan?.status !== "running")
+    return state;
+  const verdict = Object.values(state.reviewVerdicts).find(
+    (v) =>
+      v.reviewerThreadId === audit.assignedThreadId &&
+      v.verdict === "request_changes" &&
+      v.targetThreadId === thread.id &&
+      v.targetTreeHash === run.mergedTreeHash,
+  );
+  const follow: DomainEvent[] = [];
+  const reason = verdict && repairFailure(state, thread, run, verdict);
+  if (!verdict || reason) {
+    stopReview(state, ctx, parent, audit, run, reason ?? "review_target_changed", follow, verdict);
+  } else {
+    if (
+      countRunningWorkers(state, plan.projectId) >=
+      (state.projects[plan.projectId]?.maxConcurrentWorkers ?? 0)
+    )
+      return state;
+    const feedbackPrompt = [
+      "独立レビューの指摘を確認し、この作業範囲で修正して finish を呼んでください。",
+      verdict.summary,
+      ...verdict.findings.map(
+        (f) =>
+          `[${f.severity}] ${f.file ?? ""}${f.line != null ? `:${f.line}` : ""} ${f.message}${f.suggestion ? `\n提案: ${f.suggestion}` : ""}`,
+      ),
+    ].join("\n");
+    follow.push(
+      reviewNodeUpdate(ctx, plan.projectId, { ...parent, status: "running" }),
+      reviewNodeUpdate(ctx, plan.projectId, { ...audit, assignedThreadId: null }),
+    );
+    const repair = decideSteerWorker(
+      applyEventsToState(state, follow),
+      {
+        type: "SteerWorker",
+        projectId: plan.projectId,
+        workerThreadId: thread.id,
+        turnId: ctx.nextId(),
+        userMessageId: ctx.nextId(),
+        feedbackPrompt,
+      },
+      ctx,
+    );
+    follow.push(...repair.events);
+    outboxEffects.push(...repair.outboxEffects);
+  }
+  events.push(...follow);
+  return applyEventsToState(state, follow);
 }
 
 export function launchReadyPlanNodes(

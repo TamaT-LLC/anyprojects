@@ -34,15 +34,16 @@ VARIABLES
 
 manual == <<
   implHeadChanged,
-  planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus,
+  nodeStatus, auditVerdictPending, adoptDecisionStatus,
   decisionPending, supersededCancelInflight
 >>
 
-vars == <<manual, baton>>
+vars == <<manual, planStatus, baton>>
 
 \* INV-PLN-003 は単親の合成監査。手動 fan-in とは別の承認経路で検査する。
 Heads == {"A","B","C"}
-InitialBaton == [phase |-> "off", candidate |-> "A", sameSpec |-> TRUE, fuel |-> 2, head |-> "A", rejected |-> {},
+InitialBaton == [phase |-> "off", resetsRemaining |-> 1, deferredBase |-> FALSE,
+                 sameSpec |-> TRUE, fuel |-> 2, head |-> "A", rejected |-> {},
                  inbox |-> FALSE, notify |-> FALSE, decision |-> "none"]
 
 Init ==
@@ -154,6 +155,7 @@ RecoverBlockedNode(n, targetState) ==
 
 \* Human cancels a blocked plan via Decision.
 CancelBlockedPlan ==
+  /\ baton.phase = "off"
   /\ planStatus = "blocked"
   /\ planStatus' = "cancelled"
   /\ nodeStatus' = [n \in Nodes |-> "cancelled"]
@@ -298,49 +300,73 @@ TerminalStutter ==
 ApproveReviewedPlan ==
   /\ planStatus = "awaiting_approval" /\ baton.phase = "off"
   /\ baton' = [baton EXCEPT !.phase = "audit"]
+  /\ planStatus' = "running"
   /\ UNCHANGED manual
 
-StopBaton(b) == [b EXCEPT !.phase = "blocked", !.candidate = "A", !.sameSpec = TRUE, !.decision = "repair_exhausted", !.notify = TRUE]
+\* inbox は登録を表す。untrusted の自動起床は InboxScheduler が遮断する。
+StopBaton(b) == [b EXCEPT !.phase = "blocked", !.sameSpec = TRUE,
+                          !.decision = "repair_exhausted", !.notify = TRUE, !.inbox = TRUE,
+                          !.deferredBase = FALSE]
 AcceptBaton(b) == [b EXCEPT !.phase = "verified", !.decision = "adopt", !.notify = TRUE, !.inbox = TRUE]
 
 IndependentReject ==
   /\ baton.phase = "audit"
-  /\ LET rejected == [baton EXCEPT !.rejected = @ \cup {baton.head}]
+  /\ LET rejected == [baton EXCEPT !.rejected = @ \cup {baton.head}, !.deferredBase = FALSE]
      IN baton' = IF baton.fuel = 0 THEN StopBaton(rejected)
                  ELSE [rejected EXCEPT !.fuel = @ - 1, !.phase = "repair"]
+  /\ planStatus' = IF baton.fuel = 0 THEN "blocked" ELSE "running"
+  /\ UNCHANGED manual
+
+\* 人間が停止判断を解決しても却下済みの head は保持する。
+HumanSteerResetBaton ==
+  /\ planStatus = "blocked" /\ baton.decision = "repair_exhausted"
+  /\ baton.resetsRemaining > 0
+  /\ baton' = [baton EXCEPT !.phase = "steer", !.resetsRemaining = @ - 1, !.fuel = 2,
+                            !.decision = "none", !.notify = FALSE, !.inbox = FALSE]
+  /\ planStatus' = "running"
   /\ UNCHANGED manual
 
 RepairVerified(h) ==
-  /\ baton.phase = "repair"
+  /\ baton.phase \in {"repair","steer"}
   /\ LET passed == [baton EXCEPT !.head = h]
      IN baton' = IF h \in baton.rejected THEN StopBaton(passed)
                  ELSE [passed EXCEPT !.phase = "audit"]
+  /\ planStatus' = IF h \in baton.rejected THEN "blocked" ELSE "running"
   /\ UNCHANGED manual
+
+DeferBaseDuringAudit ==
+  /\ baton.phase = "audit" /\ ~baton.deferredBase
+  /\ baton' = [baton EXCEPT !.deferredBase = TRUE]
+  /\ UNCHANGED <<manual, planStatus>>
 
 IndependentApprove ==
   /\ baton.phase = "audit"
-  /\ baton' = AcceptBaton(baton)
+  /\ baton' = IF baton.deferredBase THEN [baton EXCEPT !.phase = "base", !.deferredBase = FALSE]
+              ELSE AcceptBaton(baton)
+  /\ planStatus' = IF baton.deferredBase THEN "running" ELSE "completed"
   /\ UNCHANGED manual
 
 UnsafeOrInterrupted ==
-  /\ baton.phase \in {"audit","repair","base"}
+  /\ baton.phase \in {"audit","repair","steer","base"}
   /\ baton' = StopBaton(baton)
+  /\ planStatus' = "blocked"
   /\ UNCHANGED manual
 
-AdvanceLocalBase(h, sameSpec) ==
+AdvanceLocalBase(sameSpec) ==
   /\ baton.phase = "verified"
-  /\ baton' = [baton EXCEPT !.phase = "base", !.candidate = h, !.sameSpec = sameSpec,
+  /\ baton' = [baton EXCEPT !.phase = "base", !.sameSpec = sameSpec,
                             !.inbox = FALSE, !.notify = FALSE, !.decision = "none"]
-  /\ UNCHANGED manual
+  /\ UNCHANGED <<manual, planStatus>>
 
-\* Base 再検証失敗は UnsafeOrInterrupted。合格時は同一 head・同一仕様のみ引き継ぐ。
-BasePassed ==
+\* 初回承認直後の再検証では、完了通知をまだ送っていない。
+BasePassed(h) ==
   /\ baton.phase = "base"
-  /\ LET h == baton.candidate
-         passed == [baton EXCEPT !.head = h, !.candidate = "A", !.sameSpec = TRUE]
+  /\ LET passed == [baton EXCEPT !.head = h, !.sameSpec = TRUE]
      IN baton' = IF h \in baton.rejected THEN StopBaton(passed)
-                 ELSE IF h = baton.head /\ baton.sameSpec THEN [AcceptBaton(passed) EXCEPT !.inbox = FALSE]
+                 ELSE IF h = baton.head /\ baton.sameSpec THEN [AcceptBaton(passed) EXCEPT !.inbox = (planStatus = "running")]
                  ELSE [passed EXCEPT !.phase = "audit"]
+  /\ planStatus' = IF h \in baton.rejected THEN "blocked"
+                   ELSE IF h = baton.head /\ baton.sameSpec THEN "completed" ELSE "running"
   /\ UNCHANGED manual
 
 BatonSettled ==
@@ -350,11 +376,13 @@ BatonSettled ==
 Next ==
   \/ ApproveReviewedPlan
   \/ IndependentReject
+  \/ HumanSteerResetBaton
   \/ \E h \in Heads : RepairVerified(h)
+  \/ DeferBaseDuringAudit
   \/ IndependentApprove
   \/ UnsafeOrInterrupted
-  \/ \E h \in Heads, fresh \in BOOLEAN : AdvanceLocalBase(h, fresh)
-  \/ BasePassed
+  \/ \E fresh \in BOOLEAN : AdvanceLocalBase(fresh)
+  \/ \E h \in Heads : BasePassed(h)
   \/ BatonSettled
   \/ ApprovePlan
   \/ \E n \in {"contract", "impl1", "impl2"} : BeginVerify(n)
@@ -414,7 +442,7 @@ NonBlockedBranchesContinueDuringDecision ==
 
 \* §7.2 Invariant 3: Node crash or verification rejection transitions node & plan to blocked.
 RunningOrVerifyingCrashAndRejectionTransitionToBlocked ==
-  (PlanBlockers # {}) <=> (planStatus = "blocked")
+  (PlanBlockers # {} \/ baton.phase = "blocked") <=> (planStatus = "blocked")
 
 \* §7.2 Invariant 4: Blocked plan recovers to running or cancels cleanly via Decision.
 BlockedNodeRecoversOrCancelsViaDecision ==
@@ -426,7 +454,7 @@ BlockedNodeRecoversOrCancelsViaDecision ==
         /\ ~auditVerdictPending
         /\ ~decisionPending
         /\ ~supersededCancelInflight)
-  /\ (planStatus = "completed" =>
+  /\ (planStatus = "completed" /\ baton.phase = "off" =>
         /\ \A n \in Nodes : nodeStatus[n] = "verified"
         /\ ~auditVerdictPending
         /\ ~decisionPending
@@ -443,11 +471,18 @@ AuditRejectWaitsForReverification ==
   /\ (auditVerdictPending <=> nodeStatus["audit"] = "running")
 
 ReviewBatonSafety ==
+  /\ (baton.phase # "off" => \A n \in Nodes : nodeStatus[n] = "pending")
   /\ baton.fuel \in 0..2 /\ baton.rejected \subseteq Heads /\ baton.head \in Heads
   /\ (baton.phase \in {"audit","verified"} => baton.head \notin baton.rejected)
   /\ (baton.phase = "repair" => baton.head \in baton.rejected)
-  /\ (baton.phase # "blocked" => baton.fuel + Cardinality(baton.rejected) = 2)
-  /\ (baton.inbox => baton.phase = "verified")
+  /\ baton.resetsRemaining \in 0..1
+  /\ (baton.resetsRemaining = 1 /\ baton.phase # "blocked" => baton.fuel + Cardinality(baton.rejected) = 2)
+  /\ (baton.phase \in {"audit","repair","steer"} => planStatus = "running")
+  /\ (baton.phase = "base" => planStatus \in {"running","completed"})
+  /\ (baton.phase = "verified" => planStatus = "completed")
+  /\ (baton.phase = "blocked" => planStatus = "blocked" /\ baton.inbox)
+  /\ (baton.inbox => baton.notify)
+  /\ (baton.deferredBase => baton.phase = "audit")
   /\ (baton.notify <=> baton.phase \in {"verified","blocked"})
   /\ (baton.decision = "adopt" <=> baton.phase = "verified")
   /\ (baton.decision = "repair_exhausted" <=> baton.phase = "blocked")
@@ -456,13 +491,18 @@ ReviewBatonSafety ==
 ReviewBatonTransitions ==
   [][
     /\ (baton'.phase = "repair" => baton.phase = "audit" /\ baton'.fuel + 1 = baton.fuel)
-    /\ (baton'.phase # "repair" => baton'.fuel = baton.fuel)
+    /\ (baton'.fuel > baton.fuel => HumanSteerResetBaton)
+    /\ (baton'.phase \notin {"repair","steer"} => baton'.fuel = baton.fuel)
+    /\ (baton'.phase = "steer" => HumanSteerResetBaton)
+    /\ (baton'.resetsRemaining # baton.resetsRemaining => HumanSteerResetBaton)
     /\ baton.rejected \subseteq baton'.rejected
-    /\ (baton.phase = "repair" /\ baton'.head \in baton.rejected => baton'.phase = "blocked")
+    /\ (baton.phase \in {"repair","steer"} /\ baton'.head \in baton.rejected => baton'.phase = "blocked")
     /\ (baton.phase = "base" /\ baton'.phase # "blocked" =>
-          /\ baton'.head = baton.candidate
-          /\ (baton'.phase = "verified" <=> (baton.candidate = baton.head /\ baton.sameSpec)))
-    /\ (baton.phase = "audit" /\ baton.fuel = 0 => baton'.phase \in {"blocked","verified"})
+          /\ baton'.head \notin baton.rejected
+          /\ (baton'.phase = "verified" <=> (baton'.head = baton.head /\ baton.sameSpec)))
+    /\ (baton.phase = "audit" /\ baton.fuel = 0 => baton'.phase # "repair")
+    /\ (baton.deferredBase => baton'.phase \in {"base","repair","blocked"})
+    /\ (baton.phase = "base" /\ baton'.phase = "verified" => baton'.inbox = (planStatus = "running"))
   ]_vars
 
 (* ==================== Temporal Transition Properties ==================== *)
@@ -496,6 +536,7 @@ AuditRestartRequiresVerifiedFix ==
 BlockedExitsOnlyViaRecoveryOrCancel ==
   [][
     (planStatus = "blocked" /\ planStatus' /= "blocked") =>
+      \/ HumanSteerResetBaton
       \/ (planStatus' = "running" /\
             \E n \in Nodes : nodeStatus[n] = "blocked" /\ nodeStatus'[n] \in {"running", "verifying"})
       \/ (planStatus' = "cancelled" /\ \A n \in Nodes : nodeStatus'[n] = "cancelled")

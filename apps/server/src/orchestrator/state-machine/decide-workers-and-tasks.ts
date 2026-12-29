@@ -21,11 +21,11 @@ import {
   findPendingDecisionsByThreadAndKind,
   findPlanNode,
   getRepoVerificationSpec,
-  hasDownstreamAuditNode,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { maybeEmitArenaReadyEvent, maybeReopenReadyArenaForThread } from "./adoption.js";
 import { finalizeDecision } from "./apply-events.js";
+import { generatedAudit, stopReview } from "./review-baton.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   assertFolderWriterAvailable,
@@ -572,6 +572,26 @@ export function decideRecordWorkerFinished(
     makeThreadStatusEvent(ctx, command.projectId, worker.id, nextThreadStatus),
   );
 
+  const planNode = findPlanNode(state, worker.planId, worker.planNodeId);
+  if (
+    planNode?.synthesizedForNodeId != null &&
+    planNode.assignedThreadId === worker.id &&
+    planNode.status === "running"
+  ) {
+    if (command.status === "done")
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        "Submit your review verdict with submit_review ('approve' or 'request_changes') before calling finish.",
+      );
+    const parent = findPlanNode(state, planNode.planId, planNode.synthesizedForNodeId);
+    const run = parent?.verifiedRunId && state.verificationRuns[parent.verifiedRunId];
+    if (!parent || !run)
+      throw new OrchestratorError("INVALID_STATE", "Generated audit requires a verified parent.");
+    // finish_nudge のエスカレーションも単一の停止判断と通知にまとめる。
+    stopReview(state, ctx, parent, planNode, run, "review_missing_verdict", events);
+    return finalizeDecision(state, events, outboxEffects);
+  }
+
   // Transition assigned task to "review" when worker reports done (unless VerificationSpec defers adoption)
   const assignedTask = findAssignedTask(state, command.projectId, worker.id);
   if (
@@ -617,8 +637,7 @@ export function decideRecordWorkerFinished(
   const coord = findPrimaryCoordinatorThread(state, command.projectId);
   const silentFinish =
     command.status === "done" &&
-    (findPlanNode(state, worker.planId, worker.planNodeId)?.synthesizedForNodeId != null ||
-      hasDownstreamAuditNode(state, worker.planId, worker.planNodeId));
+    (planNode?.synthesizedForNodeId != null || generatedAudit(state, planNode) != null);
   if (coord && !deferForVerification && !silentFinish) {
     const isBtw = worker.origin === "btw";
     const inboxKind: InboxItemKind =
