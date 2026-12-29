@@ -298,7 +298,7 @@ export function PreviewImage(props: {
         </div>
       </Show>
       <div
-        class="ap-preview-image ap-scroll flex min-h-0 flex-1 items-center justify-center overflow-auto p-5"
+        class="ap-preview-image ap-scroll flex min-h-0 flex-1 overflow-auto p-5"
         ref={(el) => bindScrollRef(props.bridge, el)}
       >
         <Show
@@ -316,9 +316,10 @@ export function PreviewImage(props: {
             src={props.url}
             alt={tr("Preview image of {p0}", { p0: props.label })}
             referrerpolicy="no-referrer"
+            class="m-auto block h-auto shrink-0"
             style={{
-              "max-width": actualSize() ? "none" : undefined,
-              margin: actualSize() ? "0" : undefined,
+              "max-width": actualSize() ? "none" : "100%",
+              margin: "auto",
             }}
             onError={() => setFailed(true)}
           />
