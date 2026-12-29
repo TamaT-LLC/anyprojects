@@ -45,6 +45,24 @@ it.each(["en", "ja"] as const)("デーモンの世代差を案内する (%s)", (
   expect(formatCommandFailureMessage({ code: "INVALID_STATE", message: "busy" })).toBe("busy");
 });
 
+it.each(["en", "ja"] as const)("依頼の終了を妨げる項目と整理件数を表示する (%s)", (lang) => {
+  setLocalePreference(lang);
+  expect(
+    formatCommandFailureMessage({
+      code: "INVALID_STATE",
+      message: "blocked",
+      closeBlockers: ["pr_watch:abc:123", "permission:id"],
+    }),
+  ).toBe(
+    lang === "ja"
+      ? "まだ閉じられません。確認が必要な項目：PR 監視中 · 承認"
+      : "Cannot close yet: Watching PR · Approval",
+  );
+  expect(t("Clear stopped PR watches ({p0})", { p0: 32 })).toBe(
+    lang === "ja" ? "停止済みの単発監視を整理 (32)" : "Clear stopped PR watches (32)",
+  );
+});
+
 afterEach(() => {
   resetLocaleForTests();
   vi.unstubAllGlobals();

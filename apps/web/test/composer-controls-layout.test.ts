@@ -22,6 +22,7 @@ import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import { ChatTimeline } from "./components/ChatTimeline";
+import { SubscriptionsPanel } from "./components/SubscriptionsPanel";
 import { setLocalePreference } from "./i18n/index";
 import { projectActivity } from "./project-activity";
 
@@ -116,6 +117,20 @@ function FixtureApp() {
  const [duplicate,setDuplicate]=createSignal(false);
  window.setDuplicate=setDuplicate;
  window.sent=[];
+ const [requests,setRequests]=createSignal([]);
+ const [surface,setSurface]=createSignal();
+ const [history,setHistory]=createSignal(false);
+ window.showRequests=(count=5)=>setRequests(["waiting","running","waiting_on_user","closed","closed"].slice(0,count).map((derivedStatus,i)=>({
+   id:"r"+i, projectId:baseProject.id,title:"Request "+i+"x".repeat(120),derivedStatus,
+   subStatus:["pr_watch","verification","reply","closed","closed"][i],closedSinceLastUserPrompt:i===3,
+   waits:i===0?[{kind:"pr_watch",repo:"test/app",prNumber:1}]:[],threadIds:i===0?["w"]:[],arenaIds:[],
+   originMessageId:"origin",latestReportMessageId:"msg-1",planIds:[],updatedAt:100-i,canClose:i===2,closeBlockers:i===2?[]:["worker:w"],next:i===0?"Review":null
+ })));
+ const toggle=(id,close)=>setRequests(rs=>rs.map(r=>r.id===id?{...r,derivedStatus:close?"closed":"waiting_on_user",closedSinceLastUserPrompt:close,subStatus:close?"closed":"reply"}:r));
+ const config={source:"github_pr",repo:"test/app",events:[],oneShot:{prNumber:42,expiresAt:1000}};
+ const [subs,setSubs]=createSignal([config,config,{source:"github_pr",repo:"test/app",events:["opened"]},{source:"cron",schedule:"0 9 * * *",prompt:"test"},config].map((config,i)=>({id:"sub"+i,name:"Watch"+i,projectId:baseProject.id,source:config.source,config,enabled:i===4,lastTriggeredAt:null})));
+ window.showSubs=()=>{setRightPanel("subs");setRightOpen(true)};
+ window.removed=[];
 
  const select=tab=>{setRightPanel(tab);setRightOpen(true)};
 
@@ -142,6 +157,7 @@ function FixtureApp() {
             activity={{...projectActivity({
               projectId: baseProject.id,
               threads: [thread()],
+              requests:requests(),
               tasks: [],
               arenas: [],
               proposals: [],
@@ -170,8 +186,13 @@ function FixtureApp() {
             thread={thread()}
             threads={{ [baseThread.id]: thread() }}
             activeTurn={activeTurn}
-            itemIds={["msg-1"]}
+            requestActions={{canManage:true,prs:{},onClose:(_,id)=>toggle(id,true),onReopen:(_,id)=>toggle(id,false),onLocate:id=>setSurface({threadId:baseThread.id,id})}}
+            surfaceTarget={surface()} onSurfaceLocationEnd={()=>setSurface(undefined)}
+            hasMoreHistory={!history() && requests().length>0}
+            onLoadOlderHistory={()=>{queueMicrotask(()=>setHistory(true));return true}}
+            itemIds={history()?["origin","msg-1"]:["msg-1"]}
             items={{
+              ...(history()?{origin:{id:"origin",kind:"message",turnId:activeTurn.id,role:"user",text:"Start",status:"complete",createdAt:900}}:{}),
               "msg-1": {
                 id: "msg-1",
                 kind: "message",
@@ -207,7 +228,7 @@ function FixtureApp() {
             ]}
             transfer={async () => ({ t: "attachment", ok: true })}
             uploadThreadId={baseThread.id}
-            onSendPrompt={text=>{window.sent.push(text);return true}}
+            onSendPrompt={(text,_,id)=>{window.sent.push(text);window.target=id;return true}}
             commandCatalog={{connected:duplicate(),load:async engine=>({[engine]:{commands:[{trigger:"/CoMpArE",kind:"command",source:"user",name:"Compare",description:"Engine comparison"}]}})}}
             onBtwRequested={noop}
             onForkThread={noop}
@@ -231,6 +252,7 @@ function FixtureApp() {
         >
           <div class="ap-pane-head">
             <span>Inspector</span>
+            {rightPanel()==="subs" && <SubscriptionsPanel projectId={baseProject.id} isConnected canManage subscriptions={subs()} onDelete={(id,guard)=>{window.removed.push([id,guard]);setSubs(rows=>rows.filter(s=>s.id!==id));}}/>}
           </div>
         </aside>
       </div>
@@ -971,6 +993,118 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             `document.querySelector("dialog[open]")?.dispatchEvent(new Event("cancel")); window.__composerFixture.setPermissionMode("auto_trusted"); window.__composerFixture.setModel("gemini-carbon"); new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`,
           );
         }
+        await chrome.setViewport(1280, 800);
+        await chrome.evaluate('window.__composerFixture.setLocale("ja");window.showRequests()');
+        expect(
+          await chrome.evaluate(
+            'document.querySelector("[data-request-id=r2] [data-request-status]").innerText',
+          ),
+        ).toContain("あなた待ち");
+        const click = (selector: string) =>
+          chrome.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+        const rows = () =>
+          chrome.evaluate(
+            '[...document.querySelectorAll("[data-request-id]")].map(el=>el.dataset.requestId)',
+          );
+        expect(await rows()).toEqual(["r2", "r1", "r0"]);
+        await snap("requests-desktop");
+        await chrome.evaluate(
+          'window.__composerFixture.setPanels({left:true,right:true,panel:"diff"})',
+        );
+        await chrome.setViewport(1060, 800);
+        await chrome.waitFor(() => '!!document.querySelector("[data-request-reply] svg")');
+        expect(
+          await chrome.evaluate(
+            '[...document.querySelectorAll("[data-request-id]")].every(row=>row.scrollWidth<=row.clientWidth)',
+          ),
+        ).toBe(true);
+        await snap("requests-narrow");
+        await chrome.evaluate("window.__composerFixture.setPanels({left:false,right:false})");
+        await chrome.setViewport(1280, 800);
+        await click("[data-request-all]");
+        expect(
+          await chrome.evaluate(
+            'document.querySelectorAll("dialog[open] [data-request-id]").length',
+          ),
+        ).toBe(5);
+        await click("dialog [data-request-id=r2] [data-request-reply]");
+        expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
+          true,
+        );
+        await click("[data-request-target]");
+        expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
+          false,
+        );
+        await click("[data-request-id=r2] [data-request-reply]");
+        await chrome.evaluate(
+          'window.__composerFixture.setDraft("details");document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
+        );
+        expect(
+          await chrome.evaluate(
+            '[window.target,!!document.querySelector("[data-request-target]")]',
+          ),
+        ).toEqual(["r2", false]);
+        await click("[data-request-id=r2] [data-request-toggle]");
+        expect(await rows()).toEqual(["r1", "r0", "r2"]);
+        expect(
+          await chrome.evaluate('document.querySelector("[data-request-id=r2]").innerText'),
+        ).toContain("✓");
+        await click("[data-request-id=r2] [data-request-toggle]");
+        expect(await rows()).toEqual(["r2", "r1", "r0"]);
+        await click("[data-request-closed]");
+        expect(
+          await chrome.evaluate(
+            'document.querySelectorAll("dialog[open] [data-request-id]").length',
+          ),
+        ).toBe(2);
+        await click("dialog footer button");
+        await click("[data-request-jump=origin]");
+        await chrome.waitFor(() => 'document.activeElement.dataset.messageId==="origin"');
+        expect(
+          await chrome.evaluate(
+            '!!document.querySelector("[data-message-id=origin] [data-request-status]")',
+          ),
+        ).toBe(true);
+        await chrome.setViewport(390, 844, { mobile: true });
+        await chrome.waitFor(() => '!!document.querySelector("[data-request-summary]")');
+        expect(
+          await chrome.evaluate(
+            'document.querySelector("[data-request-summary]").getBoundingClientRect().height',
+          ),
+        ).toBeGreaterThanOrEqual(44);
+        const overflow = (selector: string) =>
+          chrome.evaluate(
+            `((el)=>el.scrollWidth-el.clientWidth)(document.querySelector(${JSON.stringify(selector)}))`,
+          );
+        expect(await overflow("[data-request-strip]")).toBe(0);
+        expect(await overflow("html")).toBe(0);
+        expect(await overflow("[data-message-id=origin]")).toBe(0);
+        await snap("requests-mobile");
+        await click("[data-request-summary]");
+        await chrome.waitFor(() => '!!document.querySelector("dialog[open][data-sheet=true]")');
+        expect(await overflow("dialog[open]")).toBe(0);
+        await chrome.evaluate(
+          'Promise.all(document.querySelector("dialog").getAnimations().map(a=>a.finished)).then(()=>true)',
+        );
+        await snap("requests-sheet");
+        await click("dialog [data-request-id=r1] [data-request-reply]");
+        expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
+          true,
+        );
+        await chrome.setViewport(1280, 800);
+        await chrome.evaluate("window.showSubs()");
+        await snap("requests-subscriptions");
+        await click("[data-prune-stopped-watches]");
+        expect(await chrome.evaluate("window.removed")).toEqual([
+          ["sub0", true],
+          ["sub1", true],
+        ]);
+        expect(
+          await chrome.evaluate('!!document.querySelector("[data-prune-stopped-watches]")'),
+        ).toBe(false);
+        await chrome.waitFor(
+          () => 'document.querySelectorAll("[data-subscription-id]").length===3',
+        );
       } finally {
         await chrome.close();
         await server.close();

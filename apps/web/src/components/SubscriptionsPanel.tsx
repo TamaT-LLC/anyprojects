@@ -344,7 +344,7 @@ export interface SubscriptionsPanelProps {
   readonly onCreate: (input: CreateSubscriptionInput) => boolean;
   readonly onToggleEnabled: (subscriptionId: string, enabled: boolean) => void;
   readonly onPollNow: (subscriptionId: string) => void;
-  readonly onDelete: (subscriptionId: string) => void;
+  readonly onDelete: (subscriptionId: string, onlyStoppedPrWatch?: boolean) => void;
 }
 
 const POLL_FEEDBACK_MS = 5000;
@@ -369,6 +369,14 @@ function scheduleFeedbackReset(reset: () => void): () => void {
 }
 
 export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
+  const stopped = createMemo(() =>
+    props.subscriptions.filter(
+      (sub) =>
+        sub.projectId === props.projectId &&
+        !sub.enabled &&
+        getGithubPrOneShotWatch(sub.config) !== null,
+    ),
+  );
   const repos = createMemo(() => inferGithubRepoSlugs(props.repositories));
   const [draft, setDraft] = createSignal<SubscriptionDraft>(DEFAULT_SUBSCRIPTION_DRAFT);
   const [deleting, setDeleting] = createSignal<string>();
@@ -434,6 +442,22 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
           </span>
         </div>
       </div>
+      <Show when={stopped().length > 0 && canEdit()}>
+        <Button
+          data-prune-stopped-watches
+          size="sm"
+          class="max-w-full"
+          singleClick
+          title={tr("Watches with undelivered notifications will be kept.")}
+          onClick={() => {
+            for (const sub of stopped()) props.onDelete(sub.id, true);
+          }}
+        >
+          <span class="block min-w-0 truncate">
+            {tr("Clear stopped PR watches ({p0})", { p0: stopped().length })}
+          </span>
+        </Button>
+      </Show>
       <p class="ap-help">{tr("Ask the Coordinator in chat to propose a watch.")}</p>
       <Show
         when={props.subscriptions.length > 0}

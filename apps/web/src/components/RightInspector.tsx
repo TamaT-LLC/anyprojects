@@ -420,7 +420,9 @@ export interface RightInspectorProps {
   readonly onCreateSubscription?: ((input: CreateSubscriptionInput) => boolean) | undefined;
   readonly onToggleSubscription?: ((subscriptionId: string, enabled: boolean) => void) | undefined;
   readonly onPollSubscription?: ((subscriptionId: string) => void) | undefined;
-  readonly onDeleteSubscription?: ((subscriptionId: string) => void) | undefined;
+  readonly onDeleteSubscription?:
+    | ((subscriptionId: string, onlyStoppedPrWatch?: boolean) => void)
+    | undefined;
   readonly onConfigureTailscaleServe?: ((enabled: boolean) => void) | undefined;
   readonly onConfigureCompanionTransports?:
     | ((input: ConfigureCompanionTransportsInput) => void)
@@ -925,6 +927,7 @@ export function RightInspector(props: RightInspectorProps) {
             <Match when={activeTab() === "tasks"}>
               <LazyPanelBoundary label={tr("Loading tasks…")}>
                 <TaskBoard
+                  requests={props.activity.requests}
                   repositories={props.repositories}
                   tasks={props.tasks}
                   comparisons={activeComparisons()}
@@ -1239,7 +1242,7 @@ export function RightInspector(props: RightInspectorProps) {
                   onCreate={(input) => props.onCreateSubscription?.(input) ?? false}
                   onToggleEnabled={(id, enabled) => props.onToggleSubscription?.(id, enabled)}
                   onPollNow={(id) => props.onPollSubscription?.(id)}
-                  onDelete={(id) => props.onDeleteSubscription?.(id)}
+                  onDelete={(id, guard) => props.onDeleteSubscription?.(id, guard)}
                 />
               </LazyPanelBoundary>
             </Match>

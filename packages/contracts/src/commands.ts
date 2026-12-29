@@ -937,6 +937,7 @@ export interface UpdateSubscriptionCommand extends WorkRequestTarget {
 
 export interface DeleteSubscriptionCommand {
   readonly type: "DeleteSubscription";
+  readonly onlyStoppedPrWatch?: boolean;
   readonly projectId: string;
   readonly subscriptionId: string;
 }
@@ -1759,6 +1760,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "DeleteSubscription";
+      readonly onlyStoppedPrWatch?: boolean;
       readonly projectId: string;
       readonly subscriptionId: string;
     }

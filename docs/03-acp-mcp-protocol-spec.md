@@ -127,7 +127,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `schedule_followup` | `{ action, targetThreadId?, delayMinutes?, remindAt?, note? }` | 自身または待機可能な Worker の再確認を7日以内に1件予約、または取り消す。 |
 | `submit_plan` | `{ title, goal, nodesJson, workRequestId?, newWorkRequestTitle?, … }` | 実行計画と配下の Worker を依頼に紐付け、承認を求める。 |
 | `update_work_requests` | `{ updates: [{ action, workRequestId?, userMessageId?, title?, next?, awaitReply?, summary? }] }` | 1〜32 件の変更を指定順に一括確定する。信頼済み Coordinator のみ利用できる。 |
-| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel?, workRequestId?, newWorkRequestTitle? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
+| `watch_github_pr` | `{ pruneStopped?, prNumber?, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel?, workRequestId?, newWorkRequestTitle? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
 
@@ -140,6 +140,10 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 `propose_routing_update` は `untrusted` ターン、重複スロット、未知のフィールド、未導入のエンジン、`routingAuthoritative` な一覧にないモデル、現在と同じ内容だけの提案を拒否する。モデルの拒否時は `availableModels` を返す。一覧を取得していないエンジンではモデル ID を照合しない。同じスロットを含む保留中の提案は、新しい提案が `superseded` にする。承認と却下は `local` と `full` だけに許可し、承認すると全スロットを1つのトランザクションで反映する。固定の `source` は `user_request` なら `user`、`research` なら `research` になる。`user` の固定があるスロットには、実績に基づく `routing_recommendation` を出さず、固定した時点で保留中の推薦も `superseded` にする。根拠にしたモデルが変わった推薦の扱いは 02 章「モデルごとの Routing 実績」を参照。
 
 `watch_github_pr` は `subscriptions` に `source: "github_pr"` と `config.oneShot` を保存する。テーブル定義は変えない。`repo` を省略すると、`repoId`（省略時は既定のリポジトリ）の `origin` から github.com の `owner/name` を求める。同じ PR への再実行は既存の監視を置き換え、基準値を取り直す。確認間隔は15〜300秒（既定30秒）、期限は5〜1440分（既定120分）。
+
+信頼済みの Coordinator は `watch_github_pr({ pruneStopped: true })` でプロジェクト内の停止済み単発監視を整理できる。PR 番号を併記しても対象を絞らず、整理だけを行う。戻り値は `{ status: "pruned", deletedCount }`。ほかの操作では `prNumber` が必須となる。
+
+発火またはキャンセル時は無効化にとどめる。起動時は全プロジェクトを整理する。通知を受けた Coordinator ターンが正常終了したときは、配達した `runId` と一致する監視だけを整理する。失敗・中断時は整理しない。どの経路でも `DeleteSubscription` に `onlyStoppedPrWatch: true` を指定し、削除時点でプロジェクトの一致、無効状態、有効な単発設定、未配達の inbox 項目がないことを再確認する。
 
 * 発火条件: PR が `OPEN` でなくなる（`state_changed`）、未完了のチェックがなくなる（`checks_settled`）、レビュー、会話コメント、インラインのレビュースレッドのいずれかの件数が初回の値を上回る（`activity_increased`）、期限を過ぎる（`expired`）。同時に成立した場合はこの順で1つを選ぶ。
 * 必須チェックの報告待ちなど、GitHub がチェック全体を未完了としている間は、件数が0でも完了と判定しない。

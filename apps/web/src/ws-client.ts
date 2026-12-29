@@ -3429,7 +3429,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return { ...res, threadId };
   }
 
+  function changeWorkRequest(
+    type: "CloseWorkRequest" | "ReopenWorkRequest",
+    projectId: string,
+    workRequestId: string,
+  ) {
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type, projectId });
+    return sendCommand({ type, projectId, workRequestId }, commandId);
+  }
+
   function sendPrompt(input: {
+    readonly targetWorkRequestId?: string;
     readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
     readonly projectId: string;
     readonly threadId: string;
@@ -3452,6 +3463,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const res = sendCommand(
       {
         type: "SendPrompt",
+        ...(input.targetWorkRequestId ? { targetWorkRequestId: input.targetWorkRequestId } : {}),
         projectId: input.projectId,
         threadId: input.threadId,
         userMessageId,
@@ -4188,6 +4200,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function deleteSubscription(input: {
+    readonly onlyStoppedPrWatch?: boolean;
     readonly projectId: string;
     readonly subscriptionId: string;
   }) {
@@ -4196,6 +4209,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendCommand(
       {
         type: "DeleteSubscription",
+        ...(input.onlyStoppedPrWatch ? { onlyStoppedPrWatch: true } : {}),
         projectId: input.projectId,
         subscriptionId: input.subscriptionId,
       },
@@ -4510,6 +4524,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     getAttachmentHttpTarget,
     markAttachmentHttpUnavailable,
     sendPrompt,
+    closeWorkRequest: (projectId: string, workRequestId: string) =>
+      changeWorkRequest("CloseWorkRequest", projectId, workRequestId),
+    reopenWorkRequest: (projectId: string, workRequestId: string) =>
+      changeWorkRequest("ReopenWorkRequest", projectId, workRequestId),
     resolvePermission,
     resolveElicitation,
     recordBackgroundTurnFeedback: (projectId: string, threadId: string, turnId: string) =>

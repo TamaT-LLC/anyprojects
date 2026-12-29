@@ -103,6 +103,7 @@ import {
 import { PRIVILEGED_COMMAND_RULE } from "../prompt/composer.js";
 import { type CommandQueue, CommandQueueError } from "../runtime/command-queue.js";
 import { buildInboxPointer } from "../runtime/inbox-scheduler.js";
+import { pruneStoppedPrWatches } from "../runtime/pr-watch-cleanup.js";
 import type { PrivilegedCommandService } from "../runtime/privileged-command.js";
 import { resolveReviewTarget } from "../runtime/review-target.js";
 import { ensurePrivateDir } from "../security/private-dir.js";
@@ -4475,6 +4476,10 @@ export class UdsMcpServer {
         "FORBIDDEN",
         "GitHub PR watches cannot be changed on untrusted turns",
       );
+    }
+    if (optionalBoolean(args, "pruneStopped")) {
+      const deletedCount = await pruneStoppedPrWatches(this.commandQueue, grant.projectId);
+      return { status: "pruned", deletedCount };
     }
     const prNumber = optionalBoundedInt(args, "prNumber", 1, GITHUB_PR_NUMBER_MAX, 0);
     if (prNumber === 0) {

@@ -889,7 +889,70 @@ function createInitialState(origin) {
     escalationReason: { code: "untrusted_turn" },
   };
 
+  const originMessage = {
+    ...welcomeMessage,
+    id: "msg-request-origin",
+    role: "user",
+    text: "Review the changes",
+    ordinal: 0,
+    createdAt: now - 45000,
+  };
+  const request = {
+    id: "request-seed",
+    projectId: project.id,
+    title: "Review the changes",
+    originTurnId: seedTurn.id,
+    originMessageId: originMessage.id,
+    latestReportMessageId: welcomeMessage.id,
+    threadIds: [workerThread.id],
+    planIds: [],
+    arenaIds: [],
+    waits: [],
+    next: null,
+    closure: null,
+    revision: 1,
+    createdAt: now - 45000,
+    updatedAt: now - 40000,
+    derivedStatus: "waiting_on_user",
+    statusReason: "approval",
+    subStatus: "approval",
+    canClose: false,
+    closeBlockers: [`permission:${seedUntrustedPermission.id}`],
+    closedSinceLastUserPrompt: false,
+  };
+  const completed = {
+    ...request,
+    id: "request-done",
+    title: "Prepare the release notes",
+    originMessageId: null,
+    threadIds: [],
+    derivedStatus: "closed",
+    statusReason: "closed",
+    subStatus: "closed",
+    closeBlockers: [],
+    closure: { closedAt: now - 2000, closedBy: "user" },
+    closedSinceLastUserPrompt: true,
+  };
   const subscriptions = {
+    "watch-stopped": {
+      id: "watch-stopped",
+      projectId: project.id,
+      name: "PR watch test/app#42",
+      source: "github_pr",
+      config: {
+        source: "github_pr",
+        repo: "test/app",
+        events: [],
+        oneShot: { prNumber: 42, expiresAt: now - 1000 },
+      },
+      cursorStateJson: null,
+      enabled: false,
+      trustLevel: "trusted",
+      lastTriggeredAt: null,
+      lastError: null,
+      createdAt: now - 60000,
+      updatedAt: now - 1000,
+    },
     [DEFAULT_FIXTURE.seedSubscriptionPrId]: {
       id: DEFAULT_FIXTURE.seedSubscriptionPrId,
       projectId: DEFAULT_FIXTURE.projectId,
@@ -1564,6 +1627,7 @@ function createInitialState(origin) {
     seq: 1,
     activeProjectId: DEFAULT_FIXTURE.projectId,
     subscriptions,
+    workRequests: { [request.id]: request, [completed.id]: completed },
     pairedDevices: { [seedDevice.id]: seedDevice },
     deviceTokens: { [DEFAULT_FIXTURE.seedSupervisorToken]: seedDevice.id },
     pushSubscriptions: {},
@@ -1599,7 +1663,7 @@ function createInitialState(origin) {
       [seedElicitation.id]: seedElicitation,
     },
     timeline: {
-      [coordThread.id]: [welcomeMessage.id, seedToolCall.id],
+      [coordThread.id]: [originMessage.id, welcomeMessage.id, seedToolCall.id],
       [workerThread.id]: [],
       [arenaClaudeThread.id]: [],
       [arenaCodexThread.id]: [],
@@ -1612,6 +1676,7 @@ function createInitialState(origin) {
       [secondCoordinator.id]: [],
     },
     items: {
+      [originMessage.id]: originMessage,
       [welcomeMessage.id]: welcomeMessage,
       [seedToolCall.id]: seedToolCall,
     },
@@ -2710,6 +2775,7 @@ export async function startHarnessServer(options = {}) {
         autonomousTurnsSinceUser: state.autonomousTurnsSinceUser,
         safeMode: state.safeMode,
         subscriptions: projectSubscriptions,
+        workRequests: scoped(state.workRequests, inProject),
         verificationSpecs: scoped(
           state.verificationSpecs,
           (spec) => spec.projectId === targetProjectId,
@@ -2886,6 +2952,8 @@ export async function startHarnessServer(options = {}) {
       case "context.curationProposalUpserted":
       case "context.proposalUpserted":
         return op.proposal.projectId;
+      case "workRequest.upserted":
+        return op.workRequest.projectId;
       case "task.upserted":
         return op.task.projectId;
       case "arena.upserted":
@@ -3698,6 +3766,33 @@ export async function startHarnessServer(options = {}) {
         counters.chats_moved += 1;
         return refreshWorkspace(ws, commandId);
       }
+      case "CloseWorkRequest":
+      case "ReopenWorkRequest": {
+        const row = state.workRequests[payload.workRequestId];
+        if (!row || row.projectId !== payload.projectId) return rejectRepository("Unknown request");
+        const close = payload.type === "CloseWorkRequest";
+        if (close && !row.canClose)
+          return safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_STATE",
+            message: "Cannot close",
+            closeBlockers: row.closeBlockers,
+          });
+        Object.assign(row, {
+          closure: close ? { closedAt: now, closedBy: "user" } : null,
+          canClose: !close,
+          derivedStatus: close ? "closed" : "waiting",
+          statusReason: close ? "closed" : "next_step",
+          subStatus: close ? "closed" : "next_step",
+          closedSinceLastUserPrompt: close,
+          revision: row.revision + 1,
+          updatedAt: now,
+        });
+        const seq = broadcastDelta([{ op: "workRequest.upserted", workRequest: row }]);
+        safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
+        return;
+      }
       case "StartChat":
       case "SendPrompt": {
         if (hasActiveTurn(payload.threadId))
@@ -3818,8 +3913,27 @@ export async function startHarnessServer(options = {}) {
         state.turns[turnId] = turn;
         state.threads[thread.id] = updatedThread;
         counters.prompts_sent += 1;
+        const updates = [];
+        if (thread.role === "coordinator") {
+          for (const row of Object.values(state.workRequests)) {
+            if (row.projectId !== thread.projectId) continue;
+            const targeted = payload.targetWorkRequestId === row.id;
+            if (!targeted && !row.closedSinceLastUserPrompt) continue;
+            if (targeted && row.closure)
+              Object.assign(row, {
+                closure: null,
+                derivedStatus: "waiting",
+                subStatus: "next_step",
+                statusReason: "next_step",
+                canClose: true,
+              });
+            row.closedSinceLastUserPrompt = false;
+            updates.push({ op: "workRequest.upserted", workRequest: row });
+          }
+        }
 
         const seq = broadcastDelta([
+          ...updates,
           { op: "message.started", item: userMessage },
           { op: "turn.upserted", turn },
           { op: "thread.upserted", thread: updatedThread },
@@ -5713,6 +5827,11 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        if (
+          payload.onlyStoppedPrWatch &&
+          (existing.enabled || existing.source !== "github_pr" || !existing.config.oneShot)
+        )
+          return rejectRepository("Expected a stopped one-shot PR watch");
         delete state.subscriptions[existing.id];
         counters.subscriptions_deleted += 1;
         const seq = broadcastDelta(

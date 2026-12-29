@@ -840,6 +840,7 @@ export function normalizeClientCommand(
     case "DeleteSubscription": {
       return {
         type: "DeleteSubscription",
+        ...(payload.onlyStoppedPrWatch ? { onlyStoppedPrWatch: true } : {}),
         projectId: payload.projectId,
         subscriptionId: payload.subscriptionId,
       };

@@ -89,6 +89,7 @@ import { EngineUsageService } from "./runtime/engine-usage-service.js";
 import { InboxScheduler } from "./runtime/inbox-scheduler.js";
 import type { ChildProcessSpawner } from "./runtime/managed-child.js";
 import { createModelCatalog, withSessionModels } from "./runtime/model-catalog.js";
+import { pruneStoppedPrWatches } from "./runtime/pr-watch-cleanup.js";
 import { PrivilegedCommandService } from "./runtime/privileged-command.js";
 import { ReminderScheduler } from "./runtime/reminder-scheduler.js";
 import { SessionManager } from "./runtime/session-manager.js";
@@ -628,6 +629,7 @@ export async function startAnyProjectsServer(
       diffBlobRegistry,
       startListeners: async ({ safeMode, resumableOutbox }) => {
         const commandQueue = new CommandQueue({ mainDb, eventSink });
+        await pruneStoppedPrWatches(commandQueue);
         let wsGatewayRef: WsGateway | null = null;
         let sessionManagerRef: SessionManager | null = null;
         const isEngineBusy = (engine: EngineId): boolean =>

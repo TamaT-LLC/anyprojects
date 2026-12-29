@@ -50,6 +50,7 @@ function sanitizeSafeHttpUrl(url: string): string | null {
 }
 
 export interface TaskBoardProps {
+  readonly requests?: import("../work-requests.js").RequestIndex;
   readonly tasks: readonly TaskItem[];
   readonly comparisons: readonly ArenaGroup[];
   readonly onSelectArena: (id: string) => void;
@@ -107,6 +108,7 @@ function TaskSummary(props: { text: string }) {
 }
 
 function TaskCard(props: {
+  readonly requestTitle?: string | undefined;
   readonly task: TaskItem;
   readonly repositories: readonly ProjectRepository[];
   readonly threads: Readonly<Record<string, Thread>>;
@@ -197,6 +199,13 @@ function TaskCard(props: {
           <h3 class="text-sm font-semibold leading-snug text-(--fg-default) break-words">
             {props.task.title}
           </h3>
+          <Show when={props.requestTitle}>
+            {(title) => (
+              <div data-task-request class="ap-help wrap-anywhere">
+                {tr("Request: {p0}", { p0: title() })}
+              </div>
+            )}
+          </Show>
           <Show when={assignedThread()}>
             {(thread) => (
               <div class="mt-1 flex flex-wrap items-center gap-1.5">
@@ -382,6 +391,12 @@ export function TaskBoard(props: TaskBoardProps) {
   };
   const renderCard = (task: TaskItem) => (
     <TaskCard
+      requestTitle={
+        (
+          props.requests?.thread.get(task.assignedThreadId ?? "") ??
+          props.requests?.arena.get(task.arenaGroupId ?? "")
+        )?.title
+      }
       task={task}
       repositories={props.repositories}
       threads={props.threads}
@@ -550,6 +565,13 @@ export function TaskBoard(props: TaskBoardProps) {
               <section class="ap-task-comparison">
                 <button type="button" onClick={() => props.onSelectArena(arena.id)}>
                   <strong>{arena.title}</strong>
+                  <Show when={props.requests?.arena.get(arena.id)}>
+                    {(r) => (
+                      <div data-task-request class="ap-help wrap-anywhere">
+                        {tr("Request: {p0}", { p0: r().title })}
+                      </div>
+                    )}
+                  </Show>
                   <span>
                     {arena.status === "ready"
                       ? tr("Compare {p0} versions", { p0: arena.workerThreadIds.length })

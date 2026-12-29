@@ -19,6 +19,7 @@ import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { validateSubscriptionConfig } from "../src/orchestrator/state-machine.js";
 import { buildSubscriptionRunnerCallbacks } from "../src/phase5-wiring.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { pruneStoppedPrWatches } from "../src/runtime/pr-watch-cleanup.js";
 import {
   buildPrWatchEvent,
   evaluatePrWatch,
@@ -1038,6 +1039,137 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     userMessageId: "bg-notice",
     triggerKind: "inbox",
   } as const;
+  it.each(["startup", "prune", "numbered"])(
+    "停止済み単発監視だけを一括整理する (%s)",
+    async (mode) => {
+      const h = await setup();
+      const recurring: SubscriptionConfig[] = [
+        { source: "github_pr", repo: "acme/app", events: ["opened"] },
+        { source: "github_ci", repo: "acme/app" },
+        { source: "slack", channelId: "C01234567", mentionOnly: true },
+        { source: "cron", schedule: "0 9 * * *", prompt: "test" },
+      ];
+      for (const config of recurring) {
+        await h.run({
+          type: "CreateSubscription",
+          projectId: "p",
+          subscriptionId: config.source,
+          name: config.source,
+          config,
+          enabled: false,
+        });
+      }
+      for (const prNumber of [7, 8, 9]) {
+        const args = { ...watch, prNumber };
+        await h.callTool(args);
+        if (prNumber !== 9) await h.callTool({ ...args, cancel: true });
+      }
+      expect(h.db.listSubscriptions()).toHaveLength(7);
+      const args = { pruneStopped: true, ...(mode === "numbered" ? { prNumber: 7 } : {}) };
+      expect((await h.callTool(args, { trustLevel: "untrusted" })).isError).toBe(true);
+      if (mode === "startup") {
+        const restarted = new CommandQueue({ mainDb: h.db, eventSink: new EventSink(h.db) });
+        expect(await pruneStoppedPrWatches(restarted)).toBe(2);
+        expect(await pruneStoppedPrWatches(restarted)).toBe(0);
+      } else {
+        expect((await h.callTool(args)).payload).toEqual({ status: "pruned", deletedCount: 2 });
+      }
+      const remaining = h.db.listSubscriptions();
+      expect(remaining).toHaveLength(5);
+      expect(remaining.filter((s) => !s.enabled).map((s) => s.config)).toEqual(
+        expect.arrayContaining(recurring),
+      );
+      expect(remaining.find((s) => s.enabled)?.config).toMatchObject({ oneShot: { prNumber: 9 } });
+    },
+  );
+
+  it("整理前に再開した監視、継続トリガー、別の Project を削除しない", async () => {
+    const h = await setup();
+    await h.create();
+    await h.update({ enabled: false });
+    await h.run({
+      type: "CreateProject",
+      projectId: "other",
+      repoId: "other-repo",
+      primaryThreadId: "other-coord",
+      name: "Other",
+      rootPath: tempDir(),
+      defaultBaseBranch: "main",
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+    });
+    await h.run({
+      type: "CreateSubscription",
+      projectId: "other",
+      subscriptionId: "other-watch",
+      name: "other",
+      config: watchConfig(),
+      enabled: false,
+    });
+    await h.run({
+      type: "CreateSubscription",
+      projectId: "p",
+      subscriptionId: "recurring",
+      name: "recurring",
+      config: { source: "github_pr", repo: "acme/app", events: ["opened"] },
+      enabled: false,
+    });
+    await h.update({ enabled: true });
+    for (const subscriptionId of ["watch", "recurring", "other-watch"]) {
+      const result = await h.queue.enqueueClientCommand(`clean-${subscriptionId}`, {
+        type: "DeleteSubscription",
+        projectId: "p",
+        subscriptionId,
+        onlyStoppedPrWatch: true,
+      });
+      expect(result.events).toEqual([]);
+    }
+    expect((await h.callTool({ pruneStopped: true })).payload).toEqual({
+      status: "pruned",
+      deletedCount: 0,
+    });
+    expect(h.db.listSubscriptions()).toHaveLength(3);
+  });
+
+  it.each(["completed", "failed", "interrupted", "rearmed", "cancelled"])(
+    "単発通知の配達と世代を確認して正常完了時だけ整理する (%s)",
+    async (mode) => {
+      const h = await setup();
+      await h.create();
+      h.github.pr = openPr({ state: "MERGED" });
+      await h.tick();
+      expect(h.subscription()?.enabled).toBe(false);
+      expect(await pruneStoppedPrWatches(h.queue)).toBe(0);
+      expect((await h.callTool({ pruneStopped: true })).payload).toMatchObject({
+        status: "pruned",
+        deletedCount: 0,
+      });
+      await h.queue.enqueueClientCommand("prune", {
+        type: "DeleteSubscription",
+        projectId: "p",
+        subscriptionId: "watch",
+        onlyStoppedPrWatch: true,
+      });
+      expect(h.subscription()?.enabled).toBe(false);
+      const target = { projectId: "p", threadId: "coord", turnId: "bg" };
+      await h.run(background);
+      await h.run({
+        type: "DeliverInboxBatch",
+        ...target,
+        itemIds: h.inbox().map((i) => i.id),
+        triggerKind: "inbox",
+      });
+      await h.run({ type: "DispatchTurn", ...target, engineSessionId: null });
+      if (mode === "rearmed" || mode === "cancelled") await h.update({ enabled: true });
+      if (mode === "cancelled") await h.update({ enabled: false });
+      if (mode === "interrupted") await h.run({ type: "InterruptTurn", ...target, reason: "test" });
+      else if (mode === "failed")
+        await h.run({ type: "FailTurn", ...target, errorKind: "test", errorDetail: "test" });
+      else await h.run({ type: "CompleteTurn", ...target });
+      expect(h.db.listSubscriptions()).toHaveLength(mode === "completed" ? 0 : 1);
+    },
+  );
+
   it.each(["existing", "new"])(
     "未所属 Worker を背景ターンで継続し、明示的に依頼に紐付ける (%s)",
     async (mode) => {
