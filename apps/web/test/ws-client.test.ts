@@ -56,6 +56,60 @@ class MockWebSocket implements WebSocketLike {
 }
 
 describe("WorkspaceWsClient", () => {
+  it("返信先と依頼の終了・再開、停止済み単発監視だけを削除する条件を送る", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const socket = new MockWebSocket("ws://localhost");
+    const client = createWorkspaceWsClient({
+      store,
+      initialProjectId: "p",
+      createSocket: () => socket,
+    });
+    try {
+      socket.simulateOpen();
+      const close = client.closeWorkRequest("p", "r");
+      socket.simulateMessage({
+        t: "command.error",
+        commandId: close.commandId,
+        code: "INVALID_STATE",
+        message: "blocked",
+        closeBlockers: ["pr_watch:watch:run"],
+      });
+      expect(store.state.lastError?.message).toContain("Watching PR");
+      client.reopenWorkRequest("p", "r");
+      client.sendPrompt({
+        projectId: "p",
+        threadId: "coord",
+        text: "follow up",
+        targetWorkRequestId: "r",
+      });
+      const cleanup = client.deleteSubscription({
+        projectId: "p",
+        subscriptionId: "watch",
+        onlyStoppedPrWatch: true,
+      });
+      expect(socket.sent.filter((f) => f.t === "command").map((f) => f.payload)).toMatchObject([
+        { type: "CloseWorkRequest", projectId: "p", workRequestId: "r" },
+        { type: "ReopenWorkRequest", projectId: "p", workRequestId: "r" },
+        { type: "SendPrompt", threadId: "coord", targetWorkRequestId: "r" },
+        { type: "PruneStoppedPrWatch", projectId: "p", subscriptionId: "watch" },
+      ]);
+      socket.simulateMessage({
+        t: "command.error",
+        commandId: cleanup.commandId,
+        code: "UNSUPPORTED_COMMAND",
+        message: "unknown",
+      });
+      expect(store.state.lastError?.message).toContain("Apply & Restart");
+      expect(socket.sent.filter((f) => f.t === "command")).toHaveLength(4);
+      client.deleteSubscription({ projectId: "p", subscriptionId: "manual" });
+      expect(socket.sent.at(-1)).toMatchObject({
+        t: "command",
+        payload: { type: "DeleteSubscription", subscriptionId: "manual" },
+      });
+    } finally {
+      client.disconnect();
+    }
+  });
   it("Antigravity の設定応答は最新の要求だけを反映しホスト離脱時に消去する", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const socket = new MockWebSocket("ws://localhost");

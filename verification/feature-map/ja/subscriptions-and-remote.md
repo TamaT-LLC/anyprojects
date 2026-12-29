@@ -4,7 +4,8 @@
 
 ## 機能の詳細
 
-- 削除、権限の取り消し、一時停止では確認ダイアログ（`button[data-confirm-action]`）が開く。キャンセルまたは Escape では対象に変更を加えない。
+- 停止済みの単発 PR 監視があるときは `button[data-prune-stopped-watches]` で一括整理できる。確認を挟まず、未配達または処理中の通知がある監視・有効な監視・継続トリガーは残す。旧デーモンが整理に未対応の場合は更新を案内し、個別削除は行わない。
+- 個別の削除、権限の取り消し、一時停止では確認ダイアログ（`button[data-confirm-action]`）が開く。キャンセルまたは Escape では対象に変更を加えない。
 
 - `subscriptions-panel` はプロジェクトの自動トリガー（`github_pr`、`github_ci`、`slack`、`cron`）を `LeftSidebar`（`Subscriptions (enabled/total)`）と右ペインの `"Subscriptions"`（`Subs`）タブ（`SubscriptionsPanel`）の両方に表示する。作成、有効・無効の切り替え、`"Check now"`、削除、5項目の Cron 式のリアルタイム検証に対応する。
 

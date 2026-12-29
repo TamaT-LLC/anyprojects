@@ -132,6 +132,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateSubscription: "full",
   UpdateSubscription: "full",
   DeleteSubscription: "full",
+  PruneStoppedPrWatch: "full",
   GenerateReviewGuide: "full",
   TriggerSubscriptionPoll: "full",
   BeginDaemonDrain: "full",

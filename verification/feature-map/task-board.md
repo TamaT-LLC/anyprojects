@@ -4,6 +4,7 @@ English | [日本語](./ja/task-board.md)
 
 ## Sub-features
 
+- Check `[data-task-request]` on a task or Compare group for the title of the request linked through its Worker, plan or comparison.
 - Active comparisons count once in both views. Use `.ap-task-comparison > button` to compare versions. Expand **Individual tasks** to inspect a single assignment. After adoption, a pending review for the winning task reappears in the normal list.
 
 - `task-board-views`: Switches between `"Kanban View"` (columns `queued` / `in_progress` / `review` / `merged`) and `"List View"` inside `<section aria-label="Shared Task Board">`, with an optional `"Show Cancelled Tasks"` checkbox filter.

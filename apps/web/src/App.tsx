@@ -1158,6 +1158,7 @@ function Workspace(props: {
 
   const activity = createMemo(() =>
     projectActivity({
+      requests: Object.values(store.state.workRequests),
       projectId: store.state.projectId,
       threads: projectThreads(),
       threadSummaries: store.state.threadSummaries,
@@ -1346,12 +1347,12 @@ function Workspace(props: {
     wsClient?.triggerSubscriptionPoll({ projectId, subscriptionId });
   };
 
-  const handleDeleteSubscription = (subscriptionId: string) => {
+  const handleDeleteSubscription = (subscriptionId: string, onlyStoppedPrWatch = false) => {
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
     }
-    wsClient?.deleteSubscription({ projectId, subscriptionId });
+    wsClient?.deleteSubscription({ projectId, subscriptionId, onlyStoppedPrWatch });
   };
 
   const handleBatchResolvePermissions = (
@@ -1682,6 +1683,7 @@ function Workspace(props: {
   const handleSendPrompt = (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
+    targetWorkRequestId?: string,
   ) => {
     if (
       !canSubmitPrompt({
@@ -1726,7 +1728,13 @@ function Workspace(props: {
     if (!projectId || !threadId) {
       return false;
     }
-    return sendPrompt({ projectId, threadId, text, ...(attachments ? { attachments } : {}) }).sent;
+    return sendPrompt({
+      projectId,
+      threadId,
+      text,
+      ...(targetWorkRequestId ? { targetWorkRequestId } : {}),
+      ...(attachments ? { attachments } : {}),
+    }).sent;
   };
 
   const handleCancelTurn = (turnId: string) => {
@@ -2811,6 +2819,21 @@ function Workspace(props: {
                       canPromoteRule={canPromoteRule}
                       onPromoteRule={promoteRule}
                       onSendPrompt={handleSendPrompt}
+                      requestActions={{
+                        get canManage() {
+                          return isWorkspaceCurrent() && store.isCommandAllowed("CloseWorkRequest");
+                        },
+                        get prs() {
+                          return store.state.prs;
+                        },
+                        onLocate: (id) => {
+                          const thread = selectedThread();
+                          if (thread?.role === "coordinator" && thread.projectId)
+                            store.selectSurface(thread.projectId, thread.id, id);
+                        },
+                        onClose: wsClient.closeWorkRequest,
+                        onReopen: wsClient.reopenWorkRequest,
+                      }}
                       transfer={wsClient?.transferAttachment}
                       uploadThreadId={uploadThreadId()}
                       onPendingAttachmentsChange={setHasPendingAttachments}

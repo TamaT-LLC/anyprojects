@@ -92,7 +92,7 @@ import type { MediaSessionManager } from "../media-session.js";
 import { isMobileShell } from "../mobile-bridge.js";
 import type { ModelHistory } from "../model-options.js";
 import { animateNavigation } from "../motion.js";
-import { nextProjectAction } from "../project-activity.js";
+import { actionRequest, nextProjectAction } from "../project-activity.js";
 import { isLiveTurn, runningLabel } from "../running-turn.js";
 import {
   getLiveSlashValidationError,
@@ -136,6 +136,7 @@ import { NextAction, type ProjectActions, WorkSummary } from "./ProjectActivity.
 import { RepositorySelect, threadTarget } from "./RepositoryControls.js";
 import { TourButton } from "./Tour.js";
 import { Badge, type BadgeProps, Button, Card, CodeWell, Dialog, Notice } from "./ui/index.js";
+import { type RequestActions, RequestBadge, WorkRequestStrip } from "./WorkRequestStrip.js";
 
 const CompareDialog = lazy(() =>
   import("./CompareDialog.js").then((m) => ({ default: m.CompareDialog })),
@@ -456,6 +457,7 @@ export function partitionThreadCoordinatorViolations(
 }
 
 export interface ChatTimelineProps extends ProjectActions {
+  readonly requestActions?: RequestActions;
   unread?: boolean;
   divider?: string | undefined;
   onLeave?: () => void;
@@ -534,6 +536,7 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onSendPrompt: (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],
+    targetWorkRequestId?: string,
   ) => boolean;
   readonly onBtwRequested: (input: BtwSlashSubmitInput) => void;
   readonly onForkThread: (input: ForkSlashSubmitInput) => void;
@@ -642,6 +645,7 @@ export function BackgroundTrigger(props: { trigger: string; item: MessageItem })
 }
 
 function MessageCard(props: {
+  requests: readonly import("@anyprojects/contracts").WorkRequestView[] | undefined;
   transfer: Transfer | undefined;
   target: Target | undefined;
   readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
@@ -688,15 +692,23 @@ function MessageCard(props: {
           data-message-id={props.item.id}
           data-message-role={props.item.role}
           data-message-status={props.item.status}
+          tabIndex={-1}
           class={isUser() ? "ap-bubble" : "ap-reply"}
         >
-          <div class="flex items-center gap-2">
+          <div
+            class={
+              props.requests?.length
+                ? "flex flex-wrap items-center gap-2"
+                : "flex items-center gap-2"
+            }
+          >
             <Show when={!isUser()} fallback={<span class="sr-only">{tr("You")}</span>}>
               <span class="ap-author">
                 <Icon name={Blocks} size={17} class="ap-ink-accent" />
                 AnyProjects
               </span>
             </Show>
+            <For each={props.requests}>{(r) => <RequestBadge request={r} />}</For>
             <Show when={props.item.role === "assistant" && props.item.model}>
               {(model) => (
                 <span
@@ -1295,6 +1307,11 @@ export function ChatTimeline(props: ChatTimelineProps) {
                   </div>
                 </Show>
                 <MessageCard
+                  requests={
+                    message().role === "user"
+                      ? props.activity.requests?.origin.get(itemId)
+                      : undefined
+                  }
                   transfer={props.transfer}
                   target={attachmentTarget()}
                   item={resolved() as MessageItem}
@@ -1725,6 +1742,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
   const [commandMenu, setShowCommands] = createSignal<boolean | undefined>();
   const [awayFromBottom, setAwayFromBottom] = createSignal(false);
   const isMain = () => props.thread?.role === "coordinator";
+  const [replyId, setReplyId] = createSignal<string>();
+  const replyTarget = createMemo(() =>
+    isMain() && replyId()
+      ? props.activity.requests?.all.find((r) => r.id === replyId())
+      : undefined,
+  );
   const projectMode = () => resolveProjectPermissionMode(props.project);
   const inherits = () => !isMain() && props.thread?.projectId !== CHAT_SCOPE;
   const selectedPermission = () =>
@@ -1921,6 +1944,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
       activeThreadId,
       () => {
         setTarget(undefined);
+        setReplyId(undefined);
         setSettingsOpen(false);
         setShowCommands(undefined);
         setManualFilter("");
@@ -2188,8 +2212,10 @@ export function ChatTimeline(props: ChatTimelineProps) {
     queueMicrotask(() => {
       if (props.surfaceTarget !== target) return;
       const card = Array.from(
-        scrollContainer?.querySelectorAll<HTMLElement>("[data-html-artifact-id]") ?? [],
-      ).find((el) => el.dataset.htmlArtifactId === target.id);
+        scrollContainer?.querySelectorAll<HTMLElement>(
+          "[data-html-artifact-id], [data-message-id]",
+        ) ?? [],
+      ).find((el) => el.dataset.htmlArtifactId === target.id || el.dataset.messageId === target.id);
       if (card) {
         card.focus({ preventScroll: true });
         card.scrollIntoView({ block: "center" });
@@ -2688,9 +2714,15 @@ export function ChatTimeline(props: ChatTimelineProps) {
   );
   const sendWithAttachments = (text: string) => {
     const items = attachments.items();
-    if (!items.length) return props.onSendPrompt(text);
-    if (!props.onSendPrompt(text, items)) return false;
-    if (!props.newChat) attachments.clear();
+    const target = replyTarget();
+    const sent = target
+      ? props.onSendPrompt(text, items.length ? items : undefined, target.id)
+      : items.length
+        ? props.onSendPrompt(text, items)
+        : props.onSendPrompt(text);
+    if (!sent) return false;
+    setReplyId(undefined);
+    if (items.length && !props.newChat) attachments.clear();
     return true;
   };
   // Coordinator は実行中も割り込み可能。Chat では応答待ちの間も下書きは編集できる。
@@ -2930,7 +2962,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
               <Badge tone="danger" class="font-mono uppercase">
                 {err().code}
               </Badge>
-              <span class="truncate">{err().message}</span>
+              <div class="min-w-0 wrap-anywhere">{err().message}</div>
             </div>
             <Button
               size="sm"
@@ -3796,12 +3828,30 @@ export function ChatTimeline(props: ChatTimelineProps) {
             )}
           </Show>
           <NextAction
+            requestTitle={
+              props.activity.requests && actionRequest(props.activity.requests, next())?.title
+            }
             next={next()}
             onOpenPanel={props.onOpenPanel}
             onSelectArena={props.onSelectArena}
             onSelectThread={props.onSelectThread}
             onOpenDiff={props.onOpenDiff}
           />
+          <Show when={isMain() && !!props.activity.requests?.all.length && props.requestActions}>
+            {(actions) => (
+              <WorkRequestStrip
+                requests={props.activity.requests.all}
+                actions={actions()}
+                target={replyTarget()}
+                onReply={(id) => {
+                  setReplyId(id);
+                  queueMicrotask(() => composerTextarea?.focus());
+                }}
+                onSelectThread={props.onSelectThread}
+                onSelectArena={props.onSelectArena}
+              />
+            )}
+          </Show>
           <div class="ap-composer" hidden={!canControlThread()}>
             <Show when={hostLabel()}>
               {(host) => (

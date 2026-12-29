@@ -530,6 +530,10 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid feedback target");
       break;
+    case "PruneStoppedPrWatch":
+      if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.subscriptionId))
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid PR watch");
+      break;
     case "CloseWorkRequest":
     case "ReopenWorkRequest":
       if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.workRequestId))

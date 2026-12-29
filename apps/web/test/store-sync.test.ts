@@ -7,6 +7,7 @@ import {
   type Thread,
   type ToolCallItem,
   TRASH_RETENTION_MS,
+  type WorkRequestView,
   type WorkspaceProjectionSnapshot,
 } from "@anyprojects/contracts";
 import { describe, expect, it, vi } from "vitest";
@@ -95,6 +96,55 @@ function makeStreamingMessage(id: string, text = "", threadId = "thread-coord"):
 }
 
 describe("Workspace SolidJS Store Sync Invariants", () => {
+  it("プロジェクトの依頼を差分更新し、別プロジェクトの依頼や旧スナップショットを混ぜない", () => {
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const r: WorkRequestView = {
+      id: "request",
+      projectId: "proj-1",
+      title: "Build",
+      originTurnId: null,
+      originMessageId: null,
+      threadIds: [],
+      planIds: [],
+      arenaIds: [],
+      waits: [],
+      next: null,
+      closure: null,
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      derivedStatus: "waiting",
+      statusReason: "queued",
+      subStatus: "queued",
+      canClose: true,
+      closeBlockers: [],
+      closedSinceLastUserPrompt: false,
+    };
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 1,
+      state: makeSnapshot({ workRequests: { request: r } }),
+    });
+    expect(store.state.workRequests["request"]?.title).toBe("Build");
+    store.onDelta({
+      t: "delta",
+      seq: 2,
+      prevSeq: 1,
+      ops: [
+        { op: "workRequest.upserted", workRequest: { ...r, title: "Test" } },
+        { op: "workRequest.upserted", workRequest: { ...r, id: "other", projectId: "proj-2" } },
+      ],
+    });
+    expect(Object.values(store.state.workRequests).map((row) => row.title)).toEqual(["Test"]);
+    store.onSnapshot({
+      t: "snapshot",
+      epoch: "e",
+      seq: 3,
+      state: makeSnapshot({ projectId: "proj-2" }),
+    });
+    expect(store.state.workRequests).toEqual({});
+  });
   it("一覧未取得の操作待ち件数を連続するタイトル変更で失わない", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const thread = makeThread();

@@ -66,6 +66,7 @@ import {
   TRASH_RETENTION_MS,
   type Turn,
   type VerificationRun,
+  type WorkRequestView,
   type WorkspaceProjectionSnapshot,
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
@@ -73,6 +74,7 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 import { t as tr } from "./i18n/index.js";
 import { isMobileShell } from "./mobile-bridge.js";
+import { closeExplanation } from "./work-requests.js";
 
 // 確認時刻は応答に含まれないため、受領から最大 60 秒だけ current を維持する。
 export function createReviewGuideResult() {
@@ -130,6 +132,7 @@ export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
 }
 
 export function formatCommandFailureMessage(error: {
+  readonly closeBlockers?: readonly string[];
   readonly code: string;
   readonly message: string;
 }): string {
@@ -142,7 +145,7 @@ export function formatCommandFailureMessage(error: {
       "The background daemon is running an older build. Click Apply & Restart (or restart the daemon from the menu bar) and try again.",
     );
   }
-  return error.message;
+  return error.closeBlockers?.length ? closeExplanation(error.closeBlockers) : error.message;
 }
 
 export interface CommandErrorNotice {
@@ -218,6 +221,7 @@ export interface WorkspaceStoreState {
   selectedArenaId: string | null;
   pendingCommands: Record<string, PendingCommandEntry>;
   lastError: CommandErrorNotice | null;
+  workRequests: Record<string, WorkRequestView>;
   /** Phase 5: subscriptions of the loaded project keyed by id. */
   subscriptions: Record<string, SubscriptionRecord>;
   /** Phase 5 (daemon-wide): paired remote devices keyed by id (never includes raw tokens). */
@@ -972,6 +976,7 @@ function createInitialState(): WorkspaceStoreState {
     selectedArenaId: null,
     pendingCommands: {},
     lastError: null,
+    workRequests: {},
     subscriptions: {},
     pairedDevices: {},
     verificationSpecs: {},
@@ -2346,6 +2351,13 @@ export function createWorkspaceStore(
         break;
       }
 
+      case "workRequest.upserted": {
+        const request = op.workRequest;
+        if (request.projectId === state.loadedProjectId)
+          setState("workRequests", request.id, reconcile({ ...request }));
+        break;
+      }
+
       case "subscription.upserted": {
         setState("subscriptions", op.subscription.id, cloneSubscriptionRecord(op.subscription));
         break;
@@ -2880,6 +2892,7 @@ export function createWorkspaceStore(
         | "arenas"
         | "engineCircuits"
         | "failoverSuggestions"
+        | "workRequests"
         | "subscriptions"
         | "pairedDevices"
         | "verificationSpecs"
@@ -2955,6 +2968,12 @@ export function createWorkspaceStore(
       applyRecord("engineCircuits", nextEngineCircuits);
       applyRecord("failoverSuggestions", nextFailoverSuggestions);
       setState("safeMode", reconcile(nextSafeMode, reconcileOpts));
+      applyRecord(
+        "workRequests",
+        Object.fromEntries(
+          Object.entries(snap.workRequests ?? {}).filter(([, r]) => r.projectId === snap.projectId),
+        ),
+      );
       applyRecord("subscriptions", nextSubscriptions);
       applyRecord("pairedDevices", nextPairedDevices);
       applyRecord("verificationSpecs", nextVerificationSpecs);

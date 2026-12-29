@@ -16,10 +16,13 @@ import {
   type SharedContextState,
   type TaskItem,
   type Thread,
+  type WorkRequestView,
 } from "@anyprojects/contracts";
 import { t as tr } from "./i18n/index.js";
+import { indexRequests, type RequestIndex } from "./work-requests.js";
 
 interface ActivityInput {
+  requests?: readonly WorkRequestView[];
   projectId: string;
   threads: readonly Thread[];
   threadSummaries?: Readonly<Record<string, ProjectThreadSummary>> | undefined;
@@ -329,6 +332,7 @@ export function projectActivity(input: ActivityInput) {
   const advisoryAttention = proposals.length + review.length + advisoryDecisionsCount;
   return {
     byId,
+    requests: indexRequests(input.requests ?? [], projectId, threads),
     threadSummaries: input.threadSummaries,
     manualWorkerCount,
     arenaIds,
@@ -371,6 +375,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (privileged)
     return {
       kind: "privileged" as const,
+      threadId: privileged.threadId,
       priority: "blocking" as const,
       id: privileged.operationId,
       label: tr("Privileged command"),
@@ -393,6 +398,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (first)
     return {
       kind: "permission" as const,
+      threadId: first.threadId,
       priority: "blocking" as const,
       id: first.id,
       external: externalCount,
@@ -457,6 +463,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (surface)
     return {
       kind: "interactive" as const,
+      threadId: surface.threadId,
       priority: "blocking" as const,
       id: surface.id,
       label: `${tr("Interactive Surfaces")} · ${surface.title}`,
@@ -472,6 +479,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (limit)
     return {
       kind: "limit" as const,
+      threadId: limit.threadId,
       priority: "blocking" as const,
       id: limit.id,
       label: tr("An engine reached its usage limit"),
@@ -509,6 +517,7 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
   if (decision)
     return {
       kind: "decision" as const,
+      id: decision.id,
       priority: decisionPriority(decision),
       label: tr("Workspace decisions"),
       action: tr("Review"),
@@ -542,15 +551,32 @@ export function nextProjectAction(work: ProjectActivity, currentThreadId?: strin
 
 export type ProjectAction = ReturnType<typeof nextProjectAction>;
 
+export function actionRequest(requests: RequestIndex, action: ProjectAction) {
+  if (!action || action.kind === "context") return;
+  if (action.kind === "comparison") return requests.arena.get(action.id);
+  const linked = requests.blocker.get(
+    `${action.kind === "question" ? "elicitation" : action.kind}:${action.id}`,
+  );
+  if (linked || action.kind === "decision") return linked;
+  return requests.thread.get(("threadId" in action ? action.threadId : action.id) ?? "");
+}
+
+export function isOpenRequest(request: WorkRequestView | undefined) {
+  return request !== undefined && request.derivedStatus !== "closed";
+}
+
 /** Keep long queues from pushing the conversation off screen. The Tasks view lists all groups. */
 export function chatComparisons(work: ProjectActivity, next: ProjectAction) {
-  const groups = [...work.ready, ...work.comparing];
+  const groups = [...work.ready, ...work.comparing].filter(
+    (a) => !isOpenRequest(work.requests?.arena.get(a.id)),
+  );
   // An Arena already offered above the composer takes one of the two visible slots.
-  const offset = next?.kind === "comparison" ? 1 : 0;
+  const offset = next?.kind === "comparison" && groups[0]?.id === next.id ? 1 : 0;
+  const limit = next?.kind === "comparison" && !offset ? 1 : 2;
   return {
-    visible: groups.slice(offset, 2),
+    visible: groups.slice(offset, limit),
     total: groups.length,
-    hasMore: groups.length > 2,
+    hasMore: groups.length > limit,
   };
 }
 

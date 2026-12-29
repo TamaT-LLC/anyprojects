@@ -1057,9 +1057,19 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
       "Watch one GitHub pull request without spending tokens. The server polls it and wakes you once when checks finish, reviews or comments arrive, the PR is merged or closed, or the watch expires, then turns the watch off. The wakeup carries only counts and states, never GitHub text. Calling again for the same PR replaces its watch. Rejected on untrusted turns.",
     inputSchema: {
       type: "object",
+      required: [],
       properties: {
         ...WORK_REQUEST_TARGET,
-        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        pruneStopped: {
+          type: "boolean",
+          description:
+            "Only clear stopped one-shot watches without pending or in-progress notifications across this project. Ignores prNumber and returns status pruned and deletedCount.",
+        },
+        prNumber: {
+          type: "integer",
+          minimum: 1,
+          description: "Pull request number. Required unless pruneStopped is true.",
+        },
         repo: {
           type: "string",
           description:
@@ -1105,7 +1115,6 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
           description: "Set true to turn off the active watch for this PR without creating one.",
         },
       },
-      required: ["prNumber"],
       additionalProperties: false,
     },
   },

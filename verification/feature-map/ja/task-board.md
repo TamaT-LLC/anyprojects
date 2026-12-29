@@ -4,6 +4,7 @@
 
 ## 機能の詳細
 
+- 作業カードと Compare の `[data-task-request]` で担当 Worker・計画・比較に紐付いた依頼のタイトルを確認する。
 - 進行中の比較はどちらの表示でも1件と数える。`.ap-task-comparison > button` で候補を比較する。「個別の作業」を展開すると担当ごとに確認できる。採用後、選ばれた作業に未処理のレビューがあれば通常の一覧に再表示される。
 
 - `task-board-views` は `"Kanban View"`（列は `queued`／`in_progress`／`review`／`merged`）と `"List View"` を `<section aria-label="Shared Task Board">` 内で切り替える。必要に応じて `"Show Cancelled Tasks"` チェックボックスで絞り込める。

@@ -14,6 +14,7 @@ import { createContext, createMemo, For, Show, useContext } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import {
   chatComparisons,
+  isOpenRequest,
   type ProjectAction,
   type ProjectActivity,
   THREAD_LABEL,
@@ -112,7 +113,12 @@ const actionIcons = {
   decision: Inbox,
 } as const;
 
-export function NextAction(props: Omit<ProjectActions, "activity"> & { next: ProjectAction }) {
+export function NextAction(
+  props: Omit<ProjectActions, "activity"> & {
+    next: ProjectAction;
+    requestTitle?: string | undefined;
+  },
+) {
   const external = () => {
     const action = props.next;
     return (action?.kind === "permission" || action?.kind === "question") && action.external > 0;
@@ -157,6 +163,13 @@ export function NextAction(props: Omit<ProjectActions, "activity"> & { next: Pro
           data-next-action-card="true"
           tone={action().priority === "blocking" ? "privileged" : "inset"}
         >
+          <Show when={props.requestTitle}>
+            {(title) => (
+              <div data-action-request class="ap-help min-w-0 truncate" title={title()}>
+                {tr("Request: {p0}", { p0: title() })}
+              </div>
+            )}
+          </Show>
           <Button
             variant="ghost"
             class="w-full min-w-0"
@@ -205,6 +218,11 @@ export function WorkSummary(
     let running = 0;
     let queued = 0;
     for (const task of work().tasks) {
+      if (
+        task.assignedThreadId &&
+        isOpenRequest(work().requests?.thread.get(task.assignedThreadId))
+      )
+        continue;
       if (task.status !== "in_progress" && task.status !== "queued") continue;
       const thread = task.assignedThreadId ? work().byId.get(task.assignedThreadId) : undefined;
       if (thread?.status === "completed" || thread?.status === "archived") continue;
@@ -222,6 +240,7 @@ export function WorkSummary(
       else if (!needsAttention) running += 1;
     }
     for (const thread of work().independent) {
+      if (isOpenRequest(work().requests?.thread.get(thread.id))) continue;
       if (thread.status === "completed" || thread.status === "archived") continue;
       list.push({
         id: `thread:${thread.id}`,

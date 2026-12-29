@@ -43,6 +43,11 @@ The single iframe in `ap-chat-stage` becomes full screen at widths below 1060 px
 - Resync changed subscriptions by snapshot. Send lists to other subscriptions and delta reconnects via `threadSummaries`. When `libraryItems` is present replace all visible project and thread summaries and archive and trash lists. Exclude hidden conversation bodies.
 - If a subscribed project becomes hidden put the original ID in `redirectedFrom` and send an unfiled snapshot. Ignore it on devices already switched elsewhere. Keep moved unfiled chats open and show a new chat if the selected conversation becomes hidden.
 
+#### Clearing stopped one-shot PR watches
+
+- Bulk cleanup sends `PruneStoppedPrWatch` with `projectId` and `subscriptionId` for each candidate. Require local or remote `full` access. The server rechecks the watch and notification processing status immediately before deletion.
+- If an older daemon returns `UNSUPPORTED_COMMAND`, prompt the user to update. Never retry with the individual `DeleteSubscription` command.
+
 #### Model selection
 
 - Select per-engine model and reasoning effort in the composer and Worker form. Search all engines, disambiguate names by engine and leave settings unchanged while browsing.
