@@ -407,12 +407,6 @@ export function Space2DFloor(p: Space2DFloorProps) {
         .sort((a, b) => (a.index ?? 0) - (b.index ?? 0)),
     );
     const shelf = createMemo(() => room().shelved.filter(visible));
-    // 家具の量で間口を決める。絞り込みで部屋の並びが動かないよう、全席を基準にする。
-    const span = createMemo(() => {
-      const r = room();
-      const load = r.worktreeDesks.length + 2 * (r.folderStudios.length + r.booths.length);
-      return load > 4 ? 3 : load > 1 ? 2 : 1;
-    });
     const counts = createMemo(() => {
       let running = 0,
         attention = 0;
@@ -586,7 +580,6 @@ export function Space2DFloor(p: Space2DFloorProps) {
       <section
         aria-label={room().name}
         class="relative grid min-w-0"
-        style={{ flex: `${span()} 1 min(100%, ${[20, 30, 42][span() - 1]}rem)` }}
         data-space-project-id={id}
         data-space-room-slot={room().index}
         data-space-beacon={String(room().beacon)}
@@ -1013,11 +1006,15 @@ export function Space2DFloor(p: Space2DFloorProps) {
           <SpaceDirectoryDialog {...p} close={() => setDirectory(false)} locate={locate} />
         </Show>
       </div>
-      <div class="flex min-w-0 flex-wrap items-stretch gap-5 px-3 pt-3 pb-6">
+      {/* 列は床の幅だけで決まる均等割り（最大4列）。机が増減しても隣室は動かない。 */}
+      <div
+        class="grid min-w-0 gap-5 px-3 pt-3 pb-6"
+        style={columns("max(28rem,calc(25% - 0.9375rem))")}
+      >
         <ById
           by={(r) => r.projectId}
           each={rooms()}
-          fallback={<Card class="w-full">{tr("No active projects.")}</Card>}
+          fallback={<Card style={{ "grid-column": "1 / -1" }}>{tr("No active projects.")}</Card>}
         >
           {project}
         </ById>

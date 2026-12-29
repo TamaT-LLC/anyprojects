@@ -413,6 +413,28 @@ for(const width of [300,390]){
   if(box.height&&(box.height<44||box.right>edge))throw Error("touch target at "+width)
  }
 }
+// 机の増減で隣室が別の行や列へ動かない。
+const plan=document.body.appendChild(document.createElement("div"))
+const desk=savedFloor.rooms[0].worktreeDesks[0]
+const [crew,setCrew]=createSignal(1)
+const layout=()=>[0,1,2,3,4].map(index=>({projectId:"plan"+index,name:"Room "+index,index,x:0,y:0,beacon:false,shelved:[],commandDesk:[],folderStudios:[],booths:[],worktreeDesks:Array.from({length:index?1:crew()},(_,i)=>({...desk,reviewers:[],index:i,threadId:["code","review","writer","queue","candidate"][i]??"code"}))}))
+render(()=><Space2DFloor {...props()} floor={{...savedFloor,rooms:layout()}}/>,plan)
+const places=()=>{
+ const boxes=[...plan.querySelectorAll("[data-space-project-id]")].map(el=>el.getBoundingClientRect())
+ const rows=[...new Set(boxes.map(b=>b.top))].sort((a,b)=>a-b)
+ return boxes.map(b=>[rows.indexOf(b.top),b.left,b.width].join()).join(" ")
+}
+for(const [width,columns] of [[390,1],[1108,2],[1600,3]]){
+ plan.style.width=width+"px"
+ setCrew(1)
+ const before=places()
+ if(new Set(before.split(" ").map(p=>p.split(",")[1])).size!==columns)throw Error("room columns at "+width+": "+before)
+ for(const count of [5,2,0,1]){
+  setCrew(count)
+  if(plan.querySelectorAll('[data-space-project-id="plan0"] [data-space-thread-id]').length!==count)throw Error("desk count "+count)
+  if(places()!==before)throw Error("rooms moved at "+width+" with "+count+": "+before+" -> "+places())
+ }
+}
 document.body.textContent="focus preserved"
 })
 `;
