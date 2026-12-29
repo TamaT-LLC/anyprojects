@@ -1,5 +1,12 @@
 // 英文をキーにし、画面間で同じ文言を共有する。
 export const en = {
+  Annotate: "Annotate",
+  "Image feedback": "Image feedback",
+  "Click to pin or drag to mark an area.": "Click to pin or drag to mark an area.",
+  "Comment on pin #{p0}": "Comment on pin #{p0}",
+  "Remove pin #{p0}": "Remove pin #{p0}",
+  "Insert into composer": "Insert into composer",
+  "Clear annotations": "Clear annotations",
   "All changes": "All changes",
   "Latest turn": "Latest turn",
   "Since last review": "Since last review",
@@ -2750,6 +2757,13 @@ export const en = {
 } as const;
 export type TranslationKey = keyof typeof en;
 export const ja = {
+  Annotate: "注釈",
+  "Image feedback": "画像へのフィードバック",
+  "Click to pin or drag to mark an area.": "クリックで点を、ドラッグで範囲を指定します。",
+  "Comment on pin #{p0}": "ピン #{p0} のコメント",
+  "Remove pin #{p0}": "ピン #{p0} を削除",
+  "Insert into composer": "コンポーザーに挿入",
+  "Clear annotations": "注釈を全消去",
   "All changes": "全体",
   "Latest turn": "直近ターン",
   "Since last review": "前回レビュー以降",

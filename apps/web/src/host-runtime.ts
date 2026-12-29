@@ -46,9 +46,10 @@ import {
 } from "./components/shared-context-drafts.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { getDesktopHostsBridge, hasDesktopRemoteBootParam } from "./desktop-bridge.js";
-import { createFeedbackDrafts, type FeedbackDraft } from "./diff-feedback.js";
+import { createFeedbackDrafts } from "./diff-feedback.js";
 import { createElicitationDraftManager } from "./elicitation-form.js";
 import { t as tr } from "./i18n/index.js";
+import { createImageDrafts } from "./image-feedback.js";
 import {
   createMediaSessionManager,
   isIosWkWebView,
@@ -448,7 +449,7 @@ export function resolveRemoteScopeLanding(input: {
 }
 
 type PendingDraftSettlement =
-  | { readonly kind: "feedback"; readonly key: string; readonly submitted: FeedbackDraft }
+  | { readonly kind: "feedback"; readonly acknowledge: () => void }
   | {
       readonly kind: "chat";
       readonly selectionVersion: number;
@@ -748,6 +749,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   );
   const [startingComparison, setStartingComparison] = createSignal(false);
   const feedbackDrafts = createFeedbackDrafts();
+  const imageDrafts = createImageDrafts();
   const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
   let pushSettingsRequestSeq = 0;
 
@@ -765,7 +767,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       }
       pendingDraftSettlements.delete(commandId);
       if (settlement.kind === "feedback") {
-        if (ok) feedbackDrafts.acknowledge(settlement.key, settlement.submitted);
+        if (ok) settlement.acknowledge();
         return;
       }
       if (settlement.kind === "chat") {
@@ -1180,6 +1182,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     verificationHarnessTracker.clear();
     requestedStaleBodyByThread.clear();
     feedbackDrafts.clear();
+    imageDrafts.clear();
     setDraftsByThread({});
     setGoalDraftsByProject({});
     setArchNewByProject({});
@@ -1623,6 +1626,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   const hasVolatileInput = createMemo(
     () =>
       feedbackDrafts.dirty() ||
+      imageDrafts.dirty() ||
       hasSurfaceDraft() ||
       hasDraftAnswers() ||
       attachmentState.hasEntries() ||
@@ -2329,6 +2333,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     commands: {
       pendingDraftSettlements,
       feedbackDrafts,
+      imageDrafts,
       pendingEntryCountsByKey,
       setPendingEntryCountsByKey,
       setPendingSetupScriptCountsByProject,

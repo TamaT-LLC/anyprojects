@@ -147,3 +147,7 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 - 時刻の表示: `formatReminderTime` は `null` や `NaN` の場合に `"Scheduled"` を返し、`noNaNOrUndefinedText` の違反を防ぐ。
 - 構文エラーの表示: 不正なコマンドは入力欄の近くにヒント（`[data-slash-error="true"]`）を表示し、サーバーの `command.error` バナーは出さない。
 - Coordinator と Worker では、`/compare` を送信ボタンまたは Enter で確定すると Compare が開く。コマンドの後に入力した依頼文は Compare に引き継ぐ。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。
+
+## 保存済み画像
+
+`[data-media-preview-trigger]` を開いて `[data-image-annotate]` を選ぶ。`[data-image-layer]` をタップし、ドラッグする。`[data-image-pin]` の番号を確認し、コメント入力、個別削除、両方の入力欄で左右キーを試す。`[data-image-insert]` で入力欄のフォーカスと Coordinator の返信先を確認する。開き直して `[data-image-send]` を押し、送信確定で送ったピンが消えることを確認する。
