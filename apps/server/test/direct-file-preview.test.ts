@@ -583,6 +583,16 @@ it("AttachmentStore.save はマジックバイトと拡張子で音声・動画�
     const verifiedEmpty = await store.save(CHAT_SCOPE, "t1", "stem.flac", "", flacBytes);
     expect(verifiedEmpty.mimeType).toBe("audio/flac");
     expect(verifiedEmpty.verifiedMediaKind).toBe("audio");
+    expect(store.read(verifiedEmpty).equals(flacBytes)).toBe(true);
+
+    // Long (>60-char) studio audio filename preserves .flac extension and remains verified
+    const longStudioName =
+      "2026-12-29_SongTitle_Master_24bit_48kHz_Final_Vocal_Bus_Dry_Mix_Take03.flac";
+    const verifiedLong = await store.save(CHAT_SCOPE, "t1", longStudioName, "", flacBytes);
+    expect(verifiedLong.name.endsWith(".flac")).toBe(true);
+    expect(verifiedLong.name.length).toBeLessThanOrEqual(60);
+    expect(verifiedLong.mimeType).toBe("audio/flac");
+    expect(verifiedLong.verifiedMediaKind).toBe("audio");
 
     const verifiedOctet = await store.save(
       CHAT_SCOPE,

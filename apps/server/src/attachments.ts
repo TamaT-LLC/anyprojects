@@ -59,7 +59,7 @@ const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex
 function atomic(path: string, bytes: Buffer, mode: number) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (realpathSync(dir) !== dir) throw new Error("添付保存先が不正です");
+  if (realpathSync.native(dir) !== dir) throw new Error("添付保存先が不正です");
   const temp = resolve(dir, randomUUID());
   try {
     writeFileSync(temp, bytes, { flag: "wx", mode });
@@ -200,7 +200,7 @@ export class AttachmentStore {
     dataDir: string,
     private db: MainDb,
   ) {
-    this.root = resolve(realpathSync(dataDir), "attachments");
+    this.root = resolve(realpathSync.native(dataDir), "attachments");
   }
   private path(hash: string) {
     return casBlobPath(resolve(this.root, "blobs"), hash);
@@ -352,7 +352,7 @@ export class AttachmentStore {
   read(item: PromptAttachment, verifyOnly: true): undefined;
   read(item: PromptAttachment, verifyOnly = false): Buffer | undefined {
     const path = this.path(item.sha256);
-    if (realpathSync(path) !== path) throw new Error("添付の保存先が不正です");
+    if (realpathSync.native(path) !== path) throw new Error("添付の保存先が不正です");
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const fingerprint = () => {
