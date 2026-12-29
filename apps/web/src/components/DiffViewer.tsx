@@ -1155,17 +1155,37 @@ export function DiffViewer(props: DiffViewerProps) {
   };
 
   const files = createMemo(() => props.diff?.files ?? []);
-  const [findingTarget, setFindingTarget] = createSignal<{ path: string; target: PatchTarget }>();
-  const findingFile = (finding: ReviewFinding) => files().find((f) => f.path === finding.file);
-  function revealFinding(finding: ReviewFinding) {
-    const file = findingFile(finding);
+  const [selectedFinding, setSelectedFinding] = createSignal<ReviewFinding | undefined>(undefined, {
+    equals: false,
+  });
+  function resolveFinding(finding: ReviewFinding) {
+    const diff = props.diff;
+    if (!diff || !finding.file) return;
+    const reviewedBase =
+      diff.scope === "since_last_review" &&
+      !!diff.baseCommit &&
+      diff.baseCommit === props.evidence?.latestVerdict?.targetTreeHash;
+    const file = files().find((entry) =>
+      reviewedBase
+        ? entry.status !== "added" && (entry.oldPath ?? entry.path) === finding.file
+        : entry.path === finding.file,
+    );
     if (!file) return;
     const target: PatchTarget = finding.line
-      ? { side: file.status === "deleted" ? "old" : "new", line: finding.line }
+      ? { side: reviewedBase || file.status === "deleted" ? "old" : "new", line: finding.line }
       : {};
+    return { file, target };
+  }
+  const findingTarget = createMemo(() => {
+    const finding = selectedFinding();
+    return finding && resolveFinding(finding);
+  });
+  function revealFinding(finding: ReviewFinding) {
+    const location = resolveFinding(finding);
+    if (!location) return;
     batch(() => {
-      setFindingTarget({ path: file.path, target });
-      setSelectedFilePath(file.path);
+      setSelectedFinding(finding);
+      setSelectedFilePath(location.file.path);
     });
   }
   function addFindings(findings: readonly ReviewFinding[]) {
@@ -1173,15 +1193,13 @@ export function DiffViewer(props: DiffViewerProps) {
     if (!feedback) return;
     const patches = new Map<string, readonly ParsedDiffLine[]>();
     const items = findings.map((finding) => {
-      const file = findingFile(finding);
-      if (!file || !finding.line || file.binary) return findingFeedback(finding);
+      const location = resolveFinding(finding);
+      if (!location?.target.line || location.file.binary) return findingFeedback(finding);
+      const { file, target } = location;
       const rows = patches.get(file.path) ?? parseUnifiedPatch(file.patch);
       patches.set(file.path, rows);
-      const row = rows.find(
-        (row) =>
-          (file.status === "deleted" ? row.oldLineNumber : row.newLineNumber) === finding.line,
-      );
-      return findingFeedback(finding, row?.code);
+      const row = resolvePatchTarget(rows, target);
+      return findingFeedback(finding, row ? rows[row.index]?.code : undefined);
     });
     feedback.change(addFeedback(feedback.draft, items));
   }
@@ -1203,7 +1221,7 @@ export function DiffViewer(props: DiffViewerProps) {
 
   createEffect(
     on(activeDraftKey, () => {
-      setFindingTarget(undefined);
+      setSelectedFinding(undefined);
       setSelectedFilePath(null);
       setOpenGuide(null);
     }),
@@ -1260,7 +1278,7 @@ export function DiffViewer(props: DiffViewerProps) {
             onOpenFormalVerification={props.onOpenFormalVerification}
             threadId={props.thread?.id}
             evidence={ev()}
-            canRevealFinding={(finding) => !!findingFile(finding)}
+            canRevealFinding={(finding) => !!resolveFinding(finding)}
             onRevealFinding={revealFinding}
             onAddFindings={props.feedback ? addFindings : undefined}
             isConnected={props.isConnected}
@@ -1471,7 +1489,7 @@ export function DiffViewer(props: DiffViewerProps) {
                           file={file}
                           feedback={props.feedback}
                           revealTarget={
-                            findingTarget()?.path === file.path
+                            findingTarget()?.file.path === file.path
                               ? findingTarget()?.target
                               : undefined
                           }

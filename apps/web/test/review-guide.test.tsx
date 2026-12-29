@@ -69,7 +69,13 @@ function saved(target: ReviewGuideRef = ref): ReviewGuideResult {
 let mount: (
   client: Omit<ReviewGuides, "subscribe">,
   canGenerate: boolean,
-  feedbackTest?: { patch: string; send: (text: string) => void; insert: (text: string) => void },
+  feedbackTest?: {
+    patch: string;
+    reviewBase?: string;
+    renamedTo?: string | undefined;
+    send: (text: string) => void;
+    insert: (text: string) => void;
+  },
 ) => {
   root: TestNode;
   store: ReturnType<typeof createWorkspaceStore>;
@@ -102,8 +108,9 @@ beforeAll(async () => {
    const drafts=createFeedbackDrafts();
    const extra=test?{
      feedback:{get draft(){return drafts.get("p:w")},change:d=>drafts.change("p:w",d),canSend:true,send:test.send,insert:test.insert},
-     diff:{files:[{path:"file.txt",status:"modified",binary:false,patch:test.patch,additions:1,deletions:1}]},
-     evidence:{status:"unconfigured",verdictMatchesLatestTree:true,latestVerdict:{verdict:"comment",independence:"independent",findings:[{file:"file.txt",line:181,message:"Review this change",severity:"warning",suggestion:"Check the input"}]}}
+     diff:{scope:test.reviewBase?"since_last_review":"all",baseCommit:test.reviewBase,
+       files:[{path:test.renamedTo??"file.txt",oldPath:test.renamedTo?"file.txt":undefined,status:test.renamedTo?"renamed":"modified",binary:false,patch:test.patch,additions:1,deletions:1}]},
+     evidence:{status:"unconfigured",verdictMatchesLatestTree:!test.reviewBase,latestVerdict:{targetTreeHash:"a".repeat(40),verdict:"comment",independence:"independent",findings:[{file:"file.txt",line:181,message:"Review this change",severity:"warning",suggestion:"Check the input"}]}}
    }:{};
    const props={...extra,projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
      prs:[${JSON.stringify(first)},${JSON.stringify(second)}].map(prUrl=>({threadId:"w",repoId:"r",prUrl,title:prUrl,branchName:"dev"})),
@@ -665,6 +672,44 @@ it("指摘から仮想化された181行目に移動し、コメントを保持�
   click("data-remove-feedback");
   expect(collectNodes(ui.root, (n) => hasProp(n, "data-diff-feedback"))).toHaveLength(0);
 });
+
+it.each([
+  { reviewBase: "a".repeat(40), renamedTo: undefined, side: "old", action: "data-add-finding" },
+  {
+    reviewBase: "a".repeat(40),
+    renamedTo: "renamed.txt",
+    side: "old",
+    action: "data-add-findings",
+  },
+  { reviewBase: "b".repeat(40), renamedTo: undefined, side: "new", action: "data-add-findings" },
+])(
+  "前回レビュー以降の指摘でジャンプと引用が同じ行を使う ($side, $renamedTo)",
+  async ({ reviewBase, renamedTo, side, action }) => {
+    locale("en");
+    const send = vi.fn();
+    const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+      reviewBase,
+      renamedTo,
+      patch: "@@ -181 +181 @@\n-beforeValue();\n+afterValue();",
+      send,
+      insert: vi.fn(),
+    });
+    dispose = ui.dispose;
+    const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
+    const click = (key: string, value?: string) =>
+      (find(key, value).props["onClick"] as () => void)();
+    click("data-reveal-finding", "file.txt:181");
+    await Promise.resolve();
+    const expected = side === "old" ? "beforeValue();" : "afterValue();";
+    expect(getText(find("data-diff-revealed", side))).toContain(expected);
+    click(action);
+    click("data-send-feedback");
+    const prompt = send.mock.calls[0]?.[0] as string;
+    expect(prompt).toContain("file.txt:181");
+    expect(prompt).toContain(expected);
+    expect(prompt).not.toContain(side === "old" ? "afterValue();" : "beforeValue();");
+  },
+);
 
 it.each([119, 120, 121])("仮想化境界の %i 行でコメント開閉と画面外の最長行の幅を保つ", (count) => {
   const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {

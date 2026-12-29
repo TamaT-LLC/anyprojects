@@ -10,9 +10,9 @@ In Coordinator and Worker threads, confirming `/compare` with Send or Enter open
 
 ## Review changes and return feedback
 
-Choose a target in Evidence. The branch panel offers All changes from the base commit, Latest turn from the most recent recorded turn start, and Since last review from the latest reviewed tree for that thread. The comparison includes uncommitted changes. Options without a recorded baseline are disabled. A missing Git tree shows a reason. Changing targets resets the scope to All changes. Only local connections and full access over E2EE can fetch diffs.
+Choose a target in Evidence. The branch panel offers All changes from the base commit, Latest turn from the most recent recorded turn start, and Since last review from the latest reviewed tree for that thread. The comparison includes uncommitted changes. Options without a recorded baseline are disabled. A missing Git tree shows a reason. Changing targets resets the scope to All changes. Disconnecting a repository or changing the Coordinator’s primary repository clears cached diffs and pending requests for affected threads. Responses from the previous repository are ignored. Only local connections and full access over E2EE can fetch diffs.
 
-Expand the finding count to see severity, location, message and suggestion. Select a file in the current diff to open it and highlight the referenced line when present. Reviews of older trees carry a warning. Add findings individually or together without duplicates.
+Expand the finding count to see severity, location, message and suggestion. Select a file in the current diff to open it and highlight the referenced line when present. In Since last review, when the reviewed tree matches the diff baseline, the viewer uses the original path and line number to highlight and quote the reviewed code in the draft. The original path also opens a renamed file. Reviews of older trees carry a warning. Add findings individually or together without duplicates.
 
 Use + on an added, deleted or context line to write a comment. Deleted lines use the original line number. Editing a comment renders all rows in that file. Drafts stay in memory for the 16 most recently edited project and thread pairs across file and tab changes.
 

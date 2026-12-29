@@ -7,8 +7,8 @@
 - プロジェクトの「証拠」タブ（`#tab-diff`）から `section[aria-label="Diff and Pull Request"]` を開く。「変更の確認対象」はメインチャットと独立して選べる。Arena の候補には比較に戻るリンクがある。
 - `diff-viewer-shiki-worker` は変更ファイル（`+add / -del`、状態バッジ `A`／`M`／`D`／`R`）と統一形式の差分を、高さ `20px` の等幅フォントの行 `.ap-diff-line` で表示する。最初に装飾のない等幅テキストで行高を固定してレイアウトのずれを防ぎ、`apps/web/src/workers/shiki-worker.ts` がメインスレッドの外で Shiki の JS 正規表現エンジンを使って構文を色分けする。
 - `diff-refresh` では `button` の `"Refresh Diff"` を押すか、差分キャッシュのない会話で「証拠」を開くと `{ t: "requestDiff", threadId }` を送信する。`store.state.diffs[threadId]` を更新するのは `{ t: "diff", diff }` を受け取ったときである。
-- `[data-diff-scope]` で `all`、`latest_turn`、`since_last_review` を選ぶ。`aria-pressed` と無効状態を確認する。Compare では全体差分を維持する。
-- `[data-review-findings]` で指摘を展開し、`[data-reveal-finding]` からファイルと強調行 `[data-diff-revealed]` を開く。`[data-add-finding]` と `[data-add-findings]` で同じ指摘を追加しても 1 件にまとまる。
+- `[data-diff-scope]` で `all`、`latest_turn`、`since_last_review` を選ぶ。`aria-pressed` と無効状態を確認する。Compare では全体差分を維持する。リポジトリの切断や既定の変更後は、該当スレッドが古い応答を破棄し、新しい差分を取得できることを確認する。
+- `[data-review-findings]` で指摘を展開し、`[data-reveal-finding]` からファイルと強調行 `[data-diff-revealed]` を開く。`[data-add-finding]` と `[data-add-findings]` で同じ指摘を追加しても 1 件にまとまる。レビュー対象のツリーが `since_last_review` の基点と一致するときは、ファイル名の変更後も `[data-diff-revealed="old"]` と下書きの引用が変更前の行を指すことを確認する。
 - `[data-comment-line]` から `[data-line-editor]` を編集し、`[data-diff-feedback]` で一覧と補足メモを確認する。`[data-send-feedback]` で直接送信するか、`[data-insert-feedback]` で現在の入力文に追記する。Coordinator では紐づく未完了の依頼を返信先にする。
 - `worktree-conflict-badges` は `LeftSidebar` に Worker の警告、受信トレイに競合の要約と `"View Diff"` ボタン、さらに `Worktree Conflict Warning` バナーを `DiffViewer` に表示する。表示条件は `conflictThreadIds` または `conflictDetails` があること。
 - `create-pull-request` のインラインフォームには `textbox` の `"PR Title"`、`textbox` の `"PR Body"`、`textbox` の `"Base Branch"`、`checkbox` の `"Draft PR"`、送信用の `button[data-create-pr-button]`（`"Create PR"`）がある。`CreatePullRequest` を送信し、安全な `https?://` の `"Open PR ↗"` リンクを持つ PR カードを `pr.created` の受信時に表示する。フォームの識別には `[data-pr-form]` を使う。

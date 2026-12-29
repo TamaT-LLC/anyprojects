@@ -2388,6 +2388,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     for (const key of pendingDiffs.keys()) clearDiffTimer(key);
   }
 
+  // リポジトリを切り替えたら、旧要求の遅延応答もタイムアウト通知も無効にする。
+  const unsubscribeDiffInvalidation = store.subscribeDiffInvalidation((threadId) => {
+    clearDiffTimer(threadId);
+    if (pendingDiffs.get(partialDiffKey)?.threadId === threadId) clearDiffTimer(partialDiffKey);
+  });
+
   function requestDiff(threadId: string, scope: ThreadDiffScope = "all"): boolean {
     const requestId = `diff-${++nextDiffRequestSeq}`;
     const frame: ClientFrame = {
@@ -4450,6 +4456,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function dispose(): void {
     flushSurfaceDrafts();
     disposed = true;
+    unsubscribeDiffInvalidation();
     needsReconnectSnapshot = false;
     resetPrivileged();
     disconnect();

@@ -1778,12 +1778,20 @@ export function createWorkspaceStore(
     for (const id of idsToDelete) callbacks.onCommandSettled?.(id, true);
   }
 
+  const diffInvalidationListeners = new Set<(threadId: string) => void>();
+  function subscribeDiffInvalidation(listener: (threadId: string) => void) {
+    diffInvalidationListeners.add(listener);
+    return () => diffInvalidationListeners.delete(listener);
+  }
+
   function invalidateRepositoryDiffs(
     projectId: string,
     repositories: readonly ProjectRepository[],
     threads: Readonly<Record<string, Thread>>,
   ): void {
     if (
+      !state.scopedDiff &&
+      !state.scopedDiffStatus &&
       Object.keys(state.diffs).length === 0 &&
       Object.keys(state.diffLoading).length === 0 &&
       Object.keys(state.diffError).length === 0
@@ -1814,11 +1822,18 @@ export function createWorkspaceStore(
       if (!thread || thread.projectId !== projectId) continue;
       const target = thread.role === "coordinator" ? primary : thread.repoId;
       const cached = state.diffs[thread.id];
+      const scoped = state.scopedDiff?.threadId === thread.id ? state.scopedDiff : null;
       const changed =
-        (thread.role === "coordinator" && primary !== previousPrimary) ||
+        (thread.role === "coordinator"
+          ? primary !== previousPrimary
+          : state.threads[id]?.repoId !== target) ||
         (target && !connected.has(target)) ||
-        (cached && cached.repoId !== target);
+        (cached && cached.repoId !== target) ||
+        (scoped && scoped.repoId !== target);
       if (!changed) continue;
+      if (scoped) setState("scopedDiff", null);
+      if (state.scopedDiffStatus?.threadId === thread.id) setState("scopedDiffStatus", null);
+      for (const listener of diffInvalidationListeners) listener(thread.id);
       if (
         cached !== undefined ||
         state.diffLoading[thread.id] ||
@@ -3553,8 +3568,13 @@ export function createWorkspaceStore(
           !repo ||
           repo.projectId !== thread.projectId ||
           (thread.role === "coordinator" ? !repo.isPrimary : thread.repoId !== repo.id)
-        )
+        ) {
+          // 要求 ID の照合後に対象外と判明した場合も、該当する読み込みだけを終了する。
+          const status = state.scopedDiffStatus;
+          if (status?.threadId === tid && status.scope === frame.diff.scope)
+            setState("scopedDiffStatus", null);
           return;
+        }
       }
       // Compare は常に全体差分を使う。部分差分はインスペクターの直近 1 件だけ保持する。
       if (frame.diff.scope && frame.diff.scope !== "all") {
@@ -4027,6 +4047,7 @@ export function createWorkspaceStore(
   }
 
   function dispose(): void {
+    diffInvalidationListeners.clear();
     guideListeners.clear();
     disconnectedPrompts.clear();
     clearHiddenBuffer();
@@ -4078,6 +4099,7 @@ export function createWorkspaceStore(
     },
     refreshDisplayClock: () => scheduleCircuitCooldownTick(state.engineCircuits),
     applyFrame,
+    subscribeDiffInvalidation,
     subscribeReviewGuide,
     onSnapshot,
     onDelta,
