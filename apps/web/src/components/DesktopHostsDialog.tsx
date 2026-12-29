@@ -490,7 +490,7 @@ export function DesktopHostsDialog(props: DesktopHostsDialogProps) {
                             </span>
                             <div class="min-w-0 flex-1">
                               <div class="flex flex-wrap items-center gap-2">
-                                <span class="truncate">{displayName()}</span>
+                                <span class="min-w-0 max-w-full truncate">{displayName()}</span>
                                 <Show when={isActive()}>
                                   <Badge
                                     tone={

@@ -481,8 +481,10 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       <Switch>
         <Match when={visualState() === "evicted"}>
           <div data-media-evicted="true" class="flex items-center gap-2 px-3 py-2.5">
-            <span class="px-1.5 py-0.5">{tr("Evicted")}</span>
-            <span class="truncate">{tr("Evicted (storage limit) · {p0}", { p0: name() })}</span>
+            <span class="shrink-0 whitespace-nowrap px-1.5 py-0.5">{tr("Evicted")}</span>
+            <span class="min-w-0 truncate">
+              {tr("Evicted (storage limit) · {p0}", { p0: name() })}
+            </span>
           </div>
         </Match>
 

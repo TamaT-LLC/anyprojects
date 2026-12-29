@@ -191,7 +191,7 @@ export function ConflictBadge(props: {
         <Badge
           title={text()}
           tone="danger"
-          class="max-w-full font-mono"
+          class="min-w-0 max-w-full shrink font-mono"
           classList={{ "px-2": !props.compact }}
         >
           <span class="truncate">{text()}</span>

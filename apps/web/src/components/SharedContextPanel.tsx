@@ -780,25 +780,28 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                         <article
                           data-proposal-id={proposal.id}
                           data-proposal-status={proposal.status}
-                          class="rounded-xl border border-(--privileged-border) bg-(--privileged-surface) p-2.5 space-y-2"
+                          class="overflow-hidden rounded-xl border border-(--privileged-border) bg-(--privileged-surface) p-2.5 space-y-2"
                         >
                           <div class="ap-proposal-copy flex items-start justify-between gap-2">
-                            <div class="min-w-0">
-                              <div class="flex items-center gap-1.5">
-                                <span class="rounded border border-(--border-strong) bg-(--bg-canvas) px-1.5 py-0.5 font-mono text-xs uppercase text-(--accent-fg)">
+                            <div class="min-w-0 flex-1">
+                              <div class="flex min-w-0 items-center gap-1.5">
+                                <span class="shrink-0 whitespace-nowrap rounded border border-(--border-strong) bg-(--bg-canvas) px-1.5 py-0.5 font-mono text-xs uppercase text-(--accent-fg)">
                                   {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
                                 </span>
-                                <span class="truncate text-xs font-semibold text-(--fg-default)">
+                                <span
+                                  class="min-w-0 flex-1 truncate text-xs font-semibold text-(--fg-default)"
+                                  title={proposal.title}
+                                >
                                   {proposal.title}
                                 </span>
                               </div>
-                              <div class="mt-0.5 text-xs text-(--fg-muted)">
+                              <div class="mt-0.5 truncate text-xs text-(--fg-muted)">
                                 {tr("From: {p0}", { p0: workerTitle() })}
                               </div>
                             </div>
                             <Badge
                               tone={proposalStatusTone(proposal.status)}
-                              class="font-mono text-xs uppercase"
+                              class="shrink-0 whitespace-nowrap font-mono text-xs uppercase"
                             >
                               {tr(proposal.status)}
                             </Badge>
@@ -847,17 +850,22 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                       <div
                         data-proposal-id={proposal.id}
                         data-proposal-status={proposal.status}
-                        class="flex items-center justify-between gap-2 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-1.5"
+                        class="flex items-start justify-between gap-2.5 overflow-hidden rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-3 py-2"
                       >
-                        <div class="min-w-0">
-                          <span class="mr-1.5 font-mono text-xs uppercase text-(--fg-muted)">
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <div class="font-mono text-xs uppercase text-(--fg-muted)">
                             {SHARED_CONTEXT_DOC_LABELS[proposal.targetDoc]}
-                          </span>
-                          <span class="truncate text-xs text-(--fg-default)">{proposal.title}</span>
+                          </div>
+                          <div
+                            class="line-clamp-2 break-words text-xs leading-snug text-(--fg-default)"
+                            title={proposal.title}
+                          >
+                            {proposal.title}
+                          </div>
                         </div>
                         <Badge
                           tone={proposalStatusTone(proposal.status)}
-                          class="font-mono text-xs uppercase"
+                          class="shrink-0 whitespace-nowrap font-mono text-xs uppercase"
                         >
                           {tr(proposal.status)}
                         </Badge>
@@ -1326,7 +1334,10 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                 </Badge>
                                 <Show when={sourceThreadTitle()}>
                                   {(title) => (
-                                    <span class="truncate font-mono text-xs text-(--fg-muted)">
+                                    <span
+                                      class="min-w-0 max-w-full truncate font-mono text-xs text-(--fg-muted)"
+                                      title={title()}
+                                    >
                                       {title()}
                                     </span>
                                   )}
@@ -1359,9 +1370,9 @@ export function SharedContextPanel(props: SharedContextPanelProps) {
                                   </span>
                                 )}
                               </Show>
-                              <code>{entry.absorbedInto}</code>
+                              <code class="break-all">{entry.absorbedInto}</code>
                             </div>
-                            <p class="whitespace-pre-wrap">{entry.body}</p>
+                            <p class="whitespace-pre-wrap break-words">{entry.body}</p>
                           </article>
                         )}
                       </For>

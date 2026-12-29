@@ -213,7 +213,7 @@ function TaskCard(props: {
                   )}
                 </Show>
                 <ResumeButton threadId={thread().id} />
-                <span class="truncate text-xs text-(--fg-muted)">
+                <span class="min-w-0 max-w-full truncate text-xs text-(--fg-muted)">
                   {ENGINE_META[thread().preferredEngine].label} ·{" "}
                   {threadTarget(thread(), props.repositories)}
                   <Show when={thread().title !== props.task.title}> · {thread().title}</Show>

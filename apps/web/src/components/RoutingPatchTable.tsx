@@ -38,11 +38,18 @@ function RouteValue(props: { readonly cell: RouteCell | null; readonly proposed?
     <Show when={props.cell} fallback={<span>{tr("Preset")}</span>}>
       {(cell) => (
         <>
-          <Badge tone={props.proposed ? "accent" : "neutral"}>
+          <Badge
+            tone={props.proposed ? "accent" : "neutral"}
+            class="max-w-full shrink whitespace-normal wrap-anywhere"
+          >
             {formatSlotRoute(cell().route)}
           </Badge>
           <Show when={cell().strict}>
-            <Badge tone="privileged" data-routing-patch-strict="true">
+            <Badge
+              tone="privileged"
+              data-routing-patch-strict="true"
+              class="max-w-full shrink whitespace-normal wrap-anywhere"
+            >
               {tr("Stops if unavailable")}
             </Badge>
           </Show>

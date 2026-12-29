@@ -345,7 +345,7 @@ export function Space3DStage(p: Space3DStageProps) {
             <Show
               when={d().kind === "booth" && booths().get(id)}
               fallback={
-                <Badge class="truncate" style={{ "max-width": "9rem" }}>
+                <Badge class="block truncate" style={{ "max-width": "9rem" }}>
                   {d().label}
                 </Badge>
               }

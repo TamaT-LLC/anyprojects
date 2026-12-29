@@ -528,9 +528,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                         onClick={() => props.onSelectHost(hostId)}
                                       >
                                         <div class="flex items-center gap-2">
-                                          <span class="truncate">{current().hostName}</span>
+                                          <span class="min-w-0 truncate">{current().hostName}</span>
                                           <Show when={(current().pendingAttentionCount ?? 0) > 0}>
-                                            <span class="px-1.5 py-0.5">
+                                            <span class="shrink-0 whitespace-nowrap px-1.5 py-0.5">
                                               {current().pendingAttentionCount}
                                             </span>
                                           </Show>
@@ -544,7 +544,9 @@ export function MobileHostsSheet(props: MobileHostsSheetProps) {
                                           </Badge>
                                           <Show when={current().scope}>
                                             {(scope) => (
-                                              <span class="px-1.5 py-0.5">{scope()}</span>
+                                              <span class="shrink-0 whitespace-nowrap px-1.5 py-0.5">
+                                                {scope()}
+                                              </span>
                                             )}
                                           </Show>
                                         </div>

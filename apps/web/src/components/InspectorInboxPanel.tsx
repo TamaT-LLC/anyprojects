@@ -1276,8 +1276,10 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
                   class="rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="truncate text-xs text-(--fg-default)">{decision.question}</span>
-                    <span class="shrink-0 rounded-full border border-(--border-strong) bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
+                    <span class="min-w-0 truncate text-xs text-(--fg-default)">
+                      {decision.question}
+                    </span>
+                    <span class="shrink-0 whitespace-nowrap rounded-full border border-(--border-strong) bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
                       {tr(decision.status)}
                     </span>
                   </div>
@@ -1293,7 +1295,7 @@ export function InspectorInboxPanel(props: InspectorInboxPanelProps) {
               {(perm) => (
                 <div class="rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="truncate font-mono text-xs text-(--fg-default)">
+                    <span class="min-w-0 truncate font-mono text-xs text-(--fg-default)">
                       {perm.toolName}
                     </span>
                     <PermissionStatusBadge status={perm.status} />
@@ -1346,7 +1348,7 @@ function PlanSummary(props: {
   return (
     <>
       <div class="flex items-start justify-between gap-2">
-        <div class="min-w-0">
+        <div class="min-w-0 flex-1">
           <span class="block text-xs font-semibold uppercase tracking-wider text-(--fg-muted)">
             {tr("Goal")}
           </span>
@@ -1507,15 +1509,18 @@ export function ExecutionPlanCards(
                             class="rounded-lg border border-(--border-subtle) bg-(--bg-well) px-2 py-1.5 space-y-1"
                           >
                             <div class="flex items-center justify-between gap-2">
-                              <div class="min-w-0 flex items-center gap-1.5">
-                                <span class="rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
+                              <div class="min-w-0 flex-1 flex items-center gap-1.5">
+                                <span class="shrink-0 whitespace-nowrap rounded bg-(--bg-raised) px-1.5 py-0.5 font-mono text-xs uppercase text-(--fg-default)">
                                   {tr(node.stage)}
                                 </span>
-                                <span class="truncate font-medium text-(--fg-default)">
+                                <span class="min-w-0 flex-1 truncate font-medium text-(--fg-default)">
                                   {node.title}
                                 </span>
                               </div>
-                              <Badge tone={nodeStatusTone(node.status)} class="font-mono text-xs">
+                              <Badge
+                                tone={nodeStatusTone(node.status)}
+                                class="shrink-0 whitespace-nowrap font-mono text-xs"
+                              >
                                 {tr(node.status)}
                               </Badge>
                             </div>
