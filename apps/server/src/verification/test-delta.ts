@@ -12,6 +12,7 @@ import {
   resolvePhysicalRepoLockKey,
 } from "../git/checkpoint.js";
 import { execGit } from "../git/git-command.js";
+import { scopeMatcher } from "../orchestrator/scope-hints.js";
 
 const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
@@ -194,6 +195,8 @@ export interface ComputeTestDeltaOptions {
   readonly testGlobs?: readonly string[];
   readonly lockUpstreamTests?: boolean;
   readonly lockedTestPaths?: readonly string[];
+  readonly scopeHints?: readonly string[];
+  readonly scopeParentRefs?: readonly string[];
   readonly contractCheckpointRef?: string | null;
   readonly semaphores?: RepoSemaphorePool;
   readonly signal?: AbortSignal;
@@ -236,6 +239,91 @@ async function readTreeEntriesForPaths(
     }
   }
   return result;
+}
+
+// 各段の両親を保持し、直列の変更（親で追加したファイルを次の親で編集する等）も正しく合流する。
+async function mergeScopeBaseline(
+  options: ComputeTestDeltaOptions,
+  repoPath: string,
+  refs: readonly string[],
+  cmdOpts: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+) {
+  const semaphores = options.semaphores ?? defaultRepoSemaphorePool;
+  const lockKey = await resolvePhysicalRepoLockKey(repoPath, options.repoId ?? repoPath, cmdOpts);
+  return semaphores.runExclusive(
+    lockKey,
+    async () => {
+      let commit = options.baseSha;
+      let tree = commit;
+      for (const [index, ref] of refs.entries()) {
+        if (!ref)
+          return {
+            ok: false as const,
+            status: "error" as const,
+            errorKind: "missing_contract_checkpoint" as const,
+            detail: "Missing verified parent checkpoint.",
+          };
+        const mergeRes = await runGitCommand(
+          repoPath,
+          ["merge-tree", "--write-tree", "-z", "--name-only", commit, ref],
+          { ...cmdOpts, allowNonZero: true, trimOutput: false },
+        );
+        const fields = mergeRes.stdout.split("\0");
+        const treeOid = fields[0]?.trim() ?? "";
+        if (mergeRes.execFailed || mergeRes.exitCode > 1 || !HEX_OID_RE.test(treeOid)) {
+          return {
+            ok: false as const,
+            status: "error" as const,
+            errorKind: "git_merge_tree_error" as const,
+            detail:
+              mergeRes.stderr.trim() ||
+              mergeRes.stdout.trim() ||
+              `git merge-tree exited with ${mergeRes.exitCode}`,
+          };
+        }
+        if (mergeRes.exitCode === 1) {
+          const conflictingFiles: string[] = [];
+          for (let idx = 1; idx < fields.length; idx += 1) {
+            const field = fields[idx] ?? "";
+            if (field === "") {
+              break;
+            }
+            conflictingFiles.push(field);
+          }
+          return {
+            ok: false as const,
+            status: "unmergeable" as const,
+            conflictingFiles,
+          };
+        }
+
+        tree = treeOid;
+        if (index + 1 < refs.length) {
+          const step = await runGitCommand(
+            repoPath,
+            [
+              "-c",
+              "user.name=AnyProjects",
+              "-c",
+              "user.email=anyprojects@localhost",
+              "commit-tree",
+              tree,
+              "-p",
+              commit,
+              "-p",
+              ref,
+              "-m",
+              "Scope baseline",
+            ],
+            cmdOpts,
+          );
+          commit = step.stdout;
+        }
+      }
+      return { ok: true as const, tree };
+    },
+    options.signal,
+  );
 }
 
 /**
@@ -325,6 +413,24 @@ export async function computeTestDeltaSummary(
     }
   }
 
+  let outOfScopePaths: string[] = [];
+  const parentRefs = options.scopeParentRefs ?? [];
+  let baseline = options.baseSha;
+  if (options.scopeHints?.length) {
+    if (parentRefs.length) {
+      const merged = await mergeScopeBaseline(options, repoPath, parentRefs, cmdOpts);
+      if (!merged.ok) return merged;
+      baseline = merged.tree;
+    }
+    const diff = await runGitCommand(
+      repoPath,
+      ["diff", "--name-only", "--no-renames", "-z", baseline, options.mergedTreeHash],
+      { ...cmdOpts, trimOutput: false },
+    );
+    const matches = scopeMatcher(options.scopeHints);
+    outOfScopePaths = diff.stdout.split("\0").filter((path) => path && !matches(path));
+  }
+
   let upstreamLockedTestsTouched = false;
   const lockedPaths = (options.lockedTestPaths ?? []).map(normalizePosixRepoPath).filter(Boolean);
   if (options.lockUpstreamTests === true && lockedPaths.length > 0) {
@@ -337,79 +443,16 @@ export async function computeTestDeltaSummary(
           "lockUpstreamTests is enabled with lockedTestPaths, but contractCheckpointRef is missing.",
       };
     }
-    const semaphores = options.semaphores ?? defaultRepoSemaphorePool;
-    const lockKey = await resolvePhysicalRepoLockKey(repoPath, options.repoId ?? repoPath, cmdOpts);
-    const contractMergeOutcome = await semaphores.runExclusive(
-      lockKey,
-      async () => {
-        const mergeRes = await runGitCommand(
-          repoPath,
-          [
-            "merge-tree",
-            "--write-tree",
-            "-z",
-            "--name-only",
-            options.baseSha,
-            options.contractCheckpointRef as string,
-          ],
-          { ...cmdOpts, allowNonZero: true, trimOutput: false },
-        );
-        const fields = mergeRes.stdout.split("\0");
-        const treeOid = fields[0]?.trim() ?? "";
-        if (mergeRes.execFailed || mergeRes.exitCode > 1 || !HEX_OID_RE.test(treeOid)) {
-          return {
-            kind: "error" as const,
-            detail:
-              mergeRes.stderr.trim() ||
-              mergeRes.stdout.trim() ||
-              `git merge-tree exited with ${mergeRes.exitCode}`,
-          };
-        }
-        if (mergeRes.exitCode === 1) {
-          const conflictingFiles: string[] = [];
-          for (let idx = 1; idx < fields.length; idx += 1) {
-            const field = fields[idx] ?? "";
-            if (field === "") {
-              break;
-            }
-            conflictingFiles.push(field);
-          }
-          return {
-            kind: "unmergeable" as const,
-            conflictingFiles,
-          };
-        }
-        return {
-          kind: "clean" as const,
-          expectedContractMergedTree: treeOid,
-        };
-      },
-      options.signal,
-    );
-
-    if (contractMergeOutcome.kind === "unmergeable") {
-      return {
-        ok: false,
-        status: "unmergeable",
-        conflictingFiles: contractMergeOutcome.conflictingFiles,
-      };
-    }
-    if (contractMergeOutcome.kind === "error") {
-      return {
-        ok: false,
-        status: "error",
-        errorKind: "git_merge_tree_error",
-        detail: contractMergeOutcome.detail,
-      };
-    }
+    const contractMergeOutcome =
+      options.scopeHints?.length &&
+      parentRefs.length === 1 &&
+      parentRefs[0] === options.contractCheckpointRef
+        ? { ok: true as const, tree: baseline }
+        : await mergeScopeBaseline(options, repoPath, [options.contractCheckpointRef], cmdOpts);
+    if (!contractMergeOutcome.ok) return contractMergeOutcome;
 
     const [expectedEntries, actualEntries] = await Promise.all([
-      readTreeEntriesForPaths(
-        repoPath,
-        contractMergeOutcome.expectedContractMergedTree,
-        lockedPaths,
-        cmdOpts,
-      ),
+      readTreeEntriesForPaths(repoPath, contractMergeOutcome.tree, lockedPaths, cmdOpts),
       readTreeEntriesForPaths(repoPath, options.mergedTreeHash, lockedPaths, cmdOpts),
     ]);
 
@@ -436,6 +479,7 @@ export async function computeTestDeltaSummary(
   return {
     ok: true,
     testDelta: {
+      ...(outOfScopePaths.length ? { outOfScopePaths } : {}),
       verificationSurfaceTouched: touchedSurfacePaths.length > 0,
       touchedSurfacePaths,
       touchedTestPaths,

@@ -38,6 +38,7 @@ import {
   type VerificationSandboxMode,
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
+import { isAutoIntegrationPlan } from "./execution-plan.js";
 
 /** Minimal state view needed by pure Evidence & Decision helpers. */
 export interface EvidenceStateView {
@@ -477,6 +478,7 @@ export function buildRepairExhaustedDecision(
   const highRisk =
     reason === "untrusted_thread" ||
     reason === "verification_surface_touched" ||
+    reason === "scope_violation" ||
     reason === "locked_tests_touched";
   const riskLevel: DecisionRiskLevel = highRisk ? "high" : "medium";
   const options: DecisionOption[] =
@@ -1547,8 +1549,20 @@ export function buildCrossRepoAdoptDecision(input: {
   };
 }
 
+// WorkRequest が planId だけで追跡する従来の Train と区別する。
+export function isAutoIntegrationTrain(
+  state: Pick<EvidenceStateView, "executionPlanNodes">,
+  train: IntegrationTrain | undefined,
+): train is IntegrationTrain & { readonly planId: string; readonly targetNodeId: null } {
+  return (
+    !!train?.planId &&
+    train.targetNodeId === null &&
+    isAutoIntegrationPlan(state.executionPlanNodes[train.planId] ?? [])
+  );
+}
+
 export function buildIntegrationTrainRepairDecision(input: {
-  readonly state: Pick<EvidenceStateView, "threads">;
+  readonly state: Pick<EvidenceStateView, "threads" | "executionPlanNodes">;
   readonly ctx: EvidenceDecisionContext;
   readonly train: IntegrationTrain;
   readonly reason: string;
@@ -1557,7 +1571,14 @@ export function buildIntegrationTrainRepairDecision(input: {
   const blockedThreadIds = input.train.conflictingThreadId
     ? [input.train.conflictingThreadId]
     : input.train.members.map((m) => m.threadId);
-  const blockedNodeIds = input.train.targetNodeId ? [input.train.targetNodeId] : [];
+  const automatic = isAutoIntegrationTrain(input.state, input.train);
+  const blockedNodeIds = input.train.targetNodeId
+    ? [input.train.targetNodeId]
+    : automatic
+      ? input.train.members.flatMap((m) =>
+          m.nodeId && blockedThreadIds.includes(m.threadId) ? [m.nodeId] : [],
+        )
+      : [];
   return {
     id: input.ctx.nextId(),
     projectId: input.train.projectId,
@@ -1573,10 +1594,23 @@ export function buildIntegrationTrainRepairDecision(input: {
         ? `Integration train "${input.train.id}" encountered merge conflicts.`
         : `Integration train "${input.train.id}" halted (${input.reason}).`,
     options: [
+      ...(automatic
+        ? [
+            {
+              id: "steer",
+              label: "Steer implement worker",
+              consequenceSummary: "Resume the affected shard and repeat independent review",
+              riskLevel: "low" as const,
+              action: "steer" as const,
+            },
+          ]
+        : []),
       {
-        id: "rerun",
+        id: automatic ? "retry_verification" : "rerun",
         label: "Re-run integration train",
-        consequenceSummary: "Queue a fresh integration train run across current member checkpoints",
+        consequenceSummary: automatic
+          ? "Re-run verification of the pinned member checkpoints"
+          : "Queue a fresh integration train run across current member checkpoints",
         riskLevel: "low",
         action: "rerun",
       },

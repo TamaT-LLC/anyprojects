@@ -28,7 +28,7 @@ import {
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
-import { isMultiRepoExecutionPlan } from "../execution-plan.js";
+import { isAutoIntegrationPlan, isMultiRepoExecutionPlan } from "../execution-plan.js";
 import {
   isThreadAdopted,
   isUnsettledArenaParticipant,
@@ -40,8 +40,8 @@ import {
   interruptSupersededPlanAuditTurn,
   launchReadyPlanNodes,
   markPlanNodeReady,
-  maybeCompletePlanAndEmitCrossRepoAdopt,
-  queueIntegrationTrainForPlanAuditNode,
+  maybeFinalizePlan,
+  queuePlanIntegrationTrain,
   spawnPlanNodeWorker,
 } from "./plan-execution.js";
 import {
@@ -124,6 +124,7 @@ export function decideRecordVerificationResult(
     command.status === "passed" &&
     existing.requestedScope === "full_adoptable" &&
     mergedTreeHash !== null &&
+    !testDelta.outOfScopePaths?.length &&
     !testDelta.upstreamLockedTestsTouched;
   const endedAt = command.endedAt ?? ctx.now;
   const recordedRun: VerificationRun = {
@@ -263,6 +264,27 @@ export function decideRecordVerificationResult(
     );
     return finalizeDecision(state, events, outboxEffects);
   }
+  const effectiveTrust = resolveThreadTrustLevel(state, thread.id, recordedRun.turnId);
+  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+
+  const generated = generatedAudit(state, planNode);
+  if (
+    planNode?.stage === "implement" &&
+    planNode.assignedThreadId === thread.id &&
+    recordedRun.testDelta.outOfScopePaths?.length
+  ) {
+    stopReview(
+      state,
+      ctx,
+      planNode,
+      generated,
+      recordedRun,
+      "scope_violation",
+      events,
+      recordedRun.testDelta.outOfScopePaths.join(", "),
+    );
+    return finalizeDecision(state, events, outboxEffects);
+  }
   if (specChangedDuringRun) {
     const postResultState = applyEventsToState(state, events);
     const updatedThread = postResultState.threads[thread.id] ?? thread;
@@ -285,10 +307,6 @@ export function decideRecordVerificationResult(
     return finalizeDecision(state, events, outboxEffects);
   }
 
-  const effectiveTrust = resolveThreadTrustLevel(state, thread.id, recordedRun.turnId);
-  const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
-
-  const generated = generatedAudit(state, planNode);
   if (planNode && generated && planNode.assignedThreadId === thread.id) {
     if (
       generated.status === "blocked" &&
@@ -375,6 +393,7 @@ export function decideRecordVerificationResult(
           queueBaseReverification(state, ctx, thread, recordedRun, events, outboxEffects);
       } else if (
         !alreadyAdopted &&
+        !(thread.planId && isAutoIntegrationPlan(state.executionPlanNodes[thread.planId] ?? [])) &&
         !hasDownstreamAuditNode(state, thread.planId, thread.planNodeId) &&
         !isUnsettledArenaParticipant(state, thread) &&
         !(thread.planId && isMultiRepoExecutionPlan(state.executionPlanNodes[thread.planId] ?? []))
@@ -518,12 +537,13 @@ export function decideRecordVerificationResult(
           events,
           outboxEffects,
         );
-        workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+        workingState = maybeFinalizePlan(
           workingState,
           ctx,
           command.projectId,
           thread.planId,
           events,
+          outboxEffects,
         );
         return { events, outboxEffects, nextState: workingState };
       }
@@ -576,6 +596,7 @@ export function decideRecordVerificationResult(
                 if (
                   !alreadyAdopted &&
                   (observedBaseSha == null || observedBaseSha === recordedRun.baseSha) &&
+                  !isAutoIntegrationPlan(currentNodes) &&
                   !isMultiRepoExecutionPlan(currentNodes) &&
                   !hasManualFanIn(workingState, planNode)
                 ) {
@@ -721,7 +742,7 @@ export function decideRecordVerificationResult(
                 if (allParentsReady) {
                   const refreshedPlan = workingState.executionPlans[currentPlan.id] ?? currentPlan;
                   const latestAuditNode = nodeById.get(auditNode.nodeId) ?? auditNode;
-                  workingState = queueIntegrationTrainForPlanAuditNode(
+                  workingState = queuePlanIntegrationTrain(
                     workingState,
                     ctx,
                     command.projectId,
@@ -772,12 +793,13 @@ export function decideRecordVerificationResult(
             events,
             outboxEffects,
           );
-          workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+          workingState = maybeFinalizePlan(
             workingState,
             ctx,
             command.projectId,
             thread.planId,
             events,
+            outboxEffects,
           );
         }
         return { events, outboxEffects, nextState: workingState };

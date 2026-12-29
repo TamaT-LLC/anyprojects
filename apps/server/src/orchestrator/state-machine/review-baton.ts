@@ -4,6 +4,7 @@ import type {
   ExecutionPlanNode,
   ReviewVerdict,
   Thread,
+  TrustLevel,
   VerificationRun,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "../errors.js";
@@ -15,6 +16,7 @@ import {
   findPendingDecisionsByThreadAndKind,
   findPlanNode,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
   isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
@@ -58,7 +60,7 @@ export function reviewNodeUpdate(
   ctx: DecisionContext,
   projectId: string,
   node: ExecutionPlanNode,
-  planStatus?: "blocked",
+  planStatus?: "blocked" | "running" | "completed",
 ): DomainEvent {
   return {
     eventId: ctx.nextId(),
@@ -79,6 +81,7 @@ export function reviewSafetyFailure(
   run: VerificationRun,
   reviewerId?: string | null,
 ) {
+  if (run.testDelta.outOfScopePaths?.length) return "scope_violation";
   if (
     resolveThreadTrustLevel(state, run.threadId, run.turnId) !== "trusted" ||
     (reviewerId && resolveThreadTrustLevel(state, reviewerId) !== "trusted")
@@ -147,7 +150,7 @@ export function stopReview(
   state: OrchestratorState,
   ctx: DecisionContext,
   parent: ExecutionPlanNode,
-  audit: ExecutionPlanNode,
+  audit: ExecutionPlanNode | undefined,
   run: VerificationRun | null,
   reason: string,
   events: DomainEvent[],
@@ -165,18 +168,26 @@ export function stopReview(
     emitInvalidateDecision(ctx, old, "superseded", reason, events);
   }
   events.push(
-    reviewNodeUpdate(ctx, projectId, { ...parent, status: "blocked" }),
     reviewNodeUpdate(
       ctx,
       projectId,
-      { ...audit, status: "blocked", assignedThreadId: null },
-      "blocked",
+      { ...parent, status: "blocked" },
+      audit ? undefined : "blocked",
     ),
   );
+  if (audit)
+    events.push(
+      reviewNodeUpdate(
+        ctx,
+        projectId,
+        { ...audit, status: "blocked", assignedThreadId: null },
+        "blocked",
+      ),
+    );
   if (findPendingDecisionsByThreadAndKind(state, thread.id, "repair_exhausted").length) return;
   const trustLevel =
     reason === "untrusted_thread" ||
-    (audit.assignedThreadId &&
+    (audit?.assignedThreadId &&
       resolveThreadTrustLevel(state, audit.assignedThreadId) === "untrusted")
       ? "untrusted"
       : resolveThreadTrustLevel(state, thread.id, run?.turnId);
@@ -185,14 +196,14 @@ export function stopReview(
     ctx,
     {
       ...halt,
-      sourceRefId: `${audit.planId}:${audit.nodeId}`,
+      sourceRefId: audit ? `${audit.planId}:${audit.nodeId}` : halt.sourceRefId,
       evidence: {
         ...halt.evidence,
         summary: typeof evidence === "string" ? evidence : (evidence?.summary ?? reason),
         ...(typeof evidence === "object" ? { reviewVerdictId: evidence.id } : {}),
       },
       options: halt.options.map((o) =>
-        o.id === "steer"
+        audit && o.id === "steer"
           ? {
               ...o,
               consequenceSummary: "Resume with manual guidance and reset the review repair budget",
@@ -203,9 +214,30 @@ export function stopReview(
     events,
   );
   const detail = typeof evidence === "string" ? ` — ${evidence}` : "";
+  enqueuePlanOutcome(
+    state,
+    ctx,
+    thread,
+    trustLevel,
+    "worker_failed",
+    `[review stopped] ${audit?.nodeId ?? parent.nodeId}: ${reason}${detail}`,
+    events,
+  );
+}
+
+export function enqueuePlanOutcome(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  thread: Thread,
+  trustLevel: TrustLevel,
+  kind: "worker_finished" | "worker_failed",
+  summary: string,
+  events: DomainEvent[],
+) {
+  const { projectId } = thread;
   const coord = findPrimaryCoordinatorThread(state, projectId);
   if (!coord) return;
-  const supersededItemIds = findCoalescableInboxIds(state, coord.id, "worker_failed", thread.id);
+  const supersededItemIds = findCoalescableInboxIds(state, coord.id, kind, thread.id);
   events.push({
     eventId: ctx.nextId(),
     projectId,
@@ -221,7 +253,7 @@ export function stopReview(
         id: ctx.nextId(),
         projectId,
         threadId: coord.id,
-        kind: "worker_failed",
+        kind,
         refId: thread.id,
         refRev: thread.revision,
         wakes: true,
@@ -229,7 +261,7 @@ export function stopReview(
         status: "pending",
         deliveredTurnId: null,
         createdSeq: 0,
-        summary: `[review stopped] ${audit.nodeId}: ${reason}${detail}`,
+        summary,
       },
       supersededItemIds,
       pendingCount: countPendingInboxForThread(state, coord.id, new Set(supersededItemIds)) + 1,
@@ -300,10 +332,13 @@ export function resetReviewBudget(
   events: DomainEvent[],
 ) {
   const audit = generatedAudit(state, parent);
+  const train = state.integrationTrains[decision.sourceRefId];
+  const trainRepair = isAutoIntegrationTrain(state, train) && train.planId === parent.planId;
   if (
     !decision.projectId ||
-    audit?.status !== "blocked" ||
-    decision.sourceRefId !== `${parent.planId}:${audit.nodeId}`
+    !audit ||
+    (!trainRepair &&
+      (audit.status !== "blocked" || decision.sourceRefId !== `${parent.planId}:${audit.nodeId}`))
   )
     return;
   events.push(

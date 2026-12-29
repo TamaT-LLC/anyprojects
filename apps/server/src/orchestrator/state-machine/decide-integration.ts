@@ -22,6 +22,8 @@ import {
   findPlanNode,
   getRepoVerificationSpec,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
+  isLocalBaseRef,
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
@@ -36,8 +38,9 @@ import {
 import { auditChangeRequest } from "./plan-recovery.js";
 import { emitAdoptedRoutingOutcomes } from "./routing.js";
 import { countRunningWorkers, selectGitRepository } from "./state-helpers.js";
+import { currentAutoTrain, settleAutoTrain } from "./swarm-train.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
-import { emitVerificationInterrupted } from "./verification.js";
+import { emitVerificationInterrupted, queueBaseReverification } from "./verification.js";
 
 export function decideRequestIntegrationTrainApproval(
   state: OrchestratorState,
@@ -56,6 +59,12 @@ export function decideRequestIntegrationTrainApproval(
       `IntegrationTrain ${command.trainId} not found in project ${command.projectId}`,
     );
   }
+  if (
+    isAutoIntegrationTrain(state, existingTrain) &&
+    existingTrain.status !== "queued" &&
+    existingTrain.status !== "running"
+  )
+    return finalizeDecision(state, events, outboxEffects);
   const effectiveSpecHash = command.specHash ?? existingTrain.specHash;
   const effectiveBaseTarget: "local" | "remote" =
     command.baseTarget ??
@@ -161,6 +170,17 @@ export function decideRecordIntegrationTrain(
   if (!state.projects[command.projectId]) {
     throw new OrchestratorError("NOT_FOUND", `Project ${command.projectId} not found`);
   }
+  const automatic = isAutoIntegrationTrain(state, command.train);
+  const train: IntegrationTrain =
+    automatic &&
+    command.train.status === "passed" &&
+    (!command.train.adoptable ||
+      command.train.specHash !== state.verificationSpecs[command.train.repoId]?.specHash)
+      ? { ...command.train, status: "error", adoptable: false }
+      : command.train;
+  const previous = state.integrationTrains[train.id];
+  if (automatic && previous?.status !== "queued" && previous?.status !== "running")
+    return finalizeDecision(state, events, outboxEffects);
   if (command.verificationRun) {
     events.push({
       eventId: ctx.nextId(),
@@ -175,9 +195,8 @@ export function decideRecordIntegrationTrain(
       payload: { run: command.verificationRun },
     });
   } else {
-    const existingTrain = state.integrationTrains[command.train.id];
-    const linkedRun = existingTrain?.verificationRunId
-      ? state.verificationRuns[existingTrain.verificationRunId]
+    const linkedRun = previous?.verificationRunId
+      ? state.verificationRuns[previous.verificationRunId]
       : undefined;
     if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
       emitVerificationInterrupted(ctx, linkedRun, "integration_train_halted", events);
@@ -186,40 +205,59 @@ export function decideRecordIntegrationTrain(
   events.push({
     eventId: ctx.nextId(),
     projectId: command.projectId,
-    repoId: command.train.repoId,
+    repoId: train.repoId,
     aggregateKind: "verification",
-    aggregateId: command.train.id,
+    aggregateId: train.id,
     eventType: "IntegrationTrainUpdated",
     eventVersion: 1,
     commandId: ctx.commandId,
     createdAt: ctx.now,
-    payload: { train: command.train },
+    payload: { train },
   });
   if (command.mediaArtifacts && command.mediaArtifacts.length > 0) {
     const trainThreadId =
-      command.verificationRun?.threadId ??
-      command.train.members[0]?.threadId ??
-      `train-${command.train.id}`;
+      command.verificationRun?.threadId ?? train.members[0]?.threadId ?? `train-${train.id}`;
     emitMediaArtifactsRecorded(
       ctx,
       command.projectId,
-      command.train.repoId,
+      train.repoId,
       trainThreadId,
       command.mediaArtifacts,
-      command.verificationRun?.endedAt ?? command.train.updatedAt,
+      command.verificationRun?.endedAt ?? train.updatedAt,
       events,
     );
   }
   let workingState = applyEventsToState(state, events);
-  if (command.train.status === "passed" && command.train.adoptable) {
-    if (command.train.planId && command.train.targetNodeId) {
-      const plan = workingState.executionPlans[command.train.planId];
-      const targetNode = findPlanNode(
-        workingState,
-        command.train.planId,
-        command.train.targetNodeId,
-      );
-      const planNodes = workingState.executionPlanNodes[command.train.planId] ?? [];
+  if (automatic) {
+    const observed = state.repoBaseShaByRepoId[train.repoId];
+    const staleBase =
+      isLocalBaseRef(train.baseRef, train.baseTarget) &&
+      observed &&
+      train.baseSha &&
+      observed !== train.baseSha;
+    if (!currentAutoTrain(workingState, train) || staleBase) {
+      if (staleBase) {
+        for (const member of train.members) {
+          const run = member.verificationRunId && state.verificationRuns[member.verificationRunId];
+          const thread = state.threads[member.threadId];
+          if (
+            run &&
+            thread &&
+            thread.latestCheckpointRef === run.checkpointRef &&
+            run.baseSha !== observed &&
+            findPlanNode(state, train.planId, member.nodeId)?.verifiedRunId === run.id
+          )
+            queueBaseReverification(workingState, ctx, thread, run, events, outboxEffects);
+        }
+      }
+      return finalizeDecision(state, events, outboxEffects);
+    }
+  }
+  if (train.status === "passed" && train.adoptable) {
+    if (train.planId && train.targetNodeId) {
+      const plan = workingState.executionPlans[train.planId];
+      const targetNode = findPlanNode(workingState, train.planId, train.targetNodeId);
+      const planNodes = workingState.executionPlanNodes[train.planId] ?? [];
       const nodeById = new Map(planNodes.map((n) => [n.nodeId, n]));
       const parentsReady =
         targetNode?.dependsOn.every((depId) => {
@@ -238,7 +276,7 @@ export function decideRecordIntegrationTrain(
         targetNode.stage === "audit" &&
         targetNode.assignedThreadId === null &&
         parentsReady &&
-        trainMatchesAuditParents(workingState, targetNode, command.train) &&
+        trainMatchesAuditParents(workingState, targetNode, train) &&
         (targetNode.status === "pending" ||
           targetNode.status === "ready" ||
           targetNode.status === "verifying")
@@ -257,8 +295,8 @@ export function decideRecordIntegrationTrain(
             events,
             outboxEffects,
             {
-              fromCommitOverride: command.train.verifiedCommitSha,
-              train: command.train,
+              fromCommitOverride: train.verifiedCommitSha,
+              train,
             },
           );
         } else {
@@ -266,7 +304,8 @@ export function decideRecordIntegrationTrain(
         }
       }
     } else {
-      const prevAdopt = findPendingDecisionBySourceRef(workingState, "adopt", command.train.id);
+      if (automatic) settleAutoTrain(workingState, ctx, train, events, "integration_train_passed");
+      const prevAdopt = findPendingDecisionBySourceRef(workingState, "adopt", train.id);
       if (prevAdopt) {
         emitInvalidateDecision(
           ctx,
@@ -277,7 +316,7 @@ export function decideRecordIntegrationTrain(
         );
       }
       let trustLevel: TrustLevel = "trusted";
-      for (const member of command.train.members) {
+      for (const member of train.members) {
         if (resolveThreadTrustLevel(workingState, member.threadId) === "untrusted") {
           trustLevel = "untrusted";
           break;
@@ -288,7 +327,7 @@ export function decideRecordIntegrationTrain(
         buildIntegrationTrainAdoptDecision({
           state: workingState,
           ctx,
-          train: command.train,
+          train,
           trustLevel,
         }),
         events,
@@ -296,16 +335,12 @@ export function decideRecordIntegrationTrain(
       workingState = applyEventsToState(state, events);
     }
   } else if (
-    command.train.status === "unmergeable" ||
-    command.train.status === "failed" ||
-    command.train.status === "error"
+    train.status === "unmergeable" ||
+    train.status === "failed" ||
+    train.status === "error"
   ) {
-    if (command.train.planId && command.train.targetNodeId) {
-      const targetNode = findPlanNode(
-        workingState,
-        command.train.planId,
-        command.train.targetNodeId,
-      );
+    if (train.planId && train.targetNodeId) {
+      const targetNode = findPlanNode(workingState, train.planId, train.targetNodeId);
       if (
         targetNode &&
         targetNode.status !== "verified" &&
@@ -317,44 +352,39 @@ export function decideRecordIntegrationTrain(
           projectId: command.projectId,
           repoId: targetNode.repoId,
           aggregateKind: "plan",
-          aggregateId: command.train.planId,
+          aggregateId: train.planId,
           eventType: "ExecutionPlanNodeUpdated",
           eventVersion: 1,
           commandId: ctx.commandId,
           createdAt: ctx.now,
           payload: {
-            planId: command.train.planId,
+            planId: train.planId,
             node: { ...targetNode, status: "blocked" },
             planStatus: "blocked",
           },
         });
       }
     }
-    const prevHalt = findPendingDecisionBySourceRef(
-      workingState,
-      "repair_exhausted",
-      command.train.id,
-    );
+    const prevHalt = findPendingDecisionBySourceRef(workingState, "repair_exhausted", train.id);
     if (prevHalt) {
       emitInvalidateDecision(ctx, prevHalt, "superseded", "superseded_by_new_halt", events);
     }
     let trustLevel: TrustLevel = "trusted";
-    for (const member of command.train.members) {
+    for (const member of train.members) {
       if (resolveThreadTrustLevel(workingState, member.threadId) === "untrusted") {
         trustLevel = "untrusted";
         break;
       }
     }
     const haltReason =
-      command.train.status === "unmergeable"
-        ? "integration_train_conflict"
-        : "integration_train_failed";
+      train.status === "unmergeable" ? "integration_train_conflict" : "integration_train_failed";
+    if (automatic) settleAutoTrain(workingState, ctx, train, events, haltReason);
     emitUpsertDecisionEvent(
       ctx,
       buildIntegrationTrainRepairDecision({
         state: workingState,
         ctx,
-        train: command.train,
+        train,
         reason: haltReason,
         trustLevel,
       }),

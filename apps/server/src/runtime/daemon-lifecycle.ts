@@ -14,6 +14,7 @@ import {
   WS_PROTOCOL_VERSION,
 } from "@anyprojects/contracts";
 import { findPlanNode, hasInflightVerificationForThread } from "../orchestrator/evidence.js";
+import { isAutoIntegrationPlan } from "../orchestrator/execution-plan.js";
 import { generatedAudit } from "../orchestrator/state-machine/review-baton.js";
 import type { OrchestratorState } from "../orchestrator/state-machine.js";
 import type { ReviewGuideService } from "../review-guide/service.js";
@@ -506,7 +507,8 @@ export function isSupersededNotification(
     const { run } = event.payload;
     const thread = state.threads[run.threadId];
     if (
-      generatedAudit(state, findPlanNode(state, thread?.planId, thread?.planNodeId)) != null &&
+      ((thread?.planId && isAutoIntegrationPlan(state.executionPlanNodes[thread.planId] ?? [])) ||
+        generatedAudit(state, findPlanNode(state, thread?.planId, thread?.planNodeId)) != null) &&
       (run.status === "passed" ||
         batch.some(
           (other) =>
@@ -550,7 +552,9 @@ export function isSupersededNotification(
   if (status === "blocked") return false;
   if (
     status === "done" &&
-    (node?.synthesizedForNodeId != null || generatedAudit(state, node) != null)
+    ((thread?.planId && isAutoIntegrationPlan(state.executionPlanNodes[thread.planId] ?? [])) ||
+      node?.synthesizedForNodeId != null ||
+      generatedAudit(state, node) != null)
   )
     return true;
   const verifying =

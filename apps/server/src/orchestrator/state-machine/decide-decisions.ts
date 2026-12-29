@@ -39,9 +39,10 @@ import {
   getRepoVerificationSpec,
   hasDownstreamAuditNode,
   hasInflightVerificationForThread,
+  isAutoIntegrationTrain,
   resolveThreadTrustLevel,
 } from "../evidence.js";
-import { isMultiRepoExecutionPlan } from "../execution-plan.js";
+import { isAutoIntegrationPlan, isMultiRepoExecutionPlan } from "../execution-plan.js";
 import {
   emitThreadsAndTasksMerged,
   isThreadAdopted,
@@ -54,10 +55,10 @@ import {
   buildValidatedPlanPatchResult,
   findLatestPassedVerificationRunForThread,
   launchReadyPlanNodes,
-  maybeCompletePlanAndEmitCrossRepoAdopt,
+  maybeFinalizePlan,
 } from "./plan-execution.js";
 import { auditChangeRequest, isAuditFixTarget, resumePlanNode } from "./plan-recovery.js";
-import { resetReviewBudget } from "./review-baton.js";
+import { resetReviewBudget, reviewNodeUpdate } from "./review-baton.js";
 import {
   emitAdoptedRoutingOutcomes,
   isApplyRoutingOption,
@@ -81,6 +82,7 @@ import {
   findCoalescableInboxIds,
   subscriptionSnapshot,
 } from "./subscriptions.js";
+import { autoTrainNode, settleAutoTrain } from "./swarm-train.js";
 import { latestWorkerNotifications } from "./turn-attention.js";
 import type { Decide, DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
@@ -88,6 +90,7 @@ import {
   invalidatePendingVerificationApprovals,
   maybeEnqueueDeferredWorkerFinished,
   mergeExtraAllowedCommands,
+  queueBaseReverification,
   resolveInheritedProofExtras,
   resolvePlanVerificationPayloadExtras,
 } from "./verification.js";
@@ -376,6 +379,7 @@ export function decideResolveDecision(
             createdAt: ctx.now,
             payload: { train: failedTrain },
           });
+          settleAutoTrain(state, ctx, failedTrain, events, "verification_rejected");
           if (trainTarget.planId && trainTarget.targetNodeId) {
             const targetNode = findPlanNode(state, trainTarget.planId, trainTarget.targetNodeId);
             if (
@@ -566,6 +570,59 @@ export function decideResolveDecision(
             "INVALID_STATE",
             `Repository ${linkedTrain.repoId} has no configured verification commands to re-run integration train ${linkedTrain.id}.`,
           );
+        }
+        if (isAutoIntegrationTrain(state, linkedTrain)) {
+          const node = autoTrainNode(state, linkedTrain);
+          if (
+            node?.status !== "blocked" ||
+            state.executionPlans[linkedTrain.planId]?.status !== "blocked"
+          )
+            throw new OrchestratorError(
+              "INVALID_STATE",
+              "Automatic integration is no longer blocked.",
+            );
+          events.push(
+            reviewNodeUpdate(ctx, command.projectId, { ...node, status: "verified" }, "running"),
+          );
+          if (action === "rerun") {
+            const base = state.repoBaseShaByRepoId[linkedTrain.repoId];
+            for (const member of linkedTrain.members) {
+              const shard = findPlanNode(state, linkedTrain.planId, member.nodeId);
+              const run = shard?.verifiedRunId
+                ? state.verificationRuns[shard.verifiedRunId]
+                : undefined;
+              const worker = state.threads[member.threadId];
+              if (
+                !run ||
+                !worker ||
+                !run.adoptable ||
+                run.specHash !== currentSpec.specHash ||
+                run.checkpointRef !== member.checkpointRef ||
+                run.headTreeHash !== member.headTreeHash
+              ) {
+                throw new OrchestratorError(
+                  "INVALID_STATE",
+                  "Reverify changed shards before retrying integration.",
+                );
+              }
+              if (
+                base &&
+                run.baseSha !== base &&
+                !hasInflightVerificationForThread(state, member.threadId)
+              ) {
+                queueBaseReverification(state, ctx, worker, run, events, outboxEffects);
+              }
+            }
+            const nextState = maybeFinalizePlan(
+              applyEventsToState(state, events),
+              ctx,
+              command.projectId,
+              linkedTrain.planId,
+              events,
+              outboxEffects,
+            );
+            return { events, outboxEffects, nextState };
+          }
         }
         const repo = state.repositories[linkedTrain.repoId];
         const rerunBaseTarget: "local" | "remote" =
@@ -2061,7 +2118,7 @@ export function decideResolveDecision(
         );
         if (pendingPatch) {
           const workingNodes = workingState.executionPlanNodes[effectivePlan.id] ?? [];
-          if (!isMultiRepoExecutionPlan(workingNodes)) {
+          if (!isAutoIntegrationPlan(workingNodes) && !isMultiRepoExecutionPlan(workingNodes)) {
             const adoptEvents: DomainEvent[] = [];
             for (const node of workingNodes) {
               if (
@@ -2106,12 +2163,13 @@ export function decideResolveDecision(
               workingState = applyEventsToState(workingState, adoptEvents);
             }
           }
-          workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+          workingState = maybeFinalizePlan(
             workingState,
             ctx,
             command.projectId,
             effectivePlan.id,
             events,
+            outboxEffects,
           );
         }
         return { events, outboxEffects, nextState: workingState };

@@ -4,6 +4,7 @@ import type {
   ExecutionPlanNode,
   ExtraAllowedCommandRule,
   InboxItemKind,
+  IntegrationTrain,
   OutboxEffect,
   ProofMode,
   RepositoryVerificationSpec,
@@ -25,6 +26,7 @@ import {
   isVerificationRunInflight,
   resolveThreadTrustLevel,
 } from "../evidence.js";
+import { isAutoIntegrationPlan } from "../execution-plan.js";
 import { isThreadAdopted, maybeEmitArenaReadyEvent } from "./adoption.js";
 import { generatedAudit } from "./review-baton.js";
 import { findPrimaryCoordinatorThread } from "./state-helpers.js";
@@ -256,6 +258,44 @@ export function invalidatePendingVerificationApprovals(
   }
 }
 
+export function cancelIntegrationTrain(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  train: IntegrationTrain,
+  reason: string,
+  events: DomainEvent[],
+) {
+  const permDec = findPendingDecisionBySourceRef(state, "permission", train.id);
+  if (permDec) {
+    emitInvalidateDecision(ctx, permDec, "superseded", reason, events);
+  }
+  if (train.verificationRunId) {
+    const linkedRun = state.verificationRuns[train.verificationRunId];
+    if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
+      emitVerificationInterrupted(ctx, linkedRun, reason, events);
+    }
+  }
+  events.push({
+    eventId: ctx.nextId(),
+    projectId: train.projectId,
+    repoId: train.repoId,
+    aggregateKind: "verification",
+    aggregateId: train.id,
+    eventType: "IntegrationTrainUpdated",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      train: {
+        ...train,
+        status: "cancelled",
+        adoptable: false,
+        updatedAt: ctx.now,
+      },
+    },
+  });
+}
+
 export function invalidateAffectedIntegrationTrainsForThread(
   state: OrchestratorState,
   ctx: DecisionContext,
@@ -270,35 +310,7 @@ export function invalidateAffectedIntegrationTrainsForThread(
     if (!train.members.some((m) => m.threadId === threadId)) {
       continue;
     }
-    const permDec = findPendingDecisionBySourceRef(state, "permission", train.id);
-    if (permDec) {
-      emitInvalidateDecision(ctx, permDec, "superseded", reason, events);
-    }
-    if (train.verificationRunId) {
-      const linkedRun = state.verificationRuns[train.verificationRunId];
-      if (linkedRun && isVerificationRunInflight(linkedRun.status)) {
-        emitVerificationInterrupted(ctx, linkedRun, reason, events);
-      }
-    }
-    events.push({
-      eventId: ctx.nextId(),
-      projectId: train.projectId,
-      repoId: train.repoId,
-      aggregateKind: "verification",
-      aggregateId: train.id,
-      eventType: "IntegrationTrainUpdated",
-      eventVersion: 1,
-      commandId: ctx.commandId,
-      createdAt: ctx.now,
-      payload: {
-        train: {
-          ...train,
-          status: "cancelled",
-          adoptable: false,
-          updatedAt: ctx.now,
-        },
-      },
-    });
+    cancelIntegrationTrain(state, ctx, train, reason, events);
     if (train.planId && train.targetNodeId) {
       const targetNode = findPlanNode(state, train.planId, train.targetNodeId);
       if (targetNode && targetNode.status === "verifying" && targetNode.assignedThreadId === null) {
@@ -394,6 +406,12 @@ export function maybeEnqueueDeferredWorkerFinished(
   events: DomainEvent[],
   approved = false,
 ): void {
+  if (
+    run.status === "passed" &&
+    thread.planId &&
+    isAutoIntegrationPlan(state.executionPlanNodes[thread.planId] ?? [])
+  )
+    return;
   if (
     !approved &&
     run.status === "passed" &&

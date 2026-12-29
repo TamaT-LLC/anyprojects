@@ -129,6 +129,7 @@ export type VerificationFailureKind =
 export type VerificationSandboxMode = "os_sandbox" | "human_approved_unsandboxed";
 
 export interface TestDeltaSummary {
+  readonly outOfScopePaths?: readonly string[];
   readonly verificationSurfaceTouched: boolean;
   readonly touchedSurfacePaths: readonly string[];
   readonly touchedTestPaths?: readonly string[];

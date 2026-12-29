@@ -1,5 +1,5 @@
 import { normalizeBranchName } from "../../git/worktree.js";
-import { resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
+import { isAutoIntegrationTrain, resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
 import { computeSlotRoutingRecommendations } from "../../orchestrator/routing-recommendations.js";
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import { composeDecisionResolutionPreamble } from "../../prompt/composer.js";
@@ -203,7 +203,14 @@ export async function rerunVerificationFromDecision(
       readonly checkpointRef: string;
       readonly headTreeHash: string;
     } | null = null;
-    if (thread && repo && worktree && existsSync(worktree.worktreePath)) {
+    const train = state.integrationTrains[decision.sourceRefId];
+    if (
+      !isAutoIntegrationTrain(state, train) &&
+      thread &&
+      repo &&
+      worktree &&
+      existsSync(worktree.worktreePath)
+    ) {
       const manualRes = await runtime.gitCheckpoint.captureManualCheckpoint({
         repoId: repo.id,
         worktreePath: worktree.worktreePath,
@@ -338,6 +345,22 @@ async function executeVerificationRun(
     thread.planId && thread.planNodeId
       ? state.executionPlanNodes[thread.planId]?.find((n) => n.nodeId === thread.planNodeId)
       : undefined;
+  // implement の祖先は単親の鎖。承認した run の参照だけを古い順で使う。
+  const scopeParentRefs: string[] = [];
+  if (planNode?.stage === "implement" && planNode.scopeHints.length) {
+    const nodes = state.executionPlanNodes[planNode.planId] ?? [];
+    let parentId = planNode.dependsOn[0];
+    while (parentId) {
+      const parent = nodes.find((n) => n.nodeId === parentId);
+      if (!parent || parent.repoId !== repoId) break;
+      const run = parent.verifiedRunId
+        ? (state.verificationRuns[parent.verifiedRunId] ??
+          runtime.mainDb.getVerificationRun(parent.verifiedRunId))
+        : null;
+      scopeParentRefs.unshift(run?.checkpointRef ?? "");
+      parentId = parent.dependsOn[0];
+    }
+  }
   let contractCheckpointRef: string | null = null;
   if (planNode?.lockUpstreamTests && thread.planId && planNode.dependsOn.length > 0) {
     const parentNode = state.executionPlanNodes[thread.planId]?.find(
@@ -423,6 +446,9 @@ async function executeVerificationRun(
       spec,
       requestedScope,
       planStage: planNode?.stage ?? null,
+      ...(planNode?.stage === "implement" && planNode.scopeHints.length
+        ? { scopeHints: planNode.scopeHints, scopeParentRefs }
+        : {}),
       trustLevel,
       ...(effectiveProofMode !== undefined ? { proofMode: effectiveProofMode } : {}),
       ...(effectiveReproCommandIds !== undefined

@@ -28,7 +28,7 @@ import {
   isLocalBaseRef,
   resolveThreadTrustLevel,
 } from "../evidence.js";
-import { isMultiRepoExecutionPlan } from "../execution-plan.js";
+import { isAutoIntegrationPlan, isMultiRepoExecutionPlan } from "../execution-plan.js";
 import { isThreadAdopted, isUnsettledArenaParticipant } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import {
@@ -36,7 +36,7 @@ import {
   findLatestPassedVerificationRunForThread,
   launchReadyPlanNodes,
   launchReviewRepair,
-  maybeCompletePlanAndEmitCrossRepoAdopt,
+  maybeFinalizePlan,
   trainMatchesAuditParents,
 } from "./plan-execution.js";
 import {
@@ -426,12 +426,13 @@ export function decideRecordReviewVerdict(
         }
       }
       if (command.verdict === "approve") {
-        workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+        workingState = maybeFinalizePlan(
           workingState,
           ctx,
           command.projectId,
           reviewerThread.planId,
           events,
+          outboxEffects,
           verdict,
         );
       }
@@ -500,7 +501,11 @@ export function decideRecordReviewVerdict(
     targetThread.planId !== null &&
     targetThread.planId !== undefined &&
     isMultiRepoExecutionPlan(state.executionPlanNodes[targetThread.planId] ?? []);
+  const autoIntegration =
+    targetThread.planId &&
+    isAutoIntegrationPlan(state.executionPlanNodes[targetThread.planId] ?? []);
   if (
+    !autoIntegration &&
     !planIsMultiRepo &&
     !(generated && targetNode && hasManualFanIn(state, targetNode)) &&
     hasDownstreamAuditNode(state, targetThread.planId, targetThread.planNodeId) &&
@@ -578,12 +583,13 @@ export function decideRecordReviewVerdict(
         outboxEffects,
       );
     }
-    workingState = maybeCompletePlanAndEmitCrossRepoAdopt(
+    workingState = maybeFinalizePlan(
       workingState,
       ctx,
       command.projectId,
       reviewerThread.planId,
       events,
+      outboxEffects,
       verdict,
     );
     return { events, outboxEffects, nextState: workingState };

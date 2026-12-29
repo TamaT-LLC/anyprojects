@@ -32,6 +32,7 @@ import {
 import { ensureWorkspace, evaluatePermissionPolicy } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 import { resolveSandboxBackend } from "../src/verification/sandbox.js";
+import { computeTestDeltaSummary } from "../src/verification/test-delta.js";
 
 const sandboxBackend = await resolveSandboxBackend();
 const tempDirs: string[] = [];
@@ -170,7 +171,7 @@ rl.on("line", async (line) => {
     });
     return;
   }
-  if (msg.method === "session/new") {
+  if (msg.method === "session/new" || msg.method === "session/load") {
     sessionCwd = msg.params?.cwd || sessionCwd;
     const mcp = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers[0] : null;
     if (mcp && Array.isArray(mcp.env)) {
@@ -1017,6 +1018,282 @@ describe("Phase 7.5 & Phase 8 End-to-End Acceptance (AC-751 – AC-804)", () => 
       }
     },
     40_000,
+  );
+
+  it("直列の先行変更を順に合流し、シャードで削除した範囲外パスだけを報告する", async () => {
+    const { repoPath, baseSha } = createRepoWithBareRemote();
+    const save = (path: string, text: string) => {
+      writeFileSync(join(repoPath, path), text);
+      runGit(repoPath, ["add", "-A"]);
+      runGit(repoPath, ["commit", "-m", path]);
+      return runGit(repoPath, ["rev-parse", "HEAD"]);
+    };
+    const contract = save("contract.ts", "契約");
+    const parent = save("contract.ts", "親の変更");
+    unlinkSync(join(repoPath, "README.md"));
+    const child = save("child.ts", "実装");
+    const result = await computeTestDeltaSummary({
+      repoPath,
+      baseSha,
+      mergedTreeHash: runGit(repoPath, ["rev-parse", `${child}^{tree}`]),
+      scopeParentRefs: [contract, parent],
+      scopeHints: ["child.ts"],
+    });
+    expect(result).toMatchObject({ ok: true, testDelta: { outOfScopePaths: ["README.md"] } });
+  });
+
+  it.each(["統合", "逸脱", "再監査"] as const)(
+    "Swarm 自動合流で契約を継承しシャードの変更だけを検査する（%s）",
+    async (mode) => {
+      const dataDir = makeShortTempDir("ap78-swarm-");
+      const { repoPath } = createRepoWithBareRemote();
+      const acpScript = writePhase78MockAcpScript(dataDir, "approve_without_finish");
+      const server = await startAnyProjectsServer({
+        dataDir,
+        verifyRoot: makeShortTempDir("ap78-sv-"),
+        port: 0,
+        e2eeLanPort: 0,
+        e2eeTunnelPort: 0,
+        inboxDebounceMs: 60_000,
+        engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [acpScript] }),
+      });
+      activeServers.push(server);
+      const projectId = "swarm-project",
+        repoId = "swarm-repo",
+        primaryThreadId = "swarm-coord";
+      const client = await WsClient.connect(server.wsUrl);
+      const stop = attachUnsandboxedAutoApprover(server, client, projectId);
+      const state = () => server.commandQueue.getState();
+      const pending = () =>
+        Object.values(state().decisions).find(
+          (d) => d.status === "pending" && (d.kind === "adopt" || d.kind === "repair_exhausted"),
+        );
+      try {
+        expect(
+          (
+            await client.sendCommand("create", {
+              type: "CreateProject",
+              projectId,
+              repoId,
+              primaryThreadId,
+              name: "並列実装",
+              rootPath: repoPath,
+              defaultBaseBranch: "main",
+              defaultCoordinatorEngine: "claude",
+              defaultWorkerEngine: "codex",
+            })
+          ).t,
+        ).toBe("command.ack");
+        const check =
+          mode === "再監査"
+            ? "const fs=require('node:fs'); if(fs.existsSync('a/x.js') && fs.existsSync('b/y.js') && !fs.existsSync('a/fix.js')) process.exit(1);"
+            : "process.exit(0)";
+        expect(
+          (
+            await client.sendCommand("spec", {
+              type: "UpdateRepositoryVerificationSpec",
+              projectId,
+              repoId,
+              commands: [
+                {
+                  id: "check",
+                  label: "統合検証",
+                  executable: process.execPath,
+                  args: ["-e", check],
+                  stages: ["contract", "implement"],
+                  networkMode: "none",
+                },
+              ],
+              surfaceGlobs: DEFAULT_VERIFICATION_SURFACE_GLOBS,
+              testGlobs: DEFAULT_TEST_FILE_GLOBS,
+            })
+          ).t,
+        ).toBe("command.ack");
+        const { mcpSockPath, udsMcpServer } = requireMcp(server);
+        const { token } = udsMcpServer.issueCapabilityToken({
+          projectId,
+          threadId: primaryThreadId,
+          role: "coordinator",
+        });
+        const submitted = await callUdsMcpTool(mcpSockPath, token, "submit_plan", {
+          title: "並列実装",
+          goal: "契約を共有し統合",
+          planVersion: 2,
+          nodesJson: JSON.stringify([
+            {
+              nodeId: "contract",
+              stage: "contract",
+              repoId,
+              title: "契約",
+              prompt: "EDIT_FILE:packages/contracts/foo.ts=export const shared = true;",
+            },
+            {
+              nodeId: "a",
+              stage: "implement",
+              repoId,
+              title: "実装A",
+              dependsOn: ["contract"],
+              scopeHints: ["./a"],
+              review: {},
+              prompt: mode === "逸脱" ? "EDIT_FILE:outside.js=oops" : "EDIT_FILE:a/x.js=alpha",
+            },
+            ...(mode === "逸脱"
+              ? []
+              : [
+                  {
+                    nodeId: "b",
+                    stage: "implement",
+                    repoId,
+                    title: "実装B",
+                    dependsOn: ["contract"],
+                    scopeHints: ["b/**/*.js"],
+                    review: {},
+                    prompt: "EDIT_FILE:b/y.js=beta",
+                  },
+                ]),
+          ]),
+        });
+        expect(submitted.isError).toBe(false);
+        const planId = String(submitted.payload.planId);
+        expect(
+          (
+            await client.sendCommand("approve", {
+              type: "ResolveDecision",
+              projectId,
+              decisionId: submitted.payload.decisionId,
+              optionId: "approve",
+            })
+          ).t,
+        ).toBe("command.ack");
+        let decision = await waitFor(pending, 25_000, "契約後の検証・統合");
+        const inbox = () =>
+          Object.values(state().inboxItems).filter((i) => i.threadId === primaryThreadId);
+        if (mode === "逸脱") {
+          expect(decision).toMatchObject({
+            kind: "repair_exhausted",
+            reason: "scope_violation",
+            evidence: { summary: "outside.js" },
+          });
+          expect(state().executionPlans[planId]?.status).toBe("blocked");
+          expect(
+            state()
+              .executionPlanNodes[planId]?.filter((n) => n.status === "blocked")
+              .map((n) => n.nodeId)
+              .sort(),
+          ).toEqual(["a", "a__audit"]);
+          expect(
+            server.mainDb.getVerificationRun(String(decision.evidence?.verificationRunId))
+              ?.testDelta.outOfScopePaths,
+          ).toEqual(["outside.js"]);
+          expect(
+            Object.values(state().turns).some((t) => t.triggerKind === "verification_repair"),
+          ).toBe(false);
+          expect(Object.values(state().threads).some((t) => t.planNodeId === "a__audit")).toBe(
+            false,
+          );
+          expect(
+            inbox()
+              .filter((i) => i.refId === decision.threadId)
+              .map((i) => i.kind),
+          ).toEqual(["worker_failed"]);
+          return;
+        }
+        if (mode === "再監査") {
+          expect(decision).toMatchObject({
+            kind: "repair_exhausted",
+            reason: "integration_train_failed",
+          });
+          expect(state().executionPlans[planId]?.status).toBe("blocked");
+          expect(
+            (
+              await client.sendCommand("steer", {
+                type: "ResolveDecision",
+                projectId,
+                decisionId: decision.id,
+                optionId: "steer",
+                responseNote: "EDIT_FILE:a/fix.js=fixed",
+              })
+            ).t,
+          ).toBe("command.ack");
+          decision = await waitFor(pending, 20_000, "修正後の統合");
+        }
+        expect(decision).toMatchObject({ kind: "adopt", reason: "integration_train_passed" });
+        const train = state().integrationTrains[decision.sourceRefId];
+        expect(train).toMatchObject({
+          planId,
+          targetNodeId: null,
+          status: "passed",
+          members: [{ nodeId: "a" }, { nodeId: "b" }],
+        });
+        expect(state().executionPlans[planId]?.status).toBe("completed");
+        expect(Object.values(state().decisions).filter((d) => d.kind === "adopt")).toHaveLength(1);
+        expect(Object.values(state().reviewVerdicts)).toHaveLength(mode === "再監査" ? 3 : 2);
+        expect(inbox().filter((i) => i.kind === "worker_finished")).toHaveLength(1);
+        if (mode === "統合" && train) {
+          writeFileSync(join(repoPath, "upstream.txt"), "新しい Base");
+          runGit(repoPath, ["add", "upstream.txt"]);
+          runGit(repoPath, ["commit", "-m", "Base 進行"]);
+          const currentBaseSha = runGit(repoPath, ["rev-parse", "HEAD"]);
+          await server.commandQueue.enqueue({
+            source: "runtime",
+            command: {
+              type: "ObserveRepositoryBase",
+              projectId,
+              repoId,
+              baseBranch: "main",
+              baseRef: "refs/heads/main",
+              currentBaseSha,
+            },
+          });
+          expect(state().decisions[decision.id]?.status).toBe("superseded");
+          // §2.4 に従い、OS 隔離が使えないときだけ人間が再検証を要求する。
+          if (sandboxBackend === "unsandboxed") {
+            for (const member of train.members)
+              await client.sendCommand(`refresh-${member.threadId}`, {
+                type: "RunVerification",
+                projectId,
+                repoId,
+                threadId: member.threadId,
+              });
+          }
+          decision = await waitFor(pending, 20_000, "新しい Base の統合");
+          expect(decision).toMatchObject({ kind: "adopt", evidence: { baseSha: currentBaseSha } });
+          expect(decision.sourceRefId).not.toBe(train.id);
+          expect(Object.values(state().reviewVerdicts)).toHaveLength(2);
+          expect(
+            Object.values(state().decisions).filter(
+              (d) => d.kind === "adopt" && d.status === "pending",
+            ),
+          ).toHaveLength(1);
+        }
+        expect(
+          (
+            await client.sendCommand("merge", {
+              type: "ResolveDecision",
+              projectId,
+              decisionId: decision.id,
+              optionId: "merge",
+            })
+          ).t,
+        ).toBe("command.ack");
+        expect(readFileSync(join(repoPath, "a/x.js"), "utf8")).toBe("alpha");
+        expect(readFileSync(join(repoPath, "b/y.js"), "utf8")).toBe("beta");
+        expect(readFileSync(join(repoPath, "packages/contracts/foo.ts"), "utf8")).toContain(
+          "shared",
+        );
+        for (const member of train?.members ?? []) {
+          expect(state().threads[member.threadId]?.status).toBe("completed");
+          expect(
+            Object.values(state().tasks).find((task) => task.assignedThreadId === member.threadId)
+              ?.status,
+          ).toBe("merged");
+        }
+      } finally {
+        stop();
+        await client.close();
+      }
+    },
+    60_000,
   );
 
   it("AC-801: runs IntegrationTrain fan-in over parallel implement workers, audits combined tree, and merges atomically into base branch", async () => {

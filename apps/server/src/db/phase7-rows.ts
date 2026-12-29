@@ -349,6 +349,13 @@ export function mapVerificationRunRow(row: RawVerificationRunRow): VerificationR
       touchedSurfacePaths.length > 0
         ? touchedSurfacePaths
         : (parsedDelta.touchedSurfacePaths ?? EMPTY_TEST_DELTA_SUMMARY.touchedSurfacePaths),
+    ...(Array.isArray(parsedDelta.outOfScopePaths)
+      ? {
+          outOfScopePaths: parsedDelta.outOfScopePaths.filter(
+            (p): p is string => typeof p === "string",
+          ),
+        }
+      : {}),
     ...(touchedTestPaths !== undefined ? { touchedTestPaths } : {}),
     upstreamLockedTestsTouched: row.upstream_locked_tests_touched !== 0,
     testFilesAdded: Number(parsedDelta.testFilesAdded ?? 0),
