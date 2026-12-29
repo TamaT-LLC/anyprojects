@@ -88,6 +88,7 @@ export function ArenaPreview(props: {
   local: boolean;
   connected: boolean;
   canPrepare: boolean;
+  canManage?: boolean;
   startedAt: number | undefined;
   mode: PreviewMode;
   bridge: ReturnType<typeof createPreviewBridge>;
@@ -233,6 +234,7 @@ export function ArenaPreview(props: {
               {(img) => (
                 <PreviewImage
                   url={resolvedMediaUrl(img())}
+                  imageTarget={props.canManage ? img() : undefined}
                   label={props.label}
                   bridge={props.bridge}
                   onRetry={props.onReload}

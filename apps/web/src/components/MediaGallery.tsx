@@ -21,6 +21,7 @@ import {
   useContext,
 } from "solid-js";
 import { createMessageSignal, t as tr } from "../i18n/index.js";
+import type { ImageFeedbackActions } from "../image-feedback.js";
 import {
   clearMediaElementSrc,
   isIosWkWebView,
@@ -28,10 +29,12 @@ import {
   type MediaSessionManager,
 } from "../media-session.js";
 import { Icon } from "./Icon.js";
+import { createImageFeedback } from "./ImageFeedback.js";
 import { TextOnlyPreview, textOnlyPreview } from "./TextOnlyPreview.js";
 import { Badge, Button, Dialog, Notice } from "./ui/index.js";
 
 export interface MediaUiContextValue {
+  readonly imageFeedback?: ImageFeedbackActions;
   readonly mediaArtifacts: () => Readonly<Record<string, MediaArtifact>>;
   readonly mediaDeliveryMode: () => MediaDeliveryMode;
   readonly mediaSession: MediaSessionManager;
@@ -87,6 +90,7 @@ export interface MediaGalleryItemProps {
   readonly mediaDeliveryMode?: MediaDeliveryMode | undefined;
   readonly inline?: boolean | undefined;
   readonly lightbox?: boolean | undefined;
+  readonly closePreview?: () => void;
   readonly onOpenPreview?: ((artifact: MediaArtifact) => void) | undefined;
 }
 
@@ -462,6 +466,17 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
       });
   };
 
+  const annotations = props.lightbox
+    ? createImageFeedback(
+        () => ctx?.imageFeedback,
+        () => ({
+          ...props.artifact,
+          entry: props.artifact.relativePath,
+          artifactId: props.artifact.id,
+        }),
+        props.closePreview,
+      )
+    : undefined;
   const name = () => artifactDisplayName(props.artifact);
   const progressPercent = createMemo(() => {
     const p = progress();
@@ -602,21 +617,51 @@ export function MediaGalleryItem(props: MediaGalleryItemProps) {
                 <Show
                   when={!props.lightbox && props.onOpenPreview}
                   fallback={
-                    <div
-                      class="relative w-full overflow-hidden"
-                      style={{ "aspect-ratio": buildAspectRatioStyle(props.artifact) }}
-                    >
-                      <img
-                        ref={imgEl}
-                        src={url()}
-                        alt={name()}
-                        width={props.artifact.width ?? undefined}
-                        height={props.artifact.height ?? undefined}
-                        style={{ "max-height": props.lightbox ? "75vh" : undefined }}
-                        class={
-                          props.lightbox ? "w-full object-contain" : "h-full w-full object-cover"
-                        }
-                      />
+                    <div>
+                      {annotations && (
+                        <div class="flex justify-end mb-2">
+                          <annotations.Toggle />
+                        </div>
+                      )}
+                      <div
+                        class="relative w-full"
+                        style={{
+                          "aspect-ratio": props.lightbox
+                            ? undefined
+                            : buildAspectRatioStyle(props.artifact),
+                        }}
+                      >
+                        <img
+                          ref={(el) => {
+                            imgEl = el;
+                            onCleanup(() => annotations?.setLoaded(undefined));
+                          }}
+                          src={url()}
+                          alt={name()}
+                          width={props.artifact.width ?? undefined}
+                          height={props.artifact.height ?? undefined}
+                          style={{
+                            "max-height": props.lightbox
+                              ? annotations?.active()
+                                ? "40dvh"
+                                : "75vh"
+                              : undefined,
+                          }}
+                          class={
+                            props.lightbox
+                              ? "block w-full object-contain"
+                              : "h-full w-full object-cover"
+                          }
+                          onLoad={(ev) => annotations?.setLoaded(ev.currentTarget)}
+                          onError={() => {
+                            if (!annotations) return;
+                            annotations.setLoaded(undefined);
+                            setVisualState("error");
+                          }}
+                        />
+                        {annotations && <annotations.Overlay />}
+                      </div>
+                      {annotations && <annotations.Panel />}
                     </div>
                   }
                 >
@@ -737,6 +782,15 @@ export function MediaGallery(props: MediaGalleryProps) {
   };
 
   const handleDialogKeyDown = (ev: KeyboardEvent) => {
+    const field = ev.target as HTMLElement | null;
+    if (field?.tagName === "INPUT" || field?.tagName === "TEXTAREA") {
+      if (ev.key === "Escape" && !ev.isComposing) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        field.blur();
+      }
+      return;
+    }
     if (ev.key === "ArrowLeft") {
       ev.preventDefault();
       stepPreview(-1);
@@ -820,6 +874,7 @@ export function MediaGallery(props: MediaGalleryProps) {
                 mediaSession={props.mediaSession}
                 mediaDeliveryMode={props.mediaDeliveryMode}
                 lightbox
+                closePreview={() => setPreviewArtifactId(null)}
               />
             </div>
           )}

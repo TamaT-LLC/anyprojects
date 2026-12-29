@@ -37,3 +37,7 @@
 - 「設定と状態 → 一般」には `[aria-label="Auto-failover"]`、折りたたんだ Worktree セットアップスクリプト、稼働状況（`[data-circuit-engine]` と `[data-circuit-state]`）、同じダイアログを開く `Open usage & quotas` ボタンがある。保存した振り分け設定は今後の割り当てに適用される。
 - 設定の `[data-slot-route-row="visual"]` は UI とレイアウト、`[data-slot-route-row="perf"]` は性能改善の担当を表示する。プリセットでは前者に Codex または Claude、後者に Gemini Neon を優先する。
 - 「設定と状態 → 一般 → Routing の実績」（`[data-routing-scoreboard]`）は、直近の Worker の実績をスロット（`[data-routing-slot]`）とモデルの世代（`[data-routing-generation="current"]` または `"previous"`）ごとに表示する。率は `[data-routing-metric]` に出る。`[data-routing-empty]` は記録がまだないことを示し、`[data-refresh-routing-outcomes]` で再取得する。
+
+## 画像へのフィードバック
+
+候補の `[data-arena-worker-id]` 内で画像プレビューの `[data-image-annotate]` を選び、矩形を描く。`[data-image-actual]` を2回切り替え、矩形がずれないことを確認する。`[data-image-send]` でその候補だけに送信する。実行中にも試して「次に送る」を確認する。supervisor 接続では注釈操作を表示しない。Web のビルド後、`node apps/web/test/image-feedback.chrome.mjs` で日英を検証する。

@@ -1529,6 +1529,7 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       <Show when={!isFinalized()}>
                         <ArenaPreview
                           label={labelFor(entry())}
+                          canManage={props.canManage}
                           result={sourceFor(workerId)}
                           loading={canSeePreview() && !sources()}
                           connected={props.isConnected}

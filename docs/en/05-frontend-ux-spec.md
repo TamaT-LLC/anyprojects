@@ -29,3 +29,11 @@ Each Compare candidate and the Worker timeline distinguish “Waiting on lock”
 With thread control and fork access, Coordinator and Worker timelines show **Fork from here** at the end of completed, failed and interrupted turns. The current engine is preselected and the title is optional. Confirm to open a new Worker with the conversation through that turn. Later messages remain available in the original thread.
 
 In project settings, enter one relative path per line under **Worktree copy paths (Copy-on-Write)**, such as `.env.local` or `node_modules`, and save. Save an empty field to turn copying off. Only new writable Worktrees receive files. Existing files stay intact and read-only reviews receive no copies.
+
+## Annotate an image
+
+Open a saved image in a conversation, Evidence or Compare and choose **Annotate**. Click or tap to place a point. Drag more than 4 CSS pixels to draw a rectangle. A gesture cannot start in the margins. Dragging beyond the image stops at its edge. Comment on each numbered pin, add optional notes, remove individual pins or clear all annotations. Arrow keys move the cursor while editing. Escape cancels a drag or leaves the focused field.
+
+Each host keeps drafts for the 16 most recently edited images in memory. **Insert into composer** appends Markdown with the path, resolution, first 12 characters of the saved image’s SHA-256, pin types, percentages and pixel coordinates from the top left, and comments. Rectangles also include width and height. The image closes and focus returns to the composer. The Coordinator targets the most recently updated open request associated with the Worker.
+
+In Compare, choose **Annotate** on an image preview. Pins stay aligned when the scale changes. **Send to Worker** delivers feedback to that candidate. For a running or queued Worker, **Send next** reserves the free slot. Direct delivery is unavailable for read-only or archived Workers, pending approvals or questions, and occupied slots. Acknowledgement clears only unchanged drafts. Annotations are unavailable in supervisor and text-only modes and for unrevealed, evicted or failed images.

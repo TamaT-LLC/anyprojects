@@ -31,12 +31,16 @@ export interface FeedbackActions {
 
 const empty: FeedbackDraft = { items: [], note: "" };
 export function createFeedbackDrafts() {
-  const [drafts, setDrafts] = createSignal(new Map<string, FeedbackDraft>());
-  function change(key: string, value: FeedbackDraft) {
+  return createDraftStore(empty, (draft) => draft.items.length > 0);
+}
+
+export function createDraftStore<T>(empty: T, keep: (draft: T) => boolean) {
+  const [drafts, setDrafts] = createSignal(new Map<string, T>());
+  function change(key: string, value: T) {
     setDrafts((prev) => {
       const next = new Map(prev);
       next.delete(key);
-      if (value.items.length) next.set(key, value);
+      if (keep(value)) next.set(key, value);
       for (const oldest of next.keys()) {
         if (next.size <= 16) break;
         next.delete(oldest);
@@ -49,7 +53,7 @@ export function createFeedbackDrafts() {
     change,
     clear: () => setDrafts(new Map()),
     dirty: () => drafts().size > 0,
-    acknowledge(key: string, submitted: FeedbackDraft) {
+    acknowledge(key: string, submitted: T) {
       if (drafts().get(key) === submitted) change(key, empty);
     },
   };

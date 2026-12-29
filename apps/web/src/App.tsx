@@ -5,6 +5,7 @@ import {
   canDaemonAcceptNewTurns,
   type EngineId,
   type HtmlArtifactSummary,
+  isHidden,
   type MessageItem,
   newConversation,
   type PermissionDecision,
@@ -102,6 +103,7 @@ import { HostLabelContext } from "./host-label.js";
 import { createHostRuntime, type HostRuntime } from "./host-runtime.js";
 import { createHostSessionPool, type HostSessionPool } from "./host-session-pool.js";
 import { initializeLocale, t as tr } from "./i18n/index.js";
+import { type ImageFeedbackActions, imageDelivery, imageKey } from "./image-feedback.js";
 import {
   DEMO_HOST_ID,
   getMobileBridge,
@@ -477,6 +479,7 @@ function Workspace(props: {
     commands: {
       pendingDraftSettlements,
       feedbackDrafts,
+      imageDrafts,
       pendingEntryCountsByKey,
       setPendingEntryCountsByKey,
       setPendingSetupScriptCountsByProject,
@@ -1899,25 +1902,88 @@ function Workspace(props: {
       const submitted = feedbackDrafts.get(key);
       const result = sendPrompt({ projectId: target.projectId, threadId: target.id, text });
       if (result.sent)
-        pendingDraftSettlements.set(result.commandId, { kind: "feedback", key, submitted });
+        pendingDraftSettlements.set(result.commandId, {
+          kind: "feedback",
+          acknowledge: () => feedbackDrafts.acknowledge(key, submitted),
+        });
     },
     insert(text) {
       const target = reviewThread();
+      if (target) appendFeedback(target, text);
+    },
+  };
+
+  function appendFeedback(target: Thread, text: string) {
+    const active = composerThread();
+    if (!active) return;
+    const next = insertFeedback(
+      currentThreadDraft(),
+      text,
+      active,
+      target,
+      activity().requests?.all ?? [],
+    );
+    handleDraftChange(next.text);
+    setFeedbackReply({ threadId: active.id, requestId: next.targetWorkRequestId });
+    space.close();
+    store.selectArena(null);
+    if (panels.right()) panels.close();
+    setFocusThreadId(active.id);
+  }
+
+  function imageThread(id: string) {
+    const thread = store.state.threads[id];
+    return thread?.projectId === store.state.projectId &&
+      isWorkspaceCurrent() &&
+      !composerBlockedReason() &&
+      (!store.state.selectedArenaId || store.isCommandAllowed("AdoptArenaWinner"))
+      ? thread
+      : undefined;
+  }
+
+  const imageFeedback: ImageFeedbackActions = {
+    drafts: imageDrafts,
+    canInsert(id) {
       const active = composerThread();
-      if (!active || !target) return;
-      const next = insertFeedback(
-        currentThreadDraft(),
-        text,
-        active,
-        target,
-        activity().requests?.all ?? [],
+      return (
+        !!imageThread(id) &&
+        !!active &&
+        !isHidden(active) &&
+        active.status !== "archived" &&
+        !active.readOnly
       );
-      handleDraftChange(next.text);
-      setFeedbackReply({ threadId: active.id, requestId: next.targetWorkRequestId });
-      space.close();
-      store.selectArena(null);
-      if (panels.right()) panels.close();
-      setFocusThreadId(active.id);
+    },
+    delivery(id) {
+      const target = imageThread(id);
+      if (
+        !target ||
+        (target.requiresWorktree && !store.state.worktrees[id]?.branchName) ||
+        Object.values(store.state.pendingCommands).some(
+          (c) => c.threadId === id && c.type === "SendPrompt",
+        )
+      )
+        return;
+      return imageDelivery(
+        target,
+        isLiveTurn(store.state.turns[store.state.latestTurnIdByThread[id] ?? ""]),
+        allElicitations().some((q) => q.threadId === id && q.status === "pending"),
+      );
+    },
+    insert(id, text) {
+      const target = imageThread(id);
+      if (target && imageFeedback.canInsert(id)) appendFeedback(target, text);
+    },
+    send(image, text) {
+      const target = imageThread(image.threadId);
+      if (!target || !imageFeedback.delivery(target.id)) return;
+      const key = imageKey(image);
+      const submitted = imageDrafts.get(key);
+      const result = sendPrompt({ projectId: target.projectId, threadId: target.id, text });
+      if (result.sent)
+        pendingDraftSettlements.set(result.commandId, {
+          kind: "feedback",
+          acknowledge: () => imageDrafts.acknowledge(key, submitted),
+        });
     },
   };
 
@@ -2481,6 +2547,7 @@ function Workspace(props: {
     <AttachmentHttpContext.Provider value={attachmentHttpTransport}>
       <MediaUiContext.Provider
         value={{
+          imageFeedback,
           mediaArtifacts: () => store.state.mediaArtifacts,
           mediaDeliveryMode: () => store.state.mediaDeliveryMode,
           mediaSession,

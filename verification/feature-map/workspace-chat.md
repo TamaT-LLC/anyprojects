@@ -147,3 +147,7 @@ Check for at most one `[data-next-action-card]` immediately before `.ap-composer
 - **Safe reminder timestamp formatting**: `formatReminderTime` guards against `null` and `NaN`, returning `"Scheduled"` so `noNaNOrUndefinedText` never trips.
 - **Inline slash syntax errors**: Malformed slash commands show a local inline hint (`[data-slash-error="true"]`) near the composer without emitting a server `command.error` banner.
 - In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board.
+
+## Saved images
+
+Open `[data-media-preview-trigger]` and choose `[data-image-annotate]`. Tap and drag on `[data-image-layer]`. Check numbered `[data-image-pin]` markers, comment, remove a pin and test arrow keys in both fields. Use `[data-image-insert]` to check composer focus and the Coordinator reply target. Reopen and use `[data-image-send]` to check that acknowledgement clears the submitted pins.

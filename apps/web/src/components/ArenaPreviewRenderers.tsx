@@ -15,10 +15,13 @@ import {
 import { type HighlightedLines, resolveShikiLang } from "../diff-parser.js";
 import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
 import { t as tr } from "../i18n/index.js";
+import type { ImageTarget } from "../image-feedback.js";
 import { getSharedShikiHighlightClient } from "../shiki-client.js";
 import { Icon } from "./Icon.js";
+import { createImageFeedback } from "./ImageFeedback.js";
 import type { createPreviewBridge } from "./isolated-html.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { useMediaContext } from "./MediaGallery.js";
 import { MermaidDiagramView } from "./MermaidDiagramView.js";
 import { Badge, Button, Card, CodeWell, Notice } from "./ui/index.js";
 
@@ -275,6 +278,7 @@ function bindScrollRef(bridge: PreviewBridge | undefined, el: HTMLElement) {
 }
 
 export function PreviewImage(props: {
+  readonly imageTarget?: ImageTarget | undefined;
   readonly url: string;
   readonly label: string;
   readonly bridge?: PreviewBridge | undefined;
@@ -282,13 +286,20 @@ export function PreviewImage(props: {
 }) {
   const [failed, setFailed] = createSignal(false);
   const [actualSize, setActualSize] = createSignal(false);
+  const media = useMediaContext();
+  const annotations = createImageFeedback(
+    () => media?.imageFeedback,
+    () => props.imageTarget,
+  );
   return (
     <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden ap-fill-panel">
       <Show when={!failed()}>
         <div class="absolute top-2 right-2 z-10 flex items-center gap-1.5">
+          <annotations.Toggle />
           <Button
             type="button"
             size="sm"
+            data-image-actual
             aria-pressed={actualSize()}
             onClick={() => setActualSize((v) => !v)}
           >
@@ -312,19 +323,26 @@ export function PreviewImage(props: {
             </div>
           }
         >
-          <img
-            src={props.url}
-            alt={tr("Preview image of {p0}", { p0: props.label })}
-            referrerpolicy="no-referrer"
-            class="m-auto block h-auto shrink-0"
-            style={{
-              "max-width": actualSize() ? "none" : "100%",
-              margin: "auto",
-            }}
-            onError={() => setFailed(true)}
-          />
+          <div
+            class="relative m-auto shrink-0"
+            style={{ "max-width": actualSize() ? "none" : "100%" }}
+          >
+            <img
+              src={props.url}
+              alt={tr("Preview image of {p0}", { p0: props.label })}
+              referrerpolicy="no-referrer"
+              class="block h-auto"
+              onLoad={(ev) => annotations.setLoaded(ev.currentTarget)}
+              onError={() => {
+                annotations.setLoaded(undefined);
+                setFailed(true);
+              }}
+            />
+            <annotations.Overlay />
+          </div>
         </Show>
       </div>
+      <annotations.Panel />
     </div>
   );
 }
