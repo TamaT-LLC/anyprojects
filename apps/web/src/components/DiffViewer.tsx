@@ -760,7 +760,7 @@ export function UnifiedFilePatch(props: {
 
   const maxVisualColumns = createMemo(() => {
     const all = parsedLines();
-    if (all.length <= DIFF_VIRTUALIZE_THRESHOLD) {
+    if (!exceedsVirtualizeThreshold()) {
       return 0;
     }
     let maxCols = 0;
@@ -779,7 +779,8 @@ export function UnifiedFilePatch(props: {
 
   const horizontalMinWidth = createMemo(() => {
     const cols = maxVisualColumns();
-    const estimated = `calc(${cols}ch + 6.5rem)`;
+    // 行番号と差分記号に加え、コメント操作がある場合は w-11 の幅を確保する。
+    const estimated = `calc(${cols}ch + 6.5rem${props.feedback ? " + 2.75rem" : ""})`;
     const observed = observedScrollWidth();
     return observed > 0 ? `max(${estimated}, ${observed}px)` : estimated;
   });
@@ -1035,7 +1036,7 @@ export function UnifiedFilePatch(props: {
                         <Button
                           size="sm"
                           variant="ghost"
-                          class="w-8 shrink-0 p-0 text-xs"
+                          class="relative w-11 shrink-0 p-0 text-xs pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:right-full pointer-coarse:before:w-16"
                           style={{ "min-height": "0", height: `${DIFF_ROW_HEIGHT_PX}px` }}
                           data-comment-line={`${a().side}-${a().line}`}
                           aria-label={tr("Comment on line {p0}", { p0: a().line ?? "" })}

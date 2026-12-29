@@ -1,10 +1,17 @@
 import {
   buildMobilePairingDeepLink,
+  CHAT_SCOPE,
   type ClientFrame,
   type MobilePairingTicketQrPayload,
   type ServerFrame,
 } from "@anyprojects/contracts";
-import { getMobileBridge, isMobileShell, type MobileHostStateSnapshot } from "@anyprojects/web";
+import {
+  createWorkspaceStore,
+  createWorkspaceWsClient,
+  getMobileBridge,
+  isMobileShell,
+  type MobileHostStateSnapshot,
+} from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMobileShellRuntime, PAIRING_NO_ROUTES_ERROR } from "../src/main.js";
 import {
@@ -25,6 +32,52 @@ describe("mobile-shell runtime & MobilePlatformBridge", () => {
       delete (globalThis as { WebSocket?: unknown }).WebSocket;
     } else {
       (globalThis as { WebSocket?: unknown }).WebSocket = originalWebSocket;
+    }
+  });
+
+  it("オフラインデモの差分を実際のクライアントから取得し、メディアと特権の扱いを維持する", async () => {
+    const createRawSocket = vi.fn();
+    const runtime = await createMobileShellRuntime({
+      plugins: { secureStorage: createInMemorySecureStorageFallback() },
+      createRawSocket,
+    });
+    const { bridge } = runtime;
+    await bridge.startDemoWorkspace?.();
+    const url = String(await bridge.getActiveWsUrl?.());
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const client = createWorkspaceWsClient({
+      store,
+      url,
+      initialProjectId: "acme-shop",
+      requireFreshMobileSnapshot: true,
+      createSocket: (address) => {
+        const socket = bridge.createSocket?.(address);
+        if (!socket) throw new Error("Missing demo socket");
+        return socket;
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(store.state.threads.cart).toBeDefined());
+      expect(store.state.mediaDeliveryMode).toBe("direct_http");
+      expect(client.getAttachmentHttpTarget()).toBeNull();
+      expect(client.privileged.access()).toBe(false);
+      expect(client.requestDiff("cart")).toBe(true);
+      expect(client.requestDiff("checkout")).toBe(true);
+      await vi.waitFor(() => {
+        expect(store.state.diffs.cart?.files[0]?.patch).toContain("Math.min(count, 10)");
+        expect(store.state.diffs.checkout?.files[0]?.patch).toContain("subtotal + shipping");
+      });
+      client.setSubscription(CHAT_SCOPE, []);
+      await vi.waitFor(() => expect(store.state.loadedProjectId).toBe(CHAT_SCOPE));
+      expect(store.state.mediaDeliveryMode).toBe("direct_http");
+      expect(client.getAttachmentHttpTarget()).toBeNull();
+      expect(client.privileged.access()).toBe(false);
+      expect(client.requestDiff("cart")).toBe(false);
+      expect(createRawSocket).not.toHaveBeenCalled();
+    } finally {
+      client.dispose();
+      store.dispose();
+      await runtime.stop();
     }
   });
 

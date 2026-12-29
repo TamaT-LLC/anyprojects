@@ -19,6 +19,11 @@ export const demoHost = {
   connected: true,
 };
 
+const demoConnection = {
+  authContext: { mode: "remote", scope: "full", deviceId: "demo", deviceName: "Offline Demo" },
+  mediaDeliveryMode: "direct_http",
+} as const;
+
 function thread(id: string, title: string, role: Thread["role"], scope = projectId): Thread {
   const now = Date.now();
   return {
@@ -101,7 +106,7 @@ function sample(): WorkspaceProjectionSnapshot {
   }
   return {
     projectId,
-    authContext: { mode: "remote", scope: "full", deviceId: "demo", deviceName: "Offline Demo" },
+    ...demoConnection,
     projects: {
       [projectId]: {
         id: projectId,
@@ -263,7 +268,7 @@ export function createDemoWorkspace() {
   let chats: WorkspaceProjectionSnapshot = {
     projectId: CHAT_SCOPE,
     projects: state.projects,
-    authContext: { mode: "remote", scope: "full", deviceId: "demo", deviceName: "Offline Demo" },
+    ...demoConnection,
     repositories: {},
     threads: {},
     turns: {},
@@ -286,7 +291,8 @@ export function createDemoWorkspace() {
         seq: ++seq,
         state: scope === CHAT_SCOPE ? chats : state,
       });
-    const socket: WebSocketLike & { readyState: number } = {
+    const socket: WebSocketLike & { readyState: number; readonly offlineDemo: true } = {
+      offlineDemo: true,
       readyState: 0,
       onopen: null,
       onmessage: null,
@@ -303,7 +309,7 @@ export function createDemoWorkspace() {
         if (frame.t === "subscribe") {
           scope = frame.projectId === CHAT_SCOPE ? CHAT_SCOPE : projectId;
           snapshot();
-        } else if (frame.t === "requestDiff") {
+        } else if (frame.t === "requestDiff" && scope === projectId) {
           const cart = frame.threadId === "cart";
           emit({
             t: "diff",

@@ -665,3 +665,34 @@ it("指摘から仮想化された181行目に移動し、コメントを保持�
   click("data-remove-feedback");
   expect(collectNodes(ui.root, (n) => hasProp(n, "data-diff-feedback"))).toHaveLength(0);
 });
+
+it.each([119, 120, 121])("仮想化境界の %i 行でコメント開閉と画面外の最長行の幅を保つ", (count) => {
+  const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+    patch: [
+      `@@ -0,0 +1,${count - 1} @@`,
+      ...Array(count - 2).fill("+x"),
+      `+${"x".repeat(200)}`,
+    ].join("\n"),
+    send: vi.fn(),
+    insert: vi.fn(),
+  });
+  dispose = ui.dispose;
+  const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
+  const click = (key: string, value?: string) =>
+    (find(key, value).props["onClick"] as () => void)();
+  const checkRows = (virtual: boolean) => {
+    const rows = collectNodes(ui.root, (n) => hasProp(n, "data-comment-line"));
+    expect(rows.length < count - 1).toBe(virtual);
+    expect(rows[0]?.props["style"]).toMatchObject({ height: "20px" });
+    const sizers = collectNodes(ui.root, (n) => hasProp(n, "data-diff-width-sizer"));
+    expect(sizers).toHaveLength(virtual ? 1 : 0);
+    if (virtual)
+      expect(sizers[0]?.props["style"]).toMatchObject({ width: "calc(200ch + 6.5rem + 2.75rem)" });
+  };
+  click("data-review-file", "file.txt");
+  checkRows(count >= 120);
+  click("data-comment-line", "new-1");
+  checkRows(false);
+  click("data-remove-line");
+  checkRows(count >= 120);
+});

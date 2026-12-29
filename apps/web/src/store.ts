@@ -60,6 +60,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadDiffPayload,
+  type ThreadDiffScope,
   type ThreadTimelinePagination,
   type ThreadWorktreeInfo,
   type TimelineItem,
@@ -201,6 +202,8 @@ export interface WorkspaceStoreState {
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
   scopedDiff: ThreadDiffPayload | null;
+  /** null は待機中。要求中は error が null、失敗時はエラー文を保持する。 */
+  scopedDiffStatus: { threadId: string; scope: ThreadDiffScope; error: string | null } | null;
   diffLoading: Record<string, boolean>;
   diffError: Record<string, string | null>;
   diffReceivedCount: Record<string, number>;
@@ -957,6 +960,7 @@ function createInitialState(): WorkspaceStoreState {
     prs: {},
     diffs: {},
     scopedDiff: null,
+    scopedDiffStatus: null,
     diffLoading: {},
     diffError: {},
     diffReceivedCount: {},
@@ -3047,7 +3051,7 @@ export function createWorkspaceStore(
           }),
         );
         diffAccessOrder.clear();
-        setState("scopedDiff", null);
+        clearScopedDiff();
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
         setState("diffError", reconcile({}, { merge: false }));
@@ -3536,7 +3540,11 @@ export function createWorkspaceStore(
       const tid = frame.diff.threadId;
       const thread = state.threads[tid];
       if (!frame.diff.repoId) {
-        markDiffError(tid, "Could not load the Git diff. Check the repository and refresh.");
+        markDiffError(
+          tid,
+          "Could not load the Git diff. Check the repository and refresh.",
+          frame.diff.scope,
+        );
         return;
       }
       if (thread) {
@@ -3551,8 +3559,7 @@ export function createWorkspaceStore(
       // Compare は常に全体差分を使う。部分差分はインスペクターの直近 1 件だけ保持する。
       if (frame.diff.scope && frame.diff.scope !== "all") {
         setState("scopedDiff", reconcile(cloneDiffPayload(frame.diff)));
-        setState("diffLoading", tid, false);
-        setState("diffError", tid, null);
+        setState("scopedDiffStatus", null);
         return;
       }
       setState("diffs", tid, reconcile(cloneDiffPayload(frame.diff)));
@@ -3565,10 +3572,17 @@ export function createWorkspaceStore(
   }
 
   function clearScopedDiff() {
-    setState("scopedDiff", null);
+    batch(() => {
+      setState("scopedDiff", null);
+      setState("scopedDiffStatus", null);
+    });
   }
 
-  function markDiffLoading(threadId: string, loading = true): void {
+  function markDiffLoading(threadId: string, loading = true, scope: ThreadDiffScope = "all"): void {
+    if (scope !== "all") {
+      setState("scopedDiffStatus", loading ? { threadId, scope, error: null } : null);
+      return;
+    }
     batch(() => {
       setState("diffLoading", threadId, loading);
       if (loading) {
@@ -3577,7 +3591,11 @@ export function createWorkspaceStore(
     });
   }
 
-  function markDiffError(threadId: string, message: string): void {
+  function markDiffError(threadId: string, message: string, scope: ThreadDiffScope = "all"): void {
+    if (scope !== "all") {
+      setState("scopedDiffStatus", { threadId, scope, error: message });
+      return;
+    }
     batch(() => {
       setState("diffLoading", threadId, false);
       setState("diffError", threadId, message);
@@ -3957,6 +3975,7 @@ export function createWorkspaceStore(
   }
 
   function clearDiffLoading(): void {
+    setState("scopedDiffStatus", null);
     setState("diffLoading", reconcile({}, { merge: false }));
   }
 

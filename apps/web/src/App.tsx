@@ -15,6 +15,7 @@ import {
   type Turn,
 } from "@anyprojects/contracts";
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -935,7 +936,12 @@ function Workspace(props: {
     return store.state.diffs[tid];
   });
 
+  const selectedPartialStatus = createMemo(() => {
+    const status = store.state.scopedDiffStatus;
+    return status?.threadId === reviewThread()?.id && status?.scope === diffScope() ? status : null;
+  });
   const selectedDiffLoading = createMemo(() => {
+    if (diffScope() !== "all") return selectedPartialStatus()?.error === null;
     const tid = reviewThread()?.id;
     return tid ? Boolean(store.state.diffLoading[tid]) : false;
   });
@@ -1924,7 +1930,9 @@ function Workspace(props: {
     if (!threadId || !reviewRepository()) {
       return;
     }
-    if (wsClient?.requestDiff(threadId, scope)) setDiffScope(scope);
+    batch(() => {
+      if (wsClient?.requestDiff(threadId, scope)) setDiffScope(scope);
+    });
   };
 
   const handleRequestDiffForThread = (threadId: string): boolean => {
@@ -3196,7 +3204,11 @@ function Workspace(props: {
               reviewThread={reviewThread()}
               reviewWorktree={reviewWorktree()}
               onOpenThreadDiff={openThreadDiff}
-              diffError={store.state.diffError[reviewThread()?.id ?? ""]}
+              diffError={
+                diffScope() === "all"
+                  ? store.state.diffError[reviewThread()?.id ?? ""]
+                  : selectedPartialStatus()?.error
+              }
               feedback={feedback}
               diffScope={diffScope()}
               availableScopes={
