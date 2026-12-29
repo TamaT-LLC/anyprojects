@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.0)"
+        description: "Release tag (e.g. v0.6.0)"
         required: true
         type: string
-        default: "v0.5.0"
+        default: "v0.6.0"
       target:
         description: 送信先
         type: choice
@@ -15,6 +15,10 @@ on:
         default: both
       ios_submit_for_review:
         description: App Review に提出する
+        type: boolean
+        default: true
+      ios_supersede_pending_review:
+        description: "審査待ち・下書き中の旧 iOS バージョンを自動で取り下げて新バージョンに置き換える"
         type: boolean
         default: true
       ios_release_type:
@@ -118,6 +122,7 @@ jobs:
           VERSION: ${{ needs.resolve-store-release.outputs.version }}
           BUILD_NUMBER: ${{ needs.resolve-store-release.outputs.ios_build_number }}
           INPUT_SUBMIT: ${{ inputs.ios_submit_for_review }}
+          INPUT_SUPERSEDE: ${{ inputs.ios_supersede_pending_review }}
           INPUT_RELEASE_TYPE: ${{ inputs.ios_release_type }}
           INPUT_ENCRYPTION: ${{ inputs.ios_uses_non_exempt_encryption }}
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
@@ -134,6 +139,7 @@ jobs:
             args+=("--uses-non-exempt-encryption=$INPUT_ENCRYPTION")
           fi
           if [[ "$INPUT_SUBMIT" == true ]]; then args+=(--submit-for-review); fi
+          if [[ "$INPUT_SUPERSEDE" == true ]]; then args+=(--supersede-pending-review); fi
           node tools/publish-app-store.mjs "${args[@]}"
 
   publish-android:

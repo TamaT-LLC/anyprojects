@@ -10,6 +10,8 @@ import {
 import { readReleaseNotes } from "./store-release-notes.mjs";
 
 const origin = "https://api.appstoreconnect.apple.com";
+const reviewing = ["WAITING_FOR_REVIEW", "IN_REVIEW"];
+const pending = [...reviewing, "CANCELING"];
 const live = [
   "READY_FOR_SALE",
   "PENDING_DEVELOPER_RELEASE",
@@ -196,38 +198,100 @@ async function localize(api, versionId, notes) {
   }
 }
 
-async function submit(api, appId, versionId) {
-  const type = "reviewSubmissions";
-  const { data, included } = await api.list(`/v1/apps/${appId}/reviewSubmissions`, {
+function reviewSubmissions(api, appId) {
+  return api.list(`/v1/apps/${appId}/reviewSubmissions`, {
     "filter[platform]": "IOS",
     include: "items",
   });
+}
+
+async function activeItems(api, submission, included) {
+  const relation = submission.relationships?.items;
+  const total = relation?.meta?.paging?.total;
+  let items = relation?.data?.map((ref) =>
+    included.find((item) => item.type === "reviewSubmissionItems" && item.id === ref.id),
+  );
+  if (
+    !items ||
+    relation.links?.next ||
+    total > items.length ||
+    items.some(
+      (item) =>
+        item?.attributes?.state !== "REMOVED" &&
+        !Object.values(item?.relationships ?? {}).some((ref) => ref?.data),
+    )
+  ) {
+    items = (
+      await api.list(`/v1/reviewSubmissions/${submission.id}/items`, {
+        include: "appStoreVersion",
+      })
+    ).data;
+    if (
+      total > items.length ||
+      relation?.data?.some((ref) => !items.some((item) => item.id === ref.id))
+    ) {
+      throw new Error("審査項目をすべて取得できませんでした。");
+    }
+  }
+  return items.filter((item) => item.attributes?.state !== "REMOVED");
+}
+
+function checkItems(items, versionId) {
+  if (
+    !versionId ||
+    items.some((item) => item.relationships?.appStoreVersion?.data?.id !== versionId)
+  ) {
+    throw new Error("別の審査項目を含むため、App Store Connect で提出内容を確認してください。");
+  }
+}
+
+async function withdrawReview(api, appId, version, { waitSeconds, now, sleep, log }) {
+  const { data, included } = await reviewSubmissions(api, appId);
+  const matches = [];
+  for (const submission of data) {
+    if (!pending.includes(submission.attributes.state)) continue;
+    const items = await activeItems(api, submission, included);
+    if (!items.some((item) => item.relationships?.appStoreVersion?.data?.id === version.id))
+      continue;
+    checkItems(items, version.id);
+    matches.push(submission);
+  }
+  if (matches.length !== 1 || !matches[0].id) {
+    throw new Error("取り下げる審査を一意に特定できません。App Store Connect で確認してください。");
+  }
+  const { id, attributes } = matches[0];
+  if (attributes.state !== "CANCELING" && versionState(version) !== "CANCELING") {
+    await api.call(`/v1/reviewSubmissions/${id}`, "PATCH", {
+      type: "reviewSubmissions",
+      id,
+      attributes: { canceled: true },
+    });
+  }
+  log(`バージョン ${version.attributes.versionString} の審査取り下げを待っています。`);
+  const deadline = now() + Math.min(waitSeconds, 120) * 1000;
+  for (;;) {
+    const { data: updated } = await api.call(`/v1/appStoreVersions/${version.id}`);
+    if (
+      updated.id !== version.id ||
+      updated.attributes.versionString !== version.attributes.versionString
+    ) {
+      throw new Error("取り下げ中に対象バージョンが変わりました。");
+    }
+    if (editable.includes(versionState(updated))) return updated;
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new Error("審査の取り下げ待ちがタイムアウトしました。");
+    await sleep(Math.min(5000, remaining));
+  }
+}
+
+async function submit(api, appId, versionId) {
+  const type = "reviewSubmissions";
+  const { data, included } = await reviewSubmissions(api, appId);
   let submission = data.find((s) => s.attributes.state === "READY_FOR_REVIEW");
   let items = [];
   if (submission) {
-    const refs = submission.relationships?.items?.data;
-    items = refs?.map((ref) =>
-      included.find((item) => item.type === "reviewSubmissionItems" && item.id === ref.id),
-    );
-    if (
-      !items ||
-      items.some(
-        (item) =>
-          item?.attributes?.state !== "REMOVED" && !item?.relationships?.appStoreVersion?.data,
-      ) ||
-      submission.relationships.items.meta?.paging?.total > items.length
-    ) {
-      items = (
-        await api.list(`/v1/reviewSubmissions/${submission.id}/items`, {
-          include: "appStoreVersion",
-        })
-      ).data;
-    }
-    items = items.filter((item) => item.attributes?.state !== "REMOVED");
-    // 別の提出物を巻き込んで送信しない。
-    if (items.some((item) => item.relationships?.appStoreVersion?.data?.id !== versionId)) {
-      throw new Error("別の審査項目を含むため、App Store Connect で提出内容を確認してください。");
-    }
+    items = await activeItems(api, submission, included);
+    checkItems(items, versionId);
   } else {
     submission = (
       await api.call("/v1/" + type, "POST", {
@@ -258,6 +322,7 @@ export async function publishAppStore({
   waitSeconds = 900,
   usesNonExemptEncryption,
   submitForReview = false,
+  supersedePendingReview = false,
   baseUrl = origin,
   fetchImpl = fetch,
   env = process.env,
@@ -269,6 +334,7 @@ export async function publishAppStore({
   if (
     !Number.isSafeInteger(waitSeconds) ||
     waitSeconds < 0 ||
+    typeof supersedePendingReview !== "boolean" ||
     !["MANUAL", "AFTER_APPROVAL"].includes(releaseType) ||
     ![true, false, undefined].includes(usesNonExemptEncryption)
   )
@@ -284,20 +350,33 @@ export async function publishAppStore({
     limit: 50,
   });
   const current = versions.find((v) => v.attributes.versionString === version);
-  if (current && [...live, "WAITING_FOR_REVIEW", "IN_REVIEW"].includes(versionState(current))) {
+  if (current && [...live, ...reviewing].includes(versionState(current))) {
     const assigned = await api.call(`/v1/appStoreVersions/${current.id}/relationships/build`);
-    if (!assigned?.data?.id || assigned.data.id !== build.id) {
+    if (assigned?.data?.id && assigned.data.id === build.id) {
+      log("対象バージョンは提出済みです。変更せず終了します。");
+      return;
+    }
+    if (!supersedePendingReview || !assigned?.data?.id || live.includes(versionState(current))) {
       throw new Error(
         "提出済みの版に指定のビルドが割り当てられていません。App Store Connect で確認してください。",
       );
     }
-    log("対象バージョンは提出済みです。変更せず終了します。");
-    return;
   }
   const hasPriorLiveVersion = versions.some((v) => live.includes(versionState(v)));
-  const draft = current ?? versions.find((v) => editable.includes(versionState(v)));
-  // 初回提出の仮バージョンだけは版番号の変更を許可する。
-  if (hasPriorLiveVersion && !current && draft) {
+  const candidates = versions.filter(
+    (v) =>
+      v === current ||
+      (!current && editable.includes(versionState(v))) ||
+      (supersedePendingReview && pending.includes(versionState(v))),
+  );
+  if (supersedePendingReview && candidates.length > 1) {
+    throw new Error("置き換えるバージョンを一意に特定できません。");
+  }
+  let draft = candidates[0];
+  if (supersedePendingReview && draft && pending.includes(versionState(draft))) {
+    draft = await withdrawReview(api, appId, draft, { waitSeconds, now, sleep, log });
+  }
+  if (!supersedePendingReview && hasPriorLiveVersion && !current && draft) {
     throw new Error(
       "別バージョンの下書きがあります。App Store Connect で提出対象を確認してください。",
     );
@@ -359,7 +438,7 @@ if (process.argv[1] === import.meta.filename) {
         "wait-processing-seconds",
         "uses-non-exempt-encryption",
       ],
-      ["submit-for-review"],
+      ["submit-for-review", "supersede-pending-review"],
     );
     const encryption = args["uses-non-exempt-encryption"];
     if (![undefined, "true", "false", "unset"].includes(encryption))
@@ -373,6 +452,7 @@ if (process.argv[1] === import.meta.filename) {
       usesNonExemptEncryption:
         encryption === "unset" || encryption === undefined ? undefined : encryption === "true",
       submitForReview: args["submit-for-review"],
+      supersedePendingReview: args["supersede-pending-review"],
     });
   } catch (error) {
     console.error(error.message);
