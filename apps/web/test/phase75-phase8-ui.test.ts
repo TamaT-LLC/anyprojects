@@ -1496,12 +1496,10 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
       const ui = mount();
       try {
         const row = ui.find("data-slot-route-row", "visual");
-        expect(getText(row)).toContain("Preset · antigravity · high");
+        expect(getText(row)).toContain("Preset · codex · high");
         expect(collectNodes(row, (n) => hasProp(n, "data-reset-slot-route"))).toHaveLength(0);
         ui.click("data-edit-slot-route", "visual");
-        await vi.waitFor(() =>
-          expect(ui.load).toHaveBeenCalledWith("antigravity", undefined, false),
-        );
+        await vi.waitFor(() => expect(ui.load).toHaveBeenCalledWith("codex", undefined, false));
         ui.choose("engine", "visual", "claude");
         expect(ui.load).toHaveBeenCalledWith("claude", undefined, false);
         ui.choose("model", "visual", "claude-opus-5-6");
@@ -1626,15 +1624,18 @@ describe("Phase 7.5 & Phase 8 Rendered SolidJS UI Hooks", () => {
     it("モデル ID に強度が含まれるときは effort を送らない", async () => {
       const ui = mount();
       try {
-        ui.click("data-edit-slot-route", "visual");
+        const row = getText(ui.find("data-slot-route-row", "perf"));
+        expect(row).toContain("Performance");
+        expect(row).toContain("Preset · antigravity · gemini-4-neon-high · high");
+        ui.click("data-edit-slot-route", "perf");
         await vi.waitFor(() =>
-          expect(getText(ui.find("data-slot-route-model", "visual"))).toContain("Gemini 3 Pro"),
+          expect(getText(ui.find("data-slot-route-model", "perf"))).toContain("Gemini 3 Pro"),
         );
-        ui.choose("model", "visual", "gemini-3-pro-high");
-        expect(ui.find("data-slot-route-effort", "visual").props["disabled"]).toBe(true);
-        ui.click("data-save-slot-route", "visual");
+        ui.choose("model", "perf", "gemini-3-pro-high");
+        expect(ui.find("data-slot-route-effort", "perf").props["disabled"]).toBe(true);
+        ui.click("data-save-slot-route", "perf");
         expect(ui.onUpdate.mock.lastCall?.[0]).toMatchObject({
-          slotRouteOverrides: { visual: { model: "gemini-3-pro-high", effort: null } },
+          slotRouteOverrides: { perf: { model: "gemini-3-pro-high", effort: null } },
         });
       } finally {
         ui.dispose();

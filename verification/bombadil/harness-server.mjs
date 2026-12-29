@@ -64,6 +64,9 @@ const { ENGINE_LOGIN, isEngineAuthAction } = await import(
 const { isPrivilegedRequestFrame } = await import(
   "../../packages/contracts/src/privileged-command.ts"
 );
+const { ALL_ROUTING_SLOTS, parseSlotRouteOverrides } = await import(
+  "../../packages/contracts/src/routing.ts"
+);
 const loginUrls = {
   antigravity:
     "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge=test&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fexample.invalid&response_type=code&scope=test&state=fixture",
@@ -132,19 +135,35 @@ function routingOutcomes(projectId) {
   });
   return {
     maxSamplesPerSlot: 50,
-    slots: ["implement", "implement_hard", "visual", "review", "explore", "chore"].map((slot) =>
-      slot === "implement" && projectId === DEFAULT_FIXTURE.projectId
-        ? {
-            slot,
-            ...summarize(12, 9, 7, 10),
-            generations: [
-              generation("claude-opus-5-6", true, summarize(8, 7, 6, 7)),
-              generation("claude-opus-5-5", false, summarize(4, 2, 1, 3)),
-            ],
-            omittedGenerations: 0,
-          }
-        : { slot, ...summarize(0, 0, 0, 0), generations: [], omittedGenerations: 0 },
-    ),
+    slots: ALL_ROUTING_SLOTS.map((slot) => {
+      if (projectId === DEFAULT_FIXTURE.projectId && slot === "implement") {
+        return {
+          slot,
+          ...summarize(12, 9, 7, 10),
+          generations: [
+            generation("claude-opus-5-6", true, summarize(8, 7, 6, 7)),
+            generation("claude-opus-5-5", false, summarize(4, 2, 1, 3)),
+          ],
+          omittedGenerations: 0,
+        };
+      }
+      if (projectId === DEFAULT_FIXTURE.projectId && slot === "perf") {
+        const metrics = summarize(4, 4, 3, 3);
+        return {
+          slot,
+          ...metrics,
+          generations: [
+            {
+              ...generation("gemini-4-neon-high", true, metrics),
+              profileId: "perf-agy-neon",
+              engine: "antigravity",
+            },
+          ],
+          omittedGenerations: 0,
+        };
+      }
+      return { slot, ...summarize(0, 0, 0, 0), generations: [], omittedGenerations: 0 };
+    }),
   };
 }
 
@@ -5523,6 +5542,14 @@ export async function startHarnessServer(options = {}) {
           ...(typeof payload.maxAutonomousTurns === "number"
             ? { maxAutonomousTurns: payload.maxAutonomousTurns }
             : {}),
+          ...(payload.slotRouteOverrides
+            ? {
+                slotRouteOverrides: parseSlotRouteOverrides({
+                  ...project.slotRouteOverrides,
+                  ...payload.slotRouteOverrides,
+                }),
+              }
+            : {}),
           ...(payload.routingPreset === "balanced" ||
           payload.routingPreset === "speed" ||
           payload.routingPreset === "quality"
@@ -6536,6 +6563,7 @@ export async function startHarnessServer(options = {}) {
             },
             antigravity: {
               models: [
+                { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
                 { id: "test-neon-high", label: "Test Neon (High)" },
                 { id: "test-neon-low", label: "Test Neon (Low)" },
               ],

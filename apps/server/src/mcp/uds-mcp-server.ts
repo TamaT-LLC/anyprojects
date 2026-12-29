@@ -7,6 +7,7 @@ import {
   type AdvertisedModels,
   ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
+  ALL_WORKER_WORK_CLASSES,
   CHAT_SCOPE,
   type DecisionOption,
   type DecisionRiskLevel,
@@ -126,7 +127,7 @@ const VALID_WORKER_INTENT_ROLES = new Set<WorkerIntentRole>([
   "explore",
   "chore",
 ]);
-const VALID_WORK_CLASSES = new Set<WorkerWorkClass>(["standard", "high_repair_cost", "visual"]);
+const VALID_WORK_CLASSES = new Set<WorkerWorkClass>(ALL_WORKER_WORK_CLASSES);
 const VALID_CONTEXT_DOCS = new Set<SharedContextDocName>([
   "goal",
   "architecture",

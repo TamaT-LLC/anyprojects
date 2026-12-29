@@ -27,6 +27,14 @@ import { THREAD_LABEL } from "../src/project-activity.js";
 import { formatCommandFailureMessage } from "../src/store.js";
 import { buildUiMap } from "../src/ui-map.js";
 
+it.each(["en", "ja"] as const)("perf の名前と用途を表示する (%s)", (lang) => {
+  setLocalePreference(lang);
+  expect(t("Performance")).toBe(lang === "ja" ? "パフォーマンス" : "Performance");
+  expect(t("Latency, throughput, memory, and rendering optimization")).toContain(
+    lang === "ja" ? "描画負荷" : "rendering",
+  );
+});
+
 it.each(["en", "ja"] as const)("デーモンの世代差を案内する (%s)", (lang) => {
   setLocalePreference(lang);
   const guidance = formatCommandFailureMessage({ code: "UNSUPPORTED_COMMAND", message: "unknown" });

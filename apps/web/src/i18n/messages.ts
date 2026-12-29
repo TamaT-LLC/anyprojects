@@ -2635,6 +2635,10 @@ export const en = {
   "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
     "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.",
   Slot: "Slot",
+  Performance: "Performance",
+  "Latency, throughput, memory, and rendering optimization":
+    "Latency, throughput, memory, and rendering optimization",
+  "UI and layout": "UI and layout",
   "Routing changes by slot": "Routing changes by slot",
   "Set by user": "Set by user",
   "From research": "From research",
@@ -5323,6 +5327,10 @@ export const ja = {
   "This effort cannot be saved. Use up to {p0} characters, with no leading hyphen or control characters.":
     "この強度は保存できません。{p0} 文字以内で、先頭のハイフンや制御文字を含まない値を選んでください。",
   Slot: "スロット",
+  Performance: "パフォーマンス",
+  "Latency, throughput, memory, and rendering optimization":
+    "遅延の短縮、処理速度の向上、メモリ使用量や描画負荷の削減",
+  "UI and layout": "UI とレイアウト",
   "Routing changes by slot": "スロットごとの担当の変更",
   "Set by user": "ユーザーの指定",
   "From research": "調査に基づく提案",

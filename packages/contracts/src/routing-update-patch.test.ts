@@ -127,13 +127,16 @@ describe("変更案の変換と比較", () => {
   };
 
   it("source を固定の由来へ写し、解除は null のまま渡す", () => {
+    const neon = { engine: "antigravity", model: "gemini-4-neon-high", effort: "high" };
     const updates = [
       { slot: "visual", target: opus },
+      { slot: "perf", target: neon },
       { slot: "review", target: null },
     ];
     const current = { slotRouteOverrides: { review: pinned } };
     expect(routingUpdateToOverridesPatch(value(patch({ updates })), current)).toEqual({
       visual: { ...opus, source: "user" },
+      perf: { ...neon, source: "user" },
       review: null,
     });
     expect(

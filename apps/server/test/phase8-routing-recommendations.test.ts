@@ -307,6 +307,30 @@ describe("Phase 8 Confounder-Separated Outcome-Fed Routing Engine (AC-803)", () 
       expect(recommend(outcomes, pin("user"))).toEqual([]);
     });
 
+    it("perf の代替候補の実績を実装と分け、候補外のプロファイルを推薦しない", () => {
+      const slot = "perf";
+      const neon = {
+        slot,
+        profileId: "perf-agy-neon",
+        engine: "antigravity",
+        family: "google",
+      } as const;
+      const base = times(4, () => makeOutcome({ ...neon, ...failed }));
+      const good = times(4, () =>
+        makeOutcome({ slot, profileId: "impl-codex-xhigh", adopted: true }),
+      );
+      const outcomes = [...base, ...good, makeOutcome()];
+      expect(recommend(outcomes)).toMatchObject([
+        { slot, recommendedProfileId: "impl-codex-xhigh" },
+      ]);
+      expect(recommend([...base, ...times(4, () => makeOutcome({ slot, adopted: true }))])).toEqual(
+        [],
+      );
+      const summary = summarizeRecentRoutingOutcomes(outcomes, "proj-1");
+      expect(summary.slots.find((row) => row.slot === slot)?.sampleSize).toBe(8);
+      expect(summary.slots.find((row) => row.slot === "implement")?.sampleSize).toBe(1);
+    });
+
     it("chore には chore 用のプロファイルだけを勧める", () => {
       const slot = "chore";
       const grok = { slot, profileId: "chore-grok-fast", engine: "grok", family: "xai" } as const;

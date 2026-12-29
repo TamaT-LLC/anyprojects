@@ -6095,8 +6095,8 @@ function spawnPlanNodeWorker(
     role = node.requestedSlot;
   } else {
     role = "implement";
-    if (node.requestedSlot === "visual") {
-      workClass = "visual";
+    if (node.requestedSlot === "visual" || node.requestedSlot === "perf") {
+      workClass = node.requestedSlot;
       workClassReason = "plan_requested_slot";
     } else if (node.requestedSlot === "implement_hard") {
       workClass = "high_repair_cost";

@@ -369,6 +369,19 @@ describe("MCP tool catalog", () => {
     }
   });
 
+  it("spawn_worker は perf を実装の作業区分として案内する", () => {
+    const tool = getToolsForRole("coordinator").find(({ name }) => name === "spawn_worker");
+    if (!tool) throw new Error("spawn_worker not found");
+    expect(tool.inputSchema.properties["workClass"]?.enum).toEqual([
+      "standard",
+      "high_repair_cost",
+      "visual",
+      "perf",
+    ]);
+    expect(tool.inputSchema.properties["workClassReason"]?.description).toContain("'perf'");
+    expect(getServerInstructionsForRole("coordinator")).toContain("workClass='perf'");
+  });
+
   it("spawn_worker の role に chore を受け入れ、chore には実装 Worker と同じツールを渡す", () => {
     const tool = getToolsForRole("coordinator").find(({ name }) => name === "spawn_worker");
     if (!tool) throw new Error("spawn_worker not found");

@@ -631,6 +631,7 @@ The outcome score loses 0.08 per rejection, up to three. When a profile has outc
 A recommendation decision records the latest model of both compared profiles as `currentActualModel` and `recommendedActualModel` (`null` when there is no record). When a new outcome changes either one, pending recommendations for the same project and slot become `superseded`. Applying a recommendation whose models no longer match fails with `INVALID_STATE`; dismissing it is allowed. Older recommendations without these fields are compared as an unknown model.
 
 Light errands are recorded with `slot` set to `chore` and never count toward `implement` or `implement_hard`.
+Track UI work under `visual` and performance work under `perf`. A fallback to an implementation profile within `perf` still counts toward the `perf` slot.
 
 ### 3.2 `journal.db` (temporary in-flight streams)
 
