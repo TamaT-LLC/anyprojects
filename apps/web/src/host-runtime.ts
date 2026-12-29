@@ -463,6 +463,12 @@ type PendingDraftSettlement =
       readonly followAtVersion: number | null;
     }
   | {
+      readonly kind: "fork";
+      readonly projectId: string;
+      readonly sourceThreadId: string;
+      readonly previous: ReadonlySet<string>;
+    }
+  | {
       readonly kind: "comparison";
       readonly projectId: string;
       readonly sourceThreadId: string;
@@ -814,6 +820,28 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
         );
         if (!ok && store.state.lastError?.commandId === commandId && view?.settingsOpen()) {
           store.clearError();
+        }
+        return;
+      }
+      if (settlement.kind === "fork") {
+        const { sourceThreadId, projectId, previous } = settlement;
+        if (
+          ok &&
+          store.state.projectId === projectId &&
+          store.state.selectedThreadId === sourceThreadId &&
+          !store.state.selectedArenaId
+        ) {
+          const created = Object.values(store.state.threads).filter(
+            (t) =>
+              !previous.has(t.id) &&
+              t.projectId === projectId &&
+              t.origin === "fork" &&
+              t.parentThreadId === sourceThreadId,
+          );
+          if (created.length === 1 && created[0]) {
+            view?.closePanels();
+            store.selectThread(created[0].id);
+          }
         }
         return;
       }
@@ -1554,6 +1582,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           pendingDraftSettlements.delete(cmdId);
         }
         if (
+          settlement.kind === "fork" ||
           settlement.kind === "contextEntry" ||
           settlement.kind === "rule" ||
           settlement.kind === "setupScript"

@@ -1,3 +1,4 @@
+import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
 import { CommandQueueError } from "../../runtime/command-queue.js";
 import {
   ALL_ENGINE_IDS,
@@ -291,7 +292,25 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
       break;
     }
 
+    case "ForkThread":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.sourceThreadId) ||
+        (payload.fromTurnId !== undefined &&
+          (!isNonEmptyString(payload.fromTurnId) || payload.fromSeq !== undefined)) ||
+        (payload.fromSeq !== undefined &&
+          (!Number.isSafeInteger(payload.fromSeq) || payload.fromSeq < 0)) ||
+        (payload.engine !== undefined && !VALID_ENGINE_IDS.has(payload.engine)) ||
+        (payload.title !== undefined && typeof payload.title !== "string")
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid fork parameters");
+      break;
     case "UpdateProjectSettings": {
+      if (
+        payload.worktreeCopyPaths !== undefined &&
+        !normalizeWorktreeCopyPaths(payload.worktreeCopyPaths)
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid worktree copy paths");
       if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
         throw new CommandQueueError("INVALID_COMMAND", "Invalid project permission mode");
       }

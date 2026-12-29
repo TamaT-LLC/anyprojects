@@ -106,6 +106,9 @@ export function openDatabase(dbPath: string): DbHandles {
       (writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)?.cnt ?? 0,
     ) === 106 &&
     writer
+      .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='worktree_copy_paths'")
+      .get() !== undefined &&
+    writer
       .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
       .get() !== undefined;
   if (!hasRequiredSchema) {
@@ -139,6 +142,7 @@ export function openDatabase(dbPath: string): DbHandles {
         ["model", "TEXT"],
       ]);
       ensureColumns(writer, "projects", [
+        ["worktree_copy_paths", "TEXT NOT NULL DEFAULT '[]'"],
         ["max_autonomous_turns", "INTEGER NOT NULL DEFAULT 0"],
         ...libraryEntries,
         ["routing_preset", "TEXT NOT NULL DEFAULT 'balanced'"],

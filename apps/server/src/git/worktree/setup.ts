@@ -1,3 +1,7 @@
+import { constants } from "node:fs";
+import { copyFile, lstat, mkdir, opendir, readlink, realpath, symlink } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
 import { childEnv, systemTool } from "../../runtime/windows-tools.js";
 import {
   BASE_COMMIT_MARKER,
@@ -12,6 +16,92 @@ import {
 } from "../checkpoint.js";
 import { resolveWorktreeGitDir, type WorktreeContext } from "./context.js";
 import { join, readFile, rename, rm, spawn, writeFile } from "./platform.js";
+
+async function inspectPath(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export async function copyWorktreePaths(
+  repoPath: string,
+  worktreePath: string,
+  input: readonly string[],
+) {
+  const paths = normalizeWorktreeCopyPaths(input);
+  if (!paths) throw new Error("Invalid worktree copy paths");
+  const [repo, wt] = await Promise.all([realpath(repoPath), realpath(worktreePath)]);
+  if (repo === wt || inside(wt, repo)) throw new Error("Overlapping copy roots");
+  const copied = new Set<string>();
+  const links: { dest: string; target: string }[] = [];
+  let remaining = 100_000;
+
+  // 親から一段ずつ確認する。既存ディレクトリは設定パスの途中でのみ許可する。
+  async function visit(rel: string, depth: number, parents: boolean): Promise<boolean> {
+    if (--remaining < 0 || depth > 64) throw new Error("Worktree copy limit exceeded");
+    const src = join(repo, rel);
+    const dest = join(wt, rel);
+    if (!inside(repo, src) || !inside(wt, dest) || src === wt || inside(wt, src)) return false;
+    const source = await inspectPath(src);
+    if (!source || (parents && !source.isDirectory())) return false;
+    const existing = await inspectPath(dest);
+    if (existing && !(parents && existing.isDirectory())) return false;
+    if (source.isSymbolicLink()) {
+      const target = await readlink(src);
+      // .. は先頭だけ許可し、リンクの途中に別のリンクを含む経路を作らない。
+      if (
+        !isAbsolute(target) &&
+        !target.includes("\\") &&
+        normalizeWorktreeCopyPaths([target.replace(/^(?:\.\.?\/)+/, "")])?.length
+      ) {
+        const resolved = resolve(dirname(src), target);
+        if (inside(repo, resolved)) links.push({ dest, target: relative(repo, resolved) });
+      }
+      return false;
+    }
+    if (!source.isFile() && !source.isDirectory()) return false;
+    if ((await realpath(src)) !== src) return false;
+    if (source.isDirectory()) {
+      if (!existing) await mkdir(dest, { mode: 0o700 });
+      if ((await realpath(dest)) !== dest) return false;
+      if (parents) return true;
+      const dir = await opendir(src);
+      for await (const entry of dir) {
+        if (entry.name.trim() !== entry.name || !normalizeWorktreeCopyPaths([entry.name])) continue;
+        await visit(join(rel, entry.name), depth + 1, false);
+      }
+    } else {
+      await copyFile(src, dest, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+    }
+    copied.add(rel);
+    return true;
+  }
+
+  for (const path of paths) {
+    const parts = path.split("/");
+    let rel = "";
+    for (const [index, part] of parts.entries()) {
+      rel = join(rel, part);
+      if (!(await visit(rel, index + 1, index < parts.length - 1))) break;
+    }
+  }
+  // 検査済みの複製先にだけ相対リンクを張る。既存の追跡ファイルには接続しない。
+  for (const { dest, target } of links) {
+    if (!copied.has(target) || (await inspectPath(dest))) continue;
+    const local = join(wt, target);
+    if ((await realpath(local)) !== local || (await realpath(dirname(dest))) !== dirname(dest))
+      continue;
+    await symlink(relative(dirname(dest), local), dest);
+  }
+}
 
 const DEFAULT_SETUP_SCRIPT_TIMEOUT_MS = 30_000;
 const MIN_SETUP_SCRIPT_TIMEOUT_MS = 100;

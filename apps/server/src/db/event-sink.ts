@@ -327,11 +327,11 @@ export class EventSink {
       `INSERT INTO projects
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
-          worktree_setup_script, routing_preset, require_independent_review,
+          worktree_setup_script, worktree_copy_paths, routing_preset, require_independent_review,
           slot_profile_overrides_json, slot_route_overrides_json,
           auto_repair_enabled, max_repair_attempts, permission_mode,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -634,7 +634,7 @@ export class EventSink {
     );
     this.stmtUpdateProjectSettings = w.prepare(
       `UPDATE projects
-       SET auto_failover_enabled = ?, worktree_setup_script = ?,
+       SET auto_failover_enabled = ?, worktree_setup_script = ?, worktree_copy_paths = ?,
            max_concurrent_workers = ?, max_autonomous_turns = ?,
            routing_preset = ?, require_independent_review = ?,
            slot_profile_overrides_json = ?, slot_route_overrides_json = ?,
@@ -1403,6 +1403,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           project.maxConcurrentWorkers,
           project.maxAutonomousTurns,
           project.worktreeSetupScript,
+          JSON.stringify(project.worktreeCopyPaths ?? []),
           project.routingPreset ?? "balanced",
           project.requireIndependentReview === false ? 0 : 1,
           project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
@@ -2515,6 +2516,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         this.stmtUpdateProjectSettings.run(
           project.autoFailoverEnabled ? 1 : 0,
           project.worktreeSetupScript,
+          JSON.stringify(project.worktreeCopyPaths ?? []),
           project.maxConcurrentWorkers,
           project.maxAutonomousTurns,
           project.routingPreset ?? "balanced",

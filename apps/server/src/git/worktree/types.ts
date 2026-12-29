@@ -53,6 +53,7 @@ export interface CreateWorktreeOptions {
   readonly baseBranch: string;
   readonly baseRemoteRef?: string | null;
   readonly fromCommit?: string;
+  readonly worktreeCopyPaths?: readonly string[];
   readonly setupScript?: string | null;
   readonly setupTimeoutMs?: number;
 }

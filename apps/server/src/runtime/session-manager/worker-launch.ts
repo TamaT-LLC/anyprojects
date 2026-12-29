@@ -222,7 +222,12 @@ async function ensureApprovedWorkerWorktree(
   runtime: SessionRuntime,
   request: PendingWorkerLaunchRequest,
   worker: Thread,
-  project: { readonly worktreeSetupScript?: string | null } | undefined,
+  project:
+    | {
+        readonly worktreeCopyPaths?: readonly string[];
+        readonly worktreeSetupScript?: string | null;
+      }
+    | undefined,
   repo: ProjectRepository,
 ): Promise<"ready" | "aborted" | "failed"> {
   const existingPending = runtime.pendingWorktrees.get(request.workerThreadId);
@@ -266,6 +271,7 @@ async function ensureApprovedWorkerWorktree(
             baseBranch,
             ...(request.baseRemoteRef ? { baseRemoteRef: request.baseRemoteRef } : {}),
             ...(request.fromCommit ? { fromCommit: request.fromCommit } : {}),
+            worktreeCopyPaths: project?.worktreeCopyPaths ?? [],
             ...(project?.worktreeSetupScript ? { setupScript: project.worktreeSetupScript } : {}),
           });
 

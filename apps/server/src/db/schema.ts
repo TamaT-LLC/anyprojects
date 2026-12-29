@@ -463,6 +463,7 @@ CREATE TABLE IF NOT EXISTS projects (
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
+  worktree_copy_paths TEXT NOT NULL DEFAULT '[]',
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT,

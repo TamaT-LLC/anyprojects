@@ -21,6 +21,7 @@ import {
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type MaxRepairAttempts,
   MIN_FINITE_MAX_AUTONOMOUS_TURNS,
+  normalizeWorktreeCopyPaths,
   type Project,
   type ProjectRepository,
   previewProjectRoutingSlots,
@@ -565,6 +566,10 @@ export function ProjectSettingsExtraFields(props: {
   readonly onSetupScriptInput: (value: string) => void;
   readonly onSaveProjectSettings: (ev: SubmitEvent) => void;
 }) {
+  const savedPaths = () => (props.project.worktreeCopyPaths ?? []).join("\n");
+  const [copyDraft, setCopyDraft] = createSignal(savedPaths());
+  createEffect(on([() => props.project.id, savedPaths], () => setCopyDraft(savedPaths())));
+  const copyPaths = createMemo(() => normalizeWorktreeCopyPaths(copyDraft().split(/\r?\n/)));
   const savedLimit = () => props.project.maxAutonomousTurns;
   const [custom, setCustom] = createSignal(isAutonomousTurnLimitEnabled(savedLimit()));
   const [draft, setDraft] = createSignal(String(savedLimit() || 20));
@@ -938,6 +943,55 @@ export function ProjectSettingsExtraFields(props: {
         </details>
       </Card>
 
+      <Card padding="sm">
+        <form
+          class="space-y-2"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            const paths = copyPaths();
+            if (props.canEditProjectSettings && paths)
+              props.onUpdateProjectSettings({
+                targetProjectId: props.project.id,
+                worktreeCopyPaths: paths,
+              });
+          }}
+        >
+          <FieldLabel class="flex flex-col gap-1">
+            {tr("Worktree copy paths (Copy-on-Write)")}
+            <Textarea
+              id="project-worktree-copy-paths"
+              rows={3}
+              placeholder={".env.local\nnode_modules"}
+              value={copyDraft()}
+              disabled={!props.canEditProjectSettings}
+              onInput={(ev) => setCopyDraft(ev.currentTarget.value)}
+            />
+          </FieldLabel>
+          <p class="text-xs ap-ink-muted">
+            {tr(
+              "One relative path per line. Copy untracked settings and caches into new writable Worktrees using Copy-on-Write where available. Read-only reviews are excluded.",
+            )}
+          </p>
+          <Show when={!copyPaths()}>
+            <Notice tone="danger" role="alert">
+              {tr(
+                "Use up to 32 relative paths of 256 characters each. Avoid .., .git and backslashes.",
+              )}
+            </Notice>
+          </Show>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={
+              !props.canEditProjectSettings ||
+              !copyPaths() ||
+              copyPaths()?.join("\n") === savedPaths()
+            }
+          >
+            {tr("Save")}
+          </Button>
+        </form>
+      </Card>
       <Show when={props.onUpdateVerificationSpec}>
         {(onUpdateSpec) => (
           <RepositoryVerificationCommandsEditor

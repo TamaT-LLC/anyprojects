@@ -1960,12 +1960,21 @@ function Workspace(props: {
     if (!projectId || !sourceThreadId) {
       return;
     }
-    wsClient?.forkThread({
+    const result = wsClient?.forkThread({
+      ...(input.fromTurnId !== undefined ? { fromTurnId: input.fromTurnId } : {}),
       projectId,
       sourceThreadId,
       ...(input.engine !== undefined ? { engine: input.engine } : {}),
       ...(input.title !== undefined ? { title: input.title } : {}),
     });
+    if (result?.sent && input.fromTurnId) {
+      pendingDraftSettlements.set(result.commandId, {
+        kind: "fork",
+        projectId,
+        sourceThreadId,
+        previous: new Set(Object.keys(store.state.threads)),
+      });
+    }
   };
 
   const handleStartArena = (input: ArenaSlashSubmitInput, onSettled?: (ok: boolean) => void) => {
@@ -2104,6 +2113,9 @@ function Workspace(props: {
       projectId,
       ...(input.autoFailoverEnabled !== undefined
         ? { autoFailoverEnabled: input.autoFailoverEnabled }
+        : {}),
+      ...(input.worktreeCopyPaths !== undefined
+        ? { worktreeCopyPaths: input.worktreeCopyPaths }
         : {}),
       ...(input.worktreeSetupScript !== undefined
         ? { worktreeSetupScript: input.worktreeSetupScript }

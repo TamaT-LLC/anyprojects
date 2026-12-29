@@ -103,6 +103,7 @@ export interface BtwSlashSubmitInput {
 }
 
 export interface ForkSlashSubmitInput {
+  readonly fromTurnId?: string;
   readonly engine?: EngineId;
   readonly title?: string;
 }

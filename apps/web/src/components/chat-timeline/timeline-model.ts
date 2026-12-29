@@ -429,6 +429,7 @@ export function createTimelineModel(props: ChatTimelineProps) {
     hasPendingSyncElicitation,
     partitionedSettledElicitations,
     turnFooterByItemId,
+    lastVisibleItemIdByTurn,
     isChat,
     isContextBoundary,
     isMain,

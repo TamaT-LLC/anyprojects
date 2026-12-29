@@ -30,6 +30,7 @@ import {
 import {
   atomicWriteFile,
   collectBaselineFingerprints,
+  copyWorktreePaths,
   readWorktreeBaseCommitMarker,
   readWorktreeSetupStatus,
   recordSetupArtifacts,
@@ -126,7 +127,8 @@ export async function createWorktree(
   const worktreePath = resolve(options.worktreesRoot, options.projectId, options.threadId);
   const expectedBranchName = buildWorktreeBranchName(options.slug, options.threadId);
   const trimmedScript = options.setupScript?.trim();
-  const hasSetupScript = Boolean(trimmedScript && trimmedScript.length > 0);
+  const copyPaths = options.worktreeCopyPaths ?? [];
+  const needsSetup = Boolean(trimmedScript) || copyPaths.length > 0;
 
   while (true) {
     const existingInFlight = ctx.inFlightCreations.get(worktreePath);
@@ -207,7 +209,7 @@ export async function createWorktree(
             );
           }
           const recordedBase = await readWorktreeBaseCommitMarker(ctx, worktreePath);
-          if (hasSetupScript) {
+          if (needsSetup) {
             const setupStatus = await readWorktreeSetupStatus(ctx, worktreePath);
             if (setupStatus?.completed === false) {
               pendingSetupRetry = true;
@@ -352,7 +354,7 @@ export async function createWorktree(
         await mkdir(dirname(worktreePath), { recursive: true });
         await ctx.runGit(repoPath, ["worktree", "prune"]);
 
-        if (hasSetupScript) {
+        if (needsSetup) {
           await atomicWriteFile(
             pendingIntentPath,
             JSON.stringify({ threadId: options.threadId, baselinePaths: [] }),
@@ -397,7 +399,7 @@ export async function createWorktree(
           }
 
           await writeWorktreeBaseCommitMarker(ctx, worktreePath, baseCommit);
-          if (hasSetupScript) {
+          if (needsSetup) {
             const collected = await collectBaselineFingerprints(ctx, worktreePath);
             for (const [k, v] of Object.entries(collected)) {
               setupBaselineFingerprints.set(k, v);
@@ -429,27 +431,32 @@ export async function createWorktree(
         };
       }
 
-      if ((!createdResult.alreadyExisted || pendingSetupRetry) && hasSetupScript && trimmedScript) {
+      if ((!createdResult.alreadyExisted || pendingSetupRetry) && needsSetup) {
         // Intentionally executed inside the per-repo Semaphore(1) because user setup scripts
         // may mutate shared `.git` state (e.g. git hooks, submodules, config) alongside
         // `recordSetupArtifacts`, preserving AGENTS.md Invariant #3.
         await options.onStartup?.("running_setup");
-        const setupRes = await ctx.runWorktreeSetupScript(
-          createdResult.worktreePath,
-          repoPath,
-          trimmedScript,
-          options.setupTimeoutMs,
-        );
-        await recordSetupArtifacts(ctx, createdResult.worktreePath, setupBaselineFingerprints);
-        await writeWorktreeSetupStatus(ctx, createdResult.worktreePath, {
-          completed: setupRes.setupExitCode === 0,
-          ...(setupRes.setupExitCode === 0 ? {} : { artifactsRecorded: true }),
+        let setupRes: Awaited<ReturnType<typeof runWorktreeSetupScript>> | undefined;
+        try {
+          if (copyPaths.length) await copyWorktreePaths(repoPath, worktreePath, copyPaths);
+          setupRes = trimmedScript
+            ? await ctx.runWorktreeSetupScript(
+                createdResult.worktreePath,
+                repoPath,
+                trimmedScript,
+                options.setupTimeoutMs,
+              )
+            : undefined;
+        } finally {
+          // 途中で失敗しても、すでに搬入したファイルを Checkpoint に含めない。
+          await recordSetupArtifacts(ctx, worktreePath, setupBaselineFingerprints);
+        }
+        const completed = !setupRes || setupRes.setupExitCode === 0;
+        await writeWorktreeSetupStatus(ctx, worktreePath, {
+          completed,
+          ...(!completed ? { artifactsRecorded: true } : {}),
         });
-        return {
-          ...createdResult,
-          setupOutput: setupRes.setupOutput,
-          setupExitCode: setupRes.setupExitCode,
-        };
+        return setupRes ? { ...createdResult, ...setupRes } : createdResult;
       }
 
       return createdResult;

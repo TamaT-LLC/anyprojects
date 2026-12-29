@@ -23,3 +23,9 @@ Remove unwanted items and optionally add notes. Send to Worker requires prompt p
 The accessible button name stays “Send” while its tooltip offers “Send next”. Above the composer, show “Queued next”, a preview, attachment count and reply target. Disable Edit when a draft exists. With an empty composer, Edit restores the text, attachments and reply target when it requests cancellation. Sending stays disabled until the server clears the reservation. Cancel removes only the reservation. Send now becomes available after Stop, failure or restart interruption. Send now can interrupt an autonomous Coordinator turn to deliver a held reservation.
 
 Each Compare candidate and the Worker timeline distinguish “Waiting on lock” for Git, folders or capacity, “Running setup” for a setup script and “Launch failed” with a reason. When only the script fails, show “Setup failed” and its exit code while launch continues. Clear transient states when waiting or setup ends.
+
+## Fork from here
+
+With thread control and fork access, Coordinator and Worker timelines show **Fork from here** at the end of completed, failed and interrupted turns. The current engine is preselected and the title is optional. Confirm to open a new Worker with the conversation through that turn. Later messages remain available in the original thread.
+
+In project settings, enter one relative path per line under **Worktree copy paths (Copy-on-Write)**, such as `.env.local` or `node_modules`, and save. Save an empty field to turn copying off. Only new writable Worktrees receive files. Existing files stay intact and read-only reviews receive no copies.

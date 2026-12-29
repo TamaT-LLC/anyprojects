@@ -1926,6 +1926,15 @@ export const en = {
     "For workers and chats. The Coordinator stays read-only.",
   "Force Interrupt Turns": "Force Interrupt Turns",
   "Fork Worker /fork": "Fork Worker /fork",
+  "Fork from here": "Fork from here",
+  "Title (optional)": "Title (optional)",
+  "Start a new Worker with the history through this turn. The original thread stays unchanged.":
+    "Start a new Worker with the history through this turn. The original thread stays unchanged.",
+  "Worktree copy paths (Copy-on-Write)": "Worktree copy paths (Copy-on-Write)",
+  "One relative path per line. Copy untracked settings and caches into new writable Worktrees using Copy-on-Write where available. Read-only reviews are excluded.":
+    "One relative path per line. Copy untracked settings and caches into new writable Worktrees using Copy-on-Write where available. Read-only reviews are excluded.",
+  "Use up to 32 relative paths of 256 characters each. Avoid .., .git and backslashes.":
+    "Use up to 32 relative paths of 256 characters each. Avoid .., .git and backslashes.",
   "Formal verification": "Formal verification",
   "Full text": "Full text",
   General: "General",
@@ -4679,6 +4688,15 @@ export const ja = {
     "Worker とチャットに適用されます。Coordinator は読み取り専用です。",
   "Force Interrupt Turns": "ターンを強制中断",
   "Fork Worker /fork": "Worker を分岐 /fork",
+  "Fork from here": "このターンから分岐",
+  "Title (optional)": "タイトル（任意）",
+  "Start a new Worker with the history through this turn. The original thread stays unchanged.":
+    "このターンまでの履歴で新しい Worker を作成します。元のスレッドはそのまま残ります。",
+  "Worktree copy paths (Copy-on-Write)": "Worktree へコピーするパス",
+  "One relative path per line. Copy untracked settings and caches into new writable Worktrees using Copy-on-Write where available. Read-only reviews are excluded.":
+    "相対パスを1行に1つ入力します。Git 未追跡の設定やキャッシュを新規 Worktree へ複製します。対応環境では Copy-on-Write を使います。読み取り専用のレビューには複製しません。",
+  "Use up to 32 relative paths of 256 characters each. Avoid .., .git and backslashes.":
+    "相対パスは32件まで、各256文字以内です。..、.git、バックスラッシュは使えません。",
   "Formal verification": "形式検証",
   "Full text": "全文",
   General: "一般",

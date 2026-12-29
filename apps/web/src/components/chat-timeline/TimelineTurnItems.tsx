@@ -580,7 +580,11 @@ function BtwChipCard(props: {
   );
 }
 
-export function createTimelineItemRenderer(props: ChatTimelineProps, model: TimelineModel) {
+export function createTimelineItemRenderer(
+  props: ChatTimelineProps,
+  model: TimelineModel,
+  fork: { allowed: () => boolean; open: (id: string) => void },
+) {
   const {
     effectiveMediaSession,
     effectiveDeliveryMode,
@@ -595,6 +599,23 @@ export function createTimelineItemRenderer(props: ChatTimelineProps, model: Time
   } = model;
   const renderTimelineItem = (itemId: string) => {
     const item = () => props.items[itemId];
+    const forkTurn = () => {
+      const entry = item();
+      if (
+        !fork.allowed() ||
+        !entry ||
+        entry.kind === "btwChip" ||
+        model.lastVisibleItemIdByTurn().get(entry.turnId) !== itemId
+      )
+        return;
+      const turn = props.turns?.[entry.turnId];
+      if (
+        turn &&
+        turn.threadId === props.thread?.id &&
+        (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
+      )
+        return turn.id;
+    };
     const initialKind = untrack(() => props.items[itemId]?.kind);
     const renderResolved = (resolved: () => TimelineItem) => {
       const kind = initialKind ?? resolved().kind;
@@ -761,6 +782,21 @@ export function createTimelineItemRenderer(props: ChatTimelineProps, model: Time
                 )}
               </Show>
             </>
+          )}
+        </Show>
+        <Show when={forkTurn()}>
+          {(id) => (
+            <div class="flex justify-end">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!props.isConnected}
+                data-fork-from-turn={id()}
+                onClick={() => fork.open(id())}
+              >
+                {tr("Fork from here")}
+              </Button>
+            </div>
           )}
         </Show>
         <Show when={isContextBoundary(itemId)}>

@@ -2684,6 +2684,33 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       });
       await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-create");
 
+      client.send({
+        t: "command",
+        commandId: "p8-invalid",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e8",
+          worktreeCopyPaths: ["cache/.GiT/HEAD"],
+        },
+      });
+      await client.waitFor(
+        (f) =>
+          f.t === "command.error" && f.commandId === "p8-invalid" && f.code === "INVALID_COMMAND",
+      );
+      writeFileSync(join(repoPath, ".env.local"), "local only");
+      client.send({
+        t: "command",
+        commandId: "p8-copy",
+        payload: {
+          type: "UpdateProjectSettings",
+          projectId: "proj-e2e8",
+          worktreeCopyPaths: [" .env.local ", ".env.local", ""],
+        },
+      });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "p8-copy");
+      expect(
+        server.mainDb.readOrchestratorState().projects["proj-e2e8"]?.worktreeCopyPaths,
+      ).toEqual([".env.local"]);
       // 1. Run 2 sequential turns on a worker so we have 2 distinct checkpoints at different seqs
       client.send({
         t: "command",
@@ -2713,6 +2740,20 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
           text: "WRITE_FILE:step1.txt:one",
         },
       });
+      await client.waitFor((f) => f.t === "command.ack" && f.commandId === "cmd-p8-t1");
+      client.send({
+        t: "command",
+        commandId: "p8-busy",
+        payload: {
+          type: "ForkThread",
+          projectId: "proj-e2e8",
+          sourceThreadId: "w-src-8",
+          fromTurnId: "turn-p8-1",
+        },
+      });
+      await client.waitFor(
+        (f) => f.t === "command.error" && f.commandId === "p8-busy" && f.code === "INVALID_STATE",
+      );
       await client.waitFor(
         (f) =>
           f.t === "delta" &&
@@ -2780,6 +2821,14 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       );
       expect(histArena?.baseCommit).toBe(cp1Sha);
 
+      const headTree = runGitSync(["-C", repoPath, "rev-parse", `${cp2}^{tree}`]).trim();
+      server.mainDb.writer
+        .prepare(
+          "INSERT INTO verification_runs(id,project_id,repo_id,thread_id,turn_id,checkpoint_ref,base_sha,head_tree_hash,spec_hash,requested_scope,status,started_at) VALUES ('p8-proof','proj-e2e8','repo-e2e8','w-src-8','turn-p8-2',?,?,?,'spec','contract_partial','passed',1)",
+        )
+        .run(cp2, cp1Sha, headTree);
+      const proof = server.mainDb.getVerificationRun("p8-proof");
+      expect(proof?.headTreeHash).toBe(headTree);
       // Fast /fork at seqAfterT1 MUST fall back to Rehydration (reason=fork) because parentSession.syncedThroughSeq > seqAfterT1!
       client.send({
         t: "command",
@@ -2788,7 +2837,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
           type: "ForkThread",
           projectId: "proj-e2e8",
           sourceThreadId: "w-src-8",
-          fromSeq: seqAfterT1,
+          fromTurnId: "turn-p8-1",
           engine: "claude",
           title: "Hist Fork No FastPath",
         },
@@ -2797,7 +2846,14 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
       const histForkThread = Object.values(server.commandQueue.getState().threads).find(
         (t) => t.origin === "fork" && t.title === "Hist Fork No FastPath",
       );
-      expect(histForkThread).toBeDefined();
+      expect(histForkThread?.latestCheckpointRef).toBe(cp1);
+      expect(histForkThread?.forkFromSeq).toBe(
+        server.mainDb
+          .readEventsSince("proj-e2e8")
+          .find((e) => e.aggregateId === "turn-p8-1" && e.eventType === "TurnCompleted")?.seq,
+      );
+      expect(server.commandQueue.getState().threads["w-src-8"]?.latestCheckpointRef).toBe(cp2);
+      expect(server.mainDb.getVerificationRun("p8-proof")).toEqual(proof);
       client.send({
         t: "command",
         commandId: "cmd-p8-fork-prompt",
@@ -2820,7 +2876,17 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
               op.turn.status === "completed",
           ),
       );
+      const histWt = server.mainDb.getThreadWorktree(histForkThread?.id ?? "");
+      expect(histWt?.baseCommit).toBe(cp1Sha);
+      expect(existsSync(join(histWt?.worktreePath ?? "", "step1.txt"))).toBe(true);
+      expect(existsSync(join(histWt?.worktreePath ?? "", "step2.txt"))).toBe(false);
+      expect(existsSync(join(histWt?.worktreePath ?? "", ".env.local"))).toBe(true);
       const forkLogs = readLog(logPath);
+      const packet = forkLogs.find(
+        (l) => l.event === "session/prompt" && l.prompt?.includes("reason=fork"),
+      )?.prompt;
+      expect(packet).toContain("step1.txt");
+      expect(packet).not.toContain("step2.txt");
       expect(forkLogs.some((l) => l.event === "session/load" && l.meta?.fork === true)).toBe(false);
       expect(
         forkLogs.some(

@@ -199,6 +199,7 @@ CREATE TABLE projects (
   max_concurrent_workers INTEGER NOT NULL DEFAULT 4,
   max_autonomous_turns INTEGER NOT NULL DEFAULT 0,
   worktree_setup_script TEXT,
+  worktree_copy_paths TEXT NOT NULL DEFAULT '[]',
   routing_preset TEXT NOT NULL DEFAULT 'balanced',
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT, -- Mirror for older clients (built-in profile IDs only)
@@ -794,3 +795,11 @@ One ordinary human prompt can wait on a Worker, Chat or Coordinator thread, incl
 When automatic dispatch returns `THREAD_BUSY`, keep the reservation `ready`. For other errors, log a warning and move the matching `ready` reservation to `held`. The Coordinator rechecks its pending Inbox. Send now on a held reservation interrupts an autonomous turn, requeues its Inbox and prioritizes the user. Only a `ready` reservation suppresses a Worker’s `finish` reminder.
 
 If worktree creation succeeds but setup exits with a nonzero code, notify the Coordinator, record the exit code and continue launching the Worker. A missing repository, failed worktree creation or failed engine startup stops the launch.
+
+## Forking a finished turn and preparing Worktree files
+
+`ForkThread` accepts either `fromTurnId` or the existing `fromSeq`. For a turn ID, the server checks project and thread ownership and stores the `event_log.seq` of the terminal `TurnCompleted`, `TurnFailed` or `TurnInterrupted` event in `forkFromSeq`. It rejects active turns and missing terminal events. The new Worker restores conversation history through this boundary. For Git, the server looks for the end checkpoint, the start checkpoint, then a checkpoint at or before the boundary. A missing base prevents the fork. The source history, Evidence, ReviewVerdict and WorkRequest remain unchanged.
+
+SQLite `projects.worktree_copy_paths` is the source of truth for `Project.worktreeCopyPaths`. Existing databases gain the column with an empty array by default. The importer reads no configuration or commands from the repository. Trim each line and remove blanks and duplicates. Allow up to 32 relative paths of 256 characters each. Reject absolute paths, control characters, backslashes, colons, empty segments, `.`, `..` and `.git`.
+
+On first setup of a writable Worktree or retry of incomplete setup, record the baseline, copy files, then run any configured script. Record artifact fingerprints even without a script and exclude unchanged artifacts from checkpoints. Create files exclusively and fall back to regular copies when Copy-on-Write is unavailable. Skip existing destinations, missing sources, special files and Git metadata. Never follow links. Recreate only relative links to copied targets. Limit traversal to depth 64 and 100,000 entries. Read-only Coordinator, review and explore Worktrees receive no copies.
