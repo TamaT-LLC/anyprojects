@@ -35,6 +35,7 @@ import {
 } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { launchReadyPlanNodes } from "./plan-execution.js";
+import { auditChangeRequest, resumePlanNode, retainAuditSteer } from "./plan-recovery.js";
 import { findActiveTurnForThread, selectGitRepository } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
 import {
@@ -292,6 +293,12 @@ export function decideRunVerification(
   }
 
   const planNode = findPlanNode(state, thread.planId, thread.planNodeId);
+  if (
+    planNode?.stage === "audit" &&
+    (planNode.assignedThreadId !== thread.id || auditChangeRequest(state, planNode))
+  ) {
+    throw new OrchestratorError("INVALID_STATE", "Cannot reverify a superseded or rejected audit.");
+  }
   const requestedScope: VerificationRequestedScope =
     planNode?.stage === "contract" ? "contract_partial" : "full_adoptable";
   const baseTarget = command.baseTarget ?? "local";
@@ -395,24 +402,8 @@ export function decideRunVerification(
     },
   });
   if (planNode && thread.planId) {
-    const planWasBlocked = state.executionPlans[thread.planId]?.status === "blocked";
-    events.push({
-      eventId: ctx.nextId(),
-      projectId: command.projectId,
-      repoId: repo.id,
-      aggregateKind: "plan",
-      aggregateId: thread.planId,
-      eventType: "ExecutionPlanNodeUpdated",
-      eventVersion: 1,
-      commandId: ctx.commandId,
-      createdAt: ctx.now,
-      payload: {
-        planId: thread.planId,
-        node: { ...planNode, status: "verifying" },
-        ...(planWasBlocked ? { planStatus: "running" as const } : {}),
-      },
-    });
-    if (planWasBlocked) {
+    const planReopened = resumePlanNode(state, ctx, planNode, "verifying", events);
+    if (planReopened) {
       let workingState = applyEventsToState(state, events);
       workingState = launchReadyPlanNodes(
         workingState,
@@ -520,6 +511,7 @@ export function decideObserveRepositoryBase(
     }
 
     for (const dec of pendingAdopt) {
+      if (retainAuditSteer(state, ctx, dec, events)) continue;
       emitInvalidateDecision(ctx, dec, "superseded", "base_advanced", events);
     }
 

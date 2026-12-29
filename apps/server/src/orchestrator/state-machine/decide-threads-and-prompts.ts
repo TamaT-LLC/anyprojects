@@ -22,10 +22,13 @@ import {
   emitInvalidateDecision,
   findLatestTurnForThread,
   findPendingDecisionsByThreadAndKind,
+  findPlanNode,
   resolveThreadTrustLevel,
 } from "../evidence.js";
 import { maybeReopenReadyArenaForThread } from "./adoption.js";
-import { finalizeDecision } from "./apply-events.js";
+import { applyEventsToState, finalizeDecision } from "./apply-events.js";
+import { launchReadyPlanNodes } from "./plan-execution.js";
+import { isAuditFixTarget, resumePlanNode, retainAuditSteer } from "./plan-recovery.js";
 import { emitRoutingUpdatesForEngineSwitch } from "./routing.js";
 import {
   assertFolderWriterAvailable,
@@ -590,6 +593,7 @@ export function decideSendPrompt(
   if (triggerKind === "user") {
     for (const kind of ["repair_exhausted", "question", "adopt"] as const) {
       for (const dec of findPendingDecisionsByThreadAndKind(state, command.threadId, kind)) {
+        if (kind === "adopt" && retainAuditSteer(state, ctx, dec, events)) continue;
         emitInvalidateDecision(ctx, dec, "superseded", "human_prompt_sent", events);
       }
     }
@@ -634,6 +638,25 @@ export function decideSendPrompt(
     },
   });
 
+  if (triggerKind === "user") {
+    const node = findPlanNode(state, thread.planId, thread.planNodeId);
+    if (
+      node?.assignedThreadId === thread.id &&
+      (node.status === "blocked" || isAuditFixTarget(state, node))
+    ) {
+      const planReopened = resumePlanNode(state, ctx, node, "running", events);
+      if (!planReopened) return finalizeDecision(state, events, outboxEffects);
+      const nextState = launchReadyPlanNodes(
+        applyEventsToState(state, events),
+        ctx,
+        command.projectId,
+        node.planId,
+        events,
+        outboxEffects,
+      );
+      return { events, outboxEffects, nextState };
+    }
+  }
   return finalizeDecision(state, events, outboxEffects);
 }
 

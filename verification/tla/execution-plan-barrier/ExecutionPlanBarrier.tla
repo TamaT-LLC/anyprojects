@@ -11,7 +11,8 @@
  * 2. NonBlockedBranchesContinueDuringDecision
  * 3. RunningOrVerifyingCrashAndRejectionTransitionToBlocked
  * 4. BlockedNodeRecoversOrCancelsViaDecision
- * 5. NoDeadlock (TLC deadlock freedom with TerminalStutter on settled states)
+ * 5. AuditRejectWaitsForReverification
+ * 6. NoDeadlock (TLC deadlock freedom with TerminalStutter on settled states)
  *)
 
 Nodes == {"contract", "impl1", "impl2", "audit"}
@@ -20,6 +21,7 @@ NodeStatuses == {"pending", "running", "verifying", "verified", "blocked", "canc
 AdoptDecisionStatuses == {"none", "pending", "superseded", "resolved"}
 
 VARIABLES
+  implHeadChanged,          \* BOOLEAN: impl1 head differs from the rejected headTreeHash
   planStatus,               \* PlanStatuses
   nodeStatus,               \* [Nodes -> NodeStatuses]
   auditVerdictPending,      \* BOOLEAN: TRUE while audit awaits ReviewVerdictRecorded
@@ -28,11 +30,13 @@ VARIABLES
   supersededCancelInflight  \* BOOLEAN: TRUE while superseded audit TurnInterrupted drains
 
 vars == <<
+  implHeadChanged,
   planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus,
   decisionPending, supersededCancelInflight
 >>
 
 Init ==
+  /\ implHeadChanged = FALSE
   /\ planStatus = "awaiting_approval"
   /\ nodeStatus = [
        contract |-> "pending",
@@ -50,7 +54,7 @@ ApprovePlan ==
   /\ planStatus = "awaiting_approval"
   /\ planStatus' = "running"
   /\ nodeStatus' = [nodeStatus EXCEPT !["contract"] = "running"]
-  /\ UNCHANGED <<auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Turn completion enters independent verification for a stage node.
 BeginVerify(n) ==
@@ -59,7 +63,7 @@ BeginVerify(n) ==
   /\ nodeStatus[n] = "running"
   /\ (n = "impl1" => ~decisionPending)
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = "verifying"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Contract verification passes (contract_partial) -> parallel impl1 & impl2 start.
 ContractPass ==
@@ -71,7 +75,7 @@ ContractPass ==
          !["impl1"]    = "running",
          !["impl2"]    = "running"
      ]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Impl1 pauses for a scoped Decision(question) while sibling impl2 continues unblocked.
 Impl1PauseForDecision ==
@@ -79,7 +83,7 @@ Impl1PauseForDecision ==
   /\ nodeStatus["impl1"] = "running"
   /\ ~decisionPending
   /\ decisionPending' = TRUE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
 
 \* Human resolves the scoped Decision for impl1 so impl1 can proceed to verification.
 ResolveImpl1Decision ==
@@ -87,21 +91,30 @@ ResolveImpl1Decision ==
   /\ nodeStatus["impl1"] = "running"
   /\ decisionPending
   /\ decisionPending' = FALSE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, supersededCancelInflight, implHeadChanged>>
 
-\* Impl1 passes full_adoptable verification.
+\* A review request pauses the audit only. A failed repair can still block the plan.
+AuditAwaitingFix ==
+  /\ nodeStatus["audit"] = "blocked"
+  /\ adoptDecisionStatus = "pending"
+
+PlanBlockers ==
+  {n \in Nodes : nodeStatus[n] = "blocked" /\ ~(n = "audit" /\ AuditAwaitingFix)}
+
+\* First full_adoptable pass. The pass after a review request also restarts audit.
 Impl1Pass ==
   /\ planStatus = "running"
   /\ nodeStatus["impl1"] = "verifying"
+  /\ ~AuditAwaitingFix
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verified"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Impl2 passes full_adoptable verification independently (even while impl1 waits on Decision).
 Impl2Pass ==
   /\ planStatus = "running"
   /\ nodeStatus["impl2"] = "verifying"
   /\ nodeStatus' = [nodeStatus EXCEPT !["impl2"] = "verified"]
-  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Unexpected crash, TurnInterrupted, or verification approval rejection transitions node & plan to blocked.
 NodeCrashOrReject(n) ==
@@ -113,7 +126,7 @@ NodeCrashOrReject(n) ==
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = "blocked"]
   /\ planStatus' = "blocked"
   /\ auditVerdictPending' = IF n = "audit" THEN FALSE ELSE auditVerdictPending
-  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Human recovers blocked node back to running or verifying, restoring planStatus to running.
 RecoverBlockedNode(n, targetState) ==
@@ -121,11 +134,11 @@ RecoverBlockedNode(n, targetState) ==
   /\ targetState \in {"running", "verifying"}
   /\ (n = "audit" => targetState = "running")
   /\ planStatus = "blocked"
-  /\ nodeStatus[n] = "blocked"
+  /\ n \in PlanBlockers
   /\ nodeStatus' = [nodeStatus EXCEPT ![n] = targetState]
-  /\ planStatus' = IF \E m \in Nodes \ {n} : nodeStatus[m] = "blocked" THEN "blocked" ELSE "running"
+  /\ planStatus' = IF PlanBlockers \ {n} # {} THEN "blocked" ELSE "running"
   /\ auditVerdictPending' = IF n = "audit" THEN TRUE ELSE auditVerdictPending
-  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Human cancels a blocked plan via Decision.
 CancelBlockedPlan ==
@@ -135,6 +148,7 @@ CancelBlockedPlan ==
   /\ auditVerdictPending' = FALSE
   /\ decisionPending' = FALSE
   /\ supersededCancelInflight' = FALSE
+  /\ implHeadChanged' = FALSE
   /\ UNCHANGED <<adoptDecisionStatus>>
 
 \* Audit starts ONLY after both parallel impl branches are verified.
@@ -145,9 +159,77 @@ StartAudit ==
   /\ nodeStatus["audit"] = "pending"
   /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "running"]
   /\ auditVerdictPending' = TRUE
-  /\ UNCHANGED <<planStatus, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
 
-\* Audit records ReviewVerdictRecorded and emits pending adopt Decision.
+\* request_changes keeps the manual plan running and offers Steer implement worker.
+AuditRequestChanges ==
+  /\ planStatus = "running"
+  /\ nodeStatus["audit"] = "running"
+  /\ auditVerdictPending
+  /\ ~supersededCancelInflight
+  /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "blocked"]
+  /\ auditVerdictPending' = FALSE
+  /\ adoptDecisionStatus' = "pending"
+  /\ UNCHANGED <<planStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+
+\* The current reviewer can amend an approval until the adoption is settled.
+AuditRequestChangesAfterApproval ==
+  /\ planStatus = "completed"
+  /\ nodeStatus["audit"] = "verified"
+  /\ adoptDecisionStatus = "pending"
+  /\ planStatus' = "running"
+  /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "blocked"]
+  /\ UNCHANGED <<auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+
+\* A human prompts impl1. BeginVerify("impl1") must run before the next audit.
+SteerImplAfterAuditReject ==
+  /\ planStatus = "running"
+  /\ AuditAwaitingFix
+  /\ nodeStatus["impl1"] = "verified"
+  /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "running"]
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+
+\* Steer alone does not imply a new head. Capture a change before BeginVerify.
+EditRejectedImpl ==
+  /\ planStatus = "running"
+  /\ AuditAwaitingFix
+  /\ nodeStatus["impl1"] = "running"
+  /\ ~decisionPending
+  /\ ~implHeadChanged
+  /\ implHeadChanged' = TRUE
+  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight>>
+
+\* A base-only recheck can change mergedTreeHash but leaves headTreeHash intact.
+BaseAdvanceWhileAwaitingFix ==
+  /\ planStatus = "running"
+  /\ AuditAwaitingFix
+  /\ nodeStatus["impl1"] = "verified"
+  /\ ~implHeadChanged
+  /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verifying"]
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+
+ReverifyUnchangedImpl ==
+  /\ planStatus = "running"
+  /\ AuditAwaitingFix
+  /\ nodeStatus["impl1"] = "verifying"
+  /\ ~implHeadChanged
+  /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verified"]
+  /\ UNCHANGED <<planStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, supersededCancelInflight, implHeadChanged>>
+
+\* Abstract the new full_adoptable pass and successful fan-in into one step.
+ReverifyImplAfterAuditReject ==
+  /\ planStatus = "running"
+  /\ AuditAwaitingFix
+  /\ nodeStatus["impl1"] = "verifying"
+  /\ nodeStatus["impl2"] = "verified"
+  /\ nodeStatus' = [nodeStatus EXCEPT !["impl1"] = "verified", !["audit"] = "running"]
+  /\ adoptDecisionStatus' = "superseded"
+  /\ auditVerdictPending' = TRUE
+  /\ implHeadChanged
+  /\ implHeadChanged' = FALSE
+  /\ UNCHANGED <<planStatus, decisionPending, supersededCancelInflight>>
+
+\* approve completes the plan and emits a pending adopt Decision.
 AuditComplete ==
   /\ planStatus = "running"
   /\ nodeStatus["audit"] = "running"
@@ -157,7 +239,7 @@ AuditComplete ==
   /\ auditVerdictPending' = FALSE
   /\ adoptDecisionStatus' = "pending"
   /\ planStatus' = "completed"
-  /\ UNCHANGED <<decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Local base advances and impl1 auto-reverifies:
 \* - If audit is running, cancel old audit turn with superseded_by_reverification & restart.
@@ -167,7 +249,7 @@ BaseAdvanceReverifyImpl1 ==
      /\ nodeStatus["audit"] = "running"
      /\ ~supersededCancelInflight
      /\ supersededCancelInflight' = TRUE
-     /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending>>
+     /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
   \/ /\ planStatus = "completed"
      /\ nodeStatus["audit"] = "verified"
      /\ adoptDecisionStatus = "pending"
@@ -176,13 +258,13 @@ BaseAdvanceReverifyImpl1 ==
      /\ nodeStatus' = [nodeStatus EXCEPT !["audit"] = "running"]
      /\ auditVerdictPending' = TRUE
      /\ planStatus' = "running"
-     /\ UNCHANGED <<decisionPending, supersededCancelInflight>>
+     /\ UNCHANGED <<decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Delayed TurnInterrupted from superseded audit turn drains harmlessly without blocking.
 SupersededAuditTurnInterrupted ==
   /\ supersededCancelInflight
   /\ supersededCancelInflight' = FALSE
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending>>
+  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, adoptDecisionStatus, decisionPending, implHeadChanged>>
 
 \* Human resolves the pending adopt Decision on the completed plan.
 ResolveAdopt ==
@@ -190,7 +272,7 @@ ResolveAdopt ==
   /\ adoptDecisionStatus = "pending"
   /\ ~supersededCancelInflight
   /\ adoptDecisionStatus' = "resolved"
-  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, decisionPending, supersededCancelInflight>>
+  /\ UNCHANGED <<planStatus, nodeStatus, auditVerdictPending, decisionPending, supersededCancelInflight, implHeadChanged>>
 
 \* Terminal stuttering ONLY on settled completed or cancelled states.
 TerminalStutter ==
@@ -213,6 +295,13 @@ Next ==
   \/ \E n \in Nodes, s \in {"running", "verifying"} : RecoverBlockedNode(n, s)
   \/ CancelBlockedPlan
   \/ StartAudit
+  \/ AuditRequestChanges
+  \/ AuditRequestChangesAfterApproval
+  \/ SteerImplAfterAuditReject
+  \/ EditRejectedImpl
+  \/ BaseAdvanceWhileAwaitingFix
+  \/ ReverifyUnchangedImpl
+  \/ ReverifyImplAfterAuditReject
   \/ AuditComplete
   \/ BaseAdvanceReverifyImpl1
   \/ SupersededAuditTurnInterrupted
@@ -224,6 +313,7 @@ Spec == Init /\ [][Next]_vars
 (* ==================== Invariants ==================== *)
 
 TypeOK ==
+  /\ implHeadChanged \in BOOLEAN
   /\ planStatus \in PlanStatuses
   /\ nodeStatus \in [Nodes -> NodeStatuses]
   /\ auditVerdictPending \in BOOLEAN
@@ -239,7 +329,7 @@ DownstreamNeverStartsBeforeUpstreamStageVerified ==
         /\ nodeStatus["impl1"] \in {"pending", "cancelled"}
         /\ nodeStatus["impl2"] \in {"pending", "cancelled"})
   /\ ((nodeStatus["impl1"] /= "verified" \/ nodeStatus["impl2"] /= "verified") =>
-        nodeStatus["audit"] \in {"pending", "cancelled"})
+        nodeStatus["audit"] \in {"pending", "cancelled"} \/ AuditAwaitingFix)
 
 \* §7.2 Invariant 2: Non-blocked sibling branch continues running/verifying/verified
 \* during a scoped Decision on impl1.
@@ -252,12 +342,13 @@ NonBlockedBranchesContinueDuringDecision ==
 
 \* §7.2 Invariant 3: Node crash or verification rejection transitions node & plan to blocked.
 RunningOrVerifyingCrashAndRejectionTransitionToBlocked ==
-  (\E n \in Nodes : nodeStatus[n] = "blocked") <=> (planStatus = "blocked")
+  (PlanBlockers # {}) <=> (planStatus = "blocked")
 
 \* §7.2 Invariant 4: Blocked plan recovers to running or cancels cleanly via Decision.
 BlockedNodeRecoversOrCancelsViaDecision ==
   /\ (planStatus = "running" =>
-        \A n \in Nodes : nodeStatus[n] \notin {"blocked", "cancelled"})
+        /\ PlanBlockers = {}
+        /\ \A n \in Nodes : nodeStatus[n] /= "cancelled")
   /\ (planStatus = "cancelled" =>
         /\ \A n \in Nodes : nodeStatus[n] = "cancelled"
         /\ ~auditVerdictPending
@@ -269,14 +360,42 @@ BlockedNodeRecoversOrCancelsViaDecision ==
         /\ ~decisionPending
         /\ ~supersededCancelInflight)
 
+\* Only a rejected audit may wait for a fix while the plan keeps running.
+AuditRejectWaitsForReverification ==
+  /\ (implHeadChanged => AuditAwaitingFix /\ nodeStatus["impl1"] /= "verified")
+  /\ (planStatus = "running" /\ adoptDecisionStatus = "pending" => AuditAwaitingFix)
+  /\ (AuditAwaitingFix =>
+        /\ nodeStatus["impl2"] = "verified"
+        /\ ~auditVerdictPending
+        /\ ~supersededCancelInflight)
+  /\ (auditVerdictPending <=> nodeStatus["audit"] = "running")
+
 (* ==================== Temporal Transition Properties ==================== *)
 
 CrashOrRejectTransitionValid ==
   [][
-    (\E n \in Nodes : nodeStatus[n] /= "blocked" /\ nodeStatus'[n] = "blocked") =>
-      /\ planStatus = "running"
-      /\ planStatus' = "blocked"
-      /\ \E n \in Nodes : nodeStatus[n] \in {"running", "verifying"} /\ nodeStatus'[n] = "blocked"
+    \A n \in Nodes :
+      (nodeStatus[n] /= "blocked" /\ nodeStatus'[n] = "blocked") =>
+        \/ /\ planStatus = "running"
+           /\ nodeStatus[n] \in {"running", "verifying"}
+           /\ planStatus' = "blocked"
+        \/ /\ n = "audit"
+           /\ planStatus' = "running"
+           /\ AuditAwaitingFix'
+           /\ \/ (planStatus = "running" /\ nodeStatus[n] = "running" /\ auditVerdictPending)
+              \/ (planStatus = "completed" /\ nodeStatus[n] = "verified" /\ adoptDecisionStatus = "pending")
+  ]_vars
+
+AuditRestartRequiresVerifiedFix ==
+  [][
+    (AuditAwaitingFix /\ ~AuditAwaitingFix') =>
+      \/ /\ planStatus = "running"
+         /\ nodeStatus["impl1"] = "verifying"
+         /\ implHeadChanged
+         /\ nodeStatus'["impl1"] = "verified"
+         /\ nodeStatus'["audit"] = "running"
+         /\ adoptDecisionStatus' = "superseded"
+      \/ (planStatus = "blocked" /\ planStatus' = "cancelled")
   ]_vars
 
 BlockedExitsOnlyViaRecoveryOrCancel ==

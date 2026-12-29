@@ -26,6 +26,7 @@ import {
   emitInvalidateDecision,
   emitUpsertDecisionEvent,
   findPendingDecisionBySourceRef,
+  findPlanNode,
   getRepoVerificationSpec,
   hasInflightVerificationForThread,
   isIntegrationTrainRun,
@@ -38,6 +39,7 @@ import {
 } from "../execution-plan.js";
 import { upsertWorkRequest } from "../work-requests.js";
 import { applyEventsToState } from "./apply-events.js";
+import { hasOtherPlanBlocker } from "./plan-recovery.js";
 import { collectThreadFamilyHistory } from "./routing.js";
 import {
   closeRunningToolCallsForTurn,
@@ -351,7 +353,11 @@ export function spawnPlanNodeWorker(
   });
 
   if (!routeResult.ok) {
-    const blockedNode: ExecutionPlanNode = { ...node, status: "blocked" };
+    const blockedNode: ExecutionPlanNode = {
+      ...node,
+      status: "blocked",
+      ...(node.stage === "audit" ? { assignedThreadId: null } : {}),
+    };
     const haltDecision: Decision = {
       id: ctx.nextId(),
       projectId,
@@ -643,7 +649,10 @@ export function spawnPlanNodeWorker(
       payload: {
         planId: plan.id,
         node: updatedNode,
-        ...(plan.status === "completed" ? { planStatus: "running" as const } : {}),
+        ...(plan.status === "completed" ||
+        (plan.status === "blocked" && !hasOtherPlanBlocker(workingState, node))
+          ? { planStatus: "running" as const }
+          : {}),
       },
     },
     {
@@ -828,10 +837,7 @@ export function queueIntegrationTrainForPlanAuditNode(
           verifiedRunId: null,
         },
         ...(plan.status === "completed" ||
-        (plan.status === "blocked" &&
-          !(workingState.executionPlanNodes[plan.id] ?? []).some(
-            (n) => n.nodeId !== auditNode.nodeId && n.status === "blocked",
-          ))
+        (plan.status === "blocked" && !hasOtherPlanBlocker(workingState, auditNode))
           ? { planStatus: "running" as const }
           : {}),
       },
@@ -854,6 +860,56 @@ export function queueIntegrationTrainForPlanAuditNode(
 
   events.push(...trainEvents);
   return applyEventsToState(workingState, trainEvents);
+}
+
+export function trainMatchesAuditParents(
+  state: OrchestratorState,
+  audit: ExecutionPlanNode,
+  train: IntegrationTrain,
+): boolean {
+  return audit.dependsOn.every((id) => {
+    const parent = findPlanNode(state, audit.planId, id);
+    if (!parent?.assignedThreadId) return false;
+    const run = parent.verifiedRunId ? state.verificationRuns[parent.verifiedRunId] : undefined;
+    const checkpoint =
+      run?.checkpointRef ?? state.threads[parent.assignedThreadId]?.latestCheckpointRef;
+    return train.members.some(
+      (m) =>
+        m.threadId === parent.assignedThreadId &&
+        m.checkpointRef === checkpoint &&
+        m.verificationRunId === parent.verifiedRunId,
+    );
+  });
+}
+
+export function markPlanNodeReady(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  plan: ExecutionPlan,
+  node: ExecutionPlanNode,
+  events: DomainEvent[],
+): OrchestratorState {
+  const reopen =
+    (plan.status === "completed" || plan.status === "blocked") && !hasOtherPlanBlocker(state, node);
+  if (node.status === "ready" && !reopen) return state;
+  const ready: DomainEvent = {
+    eventId: ctx.nextId(),
+    projectId: plan.projectId,
+    repoId: node.repoId,
+    aggregateKind: "plan",
+    aggregateId: plan.id,
+    eventType: "ExecutionPlanNodeUpdated",
+    eventVersion: 1,
+    commandId: ctx.commandId,
+    createdAt: ctx.now,
+    payload: {
+      planId: plan.id,
+      node: { ...node, status: "ready" },
+      ...(reopen ? { planStatus: "running" as const } : {}),
+    },
+  };
+  events.push(ready);
+  return applyEventsToState(state, [ready]);
 }
 
 export function launchReadyPlanNodes(
@@ -884,7 +940,7 @@ export function launchReadyPlanNodes(
     const isPendingFanInAuditCatchup =
       node.stage === "audit" &&
       node.dependsOn.length > 1 &&
-      node.status === "verifying" &&
+      (node.status === "verifying" || node.status === "ready") &&
       node.assignedThreadId === null;
     if (node.status !== "pending" && node.status !== "ready" && !isPendingFanInAuditCatchup) {
       continue;
@@ -920,30 +976,13 @@ export function launchReadyPlanNodes(
         const passedTrain = trainsForNode
           .filter((t) => t.status === "passed" && t.adoptable)
           .sort((a, b) => b.updatedAt - a.updatedAt)
-          .find((train) =>
-            node.dependsOn.every((depId) => {
-              const parent = nodeById.get(depId);
-              if (!parent?.assignedThreadId) return false;
-              const parentRun = parent.verifiedRunId
-                ? workingState.verificationRuns[parent.verifiedRunId]
-                : undefined;
-              const expectedCp =
-                parentRun?.checkpointRef ??
-                workingState.threads[parent.assignedThreadId]?.latestCheckpointRef;
-              return (
-                expectedCp !== null &&
-                expectedCp !== undefined &&
-                train.members.some(
-                  (m) => m.threadId === parent.assignedThreadId && m.checkpointRef === expectedCp,
-                )
-              );
-            }),
-          );
+          .find((train) => trainMatchesAuditParents(workingState, node, train));
         if (passedTrain) {
           if (
             project &&
             countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers
           ) {
+            workingState = markPlanNodeReady(workingState, ctx, plan, node, events);
             continue;
           }
           workingState = spawnPlanNodeWorker(
@@ -973,25 +1012,7 @@ export function launchReadyPlanNodes(
       );
     } else {
       if (project && countRunningWorkers(workingState, projectId) >= project.maxConcurrentWorkers) {
-        if (node.status === "pending") {
-          const readyEv: DomainEvent = {
-            eventId: ctx.nextId(),
-            projectId,
-            repoId: node.repoId,
-            aggregateKind: "plan",
-            aggregateId: plan.id,
-            eventType: "ExecutionPlanNodeUpdated",
-            eventVersion: 1,
-            commandId: ctx.commandId,
-            createdAt: ctx.now,
-            payload: {
-              planId: plan.id,
-              node: { ...node, status: "ready" },
-            },
-          };
-          events.push(readyEv);
-          workingState = applyEventsToState(workingState, [readyEv]);
-        }
+        workingState = markPlanNodeReady(workingState, ctx, plan, node, events);
         continue;
       }
       workingState = spawnPlanNodeWorker(

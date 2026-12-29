@@ -33,6 +33,7 @@ import {
   collectCarriedOverCrossRepoAdoptedCommits,
   findLatestPassedVerificationRunForThread,
   maybeCompletePlanAndEmitCrossRepoAdopt,
+  trainMatchesAuditParents,
 } from "./plan-execution.js";
 import {
   collectThreadFamilyHistory,
@@ -68,10 +69,34 @@ export function decideRecordReviewVerdict(
   const auditNode = findPlanNode(state, reviewerThread.planId, reviewerThread.planNodeId);
   let fanInMatchingTrain: IntegrationTrain | undefined;
   if (auditNode && reviewerThread.planId && auditNode.stage === "audit") {
-    if (auditNode.assignedThreadId && auditNode.assignedThreadId !== reviewerThread.id) {
+    if (auditNode.assignedThreadId !== reviewerThread.id) {
       throw new OrchestratorError(
         "INVALID_STATE",
         `Audit review for plan node ${auditNode.nodeId} must come from assigned thread ${auditNode.assignedThreadId} (got ${reviewerThread.id}).`,
+      );
+    }
+    if (auditNode.status === "blocked") {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot review blocked audit ${auditNode.nodeId} before it restarts.`,
+      );
+    }
+    if (
+      auditNode.status === "verified" &&
+      state.executionPlans[auditNode.planId]?.status === "completed" &&
+      !Object.values(state.decisions).some(
+        (d) =>
+          d.kind === "adopt" &&
+          d.status === "pending" &&
+          (d.sourceRefId === auditNode.planId ||
+            (d.evidence?.reviewVerdictId &&
+              state.reviewVerdicts[d.evidence.reviewVerdictId]?.reviewerThreadId ===
+                reviewerThread.id)),
+      )
+    ) {
+      throw new OrchestratorError(
+        "INVALID_STATE",
+        `Cannot revise audit ${auditNode.nodeId} without a pending adoption decision.`,
       );
     }
     const planNodes = state.executionPlanNodes[reviewerThread.planId] ?? [];
@@ -83,7 +108,8 @@ export function decideRecordReviewVerdict(
           t.targetNodeId === auditNode.nodeId &&
           t.status === "passed" &&
           t.adoptable &&
-          t.combinedTreeHash === command.targetTreeHash,
+          t.combinedTreeHash === command.targetTreeHash &&
+          trainMatchesAuditParents(state, auditNode, t),
       );
       if (!fanInMatchingTrain) {
         throw new OrchestratorError(
@@ -197,10 +223,7 @@ export function decideRecordReviewVerdict(
           },
         });
       }
-    } else if (
-      command.verdict === "request_changes" &&
-      (auditNode.status === "verified" || currentPlan?.status === "completed")
-    ) {
+    } else if (command.verdict === "request_changes") {
       events.push({
         eventId: ctx.nextId(),
         projectId: command.projectId,
@@ -213,10 +236,7 @@ export function decideRecordReviewVerdict(
         createdAt,
         payload: {
           planId: reviewerThread.planId,
-          node: {
-            ...auditNode,
-            status: auditNode.status === "verified" ? "running" : auditNode.status,
-          },
+          node: { ...auditNode, status: "blocked" },
           ...(currentPlan?.status === "completed" ? { planStatus: "running" as const } : {}),
         },
       });

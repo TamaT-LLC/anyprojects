@@ -255,7 +255,10 @@ export function decideCancelOrInterruptTurn(
         reason !== "superseded_by_reverification"
       ) {
         const pNode = findPlanNode(state, interruptedThread.planId, interruptedThread.planNodeId);
-        if (pNode && (pNode.status === "running" || pNode.status === "verifying")) {
+        if (
+          pNode?.assignedThreadId === turn.threadId &&
+          (pNode.status === "running" || pNode.status === "verifying")
+        ) {
           events.push({
             eventId: ctx.nextId(),
             projectId: command.projectId,
@@ -833,7 +836,10 @@ export function decideFailTurn(
       const failedThread = state.threads[turn.threadId];
       if (failedThread?.planId && failedThread.planNodeId) {
         const pNode = findPlanNode(state, failedThread.planId, failedThread.planNodeId);
-        if (pNode && (pNode.status === "running" || pNode.status === "verifying")) {
+        if (
+          pNode?.assignedThreadId === turn.threadId &&
+          (pNode.status === "running" || pNode.status === "verifying")
+        ) {
           events.push({
             eventId: ctx.nextId(),
             projectId: command.projectId,
