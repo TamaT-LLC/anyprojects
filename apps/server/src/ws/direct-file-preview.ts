@@ -3,6 +3,7 @@ import type { BigIntStats } from "node:fs";
 import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
 import {
+  CHAT_SCOPE,
   type FilePreviewAction,
   type FilePreviewResult,
   isHidden,
@@ -61,6 +62,48 @@ async function exists(path: string) {
   }
 }
 
+function isSafeManagedSegment(segment: string): boolean {
+  return Boolean(
+    segment &&
+      segment !== "." &&
+      segment !== ".." &&
+      !segment.includes("/") &&
+      !segment.includes("\\"),
+  );
+}
+
+/**
+ * Verifies every directory segment from `realpath(dataDir)` through `segments` is a real
+ * non-symlink directory and that the canonical path matches the expected path without creating
+ * any directories. Rejects any intermediate symlink fail-closed (`forbidden`).
+ */
+async function verifyManagedWorkspaceRoot(
+  dataDir: string,
+  segments: readonly string[],
+): Promise<
+  | { readonly ok: true; readonly rootReal: string }
+  | { readonly ok: false; readonly result: typeof missing | typeof forbidden }
+> {
+  if (!segments.length || !segments.every(isSafeManagedSegment)) {
+    return { ok: false, result: forbidden };
+  }
+  const dataReal = await realpath(dataDir);
+  let current = dataReal;
+  for (const segment of segments) {
+    current = join(current, segment);
+    const st = await lstat(current);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { ok: false, result: forbidden };
+    }
+  }
+  const rootReal = await realpath(current);
+  const expectedRoot = join(dataReal, ...segments);
+  if (relative(expectedRoot, rootReal) !== "") {
+    return { ok: false, result: forbidden };
+  }
+  return { ok: true, rootReal };
+}
+
 async function resolveTarget(
   state: PreviewState,
   { projectId, path }: OpenAction,
@@ -80,7 +123,7 @@ async function resolveTarget(
     const coordinator = slot.startsWith("coordinator-ro-");
     const tree = trees.find((t) => rootName(t.worktreePath) === managed + slot);
     if (coordinator || !(await exists(path))) {
-      const owner = state.threads[slot];
+      const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
       const repoId = coordinator
         ? slot.slice("coordinator-ro-".length)
         : (tree?.repoId ?? (owner?.projectId === projectId ? owner.repoId : undefined));
@@ -97,6 +140,64 @@ async function resolveTarget(
       return { root: rootName(root), relativePath, threadId };
     }
     if (!tree || isHidden(state.threads[tree.threadId])) return missing;
+  }
+  const workspaces = dataDir && `${normalizeDrivePath(join(dataDir, "workspaces", projectId))}/`;
+  if (workspaces && path.startsWith(workspaces)) {
+    const [slot, ...parts] = path.slice(workspaces.length).split("/");
+    if (!slot || !parts.length) return missing;
+    const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+    if (!owner || owner.projectId !== projectId || isHidden(owner)) return missing;
+    return {
+      root: rootName(join(dataDir, "workspaces", projectId, slot)),
+      relativePath: parts.join("/"),
+      threadId: slot,
+      managedSegments: ["workspaces", projectId, slot] as readonly string[],
+    };
+  }
+  const chats = dataDir && `${normalizeDrivePath(join(dataDir, "chats"))}/`;
+  if (chats && path.startsWith(chats)) {
+    const [slot, sub, ...parts] = path.slice(chats.length).split("/");
+    if (!slot || sub !== "workspace" || !parts.length) return missing;
+    const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+    if (owner?.role !== "chat" || owner.projectId !== projectId || isHidden(owner)) return missing;
+    return {
+      root: rootName(join(dataDir, "chats", slot, "workspace")),
+      relativePath: parts.join("/"),
+      threadId: slot,
+      managedSegments: ["chats", slot, "workspace"] as readonly string[],
+    };
+  }
+  const projectWorkspaces =
+    dataDir &&
+    projectId !== CHAT_SCOPE &&
+    `${normalizeDrivePath(join(dataDir, "projects", projectId))}/`;
+  if (projectWorkspaces && path.startsWith(projectWorkspaces)) {
+    const [bucket, ...rest] = path.slice(projectWorkspaces.length).split("/");
+    if (bucket === "workspace" && rest.length > 0) {
+      const coordinator = Object.values(state.threads).find(
+        (t) => t.projectId === projectId && t.role === "coordinator" && !isHidden(t),
+      );
+      if (!coordinator) return missing;
+      return {
+        root: rootName(join(dataDir, "projects", projectId, "workspace")),
+        relativePath: rest.join("/"),
+        threadId: coordinator.id,
+        managedSegments: ["projects", projectId, "workspace"] as readonly string[],
+      };
+    }
+    if (bucket === "workers") {
+      const [slot, ...parts] = rest;
+      if (!slot || !parts.length) return missing;
+      const owner = Object.hasOwn(state.threads, slot) ? state.threads[slot] : undefined;
+      if (!owner || owner.projectId !== projectId || isHidden(owner)) return missing;
+      return {
+        root: rootName(join(dataDir, "projects", projectId, "workers", slot)),
+        relativePath: parts.join("/"),
+        threadId: slot,
+        managedSegments: ["projects", projectId, "workers", slot] as readonly string[],
+      };
+    }
+    return missing;
   }
   const roots = [
     ...trees
@@ -173,7 +274,11 @@ export async function readDirectFilePreview(
       artifact: result.artifact,
       target: { kind: "project_file", projectId: action.projectId, path: action.path },
     };
-  if (result.kind === "unavailable" && result.reason === "outside_project") {
+  if (
+    result.kind === "unavailable" &&
+    result.reason === "outside_project" &&
+    action.projectId !== CHAT_SCOPE
+  ) {
     const artifact = db?.findAvailableProjectMedia(action.projectId, basename(action.path));
     if (artifact)
       return { kind: "media", artifact, target: { kind: "artifact", artifactId: artifact.id } };
@@ -313,6 +418,7 @@ export async function readProjectFile(
     if (!match) return { kind: "unavailable", reason: "outside_project" };
     if ("kind" in match) return match;
     const { root, relativePath, threadId } = match;
+    const managedSegments = "managedSegments" in match ? match.managedSegments : undefined;
     const folder = Object.values(state.repositories).find(
       (repo) =>
         repo.projectId === action.projectId &&
@@ -321,8 +427,17 @@ export async function readProjectFile(
     );
     await checkWindowsParents(root);
     if (folder?.checkoutIdentity && !isCurrentLocalFolder(folder)) return forbidden;
-    if (isUnsafeWindowsPath(root) || (await lstat(root)).isSymbolicLink()) return forbidden;
-    const rootReal = await realpath(root);
+    if (isUnsafeWindowsPath(root)) return forbidden;
+    let rootReal: string;
+    if (managedSegments) {
+      if (!dataDir) return forbidden;
+      const verified = await verifyManagedWorkspaceRoot(dataDir, managedSegments);
+      if (!verified.ok) return verified.result;
+      rootReal = verified.rootReal;
+    } else {
+      if ((await lstat(root)).isSymbolicLink()) return forbidden;
+      rootReal = await realpath(root);
+    }
     const candidate = join(rootReal, relativePath);
     if (dataDir && isWithinDirectory(candidate, join(await realpath(dataDir), "secrets")))
       return { kind: "unavailable", reason: "protected" };
@@ -337,6 +452,12 @@ export async function readProjectFile(
     const fh = await open(candidate, previewOpenFlags);
     let handedOff = false;
     try {
+      if (managedSegments) {
+        if (!dataDir) return forbidden;
+        const verifiedAfter = await verifyManagedWorkspaceRoot(dataDir, managedSegments);
+        if (!verifiedAfter.ok || relative(verifiedAfter.rootReal, rootReal) !== "")
+          return forbidden;
+      }
       const actual = await realpath(candidate);
       if (
         !insideRoot(rootReal, actual) ||

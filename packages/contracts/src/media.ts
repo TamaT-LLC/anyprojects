@@ -8,7 +8,7 @@ import type { TrustLevel } from "./domain.js";
  */
 
 export const MAX_IMAGE_ARTIFACT_BYTES = 15 * 1024 * 1024;
-export const MAX_AUDIO_ARTIFACT_BYTES = 30 * 1024 * 1024;
+export const MAX_AUDIO_ARTIFACT_BYTES = 100 * 1024 * 1024;
 export const MAX_VIDEO_ARTIFACT_BYTES = 100 * 1024 * 1024;
 export const MAX_IMAGE_PIXELS = 64_000_000;
 export const MAX_ARTIFACTS_PER_SOURCE = 20;
@@ -52,6 +52,10 @@ export const ALLOWED_MEDIA_MIME_TYPES: readonly string[] = Object.freeze([
   "audio/wav",
   "audio/ogg",
   "audio/mp4",
+  "audio/flac",
+  "audio/aac",
+  "audio/aiff",
+  "audio/webm",
 ] as const);
 
 const MEDIA_MIME_TO_KIND: Readonly<Record<string, MediaKind>> = Object.freeze({
@@ -67,6 +71,10 @@ const MEDIA_MIME_TO_KIND: Readonly<Record<string, MediaKind>> = Object.freeze({
   "audio/wav": "audio",
   "audio/ogg": "audio",
   "audio/mp4": "audio",
+  "audio/flac": "audio",
+  "audio/aac": "audio",
+  "audio/aiff": "audio",
+  "audio/webm": "audio",
 });
 
 /** Classifies an allowed v1 media MIME type into its `MediaKind`, or `null` if disallowed. */

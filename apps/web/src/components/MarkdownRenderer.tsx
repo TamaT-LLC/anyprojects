@@ -30,8 +30,10 @@ import {
 import type { MediaSessionManager } from "../media-session.js";
 import { parseDiagram } from "../mermaid-diagram.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
+import { encodeSvgDataUrl } from "../svg-preview.js";
 import { MediaGalleryItem, useMediaContext } from "./MediaGallery.js";
 import { MermaidDiagramView } from "./MermaidDiagramView.js";
+import { textOnlyPreview } from "./TextOnlyPreview.js";
 
 const MAX_INLINE_DEPTH = 4;
 const MAX_BLOCK_DEPTH = 4;
@@ -105,7 +107,19 @@ function classifyFileChipKind(path: string): FileChipKind {
   ) {
     return "image";
   }
-  if (ext === "mp3" || ext === "wav" || ext === "ogg" || ext === "m4a") {
+  if (
+    ext === "mp3" ||
+    ext === "wav" ||
+    ext === "flac" ||
+    ext === "ogg" ||
+    ext === "opus" ||
+    ext === "m4a" ||
+    ext === "aac" ||
+    ext === "aif" ||
+    ext === "aiff" ||
+    ext === "aifc" ||
+    ext === "weba"
+  ) {
     return "audio";
   }
   return "file";
@@ -386,12 +400,18 @@ function InlineImageView(props: {
   media?: MarkdownMediaContext | undefined;
 }) {
   const matched = createMemo(() => props.media?.resolveMediaArtifact?.(props.src));
+  const fallbackKind = () => {
+    const kind = classifyFileChipKind(props.src);
+    if (kind === "audio") return "Audio";
+    if (kind === "video") return "Video";
+    return "Image";
+  };
   return (
     <Show
       when={matched()}
       fallback={
         <span data-markdown-image-fallback="true" class="ap-md-image-fallback">
-          {`[Image: ${props.alt || props.src}]`}
+          {`[${fallbackKind()}: ${props.alt || props.src}]`}
         </span>
       }
     >
@@ -787,11 +807,18 @@ function CodeBlockView(props: {
     return diagram.complete && diagram.nodes.length > 0;
   });
   const [mermaidMode, setMermaidMode] = createSignal<"diagram" | "source">("diagram");
+  const svgDataUrl = createMemo(() => {
+    const lang = props.lang.trim().toLowerCase();
+    if (isStreamingOpen() || lang !== "svg" || textOnlyPreview()) return null;
+    return encodeSvgDataUrl(props.code);
+  });
+  const [svgMode, setSvgMode] = createSignal<"preview" | "source">("preview");
   createEffect(
     on(
       () => props.code,
       () => {
         setMermaidMode("diagram");
+        setSvgMode("preview");
       },
     ),
   );
@@ -818,6 +845,17 @@ function CodeBlockView(props: {
                 <span>{mermaidMode() === "diagram" ? tr("Source") : tr("Diagram")}</span>
               </button>
             </Show>
+            <Show when={svgDataUrl()}>
+              <button
+                type="button"
+                class="ap-md-copy-btn"
+                data-svg-toggle=""
+                aria-pressed={svgMode() === "preview"}
+                onClick={() => setSvgMode((prev) => (prev === "preview" ? "source" : "preview"))}
+              >
+                <span>{svgMode() === "preview" ? tr("Source") : tr("Preview")}</span>
+              </button>
+            </Show>
             <Show when={props.code.length > 0}>
               <button
                 type="button"
@@ -836,8 +874,7 @@ function CodeBlockView(props: {
           </Show>
         </div>
       </div>
-      <Show
-        when={canRenderMermaid() && mermaidMode() === "diagram"}
+      <Switch
         fallback={
           <pre class="ap-code-block ap-md-code-pre ap-scroll">
             <code>
@@ -848,8 +885,25 @@ function CodeBlockView(props: {
           </pre>
         }
       >
-        <MermaidDiagramView text={props.code} compact />
-      </Show>
+        <Match when={canRenderMermaid() && mermaidMode() === "diagram"}>
+          <MermaidDiagramView text={props.code} compact />
+        </Match>
+        <Match when={svgMode() === "preview" && svgDataUrl()}>
+          {(url) => (
+            <div
+              class="flex items-center justify-center overflow-auto p-3 ap-fill-panel"
+              data-svg-preview="true"
+            >
+              <img
+                src={url()}
+                alt="SVG diagram"
+                referrerpolicy="no-referrer"
+                class="max-h-96 max-w-full object-contain"
+              />
+            </div>
+          )}
+        </Match>
+      </Switch>
     </div>
   );
 }

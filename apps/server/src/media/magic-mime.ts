@@ -31,9 +31,16 @@ const EXTENSION_ALLOWED_MIMES: Readonly<Record<string, readonly string[]>> = Obj
   ".webm": ["video/webm"],
   ".mp3": ["audio/mpeg"],
   ".wav": ["audio/wav"],
+  ".flac": ["audio/flac"],
   ".ogg": ["audio/ogg"],
   ".oga": ["audio/ogg"],
+  ".opus": ["audio/ogg"],
   ".m4a": ["audio/mp4"],
+  ".aac": ["audio/aac"],
+  ".aif": ["audio/aiff"],
+  ".aiff": ["audio/aiff"],
+  ".aifc": ["audio/aiff"],
+  ".weba": ["audio/webm"],
 });
 
 const AVIF_BRANDS = new Set(["avif", "avis"]);
@@ -166,7 +173,7 @@ function isMp3Header(buf: Buffer): boolean {
   ) {
     return true;
   }
-  // Raw MPEG Audio Layer III frame sync (11 set bits: 0xFF 0xE0)
+  // Raw MPEG-1/2/2.5 Audio Layer I/II/III frame sync (11 set bits: 0xFF 0xE0)
   const b0 = buf[0] ?? 0;
   const b1 = buf[1] ?? 0;
   const b2 = buf[2] ?? 0;
@@ -174,10 +181,32 @@ function isMp3Header(buf: Buffer): boolean {
     return false;
   }
   const version = (b1 >> 3) & 0x03; // 1 = reserved
-  const layer = (b1 >> 1) & 0x03; // 1 = Layer III (00 = reserved/ADTS)
+  const layer = (b1 >> 1) & 0x03; // 0 = reserved/ADTS; 1 = Layer III, 2 = Layer II, 3 = Layer I
   const bitrateIdx = (b2 >> 4) & 0x0f;
   const sampleRateIdx = (b2 >> 2) & 0x03;
-  return version !== 1 && layer === 1 && bitrateIdx !== 0x0f && sampleRateIdx !== 0x03;
+  return version !== 1 && layer !== 0 && bitrateIdx !== 0x0f && sampleRateIdx !== 0x03;
+}
+
+function isAacHeader(buf: Buffer): boolean {
+  if (buf.length >= 4 && matchesAsciiAt(buf, 0, "ADIF")) {
+    return true;
+  }
+  if (buf.length < 7) {
+    return false;
+  }
+  const b0 = buf[0] ?? 0;
+  const b1 = buf[1] ?? 0;
+  const b2 = buf[2] ?? 0;
+  if (b0 !== 0xff || (b1 & 0xf6) !== 0xf0) {
+    return false;
+  }
+  const sampleRateIdx = (b2 >> 2) & 0x0f;
+  if (sampleRateIdx >= 13) {
+    return false;
+  }
+  const frameLength =
+    (((buf[3] ?? 0) & 0x03) << 11) | ((buf[4] ?? 0) << 3) | (((buf[5] ?? 0) >> 5) & 0x07);
+  return frameLength >= 7;
 }
 
 /**
@@ -220,20 +249,30 @@ export function detectVerifiedMediaMime(header: Buffer, filePath?: string): Magi
     detected = "image/webp";
   } else if (
     header.length >= 12 &&
-    matchesAsciiAt(header, 0, "RIFF") &&
+    (matchesAsciiAt(header, 0, "RIFF") || matchesAsciiAt(header, 0, "RF64")) &&
     matchesAsciiAt(header, 8, "WAVE")
   ) {
     detected = "audio/wav";
+  } else if (
+    header.length >= 12 &&
+    matchesAsciiAt(header, 0, "FORM") &&
+    (matchesAsciiAt(header, 8, "AIFF") || matchesAsciiAt(header, 8, "AIFC"))
+  ) {
+    detected = "audio/aiff";
+  } else if (header.length >= 4 && matchesAsciiAt(header, 0, "fLaC")) {
+    detected = "audio/flac";
   } else if (header.length >= 5 && matchesAsciiAt(header, 0, "OggS") && header[4] === 0x00) {
     detected = "audio/ogg";
   } else if (isWebmEbmlHeader(header)) {
-    detected = "video/webm";
+    detected = ext === ".weba" ? "audio/webm" : "video/webm";
   } else {
     const ftypMime = detectFtypMime(header, ext);
     if (ftypMime !== null) {
       detected = ftypMime;
     } else if (isMp3Header(header)) {
       detected = "audio/mpeg";
+    } else if (isAacHeader(header)) {
+      detected = "audio/aac";
     }
   }
 

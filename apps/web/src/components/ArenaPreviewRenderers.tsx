@@ -13,6 +13,7 @@ import {
   untrack,
 } from "solid-js";
 import { type HighlightedLines, resolveShikiLang } from "../diff-parser.js";
+import type { FilePreviewTarget, LocalFileReference } from "../file-references.js";
 import { t as tr } from "../i18n/index.js";
 import { getSharedShikiHighlightClient } from "../shiki-client.js";
 import { Icon } from "./Icon.js";
@@ -296,7 +297,10 @@ export function PreviewImage(props: {
           </Button>
         </div>
       </Show>
-      <div class="ap-preview-image ap-scroll" ref={(el) => bindScrollRef(props.bridge, el)}>
+      <div
+        class="ap-preview-image ap-scroll flex min-h-0 flex-1 overflow-auto p-5"
+        ref={(el) => bindScrollRef(props.bridge, el)}
+      >
         <Show
           when={!failed()}
           fallback={
@@ -312,9 +316,10 @@ export function PreviewImage(props: {
             src={props.url}
             alt={tr("Preview image of {p0}", { p0: props.label })}
             referrerpolicy="no-referrer"
+            class="m-auto block h-auto shrink-0"
             style={{
-              "max-width": actualSize() ? "none" : undefined,
-              margin: actualSize() ? "0" : undefined,
+              "max-width": actualSize() ? "none" : "100%",
+              margin: "auto",
             }}
             onError={() => setFailed(true)}
           />
@@ -411,6 +416,8 @@ export function PreviewAudio(props: {
 export function PreviewMarkdown(props: {
   readonly text: string;
   readonly bridge?: PreviewBridge | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
+  readonly resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
 }) {
   return (
     <div
@@ -418,7 +425,11 @@ export function PreviewMarkdown(props: {
       data-preview-markdown="true"
       ref={(el) => bindScrollRef(props.bridge, el)}
     >
-      <MarkdownRenderer text={props.text} />
+      <MarkdownRenderer
+        text={props.text}
+        onPreviewFile={props.onPreviewFile}
+        resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+      />
     </div>
   );
 }

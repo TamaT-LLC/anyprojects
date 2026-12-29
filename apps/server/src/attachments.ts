@@ -31,6 +31,7 @@ import {
   type AttachmentReply,
   type AttachmentRequest,
   MAX_E2EE_MEDIA_CHUNK_BYTES as chunkSize,
+  classifyMediaMimeType,
   type EngineCaps,
   isAttachmentImage,
   MAX_FILE_ATTACHMENT_BYTES,
@@ -58,7 +59,7 @@ const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex
 function atomic(path: string, bytes: Buffer, mode: number) {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (realpathSync(dir) !== dir) throw new Error("添付保存先が不正です");
+  if (realpathSync.native(dir) !== dir) throw new Error("添付保存先が不正です");
   const temp = resolve(dir, randomUUID());
   try {
     writeFileSync(temp, bytes, { flag: "wx", mode });
@@ -199,7 +200,7 @@ export class AttachmentStore {
     dataDir: string,
     private db: MainDb,
   ) {
-    this.root = resolve(realpathSync(dataDir), "attachments");
+    this.root = resolve(realpathSync.native(dataDir), "attachments");
   }
   private path(hash: string) {
     return casBlobPath(resolve(this.root, "blobs"), hash);
@@ -351,7 +352,7 @@ export class AttachmentStore {
   read(item: PromptAttachment, verifyOnly: true): undefined;
   read(item: PromptAttachment, verifyOnly = false): Buffer | undefined {
     const path = this.path(item.sha256);
-    if (realpathSync(path) !== path) throw new Error("添付の保存先が不正です");
+    if (realpathSync.native(path) !== path) throw new Error("添付の保存先が不正です");
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const fingerprint = () => {
@@ -380,16 +381,29 @@ export class AttachmentStore {
     bytes: Buffer,
   ): Promise<PromptAttachment> {
     if (bytes.length > MAX_FILE_ATTACHMENT_BYTES) throw new AttachmentTooLarge();
+    const safeName = sanitizeAttachmentName(name);
     const svg = mime === "image/svg+xml" || name.toLowerCase().endsWith(".svg");
-    const match = svg ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536));
+    const imageMatch = svg ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536));
     const image =
-      match?.kind === "image" && isAttachmentImage(match.mimeType) ? match.mimeType : null;
+      imageMatch?.kind === "image" && isAttachmentImage(imageMatch.mimeType)
+        ? imageMatch.mimeType
+        : null;
     if (image && bytes.length > MAX_IMAGE_ATTACHMENT_BYTES) throw new AttachmentTooLarge();
     if (!svg && isAttachmentImage(mime) && image !== mime)
       throw new Error("画像形式が一致しません");
-    const mimeType = svg
-      ? "image/svg+xml"
-      : (image ?? (/^[\w.+-]+\/[\w.+-]+$/.test(mime) ? mime : "application/octet-stream"));
+    const mediaMatch =
+      svg || image ? null : detectVerifiedMediaMime(bytes.subarray(0, 65536), safeName);
+    const verifiedMediaKind =
+      mediaMatch?.kind === "audio" ? "audio" : mediaMatch?.kind === "video" ? "video" : null;
+    const verifiedMediaMime = verifiedMediaKind && mediaMatch ? mediaMatch.mimeType : null;
+    const declaredMediaKind = classifyMediaMimeType(mime);
+    const fallbackMime =
+      declaredMediaKind === "audio" || declaredMediaKind === "video"
+        ? "application/octet-stream"
+        : /^[\w.+-]+\/[\w.+-]+$/.test(mime)
+          ? mime
+          : "application/octet-stream";
+    const mimeType = svg ? "image/svg+xml" : (image ?? verifiedMediaMime ?? fallbackMime);
     const byteLength = bytes.length;
     validateAttachments([{ mimeType, byteLength }]);
     const dimensions = image ? await extractImageDimensionsFromBuffer(bytes, image) : null;
@@ -398,11 +412,12 @@ export class AttachmentStore {
     const info = dimensions?.ok ? dimensions.dimensions : null;
     const item: PromptAttachment = {
       id: randomUUID(),
-      name: sanitizeAttachmentName(name),
+      name: safeName,
       sha256: digest(bytes),
       mimeType,
       byteLength,
       kind: image ? "image" : "file",
+      ...(verifiedMediaKind ? { verifiedMediaKind } : {}),
       ...(info ? { width: info.width, height: info.height } : {}),
     };
     await this.withBlobLock(item.sha256, async () => {

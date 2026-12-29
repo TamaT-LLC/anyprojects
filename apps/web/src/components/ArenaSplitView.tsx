@@ -9,6 +9,7 @@ import type {
   PermissionDecision,
   Project,
   ProjectRepository,
+  PullRequestInfo,
   RemoteAuthContext,
   RepositoryVerificationSpec,
   ReviewVerdict,
@@ -77,6 +78,11 @@ import {
   resolveThreadRepositoryForEvidence,
   type ThreadEvidenceState,
 } from "../evidence.js";
+import {
+  createGithubFileResolver,
+  type FilePreviewTarget,
+  type LocalFileReference,
+} from "../file-references.js";
 import type { MediaSessionManager } from "../media-session.js";
 import { THREAD_LABEL } from "../project-activity.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
@@ -89,6 +95,7 @@ import { ENGINE_META } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
 import { HtmlArtifactCard } from "./HtmlArtifactCard.js";
 import { Icon } from "./Icon.js";
+import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { MediaGallery, useMediaContext } from "./MediaGallery.js";
 import { repositoryName } from "./RepositoryControls.js";
 
@@ -123,6 +130,8 @@ export interface ArenaSplitViewProps {
     ids: readonly string[],
   ) => void;
   readonly repositories: readonly ProjectRepository[];
+  readonly pulls?: readonly PullRequestInfo[] | undefined;
+  readonly onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
   readonly arena: ArenaGroup;
   readonly requestHtmlArtifact?: (item: HtmlArtifactSummary) => Promise<string>;
   readonly threads: Readonly<Record<string, Thread>>;
@@ -367,6 +376,10 @@ function CandidateSummary(props: {
   onRunVerification?: ((baseTarget?: "local" | "remote") => void) | undefined;
   htmlArtifacts?: readonly HtmlArtifactSummary[] | undefined;
   mediaArtifacts?: readonly MediaArtifact[] | undefined;
+  chatOutput?: string | undefined;
+  latestTurnId?: string | undefined;
+  onPreviewFile?: ((target: FilePreviewTarget) => void) | undefined;
+  resolveFileReferenceUrl?: ((file: LocalFileReference) => string | null) | undefined;
   requestHtmlArtifact?: ((item: HtmlArtifactSummary) => Promise<string>) | undefined;
   mediaSession?: MediaSessionManager | undefined;
   mediaDeliveryMode?: MediaDeliveryMode | undefined;
@@ -375,93 +388,164 @@ function CandidateSummary(props: {
   const totals = createMemo(() => computeArenaDiffTotals(props.entry.diff));
   const hasArtifacts = () =>
     (props.htmlArtifacts?.length ?? 0) > 0 || (props.mediaArtifacts?.length ?? 0) > 0;
+  const sameAsChatOutput = createMemo(() => {
+    const text = props.chatOutput?.trim();
+    return Boolean(text && text === outcome(props.entry).trim());
+  });
+  const showChatResponse = createMemo(() => {
+    const text = props.chatOutput?.trim();
+    return Boolean(text && !sameAsChatOutput());
+  });
   return (
-    <div class="ap-result ap-scroll">
-      <Show when={props.evidence}>
-        {(ev) => (
-          <div class="mb-2.5">
-            <EvidenceCard
-              threadId={props.entry.threadId}
-              evidence={ev()}
-              isConnected={props.isConnected ?? true}
-              canRunVerification={props.canRunVerification}
-              isTurnActive={props.entry.hasActiveTurn}
-              onRunVerification={props.onRunVerification}
-            />
-          </div>
-        )}
-      </Show>
-      <h3>{tr("What changed")}</h3>
-      <p>{outcome(props.entry)}</p>
-      <For each={reviewCautions(props.entry, props.checks)}>
-        {(item) => (
-          <Notice tone="caution" class="mt-2">
-            {item.detail}
-          </Notice>
-        )}
-      </For>
-      <Show when={props.entry.thread?.finishNextSteps}>
-        <h3>{tr("Next step")}</h3>
-        <p>{props.entry.thread?.finishNextSteps}</p>
-      </Show>
-      <Show when={hasArtifacts()}>
-        <h3>{tr("Attached artifacts")}</h3>
-        <For each={props.htmlArtifacts ?? []}>
-          {(artifact) => (
-            <HtmlArtifactCard
-              artifact={artifact}
-              request={props.requestHtmlArtifact}
-              ready={props.isConnected ?? true}
-            />
+    <div
+      class="ap-scroll flex min-h-0 flex-1 flex-col overflow-y-auto"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      <div
+        class="ap-result"
+        style={{
+          flex: "none",
+          overflow: "visible",
+          "padding-bottom": showChatResponse() || sameAsChatOutput() ? "0" : undefined,
+        }}
+      >
+        <Show when={props.evidence}>
+          {(ev) => (
+            <div class="mb-2.5">
+              <EvidenceCard
+                threadId={props.entry.threadId}
+                evidence={ev()}
+                isConnected={props.isConnected ?? true}
+                canRunVerification={props.canRunVerification}
+                isTurnActive={props.entry.hasActiveTurn}
+                onRunVerification={props.onRunVerification}
+              />
+            </div>
           )}
-        </For>
-        <Show when={(props.mediaArtifacts?.length ?? 0) > 0}>
-          <MediaGallery
-            artifacts={props.mediaArtifacts ?? []}
+        </Show>
+        <h3>{tr("What changed")}</h3>
+        <Show when={!sameAsChatOutput()}>
+          <p>{outcome(props.entry)}</p>
+          <For each={reviewCautions(props.entry, props.checks)}>
+            {(item) => (
+              <Notice tone="caution" class="mt-2">
+                {item.detail}
+              </Notice>
+            )}
+          </For>
+          <Show when={props.entry.thread?.finishNextSteps}>
+            <h3>{tr("Next step")}</h3>
+            <p>{props.entry.thread?.finishNextSteps}</p>
+          </Show>
+        </Show>
+      </div>
+      <Show when={sameAsChatOutput()}>
+        <div class="px-5" data-arena-chat-response="true">
+          <MarkdownRenderer
+            text={props.chatOutput ?? ""}
+            turnId={props.latestTurnId}
+            onPreviewFile={props.onPreviewFile}
+            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+            mediaArtifacts={props.mediaArtifacts}
             mediaSession={props.mediaSession}
             mediaDeliveryMode={props.mediaDeliveryMode}
           />
-        </Show>
+        </div>
       </Show>
-      <h3>{tr("Checks in this run")}</h3>
-      <Show
-        when={props.checks.length}
-        fallback={
-          <Show
-            when={props.historyLoading}
-            fallback={<p class="ap-secondary">{tr("No check commands recorded.")}</p>}
-          >
-            <p class="ap-secondary" role="status" data-history-loading="true">
-              {tr("Loading history…")}
-            </p>
-          </Show>
-        }
+      <Show when={showChatResponse()}>
+        <section class="px-5 pt-5" data-arena-chat-response="true">
+          <h3 class="mb-1.5 text-xs font-medium ap-ink-muted">{tr("Chat response")}</h3>
+          <MarkdownRenderer
+            text={props.chatOutput ?? ""}
+            turnId={props.latestTurnId}
+            onPreviewFile={props.onPreviewFile}
+            resolveFileReferenceUrl={props.resolveFileReferenceUrl}
+            mediaArtifacts={props.mediaArtifacts}
+            mediaSession={props.mediaSession}
+            mediaDeliveryMode={props.mediaDeliveryMode}
+          />
+        </section>
+      </Show>
+      <div
+        class="ap-result"
+        style={{
+          flex: "none",
+          overflow: "visible",
+          "padding-top": showChatResponse() || sameAsChatOutput() ? undefined : "0",
+        }}
       >
-        <For each={props.checks}>
-          {(check) => (
-            <div class="ap-check-line">
-              <code>{check.inputSummary}</code>
-              <span
-                style={{ color: check.status === "failed" ? "var(--privileged-fg)" : undefined }}
-              >
-                {check.status === "completed" ? tr("Ran") : tr(check.status)}
-              </span>
-            </div>
-          )}
-        </For>
-        <p class="ap-secondary">{tr("Open the conversation to verify the output.")}</p>
-      </Show>
-      <Show when={props.entry.diff}>
-        <h3>{tr("Scope")}</h3>
-        <button type="button" class="ap-link" onClick={props.onCode}>
-          {tr(
-            totals().fileCount === 1
-              ? "{count} file · +{added} −{removed} · View code"
-              : "{count} files · +{added} −{removed} · View code",
-            { count: totals().fileCount, added: totals().additions, removed: totals().deletions },
-          )}
-        </button>
-      </Show>
+        <Show when={sameAsChatOutput()}>
+          <For each={reviewCautions(props.entry, props.checks)}>
+            {(item) => (
+              <Notice tone="caution" class="mb-2">
+                {item.detail}
+              </Notice>
+            )}
+          </For>
+          <Show when={props.entry.thread?.finishNextSteps}>
+            <h3>{tr("Next step")}</h3>
+            <p>{props.entry.thread?.finishNextSteps}</p>
+          </Show>
+        </Show>
+        <Show when={hasArtifacts()}>
+          <h3>{tr("Attached artifacts")}</h3>
+          <For each={props.htmlArtifacts ?? []}>
+            {(artifact) => (
+              <HtmlArtifactCard
+                artifact={artifact}
+                request={props.requestHtmlArtifact}
+                ready={props.isConnected ?? true}
+              />
+            )}
+          </For>
+          <Show when={(props.mediaArtifacts?.length ?? 0) > 0}>
+            <MediaGallery
+              artifacts={props.mediaArtifacts ?? []}
+              mediaSession={props.mediaSession}
+              mediaDeliveryMode={props.mediaDeliveryMode}
+            />
+          </Show>
+        </Show>
+        <h3>{tr("Checks in this run")}</h3>
+        <Show
+          when={props.checks.length}
+          fallback={
+            <Show
+              when={props.historyLoading}
+              fallback={<p class="ap-secondary">{tr("No check commands recorded.")}</p>}
+            >
+              <p class="ap-secondary" role="status" data-history-loading="true">
+                {tr("Loading history…")}
+              </p>
+            </Show>
+          }
+        >
+          <For each={props.checks}>
+            {(check) => (
+              <div class="ap-check-line">
+                <code>{check.inputSummary}</code>
+                <span
+                  style={{ color: check.status === "failed" ? "var(--privileged-fg)" : undefined }}
+                >
+                  {check.status === "completed" ? tr("Ran") : tr(check.status)}
+                </span>
+              </div>
+            )}
+          </For>
+          <p class="ap-secondary">{tr("Open the conversation to verify the output.")}</p>
+        </Show>
+        <Show when={props.entry.diff}>
+          <h3>{tr("Scope")}</h3>
+          <button type="button" class="ap-link" onClick={props.onCode}>
+            {tr(
+              totals().fileCount === 1
+                ? "{count} file · +{added} −{removed} · View code"
+                : "{count} files · +{added} −{removed} · View code",
+              { count: totals().fileCount, added: totals().additions, removed: totals().deletions },
+            )}
+          </button>
+        </Show>
+      </div>
     </div>
   );
 }
@@ -716,6 +800,49 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
         (htmlArtifactsByWorker().get(id)?.length ?? 0) > 0,
     ),
   );
+  const fileResolverByWorker = createMemo(() => {
+    const map = new Map<string, (file: LocalFileReference) => string | null>();
+    const pulls = props.pulls ?? [];
+    for (const workerId of props.arena.workerThreadIds) {
+      map.set(
+        workerId,
+        createGithubFileResolver(props.repositories, pulls, props.worktrees?.[workerId]),
+      );
+    }
+    return map;
+  });
+  const chatOutputByWorker = createMemo(() => {
+    const map = new Map<string, string>();
+    const itemsRecord = props.items;
+    const timelineRecord = props.timeline;
+    const byId = entriesById();
+    for (const workerId of props.arena.workerThreadIds) {
+      const latestTurnId = byId[workerId]?.latestTurn?.id;
+      const candidateItems: TimelineItem[] = [];
+      const itemIds = timelineRecord?.[workerId];
+      if (itemIds && itemIds.length > 0) {
+        for (const itemId of itemIds) {
+          const item = itemsRecord[itemId];
+          if (item && item.threadId === workerId) candidateItems.push(item);
+        }
+      } else {
+        for (const item of Object.values(itemsRecord)) {
+          if (item.threadId === workerId) candidateItems.push(item);
+        }
+      }
+      const assistantMessages = candidateItems.filter(
+        (item): item is Extract<TimelineItem, { kind: "message" }> =>
+          item.kind === "message" && item.role === "assistant" && item.text.trim().length > 0,
+      );
+      if (assistantMessages.length === 0) continue;
+      const selectedMessages = latestTurnId
+        ? assistantMessages.filter((item) => item.turnId === latestTurnId)
+        : assistantMessages;
+      if (selectedMessages.length === 0) continue;
+      map.set(workerId, selectedMessages.map((item) => item.text.trim()).join("\n\n---\n\n"));
+    }
+    return map;
+  });
   const canSeePreview = () => props.isConnected && props.canPreview && !isFinalized();
   const sourceFor = (threadId: string) => sources()?.find((item) => item.threadId === threadId);
   const hasSite = createMemo(
@@ -753,7 +880,8 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
     if (!kind || kind === "unavailable") {
       return (
         (mediaArtifactsByWorker().get(id)?.length ?? 0) > 0 ||
-        (htmlArtifactsByWorker().get(id)?.length ?? 0) > 0
+        (htmlArtifactsByWorker().get(id)?.length ?? 0) > 0 ||
+        (chatOutputByWorker().get(id)?.length ?? 0) > 0
       );
     }
     return false;
@@ -1412,6 +1540,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           ]}
                           mediaArtifacts={mediaArtifactsByWorker().get(workerId)}
                           htmlArtifacts={htmlArtifactsByWorker().get(workerId)}
+                          chatOutput={chatOutputByWorker().get(workerId)}
+                          latestTurnId={entry().latestTurn?.id}
+                          onPreviewFile={props.onPreviewFile}
+                          resolveFileReferenceUrl={fileResolverByWorker().get(workerId)}
                           requestHtmlArtifact={props.requestHtmlArtifact}
                           mediaSession={media?.mediaSession}
                           mediaDeliveryMode={media?.mediaDeliveryMode()}
@@ -1425,37 +1557,68 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                       <Show
                         when={!workspace()}
                         fallback={
-                          <div class="ap-result ap-scroll">
-                            <strong>{tr("Isolated Workspace")}</strong>
-                            <p class="whitespace-pre-wrap">{entry().thread?.finishSummary}</p>
-                            <For each={props.timeline?.[workerId] ?? []}>
-                              {(id) => {
-                                const item = props.items[id];
-                                if (!item || item.threadId !== workerId) return null;
-                                if (item.kind === "message" && item.role === "assistant")
-                                  return <p class="whitespace-pre-wrap">{item.text}</p>;
-                                if (
-                                  item.kind === "html" ||
-                                  item.kind === "htmlArtifact" ||
-                                  item.kind === "interactive"
-                                )
-                                  return (
-                                    <HtmlArtifactCard
-                                      artifact={item}
-                                      request={props.requestHtmlArtifact}
-                                      ready={props.isConnected}
-                                    />
-                                  );
-                                return null;
+                          <div
+                            class="ap-scroll flex min-h-0 flex-1 flex-col overflow-y-auto"
+                            style={{ background: "var(--bg-canvas)" }}
+                          >
+                            <div
+                              class="ap-result"
+                              style={{
+                                flex: "none",
+                                overflow: "visible",
+                                "padding-bottom": "12px",
                               }}
-                            </For>
-                            <MediaGallery
-                              artifacts={Object.values(media?.mediaArtifacts() ?? {}).filter(
-                                (a) => a.threadId === workerId,
-                              )}
-                              mediaSession={media?.mediaSession}
-                              mediaDeliveryMode={media?.mediaDeliveryMode()}
-                            />
+                            >
+                              <strong>{tr("Isolated Workspace")}</strong>
+                              <Show when={entry().thread?.finishSummary}>
+                                <p class="whitespace-pre-wrap">{entry().thread?.finishSummary}</p>
+                              </Show>
+                            </div>
+                            <div
+                              class="flex flex-col gap-3 px-5 pb-5"
+                              data-workspace-summary-body="true"
+                            >
+                              <For each={props.timeline?.[workerId] ?? []}>
+                                {(id) => {
+                                  const item = props.items[id];
+                                  if (!item || item.threadId !== workerId) return null;
+                                  if (item.kind === "message" && item.role === "assistant")
+                                    return (
+                                      <MarkdownRenderer
+                                        text={item.text}
+                                        streaming={item.status === "streaming"}
+                                        turnId={item.turnId}
+                                        onPreviewFile={props.onPreviewFile}
+                                        resolveFileReferenceUrl={fileResolverByWorker().get(
+                                          workerId,
+                                        )}
+                                        mediaSession={media?.mediaSession}
+                                        mediaDeliveryMode={media?.mediaDeliveryMode()}
+                                      />
+                                    );
+                                  if (
+                                    item.kind === "html" ||
+                                    item.kind === "htmlArtifact" ||
+                                    item.kind === "interactive"
+                                  )
+                                    return (
+                                      <HtmlArtifactCard
+                                        artifact={item}
+                                        request={props.requestHtmlArtifact}
+                                        ready={props.isConnected}
+                                      />
+                                    );
+                                  return null;
+                                }}
+                              </For>
+                              <MediaGallery
+                                artifacts={Object.values(media?.mediaArtifacts() ?? {}).filter(
+                                  (a) => a.threadId === workerId,
+                                )}
+                                mediaSession={media?.mediaSession}
+                                mediaDeliveryMode={media?.mediaDeliveryMode()}
+                              />
+                            </div>
                           </div>
                         }
                       >
@@ -1473,6 +1636,10 @@ export function ArenaSplitView(props: ArenaSplitViewProps) {
                           }
                           htmlArtifacts={htmlArtifactsByWorker().get(workerId)}
                           mediaArtifacts={mediaArtifactsByWorker().get(workerId)}
+                          chatOutput={chatOutputByWorker().get(workerId)}
+                          latestTurnId={entry().latestTurn?.id}
+                          onPreviewFile={props.onPreviewFile}
+                          resolveFileReferenceUrl={fileResolverByWorker().get(workerId)}
                           requestHtmlArtifact={props.requestHtmlArtifact}
                           mediaSession={media?.mediaSession}
                           mediaDeliveryMode={media?.mediaDeliveryMode()}

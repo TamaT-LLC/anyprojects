@@ -1,4 +1,5 @@
 export type PromptAttachmentKind = "image" | "file";
+export type PromptAttachmentVerifiedMediaKind = "audio" | "video";
 export interface PromptAttachment {
   readonly id: string;
   readonly name: string;
@@ -6,6 +7,7 @@ export interface PromptAttachment {
   readonly byteLength: number;
   readonly sha256: string;
   readonly kind: PromptAttachmentKind;
+  readonly verifiedMediaKind?: PromptAttachmentVerifiedMediaKind | undefined;
   readonly width?: number | null;
   readonly height?: number | null;
 }
@@ -15,15 +17,29 @@ export const MAX_ATTACHMENTS_PER_PROMPT = 10;
 export const MAX_PROMPT_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024;
 
 export function sanitizeAttachmentName(name: string) {
+  const cleaned = name
+    .normalize("NFC")
+    .replace(/[\\/:"<>|?*]/gu, "_")
+    .replace(/\p{C}/gu, "")
+    .replace(/\.{2,}/gu, "")
+    .trim()
+    .replace(/^[. ]+|[. ]+$/gu, "");
+  const chars = Array.from(cleaned);
+  if (chars.length <= 60) return cleaned || "attachment";
+  const dot = cleaned.lastIndexOf(".");
+  if (dot > 0) {
+    const ext = cleaned.slice(dot);
+    const extChars = Array.from(ext);
+    if (extChars.length >= 2 && extChars.length <= 12 && /^\.[a-z0-9]+$/i.test(ext)) {
+      const stem = Array.from(cleaned.slice(0, dot))
+        .slice(0, 60 - extChars.length)
+        .join("")
+        .replace(/[. ]+$/gu, "");
+      if (stem) return `${stem}${ext}`;
+    }
+  }
   return (
-    Array.from(
-      name
-        .normalize("NFC")
-        .replace(/[\\/:"<>|?*]/gu, "_")
-        .replace(/\p{C}/gu, "")
-        .replace(/\.{2,}/gu, "")
-        .trim(),
-    )
+    chars
       .slice(0, 60)
       .join("")
       .replace(/^[. ]+|[. ]+$/gu, "") || "attachment"

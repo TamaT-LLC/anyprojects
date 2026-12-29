@@ -1163,4 +1163,220 @@ describe("Incremental Zero-Layout-Shift Markdown Parser", () => {
       harness.dispose();
     }
   });
+
+  it("renders closed fenced svg blocks via safe img data URL with Preview/Source toggle and labels audio/video fallbacks", async () => {
+    const md = [
+      "```svg",
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12"/></svg>',
+      "```",
+      "",
+      "![stem](mix.flac) ![clip](demo.mp4) [master.aiff](file:///repo/master.aiff) [voice.opus](file:///repo/voice.opus)",
+    ].join("\n");
+    const harness = await mountMarkdownRendererInSolid(md, false);
+    try {
+      expect(collectElementsByTag(harness.root, "iframe")).toHaveLength(0);
+      const imgs = collectElementsByTag(harness.root, "img");
+      expect(imgs).toHaveLength(1);
+      expect(String(imgs[0]?.props["src"] ?? "")).toMatch(/^data:image\/svg\+xml;base64,/);
+      expect(imgs[0]?.props["referrerpolicy"]).toBe("no-referrer");
+
+      const toggle = collectElementsByTag(harness.root, "button").find(
+        (n) => n.props["data-svg-toggle"] !== undefined,
+      );
+      if (!toggle) throw new Error("Expected SVG toggle button");
+      expect(getTextContent(toggle)).toBe("Source");
+      (toggle.props["onClick"] as () => void)();
+      expect(collectElementsByTag(harness.root, "img")).toHaveLength(0);
+      expect(collectElementsByTag(harness.root, "pre")).toHaveLength(1);
+      expect(getTextContent(toggle)).toBe("Preview");
+
+      const fallbacks = collectElementsByTag(harness.root, "span")
+        .filter((n) => n.props["data-markdown-image-fallback"] === "true")
+        .map(getTextContent);
+      expect(fallbacks).toEqual(["[Audio: stem]", "[Video: clip]"]);
+
+      const audioIcons = collectElementsByTag(harness.root, "svg").filter(
+        (n) => n.props["data-file-chip-kind"] === "audio",
+      );
+      expect(audioIcons).toHaveLength(2);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("switches SharedFilePreview between rich Preview and Source modes based on line anchor and header toggle", async () => {
+    const harness = await mountMarkdownRendererInSolid(
+      "[notes.md](file:///repo/notes.md) [notes.md](file:///repo/notes.md#L2) [icon.svg](file:///repo/icon.svg)",
+      false,
+    );
+    vi.stubGlobal("document", {
+      documentElement: {},
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    try {
+      const open = vi.fn().mockImplementation(async (action: { path: string }) => {
+        if (action.path.endsWith(".svg")) {
+          return {
+            kind: "direct",
+            file: {
+              path: "/repo/icon.svg",
+              relativePath: "icon.svg",
+              text: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>',
+              startLine: 1,
+              totalLines: 1,
+              truncated: false,
+              modifiedAt: 1,
+            },
+          };
+        }
+        return {
+          kind: "direct",
+          file: {
+            path: "/repo/notes.md",
+            relativePath: "notes.md",
+            text: "# Heading\nSecond line",
+            startLine: 1,
+            totalLines: 2,
+            truncated: false,
+            modifiedAt: 1,
+          },
+        };
+      });
+      harness.enablePreview("en", open);
+      harness.ready();
+
+      const findButton = (text: string) =>
+        collectElementsByTag(harness.root, "button").find((n) => getTextContent(n) === text);
+
+      // 1. No line anchor -> defaults to rich Markdown preview, can toggle to Source
+      const mdBtn = findButton("notes.md");
+      if (!mdBtn) throw new Error("missing notes.md button");
+      (mdBtn.props["onClick"] as () => void)();
+      await vi.waitFor(() =>
+        expect(
+          collectElementsByTag(harness.root, "div").some(
+            (n) => n.props["data-file-preview-rich"] === "markdown",
+          ),
+        ).toBe(true),
+      );
+      expect(collectElementsByTag(harness.root, "h2").map(getTextContent)).toEqual(["Heading"]);
+      const toggleToSource = collectElementsByTag(harness.root, "button").find(
+        (n) => n.props["data-file-preview-mode-toggle"] !== undefined,
+      );
+      if (!toggleToSource) throw new Error("missing mode toggle");
+      expect(getTextContent(toggleToSource)).toBe("Source");
+      (toggleToSource.props["onClick"] as () => void)();
+      expect(
+        collectElementsByTag(harness.root, "div").some(
+          (n) => n.props["data-file-preview-rich"] !== undefined,
+        ),
+      ).toBe(false);
+      expect(getTextContent(toggleToSource)).toBe("Preview");
+      const closeBtn = findButton("Close");
+      if (!closeBtn) throw new Error("missing Close");
+      (closeBtn.props["onClick"] as () => void)();
+
+      // 2. With line anchor (#L2) -> defaults to Source with highlighted line
+      const anchoredBtn = findButton("notes.md#L2");
+      if (!anchoredBtn) throw new Error("missing notes.md#L2 button");
+      (anchoredBtn.props["onClick"] as () => void)();
+      await vi.waitFor(() =>
+        expect(
+          collectElementsByTag(harness.root, "span").some(
+            (n) => n.props["data-highlighted-line"] === "true",
+          ),
+        ).toBe(true),
+      );
+      expect(
+        collectElementsByTag(harness.root, "div").some(
+          (n) => n.props["data-file-preview-rich"] !== undefined,
+        ),
+      ).toBe(false);
+      const closeBtn2 = findButton("Close");
+      if (!closeBtn2) throw new Error("missing Close");
+      (closeBtn2.props["onClick"] as () => void)();
+
+      // 3. .svg without line anchor -> renders safe <img src="data:image/svg+xml;base64,...">
+      const svgBtn = findButton("icon.svg");
+      if (!svgBtn) throw new Error("missing icon.svg button");
+      (svgBtn.props["onClick"] as () => void)();
+      await vi.waitFor(() => expect(collectElementsByTag(harness.root, "img")).toHaveLength(1));
+      expect(collectElementsByTag(harness.root, "iframe")).toHaveLength(0);
+      expect(String(collectElementsByTag(harness.root, "img")[0]?.props["src"] ?? "")).toMatch(
+        /^data:image\/svg\+xml;base64,/,
+      );
+      expect(collectElementsByTag(harness.root, "img")[0]?.props["referrerpolicy"]).toBe(
+        "no-referrer",
+      );
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("blocks SVG image preview in both Markdown fences and SharedFilePreview when rendererSandboxed is false", async () => {
+    vi.stubGlobal("document", {
+      documentElement: {},
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", {
+      anyprojectsDesktop: { rendererSandboxed: false },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    const md = [
+      "```svg",
+      '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>',
+      "```",
+      "",
+      "[icon.svg](file:///repo/icon.svg)",
+    ].join("\n");
+    const harness = await mountMarkdownRendererInSolid(md, false);
+    try {
+      // Fenced ```svg must stay source-only with zero <img> and no toggle
+      expect(collectElementsByTag(harness.root, "img")).toHaveLength(0);
+      expect(
+        collectElementsByTag(harness.root, "button").filter(
+          (n) => n.props["data-svg-toggle"] !== undefined,
+        ),
+      ).toHaveLength(0);
+      expect(collectElementsByTag(harness.root, "pre")).toHaveLength(1);
+
+      // SharedFilePreview .svg must also stay source-only with zero <img> and no mode toggle
+      const open = vi.fn().mockResolvedValue({
+        kind: "direct",
+        file: {
+          path: "/repo/icon.svg",
+          relativePath: "icon.svg",
+          text: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>',
+          startLine: 1,
+          totalLines: 1,
+          truncated: false,
+          modifiedAt: 1,
+        },
+      });
+      harness.enablePreview("en", open);
+      harness.ready();
+      const svgBtn = collectElementsByTag(harness.root, "button").find(
+        (n) => getTextContent(n) === "icon.svg",
+      );
+      if (!svgBtn) throw new Error("missing icon.svg button");
+      (svgBtn.props["onClick"] as () => void)();
+      await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+      await Promise.resolve();
+      expect(collectElementsByTag(harness.root, "img")).toHaveLength(0);
+      expect(
+        collectElementsByTag(harness.root, "button").filter(
+          (n) => n.props["data-file-preview-mode-toggle"] !== undefined,
+        ),
+      ).toHaveLength(0);
+      expect(getTextContent(harness.root)).toContain("<rect width=");
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 });

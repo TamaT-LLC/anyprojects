@@ -677,4 +677,53 @@ describe("local Arena artifacts", () => {
       rangeSession.close();
     }
   });
+
+  it("discovers and serves extended audio preview formats (.flac, .opus, .aac, .aiff, .weba) locally and inline", async () => {
+    const formats = [
+      { id: "flac", entry: "preview.flac", mime: "audio/flac", payload: "fLaCdata" },
+      { id: "opus", entry: "preview.opus", mime: "audio/ogg", payload: "OggS\0opus" },
+      { id: "aac", entry: "preview.aac", mime: "audio/aac", payload: "ADIFdata" },
+      { id: "aiff", entry: "preview.aiff", mime: "audio/aiff", payload: "FORM0000AIFF" },
+      { id: "weba", entry: "preview.weba", mime: "audio/webm", payload: "WEBMaudio" },
+    ] as const;
+
+    const candidates = formats.map((f) => {
+      const worktreePath = join(temp, "project", `audio-${f.id}`);
+      mkdirSync(worktreePath, { recursive: true });
+      write(join(worktreePath, f.entry), f.payload);
+      return { threadId: f.id, worktreePath };
+    });
+
+    const localSession = new ArenaPreviewSession("req-ext-audio", "arena", candidates);
+    try {
+      const localResults = await localSession.start();
+      for (let i = 0; i < formats.length; i += 1) {
+        const f = formats[i];
+        const res = localResults[i];
+        if (!f || !res || res.kind !== "audio" || !("url" in res) || !res.url) {
+          throw new Error(`missing local audio preview for ${f?.entry}`);
+        }
+        expect(res.entry).toBe(f.entry);
+        const fetched = await fetchAsset(res.url);
+        expect(fetched.code).toBe(200);
+        expect(fetched.headers["content-type"]).toBe(f.mime);
+        expect(fetched.body).toBe(f.payload);
+      }
+    } finally {
+      localSession.close();
+    }
+
+    const inlineResults = await buildInlineArenaPreviews(candidates);
+    for (let i = 0; i < formats.length; i += 1) {
+      const f = formats[i];
+      const res = inlineResults[i];
+      if (!f || !res || res.kind !== "audio" || !res.dataUrl) {
+        throw new Error(`missing inline audio preview for ${f?.entry}`);
+      }
+      expect(res.entry).toBe(f.entry);
+      expect(res.dataUrl).toBe(
+        `data:${f.mime};base64,${Buffer.from(f.payload).toString("base64")}`,
+      );
+    }
+  });
 });

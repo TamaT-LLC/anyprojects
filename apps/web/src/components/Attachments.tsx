@@ -2,6 +2,7 @@ import {
   type AttachmentReply,
   type AttachmentRequest,
   MAX_E2EE_MEDIA_CHUNK_BYTES as chunk,
+  classifyMediaMimeType,
   isAttachmentImage,
   type PromptAttachment,
   validateAttachments,
@@ -74,7 +75,10 @@ function isPromptAttachment(value: unknown): value is PromptAttachment {
     typeof obj.sha256 === "string" &&
     typeof obj.mimeType === "string" &&
     typeof obj.byteLength === "number" &&
-    (obj.kind === "image" || obj.kind === "file")
+    (obj.kind === "image" || obj.kind === "file") &&
+    (obj.verifiedMediaKind === undefined ||
+      obj.verifiedMediaKind === "audio" ||
+      obj.verifiedMediaKind === "video")
   );
 }
 async function uploadViaWs(file: File, target: Target, transfer: Transfer) {
@@ -455,6 +459,12 @@ export function SentAttachment(props: {
   const [url, setUrl] = createSignal("");
   const [failed, setFailed] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
+  const mediaKind = () => {
+    const verified = props.item.verifiedMediaKind;
+    if (verified !== "audio" && verified !== "video") return null;
+    return classifyMediaMimeType(props.item.mimeType) === verified ? verified : null;
+  };
+  const isPlayableMedia = () => mediaKind() !== null;
   let disposed = false;
   onCleanup(() => {
     disposed = true;
@@ -496,7 +506,8 @@ export function SentAttachment(props: {
     setLoading(true);
     try {
       const item = props.item;
-      const expectedType = item.kind === "image" ? item.mimeType : "application/octet-stream";
+      const expectedType =
+        item.kind === "image" || isPlayableMedia() ? item.mimeType : "application/octet-stream";
       const httpTransport = props.http ?? contextHttp;
       const httpConfig = httpTransport?.getConfig();
       const fetchFn = httpTransport?.fetch ?? (typeof fetch === "function" ? fetch : undefined);
@@ -569,25 +580,84 @@ export function SentAttachment(props: {
     onCleanup(() => observer.disconnect());
   }
   return (
-    <button
-      type="button"
-      ref={observe}
-      class="my-1 flex max-w-full cursor-pointer items-center gap-2 rounded-lg border ap-line-strong p-2 text-xs"
-      aria-label={tr("Download {p0}", { p0: props.item.name })}
-      onClick={() => void load(true)}
+    <Show
+      when={isPlayableMedia()}
+      fallback={
+        <button
+          type="button"
+          ref={observe}
+          class="my-1 flex max-w-full cursor-pointer items-center gap-2 rounded-lg border ap-line-strong p-2 text-xs"
+          aria-label={tr("Download {p0}", { p0: props.item.name })}
+          onClick={() => void load(true)}
+        >
+          <Show when={url() && props.item.kind === "image"}>
+            <img
+              loading="lazy"
+              src={url()}
+              alt={props.item.name}
+              class="size-16 rounded object-cover"
+            />
+          </Show>
+          <span class="truncate">{props.item.name}</span>
+          <span class="shrink-0">
+            {size(props.item.byteLength)} {loading() ? "…" : failed() ? tr("Retry") : "↓"}
+          </span>
+        </button>
+      }
     >
-      <Show when={url() && props.item.kind === "image"}>
-        <img
-          loading="lazy"
-          src={url()}
-          alt={props.item.name}
-          class="size-16 rounded object-cover"
-        />
-      </Show>
-      <span class="truncate">{props.item.name}</span>
-      <span class="shrink-0">
-        {size(props.item.byteLength)} {loading() ? "…" : failed() ? tr("Retry") : "↓"}
-      </span>
-    </button>
+      <div
+        class="my-1 flex max-w-full flex-col gap-2 rounded-lg border ap-line-strong p-2 text-xs"
+        data-sent-media-kind={mediaKind() ?? undefined}
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <span class="min-w-0 flex-1 truncate">{props.item.name}</span>
+          <span class="shrink-0 ap-ink-muted">{size(props.item.byteLength)}</span>
+          <Show when={!url()}>
+            <button
+              type="button"
+              data-attachment-play="true"
+              class="shrink-0 cursor-pointer rounded border ap-line-strong px-2 py-0.5 text-xs"
+              aria-label={tr("Play {p0}", { p0: props.item.name })}
+              disabled={loading()}
+              onClick={() => void load(false)}
+            >
+              {loading() ? "…" : failed() ? tr("Retry") : tr("Play")}
+            </button>
+          </Show>
+          <button
+            type="button"
+            data-attachment-download="true"
+            class="shrink-0 cursor-pointer rounded border ap-line-strong px-2 py-0.5 text-xs"
+            aria-label={tr("Download {p0}", { p0: props.item.name })}
+            disabled={loading()}
+            onClick={() => void load(true)}
+          >
+            {loading() ? "…" : failed() ? tr("Retry") : "↓"}
+          </button>
+        </div>
+        <Show when={url()}>
+          {(src) => (
+            <Show
+              when={mediaKind() === "audio"}
+              fallback={
+                <video
+                  controls
+                  playsinline
+                  preload="metadata"
+                  src={src()}
+                  class="max-h-64 w-full rounded"
+                >
+                  <track kind="captions" />
+                </video>
+              }
+            >
+              <audio controls preload="metadata" src={src()} class="w-full">
+                <track kind="captions" />
+              </audio>
+            </Show>
+          )}
+        </Show>
+      </div>
+    </Show>
   );
 }

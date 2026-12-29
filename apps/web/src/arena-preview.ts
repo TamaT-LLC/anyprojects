@@ -95,7 +95,8 @@ const TEST_CMD_RE =
 
 const IMAGE_DATA_RE = /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i;
 const VIDEO_DATA_RE = /^data:video\/(?:mp4|webm|quicktime);base64,[a-z0-9+/=]+$/i;
-const AUDIO_DATA_RE = /^data:audio\/(?:mpeg|wav|ogg|mp4|x-m4a);base64,[a-z0-9+/=]+$/i;
+const AUDIO_DATA_RE =
+  /^data:audio\/(?:mpeg|wav|flac|ogg|mp4|x-m4a|aac|aiff|webm);base64,[a-z0-9+/=]+$/i;
 const GLB_DATA_RE = /^data:model\/gltf-binary;base64,[a-z0-9+/=]+$/i;
 const GLTF_DATA_RE = /^data:model\/gltf\+json;base64,[a-z0-9+/=]+$/i;
 const INLINE_PAYLOAD_LIMIT = 4 * 1024 * 1024;
