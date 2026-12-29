@@ -431,6 +431,9 @@ export class InboxScheduler {
           threadId: payload.threadId,
           turnId,
           userMessageId: payload.userMessageId,
+          ...(payload.targetWorkRequestId !== undefined
+            ? { targetWorkRequestId: payload.targetWorkRequestId }
+            : {}),
           ...(payload.attachments ? { attachments: payload.attachments } : {}),
           text: payload.text,
           triggerKind: "user",

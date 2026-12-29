@@ -922,7 +922,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(27);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(28);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }

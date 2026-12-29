@@ -102,13 +102,13 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 
 | ツール名 | 主な引数 | 動作・戻り値 |
 | :--- | :--- | :--- |
-| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
-| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
+| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace?, workRequestId?, newWorkRequestTitle? }` | 対象を含む依頼内容で重複を判定し、Worker を起動またはキュー投入する。`workerThreadId`、`taskId`、`repoId`、`status` を返す。`untrusted` では人間の承認を待つ |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId?, workRequestId?, newWorkRequestTitle? }` | 選択した1件のリポジトリで同じ起点から比較する。`untrusted` では人間の承認を待つ |
 | `list_workers` | `{ statusFilter? }` | 接続一覧と、各 Worker の対象、状態、`revision`、最新の進捗要約、競合有無を返す |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | 指定 Worker の対象と結果（登録済み `MediaArtifact` のメタデータ要約を含む。バイナリ本体は含まない）を返す。差分は該当リポジトリに接続している場合だけ取得する |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | 完了・質問待ち・ブロック中の Worker に追加指示ターンを投入する |
 | `cancel_worker` | `{ workerThreadId, reason }` | 指定 Worker の実行中ターンをキャンセルする |
-| `archive_worker` | `{ workerThreadId?, allCompleted? }` | 完了・非アクティブな単体 Worker をアーカイブし、競合解除・紐づきタスク同期（採用済みのみ `merged`、未採用は `cancelled`）・`REMOVE_WORKTREE` を実行する（`allCompleted: true` は採用済み・readOnly・worktree 無しの完了 Worker のみを対象にし、未マージ worktree はスキップする。未採用 Worker を明示指定してアーカイブする場合は `ap/*` ブランチを保持する。`untrusted` ターンでは拒否） |
+| `archive_worker` | `{ workerThreadId?, allCompleted?, taskOutcome? }` | 非稼働 Worker をアーカイブし、競合を解消する。信頼済みの呼び出しで書き込み可能な 1 件を指定したときだけ、PR マージ確認後に `taskOutcome: "merged"` を渡せる。採用済みまたはマージ確認済みの Task は `merged`、それ以外の未完了 Task は `cancelled` にする。未採用の書き込み可能なブランチは保持し、一括操作では引き続き未採用の書き込み可能な worktree を除外する。未信頼の呼び出しは拒否する。 |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Coordinator に Bash を許さない代替として、`git log --oneline` やブランチ間の `diff --stat` を安全に読み取り専用で返す |
 | `read_repo_file` | `{ repoId?, path, ref?, startLine?, endLine? }` | 割当先のテキストまたは Git の通常ファイルを読み、`{ repoId, path, ref, resolvedCommitSha, blobOid, startLine, endLine, totalLines, truncated, content }` を返す。行番号は 1 から始まり両端を含む。1 回につき 800 行、UTF-8 で 131072 バイトまで。 |
 | `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | 2つの ref / コミット / チェックポイント間の差分を読み取り専用で返す（オプションインジェクション・パストラバーサルを拒否し、`maxBytes` 上限で切り詰め） |
@@ -125,7 +125,9 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 | `propose_subscription` | `{ action, subscriptionId?, kind?, name?, config?, promptTemplate?, cooldownMs?, summary? }` | 作成・変更・無効化・削除を提案する。cron の onlyWhenChanged は既定で有効。 |
 | `propose_goal` | `{ sections, expectedVersion?, summary? }` | 1〜12 節を提案し、承認時に目標の版を照合して全文を置き換える。 |
 | `schedule_followup` | `{ action, targetThreadId?, delayMinutes?, remindAt?, note? }` | 自身または待機可能な Worker の再確認を7日以内に1件予約、または取り消す。 |
-| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
+| `submit_plan` | `{ title, goal, nodesJson, workRequestId?, newWorkRequestTitle?, … }` | 実行計画と配下の Worker を依頼に紐付け、承認を求める。 |
+| `update_work_requests` | `{ updates: [{ action, workRequestId?, userMessageId?, title?, next?, awaitReply?, summary? }] }` | 1〜32 件の変更を指定順に一括確定する。信頼済み Coordinator のみ利用できる。 |
+| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel?, workRequestId?, newWorkRequestTitle? }` | 1件の PR をサーバー側で監視し、条件を満たすと Coordinator を1回だけ起動する。`{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }` を返す。`cancel: true` は有効な監視を止め、`status` に `cancelled` または `not_watching` を返す。`untrusted` ターンでは実行できない |
 
 `spawn_worker` の `role` は `implement`（既定）、`review`、`explore`、`chore`。`chore` は `gh` の照会、ログの確認、掃除など、コマンドの実行を伴う軽い作業に使う。読み取り専用にはならず、実装 Worker と同じツールと権限規則に従う。常に `chore` スロット（`slotReason: "role:chore"`）で解決し、`targetPaths` が高リスクのパスに一致しても、再試行でも `implement_hard` へ昇格しない。`workClass` に `standard` 以外を指定できるのは `implement` だけ。候補はどのプリセットでも `chore-grok-fast`、`chore-codex-low`、`chore-claude-low`、`chore-agy` の順。
 
@@ -148,6 +150,12 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 * 信頼境界: `isValidGithubPrOneShotWatch` を満たす設定だけを `trusted` とし、通常の `github_pr` は `untrusted` のままにする。GitHub には件数と状態だけを問い合わせる。通知には検証済みの `owner/repo`、PR 番号、組み立てた URL、固定の列挙値、件数だけを入れる。
 
 Shared Context を変更する Coordinator ツールは権限トークンと現在のターンの信頼度を確認する。過去の Subscription が `untrusted` でも、その後の信頼済みユーザーターンは制限しない。Worker の提案を Inbox に通知する際はスレッドの信頼履歴（`INV-EVD-004`）を引き継ぐ。
+
+#### Project 内の作業の紐付け
+
+紐付けに成功した作業ツールは、続く呼び出しで指定できるように `workRequestId` を返す。人間の発話と通知が混ざるターンでも、ツール呼び出しごとに所属を解決する。明示した `workRequestId` または `newWorkRequestTitle` の一方を優先する。省略時は `reviewOf`、`retryOf`、`steer_worker` の対象 Worker、同一 PR の既存監視から継承する。次に発話の明示的な返信先を使う。開いている依頼が 0 件で、そのターンの未整理の人間発話が 1 件の場合に限り自動起票する。曖昧な場合、明示引数を併用した場合、Worker の系譜と衝突した場合は起動せず、開いている候補を返す。発話履歴も台帳もない従来の直接呼び出しでは起票しない。
+
+`update_work_requests` の `create` にはタイトルを、`update` には ID を渡す。どちらでも未整理の `userMessageId` を紐付けられる。`chat_only` は依頼を作らず発話を整理する。`next` には 1 行のメモを指定し、null で消す。`awaitReply` は true またはメモで設定し、false または null で解除する。`close` は要約付きで閉じ、`reopen` は ID を指定して再開する。Coordinator のプリアンブルには `[Active Work Requests]` として、開いている依頼を最大 8 件（ID、タイトル、導出状態、残作業）、未整理の発話 ID、返信先を載せる。
 
 ### 2.3 Worker ロール公開ツール一覧
 

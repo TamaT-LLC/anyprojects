@@ -5,6 +5,7 @@ import type {
   BtwChipItem,
   CircuitBreakerState,
   CoordinatorInboxItem,
+  CoordinatorPromptIntake,
   CoordinatorViolation,
   Decision,
   DecisionKind,
@@ -80,6 +81,8 @@ import type {
   VerificationRun,
   VerificationRunStatus,
   WorkerRoutingMetadata,
+  WorkRequest,
+  WorkRequestView,
   WorkspaceProjectionSnapshot,
   WorkspaceVerificationRun,
   WorkspaceVerificationStatus,
@@ -116,6 +119,7 @@ import {
   recordSubscriptionDedupeKey,
   type SubscriptionDedupeState,
 } from "../orchestrator/state-machine.js";
+import { workRequestViews } from "../orchestrator/work-request-view.js";
 import type { DeviceTokenRow } from "../remote/pairing.js";
 import {
   type ActivePushSubscriptionRecord,
@@ -195,7 +199,7 @@ export const EXPIRE_TOOL_OUTPUTS_SQL = `UPDATE tool_calls SET output_blob_sha256
       AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id=t.id AND status IN ('requested','dispatched','streaming'))
       LIMIT ?)`;
 
-const MAIN_DB_SCHEMA_VERSION = 27;
+const MAIN_DB_SCHEMA_VERSION = 28;
 function canFastSubstringMatchJson(value: string): boolean {
   if (value.length === 0) {
     return false;
@@ -1627,7 +1631,7 @@ export class MainDb {
       Number(
         (this.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)
           ?.cnt ?? 0,
-      ) === 102 &&
+      ) === 104 &&
       this.writer
         .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
         .get() !== undefined;
@@ -2802,6 +2806,7 @@ export class MainDb {
       prs,
       nextOrdinalByThread,
       tasks,
+      ...this.readWorkRequestLedger(),
       sharedContextByProject,
       inboxItems,
       autonomousTurnsSinceUserByProject: autonomous.turnsByProject,
@@ -3909,10 +3914,54 @@ export class MainDb {
       mediaArtifacts[artifact.id] = artifact;
     }
 
+    const subscriptions = isUnregisteredScope
+      ? {}
+      : this.readSubscriptionsMap(projectId || undefined);
+    const privilegedCommands = this.listActivePrivilegedCommands().filter((item) =>
+      Object.hasOwn(threads, item.threadId),
+    );
+    const workRequests: Record<string, WorkRequestView> = {};
+    if (!isUnregisteredScope) {
+      const ledger = this.readWorkRequestLedger(projectId);
+      const requests = Object.values(ledger.workRequests).filter(
+        (r) => !hiddenProjects.has(r.projectId),
+      );
+      if (requests.length) {
+        const inboxItems: Record<string, CoordinatorInboxItem> = {};
+        for (const id of coordThreadIds)
+          for (const item of this.listInboxItems(id, "pending")) inboxItems[item.id] = item;
+        // 履歴を省略した購読でも状態の導出に必要なターンだけは読む。
+        const missing = requests.flatMap((r) => {
+          const id = r.latestCoordinatorTurnId ?? r.originTurnId;
+          return !r.closure && id && !turns[id] ? [id] : [];
+        });
+        const requestTurns = { ...turns };
+        if (missing.length)
+          for (const row of this.prepareRead(
+            "SELECT * FROM turns WHERE id IN (SELECT value FROM json_each(?))",
+          ).all(JSON.stringify(missing)) as RawTurnRow[])
+            requestTurns[row.id] = mapTurn(row);
+        const facts = {
+          ...ledger,
+          threads,
+          turns: requestTurns,
+          permissions,
+          elicitations,
+          arenas,
+          decisions,
+          subscriptions,
+          executionPlanNodes,
+          verificationRuns,
+          inboxItems,
+          privilegedCommands: Object.fromEntries(privilegedCommands.map((p) => [p.operationId, p])),
+        };
+        for (const pid of new Set(requests.map((r) => r.projectId)))
+          for (const view of workRequestViews(facts, pid)) workRequests[view.id] = view;
+      }
+    }
     const state: WorkspaceProjectionSnapshot = {
-      privilegedCommands: this.listActivePrivilegedCommands().filter((item) =>
-        Object.hasOwn(threads, item.threadId),
-      ),
+      workRequests,
+      privilegedCommands,
       privilegedCommandsSupported: false,
       projectId,
       libraryItems,
@@ -3939,7 +3988,7 @@ export class MainDb {
       arenas,
       engineCircuits,
       failoverSuggestions,
-      subscriptions: isUnregisteredScope ? {} : this.readSubscriptionsMap(projectId || undefined),
+      subscriptions,
       verificationSpecs,
       verificationRuns,
       reviewVerdicts,
@@ -5135,6 +5184,24 @@ export class MainDb {
     return row?.end_checkpoint_ref ?? null;
   }
 
+  private readWorkRequestLedger(projectId?: string) {
+    const read = (table: "work_requests" | "coordinator_prompt_intakes") =>
+      this.prepareRead(
+        `SELECT data_json FROM ${table} ${projectId ? "WHERE project_id=?" : ""} ORDER BY rowid`,
+      ).all(...(projectId ? [projectId] : [])) as { data_json: string }[];
+    const workRequests: Record<string, WorkRequest> = Object.create(null);
+    const promptIntakes: Record<string, CoordinatorPromptIntake> = Object.create(null);
+    for (const row of read("work_requests")) {
+      const r: WorkRequest = JSON.parse(row.data_json);
+      workRequests[r.id] = r;
+    }
+    for (const row of read("coordinator_prompt_intakes")) {
+      const p: CoordinatorPromptIntake = JSON.parse(row.data_json);
+      promptIntakes[p.userMessageId] = p;
+    }
+    return { workRequests, promptIntakes };
+  }
+
   listTasks(projectId?: string): TaskItem[] {
     const rows = (
       projectId !== undefined
@@ -6207,12 +6274,12 @@ export class MainDb {
       projectId !== undefined
         ? this.prepareRead(
             `SELECT payload_json FROM event_log
-             WHERE project_id = ? AND event_type = 'PullRequestCreated'
+             WHERE project_id = ? AND event_type IN ('PullRequestCreated','PullRequestMerged')
              ORDER BY seq ASC`,
           ).all(projectId)
         : this.prepareRead(
             `SELECT payload_json FROM event_log
-             WHERE event_type = 'PullRequestCreated'
+             WHERE event_type IN ('PullRequestCreated','PullRequestMerged')
              ORDER BY seq ASC`,
           ).all()
     ) as Array<{ payload_json: string }>;

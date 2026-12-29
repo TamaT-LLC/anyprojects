@@ -121,6 +121,7 @@ async function setup(
   };
   const spawn = async (args: Record<string, unknown> = {}) => {
     const result = await callTool("spawn_worker", {
+      workRequestId: queue.getState().promptIntakes["message"]?.workRequestId ?? undefined,
       taskTitle: `Task ${request + 1}`,
       prompt: "work",
       role: "implement",
@@ -452,7 +453,7 @@ describe("DB v23 への移行", () => {
     const read = (mutate?: string) => {
       const next = new MainDb(path);
       try {
-        expect(next.writer.pragma("user_version", { simple: true })).toBe(27);
+        expect(next.writer.pragma("user_version", { simple: true })).toBe(28);
         const project = next.readOrchestratorState().projects["p"];
         if (mutate) next.writer.exec(mutate);
         return project;
@@ -1838,7 +1839,7 @@ describe("実際に動いたモデルごとの実績", () => {
     const open = (inspect: (db: MainDb) => void) => {
       const db = new MainDb(h.path);
       try {
-        expect(db.writer.pragma("user_version", { simple: true })).toBe(27);
+        expect(db.writer.pragma("user_version", { simple: true })).toBe(28);
         inspect(db);
       } finally {
         db.close();

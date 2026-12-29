@@ -633,6 +633,25 @@ A recommendation decision records the latest model of both compared profiles as 
 Light errands are recorded with `slot` set to `chore` and never count toward `implement` or `implement_hard`.
 Track UI work under `visual` and performance work under `perf`. A fallback to an implementation profile within `perf` still counts toward the `perf` slot.
 
+#### Project work requests and human prompts
+
+In schema v28, `work_requests` (keyed by `id`) and `coordinator_prompt_intakes` (keyed by `user_message_id`) store `project_id` and `data_json`. Both have a Project index. The v1 events `WorkRequestUpserted` and `CoordinatorPromptIntakeUpserted` commit in the same transaction as the originating operation. Existing events need no conversion. A human `SendPrompt` to the Coordinator records a turn and message ID. An explicit `targetWorkRequestId` links the prompt, reopens that request if necessary and clears its reply wait. Other prompts remain `unrouted` until linked or classified as `chat_only`. Background notifications create no intake.
+
+Each request has a title, origin and report references, Worker, plan and Arena IDs, waits, a remaining step (`next`), revision and timestamps. The title and non-null step each fit on one line of 1–160 characters. Only `closure` records completion. It holds the time, actor, optional summary and last human message ID. A PR wait follows both the subscription and its run. Rearming the same repository and PR number replaces the generation on every open request waiting for it.
+
+Project snapshots expose `workRequests` by ID. A `workRequest.upserted` delta also covers changes in related facts. The server derives `derivedStatus`, `statusReason`, `subStatus`, `canClose`, `closeBlockers` and `closedSinceLastUserPrompt` from the same facts for both paths. The first matching row wins.
+
+| Status | Condition |
+| --- | --- |
+| `closed` | A closure is present. |
+| `waiting_on_user` | Approval, a blocking decision, Compare selection, a reply or a stopped Worker needs attention. A failed or interrupted Coordinator turn with no automatic continuation is `stopped`. |
+| `running` | Related work, verification, a plan node or a Coordinator turn is active, or a pending notification will wake the Coordinator. |
+| `waiting` | A PR watch, a queued Worker, a reminder or the next step remains. |
+
+Both actors must resolve active or queued work, verification, active watches, pending permissions, privileged operations, elicitations, decisions and running or unselected Arenas before closing. `canClose` describes the user action. The Coordinator must also clear `next`. Local and full clients can send `CloseWorkRequest` or `ReopenWorkRequest` with `projectId` and `workRequestId`. Supervisor clients cannot. A manual close preserves the step. A rejected close returns concrete `closeBlockers`.
+
+A current one-shot GitHub poll that observes `MERGED` records `PullRequestMerged` v1 for matching Worker PR URLs in the same Project, even when state changes do not trigger notifications. Archiving uses this fact or a trusted explicit outcome to mark the Task as merged. Local branch preservation still follows local adoption.
+
 ### 3.2 `journal.db` (temporary in-flight streams)
 
 ```sql

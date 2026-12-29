@@ -643,6 +643,19 @@ CREATE TABLE IF NOT EXISTS coordinator_inbox (
 CREATE INDEX IF NOT EXISTS idx_inbox_pending ON coordinator_inbox(thread_id, status, created_seq);
 
 -- 6. Shared Task Board & Shared Context
+CREATE TABLE IF NOT EXISTS work_requests (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_requests_project ON work_requests(project_id);
+CREATE TABLE IF NOT EXISTS coordinator_prompt_intakes (
+  user_message_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_intakes_project ON coordinator_prompt_intakes(project_id);
+
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
@@ -1033,6 +1046,7 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                   WHERE name IN ('execution_engine', 'execution_model', 'execution_effort')) +
                  (SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'table' AND name IN (
+                    'work_requests','coordinator_prompt_intakes',
                     'device_push_subscriptions', 'push_token_claims', 'companion_settings',
                     'repository_verification_specs', 'verification_runs', 'review_verdicts',
                     'decisions', 'execution_plans', 'execution_plan_nodes', 'routing_outcomes',

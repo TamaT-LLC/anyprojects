@@ -2213,6 +2213,28 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "WorkRequestUpserted": {
+        const r = event.payload.workRequest;
+        this.db.writer
+          .prepare(
+            "INSERT INTO work_requests(id,project_id,data_json) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json",
+          )
+          .run(r.id, r.projectId, JSON.stringify(r));
+        break;
+      }
+      case "CoordinatorPromptIntakeUpserted": {
+        const p = event.payload.intake;
+        this.db.writer
+          .prepare(
+            "INSERT INTO coordinator_prompt_intakes(user_message_id,project_id,data_json) VALUES (?,?,?) ON CONFLICT(user_message_id) DO UPDATE SET data_json=excluded.data_json",
+          )
+          .run(p.userMessageId, p.projectId, JSON.stringify(p));
+        break;
+      }
+      case "PullRequestMerged": {
+        ops.push({ op: "pr.created", pr: event.payload.pr });
+        break;
+      }
       case "PullRequestCreated": {
         const { pr } = event.payload;
         const existingTask = this.stmtFindTaskByThread.get(pr.threadId) as

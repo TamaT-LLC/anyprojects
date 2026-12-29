@@ -401,7 +401,7 @@ describe("MCP tool catalog", () => {
     const coordTools = getToolsForRole("coordinator");
     const workerTools = getToolsForRole("worker");
 
-    expect(coordTools).toHaveLength(31);
+    expect(coordTools).toHaveLength(32);
     expect(COORDINATOR_TOOL_NAMES).toEqual([
       "present_html",
       "present_interactive",
@@ -433,6 +433,7 @@ describe("MCP tool catalog", () => {
       "propose_subscription",
       "schedule_followup",
       "resolve_turn",
+      "update_work_requests",
       "watch_github_pr",
     ]);
 
@@ -459,7 +460,12 @@ describe("MCP tool catalog", () => {
         else expect(["string", "number", "integer", "boolean", "array"]).toContain(prop.type);
         if (prop.type === "array") {
           expect(prop.items?.type).toBe(
-            ["curate_shared_context", "propose_routing_update", "propose_goal"].includes(tool.name)
+            [
+              "curate_shared_context",
+              "propose_routing_update",
+              "propose_goal",
+              "update_work_requests",
+            ].includes(tool.name)
               ? "object"
               : "string",
           );
@@ -518,6 +524,7 @@ describe("MCP tool catalog", () => {
       "propose_subscription",
       "schedule_followup",
       "resolve_turn",
+      "update_work_requests",
       "watch_github_pr",
     ]) {
       expect(isToolAllowedForRole("coordinator", name)).toBe(true);

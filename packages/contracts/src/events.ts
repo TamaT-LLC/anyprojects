@@ -424,6 +424,19 @@ export type PullRequestCreatedEvent = DomainEventBase<
   }
 >;
 
+export type PullRequestMergedEvent = DomainEventBase<
+  "PullRequestMerged",
+  { readonly pr: PullRequestInfo }
+>;
+export type WorkRequestUpsertedEvent = DomainEventBase<
+  "WorkRequestUpserted",
+  { readonly workRequest: import("./domain.js").WorkRequest }
+>;
+export type CoordinatorPromptIntakeUpsertedEvent = DomainEventBase<
+  "CoordinatorPromptIntakeUpserted",
+  { readonly intake: import("./domain.js").CoordinatorPromptIntake }
+>;
+
 export type TaskUpsertedEvent = DomainEventBase<
   "TaskUpserted",
   {
@@ -1033,6 +1046,9 @@ export type DomainEvent =
   | WorktreeRemovedEvent
   | ConflictsUpdatedEvent
   | PullRequestCreatedEvent
+  | WorkRequestUpsertedEvent
+  | CoordinatorPromptIntakeUpsertedEvent
+  | PullRequestMergedEvent
   | TaskUpsertedEvent
   | WorkerFinishedEvent
   | WorkerCheckpointRecordedEvent

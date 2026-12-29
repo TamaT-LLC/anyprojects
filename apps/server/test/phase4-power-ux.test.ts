@@ -31,7 +31,7 @@ async function forkArenaViaBridge(path: string, token: string, args: Record<stri
     id: 1,
     token,
     method: "tools/call",
-    params: { name: "fork_arena", arguments: args },
+    params: { name: "fork_arena", arguments: { newWorkRequestTitle: args["taskTitle"], ...args } },
   });
   const result = response.result as
     | { structuredContent?: { arenaGroupId: string; deduplicated?: boolean }; isError?: boolean }

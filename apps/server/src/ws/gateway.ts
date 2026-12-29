@@ -530,7 +530,14 @@ function validateClientCommandPayloadFields(payload: ClientCommandPayload): void
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid feedback target");
       break;
+    case "CloseWorkRequest":
+    case "ReopenWorkRequest":
+      if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.workRequestId))
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid work request");
+      break;
     case "SendPrompt":
+      if (payload.targetWorkRequestId != null && !isNonEmptyString(payload.targetWorkRequestId))
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid targetWorkRequestId");
       if (payload.surfaceSubmission === undefined) break;
       if (
         !isNonEmptyString(payload.projectId) ||
@@ -3090,6 +3097,8 @@ export class WsGateway {
             result.state.threads[op.chip.workerThreadId]?.projectId ??
             defaultProjectId
           );
+        case "workRequest.upserted":
+          return op.workRequest.projectId;
         case "task.upserted":
           return op.task.projectId;
         case "arena.upserted":
@@ -4988,6 +4997,9 @@ export class WsGateway {
         commandId,
         code,
         message,
+        ...(err instanceof OrchestratorError && Array.isArray(err.details?.["closeBlockers"])
+          ? { closeBlockers: err.details["closeBlockers"] }
+          : {}),
       });
     }
   }

@@ -36,6 +36,7 @@ import {
   selectRepository,
   threadRepository,
 } from "../orchestrator/state-machine.js";
+import { workRequestChanges } from "../orchestrator/work-request-view.js";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
@@ -331,9 +332,19 @@ export function normalizeClientCommand(
       };
     }
 
+    case "CloseWorkRequest":
+    case "ReopenWorkRequest":
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        workRequestId: payload.workRequestId,
+      };
     case "SendPrompt": {
       return {
         type: "SendPrompt",
+        ...(payload.targetWorkRequestId !== undefined
+          ? { targetWorkRequestId: payload.targetWorkRequestId }
+          : {}),
         ...(payload.surfaceSubmission ? { surfaceSubmission: payload.surfaceSubmission } : {}),
         projectId: payload.projectId,
         threadId: payload.threadId,
@@ -632,6 +643,9 @@ export function normalizeClientCommand(
         type: "ArchiveWorkers",
         projectId: payload.projectId,
         threadIds: payload.threadIds,
+        ...(payload.taskOutcome !== undefined
+          ? { taskOutcome: payload.taskOutcome, trustLevel: "trusted" as const }
+          : {}),
       };
     }
 
@@ -1523,6 +1537,9 @@ export class CommandQueue {
           }
           break;
         }
+        case "WorkRequestUpserted":
+        case "CoordinatorPromptIntakeUpserted":
+        case "PullRequestMerged":
         case "TaskUpserted":
         case "ArenaStarted":
         case "ChatLeft":
@@ -2292,7 +2309,12 @@ export class CommandQueue {
         : undefined;
 
     try {
-      return this.eventSink.commit({
+      const workRequestOps = workRequestChanges(
+        this.state,
+        decision.nextState,
+        decisionCommand.projectId,
+      );
+      const committed = this.eventSink.commit({
         commandId,
         commandType: decisionCommand.type,
         projectId: decisionCommand.projectId,
@@ -2301,6 +2323,9 @@ export class CommandQueue {
         now: ts,
         ...(effectiveBeforeCommitHook ? { beforeCommitHook: effectiveBeforeCommitHook } : {}),
       });
+      return committed.duplicate || !workRequestOps.length
+        ? committed
+        : { ...committed, ops: [...committed.ops, ...workRequestOps] };
     } catch (err) {
       rollbackValidator?.();
       throw err;

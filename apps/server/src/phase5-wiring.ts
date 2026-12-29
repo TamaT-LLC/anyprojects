@@ -373,6 +373,7 @@ function expectedSubscriptionState(subscription: {
 /** Creates the SubscriptionRunner record callbacks wired to `CommandQueue`. */
 export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
   readonly recordTrigger: (input: {
+    readonly prMerged?: true;
     readonly subscription: {
       readonly id: string;
       readonly projectId: string;
@@ -383,6 +384,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
     readonly cursorStateJson: string | null;
   }) => Promise<void>;
   readonly recordPollState: (input: {
+    readonly prMerged?: true;
     readonly subscription: {
       readonly id: string;
       readonly projectId: string;
@@ -394,7 +396,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
   }) => Promise<void>;
 } {
   return {
-    recordTrigger: async ({ subscription, trigger, cursorStateJson }) => {
+    recordTrigger: async ({ prMerged, subscription, trigger, cursorStateJson }) => {
       const coordinator = commandQueue.getCoordinatorThreadForProject(subscription.projectId);
       if (!coordinator) {
         throw new OrchestratorError(
@@ -411,11 +413,12 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           coordinatorThreadId: coordinator.id,
           inboxItemId: ulid(),
           cursorStateJson,
+          ...(prMerged ? { prMerged } : {}),
           ...expectedSubscriptionState(subscription),
         },
       });
     },
-    recordPollState: async ({ subscription, cursorStateJson, lastError }) => {
+    recordPollState: async ({ prMerged, subscription, cursorStateJson, lastError }) => {
       await commandQueue.enqueue({
         source: "runtime",
         command: {
@@ -424,6 +427,7 @@ export function buildSubscriptionRunnerCallbacks(commandQueue: CommandQueue): {
           subscriptionId: subscription.id,
           ...(cursorStateJson !== undefined ? { cursorStateJson } : {}),
           lastError,
+          ...(prMerged ? { prMerged } : {}),
           ...expectedSubscriptionState(subscription),
         },
       });

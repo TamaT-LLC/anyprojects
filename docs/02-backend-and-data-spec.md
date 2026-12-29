@@ -633,6 +633,25 @@ DB v24 は `turns` にも、ターンを動かした経路として `execution_e
 軽作業用の `chore` は `slot` の値として記録し、`implement` と `implement_hard` の実績には含めない。
 UI の調整は `visual`、性能改善は `perf` として集計する。`perf` で実装用のプロファイルに切り替わった場合も、実績のスロットは `perf` のままにする。
 
+#### Project の依頼と人間の発話
+
+スキーマ v28 では `work_requests`（主キー `id`）と `coordinator_prompt_intakes`（主キー `user_message_id`）に `project_id` と `data_json` を保存する。両表に Project の索引を置く。v1 の `WorkRequestUpserted` と `CoordinatorPromptIntakeUpserted` を元の操作と同じトランザクションで確定する。既存イベントの変換は不要。人間が Coordinator に `SendPrompt` を送ると、ターンと発話の ID を記録する。`targetWorkRequestId` があれば、その依頼に紐付け、必要に応じて再開し、返信待ちを解除する。指定がない発話は紐付けまたは `chat_only` の確定まで `unrouted` とする。背景通知の受付行は作らない。
+
+各依頼はタイトル、起点と報告の参照、Worker・計画・Arena の ID、待機条件、残作業（`next`）、版、時刻を持つ。タイトルと null 以外の残作業は各 1〜160 文字の 1 行に収める。完了は `closure` のみに記録し、時刻、主体、任意の要約、直近の人間の発話 ID を保存する。PR 待ちは購読 ID と実行世代の両方を追う。同一リポジトリ・同一番号の PR を再監視すると、その PR を待つ開いている全依頼の世代を付け替える。
+
+Project スナップショットは ID 別の `workRequests` を含む。関連する事実の変化も `workRequest.upserted` 差分で届ける。どちらもサーバーが同じ事実から `derivedStatus`、`statusReason`、`subStatus`、`canClose`、`closeBlockers`、`closedSinceLastUserPrompt` を導出する。上から最初に該当した行を採用する。
+
+| 状態 | 条件 |
+| --- | --- |
+| `closed` | 終了記録がある。 |
+| `waiting_on_user` | 承認、作業を止めている判断、Compare の選択、返信、停止した Worker への対応が必要。Coordinator が失敗・中断し、自動で進む手段がないときは `stopped`。 |
+| `running` | 関連作業、検証、計画ノード、Coordinator ターンが稼働中、または Coordinator を起こす未配達通知がある。 |
+| `waiting` | PR 監視、Worker の空き待ち、リマインダー、次の手順のいずれかを待つ。 |
+
+両者とも、稼働中・キュー待ちの作業、検証、有効な監視、未決の権限要求・特権操作・入力要求・判断、稼働中・未選択の Arena がある間は閉じられない。`canClose` は人間の操作可否を表す。Coordinator はさらに `next` を消す必要がある。local と full のクライアントは `projectId` と `workRequestId` を指定して `CloseWorkRequest` または `ReopenWorkRequest` を送れる。supervisor には許可しない。手動終了時は残作業を保持する。終了を拒否した場合は具体的な `closeBlockers` を返す。
+
+有効な世代の GitHub 単発監視で `MERGED` を観測すると、状態変更の通知を無効にしていても、同じ Project で PR URL が一致する Worker に `PullRequestMerged` v1 を記録する。アーカイブ時にこの事実または信頼済みの明示結果を使って Task をマージ済みにする。ローカルブランチの保持は引き続きローカルの採用状況で判定する。
+
 ### 3.2 `journal.db`（進行中ストリームの一時退避）
 
 ```sql

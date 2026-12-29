@@ -102,13 +102,13 @@ Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base
 
 | Tool | Main arguments | Behavior and result |
 | :--- | :--- | :--- |
-| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace? }` | Deduplicate by request including target, launch or enqueue and return `workerThreadId`, `taskId`, `repoId` and `status`. Await human approval for `untrusted`. |
-| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId? }` | Compare from one base in one selected repository. Await human approval for `untrusted`. |
+| `spawn_worker` | `{ taskTitle, prompt, role?, workClass?, workClassReason?, targetPaths?, profile?, reviewOf?, retryOf?, baseBranch?, repoId?, workspace?, workRequestId?, newWorkRequestTitle? }` | Deduplicate by request including target, launch or enqueue and return `workerThreadId`, `taskId`, `repoId` and `status`. Await human approval for `untrusted`. |
+| `fork_arena` | `{ taskTitle, prompt, engines: string[], baseBranch?, repoId?, workRequestId?, newWorkRequestTitle? }` | Compare from one base in one selected repository. Await human approval for `untrusted`. |
 | `list_workers` | `{ statusFilter? }` | Return connections and each Worker's target, status, `revision`, latest progress summary and conflict flag. |
 | `inspect_worker` | `{ workerThreadId, includeDiffStat?: boolean }` | Return Worker target and results including registered `MediaArtifact` metadata summaries without binaries. Fetch diffs only when the repository is connected. |
 | `steer_worker` | `{ workerThreadId, feedbackPrompt }` | Submit follow-up turns to completed, questioning or blocked Workers. |
 | `cancel_worker` | `{ workerThreadId, reason }` | Cancel the selected Worker's active turn. |
-| `archive_worker` | `{ workerThreadId?, allCompleted? }` | Archive inactive completed individual Workers, clear conflicts, synchronize linked tasks (`merged` only for adopted work, otherwise `cancelled`) and execute `REMOVE_WORKTREE`. `allCompleted: true` covers only completed adopted, readOnly or Worktree-free Workers and skips unmerged Worktrees. Explicitly archiving unadopted Workers retains `ap/*` branches. Deny on `untrusted` turns. |
+| `archive_worker` | `{ workerThreadId?, allCompleted?, taskOutcome? }` | Archive inactive Workers and clear conflicts. Only a trusted caller targeting one writable Worker can specify `taskOutcome: "merged"` after confirming a PR merge. Mark adopted or confirmed work as `merged` and other unfinished Tasks as `cancelled`. Keep unadopted writable branches. Bulk mode still skips unadopted writable worktrees. Reject untrusted calls. |
 | `git_summary` | `{ repoId?, refRange?, maxCommits? }` | Safely return read-only `git log --oneline` and interbranch `diff --stat` without granting Coordinator Bash. |
 | `read_repo_file` | `{ repoId?, path, ref?, startLine?, endLine? }` | Read text from the assigned workspace or a regular Git blob. Return `{ repoId, path, ref, resolvedCommitSha, blobOid, startLine, endLine, totalLines, truncated, content }`. Inclusive lines start at 1. Limit each response to 800 lines and 131072 UTF-8 bytes. |
 | `git_diff` | `{ repoId?, baseRef, targetRef?, path?, statOnly?, maxBytes? }` | Return read-only diffs between two refs, commits or checkpoints. Reject option injection and path traversal and truncate at `maxBytes`. |
@@ -125,7 +125,9 @@ Coordinator prompts and `list_workers` expose IDs, paths, primary flags and base
 | `propose_subscription` | `{ action, subscriptionId?, kind?, name?, config?, promptTemplate?, cooldownMs?, summary? }` | Propose create, update, disable or delete. Cron defaults to onlyWhenChanged. |
 | `propose_goal` | `{ sections, expectedVersion?, summary? }` | Propose 1–12 sections. Approval checks the goal version and replaces the snapshot. |
 | `schedule_followup` | `{ action, targetThreadId?, delayMinutes?, remindAt?, note? }` | Schedule or cancel one reminder for the caller or an eligible Worker within seven days. |
-| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel? }` | Watch one PR on the server and wake the Coordinator once when a condition is met. Return `{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }`. `cancel: true` stops the active watch and returns `cancelled` or `not_watching` as `status`. Denied on `untrusted` turns. |
+| `submit_plan` | `{ title, goal, nodesJson, workRequestId?, newWorkRequestTitle?, … }` | Link the execution plan and its Workers to the request and ask for approval. |
+| `update_work_requests` | `{ updates: [{ action, workRequestId?, userMessageId?, title?, next?, awaitReply?, summary? }] }` | Apply 1–32 changes atomically in order. Only a trusted Coordinator may call this tool. |
+| `watch_github_pr` | `{ prNumber, repo?, repoId?, headSha?, watchChecks?, watchReviewsAndComments?, watchStateChange?, pollIntervalSeconds?, expiresInMinutes?, cancel?, workRequestId?, newWorkRequestTitle? }` | Watch one PR on the server and wake the Coordinator once when a condition is met. Return `{ status: "watching", subscriptionId, repo, prNumber, replaced, pollIntervalSeconds, expiresAt }`. `cancel: true` stops the active watch and returns `cancelled` or `not_watching` as `status`. Denied on `untrusted` turns. |
 
 The `role` of `spawn_worker` is `implement` (default), `review`, `explore` or `chore`. Use `chore` for light errands that run commands, such as `gh` lookups, log checks and cleanup. It is not read-only and follows the same tools and permission rules as implementation Workers. It always resolves to the `chore` slot (`slotReason: "role:chore"`) and is never promoted to `implement_hard`, even when `targetPaths` match a high-risk path or the task is a retry. Only `implement` accepts a `workClass` other than `standard`. Every preset tries `chore-grok-fast`, `chore-codex-low`, `chore-claude-low` and `chore-agy` in that order.
 
@@ -148,6 +150,12 @@ With `role: "implement"`, give a one-line `workClassReason` when setting `workCl
 * Trust boundary: only configs that satisfy `isValidGithubPrOneShotWatch` are `trusted`. Ordinary `github_pr` subscriptions stay `untrusted`. The query asks GitHub for counts and states only. The notification contains the validated `owner/repo`, the PR number, a constructed URL, fixed enum values and counts.
 
 Coordinator tools that modify Shared Context check the grant and the current turn. An untrusted Subscription does not block later trusted user turns. Worker proposals retain the thread’s untrusted history (`INV-EVD-004`) in their Inbox notifications.
+
+#### Routing work within a Project
+
+Linked work tools return the resolved `workRequestId` for subsequent calls. Resolve each tool call separately, including turns that combine a human prompt with notifications. Use one explicit `workRequestId` or `newWorkRequestTitle` first. Otherwise inherit from `reviewOf`, `retryOf`, the Worker targeted by `steer_worker` or an existing watch of the same PR. Next use the prompt’s explicit reply target. Only when no request is open and the turn has one unrouted human prompt may the server create a request automatically. Ambiguity, conflicting explicit arguments and conflicts with Worker lineage return open candidates without launching work. A legacy direct call with no prompt history and no ledger creates no request.
+
+In `update_work_requests`, use `create` with a title or `update` with an ID. Either can link an unrouted `userMessageId`. Use `chat_only` to classify a message without creating a request. Set `next` to a single line or clear it with null. Set `awaitReply` to true or a note and clear it with false or null. Use `close` with a summary and `reopen` with an ID. The Coordinator preamble includes `[Active Work Requests]` with up to eight open requests (ID, title, derived status and next step), unrouted message IDs and the reply target.
 
 ### 2.3 Worker tools
 

@@ -1114,6 +1114,7 @@ describe("MCP spawn_worker deterministic routing integration & event replay", ()
       params: {
         name: "spawn_worker",
         arguments: {
+          newWorkRequestTitle: "Approved Detached Review",
           taskTitle: "Approved Detached Review",
           prompt: "Verify detached worktree",
           role: "review",

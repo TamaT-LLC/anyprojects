@@ -188,9 +188,46 @@ export interface CreateThreadCommand {
   readonly baseBranch?: string | null;
 }
 
+export interface WorkRequestTarget {
+  readonly workRequestId?: string;
+  readonly newWorkRequestTitle?: string;
+}
+
+export interface WorkRequestUpdate {
+  readonly action: "create" | "update" | "chat_only" | "close" | "reopen";
+  readonly workRequestId?: string;
+  readonly userMessageId?: string;
+  readonly title?: string;
+  readonly next?: string | null;
+  readonly awaitReply?: boolean | string | null;
+  readonly summary?: string;
+}
+
+export interface UpdateWorkRequestsCommand {
+  readonly type: "UpdateWorkRequests";
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly coordinatorTurnId: string;
+  readonly trustLevel: TrustLevel;
+  readonly updates: readonly WorkRequestUpdate[];
+}
+
+export interface CloseWorkRequestCommand {
+  readonly type: "CloseWorkRequest";
+  readonly projectId: string;
+  readonly workRequestId: string;
+}
+
+export interface ReopenWorkRequestCommand {
+  readonly type: "ReopenWorkRequest";
+  readonly projectId: string;
+  readonly workRequestId: string;
+}
+
 export interface SendPromptCommand {
   readonly backgroundSources?: import("./domain.js").TurnAttention["backgroundSources"];
   readonly type: "SendPrompt";
+  readonly targetWorkRequestId?: string | null;
   readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
   readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
   readonly projectId: string;
@@ -302,6 +339,8 @@ export interface RecordToolCallUpdatedCommand {
 
 export interface ArchiveWorkersCommand {
   readonly type: "ArchiveWorkers";
+  readonly taskOutcome?: "merged";
+  readonly trustLevel?: TrustLevel;
   readonly projectId: string;
   readonly threadIds: readonly string[];
 }
@@ -598,7 +637,7 @@ export interface PauseAutonomousLoopCommand {
   readonly reason: string;
 }
 
-export interface SpawnWorkerFromMcpCommand {
+export interface SpawnWorkerFromMcpCommand extends WorkRequestTarget {
   readonly additionalWriteRepoIds?: readonly string[];
   readonly type: "SpawnWorkerFromMcp";
   readonly repoId?: string | null;
@@ -727,7 +766,8 @@ export interface ForkThreadCommand {
   readonly taskId?: string;
 }
 
-export interface StartArenaCommand {
+export interface StartArenaCommand extends WorkRequestTarget {
+  readonly coordinatorTurnId?: string;
   readonly type: "StartArena";
   readonly permissionMode?: PermissionMode | null;
   readonly repoId?: string | null;
@@ -874,7 +914,8 @@ export interface BatchResolvePermissionsCommand {
   readonly decision: PermissionDecision;
 }
 
-export interface CreateSubscriptionCommand {
+export interface CreateSubscriptionCommand extends WorkRequestTarget {
+  readonly coordinatorTurnId?: string;
   readonly type: "CreateSubscription";
   readonly projectId: string;
   readonly subscriptionId: string;
@@ -883,7 +924,8 @@ export interface CreateSubscriptionCommand {
   readonly enabled: boolean;
 }
 
-export interface UpdateSubscriptionCommand {
+export interface UpdateSubscriptionCommand extends WorkRequestTarget {
+  readonly coordinatorTurnId?: string;
   readonly type: "UpdateSubscription";
   readonly projectId: string;
   readonly subscriptionId: string;
@@ -901,6 +943,7 @@ export interface DeleteSubscriptionCommand {
 
 /** Watcher-internal: an external event fired; enqueues an inbox item for the Coordinator. */
 export interface RecordSubscriptionTriggerCommand {
+  readonly prMerged?: true;
   readonly type: "RecordSubscriptionTrigger";
   readonly projectId: string;
   readonly trigger: SubscriptionTriggerPayload;
@@ -916,6 +959,7 @@ export interface RecordSubscriptionTriggerCommand {
 
 /** Watcher-internal: persist cursor progress and/or the last poll error without a trigger. */
 export interface RecordSubscriptionPollStateCommand {
+  readonly prMerged?: true;
   readonly type: "RecordSubscriptionPollState";
   readonly projectId: string;
   readonly subscriptionId: string;
@@ -1062,6 +1106,7 @@ export interface RecordReviewVerdictCommand {
 
 export interface SteerWorkerCommand {
   readonly type: "SteerWorker";
+  readonly coordinatorTurnId?: string;
   readonly projectId: string;
   readonly workerThreadId: string;
   readonly turnId: string;
@@ -1084,7 +1129,8 @@ export interface ExecutionPlanNodeInput {
   readonly reproCommandIds?: readonly string[];
 }
 
-export interface SubmitExecutionPlanCommand {
+export interface SubmitExecutionPlanCommand extends WorkRequestTarget {
+  readonly coordinatorTurnId?: string;
   readonly type: "SubmitExecutionPlan";
   readonly projectId: string;
   readonly planId: string;
@@ -1366,6 +1412,9 @@ export type Command =
   | RecordToolCallStartedCommand
   | RecordToolCallUpdatedCommand
   | RecordToolCallCompletedCommand
+  | CloseWorkRequestCommand
+  | ReopenWorkRequestCommand
+  | UpdateWorkRequestsCommand
   | ArchiveWorkersCommand
   | RequestPermissionCommand
   | ResolvePermissionCommand
@@ -1512,6 +1561,7 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "SendPrompt";
+      readonly targetWorkRequestId?: string | null;
       readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
       readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
       readonly projectId: string;
@@ -1644,7 +1694,9 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly arenaGroupId: string;
     }
-  | ArchiveWorkersCommand
+  | CloseWorkRequestCommand
+  | ReopenWorkRequestCommand
+  | Omit<ArchiveWorkersCommand, "trustLevel">
   | {
       readonly type: "ScheduleReminder";
       readonly projectId: string;

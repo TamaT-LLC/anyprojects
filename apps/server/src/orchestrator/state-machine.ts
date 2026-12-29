@@ -122,6 +122,7 @@ import {
   type WorkerWorkClass,
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
+import { OrchestratorError } from "./errors.js";
 import {
   buildAdoptDecisionForVerification,
   buildBlockingScope,
@@ -171,6 +172,7 @@ import {
   isRecommendationSuppressedByDecisions,
   parseRoutingRecommendationMetadata,
 } from "./routing-recommendations.js";
+import { upsertWorkRequest, workRequestEvents } from "./work-requests.js";
 
 function isApplyRoutingOption(option: DecisionOption): boolean {
   return (
@@ -284,6 +286,10 @@ export interface OrchestratorState {
   readonly conflicts: Readonly<Record<string, readonly ThreadConflictInfo[]>>;
   readonly prs: Readonly<Record<string, readonly PullRequestInfo[]>>;
   readonly nextOrdinalByThread: Readonly<Record<string, number>>;
+  readonly workRequests: Readonly<Record<string, import("@anyprojects/contracts").WorkRequest>>;
+  readonly promptIntakes: Readonly<
+    Record<string, import("@anyprojects/contracts").CoordinatorPromptIntake>
+  >;
   readonly tasks: Readonly<Record<string, TaskItem>>;
   readonly sharedContextByProject: Readonly<Record<string, SharedContextState>>;
   readonly inboxItems: Readonly<Record<string, CoordinatorInboxItem>>;
@@ -320,39 +326,7 @@ export interface DecisionResult {
   readonly nextState: OrchestratorState;
 }
 
-export type OrchestratorErrorCode =
-  | "INVALID_INPUT"
-  | "NOT_FOUND"
-  | "ALREADY_EXISTS"
-  | "INVALID_TURN_TRANSITION"
-  | "INVALID_STATE"
-  | "THREAD_BUSY"
-  | "FORBIDDEN"
-  | "VERSION_CONFLICT"
-  | "INVALID_PROFILE"
-  | "NO_ROUTE"
-  | "NO_INDEPENDENT_REVIEWER"
-  | "STALE_REVIEW_AUTHOR_HISTORY"
-  | "ESCALATION_EXHAUSTED"
-  | "REPAIR_DECISION_PENDING";
-
-export class OrchestratorError extends Error {
-  readonly code: OrchestratorErrorCode;
-  readonly details?: Readonly<Record<string, unknown>>;
-
-  constructor(
-    code: OrchestratorErrorCode,
-    message: string,
-    details?: Readonly<Record<string, unknown>>,
-  ) {
-    super(message);
-    this.name = "OrchestratorError";
-    this.code = code;
-    if (details !== undefined) {
-      this.details = details;
-    }
-  }
-}
+export { OrchestratorError, type OrchestratorErrorCode } from "./errors.js";
 
 /** 未指定は既定、null は Git なし。明示された ID を別の接続先に読み替えない。 */
 export function selectRepository(
@@ -1072,6 +1046,8 @@ export function createEmptyOrchestratorState(): OrchestratorState {
     conflicts: {},
     prs: {},
     nextOrdinalByThread: {},
+    workRequests: {},
+    promptIntakes: {},
     tasks: {},
     sharedContextByProject: {},
     inboxItems: {},
@@ -1497,6 +1473,37 @@ export function validateSubscriptionConfig(config: SubscriptionConfig): void {
     default: {
       const unknownSource: never = config;
       fail(`unknown source ${String((unknownSource as { source?: unknown }).source)}`);
+    }
+  }
+}
+
+function recordObservedMerge(
+  state: OrchestratorState,
+  subscription: SubscriptionRecord,
+  ctx: DecisionContext,
+  events: DomainEvent[],
+) {
+  const { config, projectId } = subscription;
+  const watch = getGithubPrOneShotWatch(config);
+  if (!watch || config.source !== "github_pr") return;
+  const url = `https://github.com/${config.repo}/pull/${watch.prNumber}`.toLowerCase();
+  for (const [threadId, prs] of Object.entries(state.prs)) {
+    const thread = state.threads[threadId];
+    if (thread?.projectId !== projectId || thread.role !== "worker") continue;
+    for (const pr of prs) {
+      if (pr.mergedAt !== undefined || pr.prUrl.replace(/\/$/, "").toLowerCase() !== url) continue;
+      events.push({
+        eventId: ctx.nextId(),
+        projectId,
+        repoId: pr.repoId,
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        eventType: "PullRequestMerged",
+        eventVersion: 1,
+        commandId: ctx.commandId,
+        createdAt: ctx.now,
+        payload: { pr: { ...pr, mergedAt: ctx.now } },
+      });
     }
   }
 }
@@ -2272,6 +2279,7 @@ function applyEventsToState(
   let prsCloned = false;
   let nextOrdinalByThread = state.nextOrdinalByThread;
   let nextOrdinalCloned = false;
+  let { workRequests, promptIntakes } = state;
   let tasks = state.tasks;
   let tasksCloned = false;
   let sharedContextByProject = state.sharedContextByProject;
@@ -3801,6 +3809,19 @@ function applyEventsToState(
         break;
       }
 
+      case "WorkRequestUpserted": {
+        const { workRequest } = event.payload;
+        workRequests = { ...workRequests, [workRequest.id]: workRequest };
+        changed = true;
+        break;
+      }
+      case "CoordinatorPromptIntakeUpserted": {
+        const { intake } = event.payload;
+        promptIntakes = { ...promptIntakes, [intake.userMessageId]: intake };
+        changed = true;
+        break;
+      }
+      case "PullRequestMerged":
       case "PullRequestCreated": {
         const { pr } = event.payload;
         const existingList = prs[pr.threadId] ?? [];
@@ -4541,6 +4562,8 @@ function applyEventsToState(
     prs,
     nextOrdinalByThread,
     tasks,
+    workRequests,
+    promptIntakes,
     sharedContextByProject,
     inboxItems,
     autonomousTurnsSinceUserByProject,
@@ -6474,6 +6497,16 @@ function spawnPlanNodeWorker(
     },
   );
 
+  for (const request of Object.values(workingState.workRequests)) {
+    if (
+      request.projectId === projectId &&
+      request.planIds.includes(plan.id) &&
+      !request.threadIds.includes(workerThreadId)
+    )
+      spawnedEvents.push(
+        upsertWorkRequest(ctx, { ...request, threadIds: [...request.threadIds, workerThreadId] }),
+      );
+  }
   events.push(...spawnedEvents);
   return applyEventsToState(workingState, spawnedEvents);
 }
@@ -8129,7 +8162,30 @@ export function decide(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
-  return finalizeTurnAttention(state, decideCommand(state, command, ctx));
+  const result = finalizeTurnAttention(state, decideCommand(state, command, ctx));
+  if (!result.events.length) return result;
+  switch (command.type) {
+    case "CompleteMessage":
+    case "SendPrompt":
+    case "SpawnWorkerFromMcp":
+    case "StartArena":
+    case "SteerWorker":
+    case "SubmitExecutionPlan":
+    case "DeliverInboxBatch":
+    case "CreateSubscription":
+    case "UpdateSubscription": {
+      const extra = workRequestEvents(result.nextState, command, ctx);
+      return extra.length
+        ? {
+            ...result,
+            events: [...result.events, ...extra],
+            nextState: applyEventsToState(result.nextState, extra),
+          }
+        : result;
+    }
+    default:
+      return result;
+  }
 }
 function decideCommand(
   state: OrchestratorState,
@@ -8177,6 +8233,10 @@ function decideCommand(
     throw new OrchestratorError("INVALID_STATE", "Restore this item before continuing.");
 
   switch (command.type) {
+    case "CloseWorkRequest":
+    case "ReopenWorkRequest":
+    case "UpdateWorkRequests":
+      return finalizeDecision(state, workRequestEvents(state, command, ctx), outboxEffects);
     case "StartChat": {
       const { projectId, threadId, turnId, userMessageId, engine } = command;
       if (
@@ -9483,6 +9543,18 @@ function decideCommand(
             `Worker thread ${workerId} not found in project ${command.projectId}`,
           );
         }
+        if (
+          command.taskOutcome !== undefined &&
+          (command.taskOutcome !== "merged" ||
+            command.trustLevel !== "trusted" ||
+            worker.readOnly ||
+            uniqueIds.length !== 1)
+        ) {
+          throw new OrchestratorError(
+            "FORBIDDEN",
+            "A merged outcome requires one writable Worker and a trusted caller",
+          );
+        }
         if (worker.status === "archived") {
           continue;
         }
@@ -9540,9 +9612,13 @@ function decideCommand(
         const adopted = isWorkerThreadAdopted(state, command.projectId, worker);
 
         // Sync linked Task status (schema supports 'queued'|'in_progress'|'review'|'merged'|'cancelled').
-        // Only mark "merged" when the worker's output was actually adopted; otherwise cancel.
+        // リモートの成果とローカルブランチの破棄可否は独立。追加コミットを失わない。
+        const merged =
+          adopted ||
+          command.taskOutcome === "merged" ||
+          state.prs[worker.id]?.some((pr) => pr.mergedAt !== undefined);
         const task = findAssignedTask(state, command.projectId, worker.id);
-        if (task && task.status !== "merged" && task.status !== "cancelled") {
+        if (task && task.status !== "merged" && (merged || task.status !== "cancelled")) {
           events.push({
             eventId: ctx.nextId(),
             projectId: command.projectId,
@@ -9556,7 +9632,7 @@ function decideCommand(
             payload: {
               task: {
                 ...task,
-                status: adopted ? "merged" : "cancelled",
+                status: merged ? "merged" : "cancelled",
                 updatedAt: ctx.now,
               },
             },
@@ -14997,6 +15073,7 @@ function decideCommand(
       }
       // Trust is resolved from the stored config, never from the watcher payload: recurring
       // github_pr / github_ci / slack are ALWAYS untrusted; a trigger may only downgrade.
+      if (command.prMerged) recordObservedMerge(state, existing, ctx, events);
       const sourceTrust = resolveSubscriptionConfigTrustLevel(existing.config);
       const trustLevel: TrustLevel =
         sourceTrust === "untrusted" || trigger.trustLevel === "untrusted" ? "untrusted" : "trusted";
@@ -15110,6 +15187,7 @@ function decideCommand(
       ) {
         return finalizeDecision(state, events, outboxEffects);
       }
+      if (command.prMerged) recordObservedMerge(state, existing, ctx, events);
       const nextCursor =
         command.cursorStateJson !== undefined ? command.cursorStateJson : existing.cursorStateJson;
       if (nextCursor === existing.cursorStateJson && command.lastError === existing.lastError) {

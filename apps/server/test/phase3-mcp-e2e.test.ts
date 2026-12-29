@@ -1443,6 +1443,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     );
     const spawn = async (prompt: string, role = "implement") => {
       const result = await coordBridge.callTool("spawn_worker", {
+        newWorkRequestTitle: prompt,
         taskTitle: prompt,
         prompt,
         role,
@@ -2778,6 +2779,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       (await untrustedBridge.callTool(guide, { phase: "assess" })).payload["playbook"],
     ).toContain("Phase 0");
     const untrustedSpawn = await untrustedBridge.callTool("spawn_worker", {
+      newWorkRequestTitle: "Untrusted Webhook Worker",
       taskTitle: "Untrusted Webhook Worker",
       prompt: "Run from external event",
     });

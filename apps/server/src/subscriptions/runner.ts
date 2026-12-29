@@ -62,12 +62,14 @@ export interface SubscriptionRunnerDeps {
   getSubscription(subscriptionId: string): SubscriptionRecord | null;
   /** Dispatches `RecordSubscriptionTrigger`; `cursorStateJson` is the cursor after this event. */
   recordTrigger(input: {
+    readonly prMerged?: true;
     readonly subscription: SubscriptionRecord;
     readonly trigger: SubscriptionTriggerPayload;
     readonly cursorStateJson: string | null;
   }): Promise<void>;
   /** Dispatches `RecordSubscriptionPollState` (errors, and clearing a previous error). */
   recordPollState(input: {
+    readonly prMerged?: true;
     readonly subscription: SubscriptionRecord;
     readonly cursorStateJson?: string | null;
     readonly lastError: string | null;
@@ -504,6 +506,7 @@ export class SubscriptionRunner {
     subscription: SubscriptionRecord,
     lastError: string | null,
     cursorStateJson?: string | null,
+    prMerged = false,
   ): Promise<void> {
     const fresh = this.deps.getSubscription(subscription.id);
     if (fresh && isSuperseded(subscription, fresh)) {
@@ -512,12 +515,13 @@ export class SubscriptionRunner {
     const target = fresh ?? subscription;
     const cursorChanged =
       cursorStateJson !== undefined && cursorStateJson !== target.cursorStateJson;
-    if (target.lastError === lastError && !cursorChanged) {
+    if (!prMerged && target.lastError === lastError && !cursorChanged) {
       return;
     }
     try {
       await this.deps.recordPollState({
         subscription: target,
+        ...(prMerged ? { prMerged: true } : {}),
         ...(cursorChanged ? { cursorStateJson } : {}),
         lastError,
       });
@@ -595,7 +599,7 @@ export class SubscriptionRunner {
       ...(reason !== null ? { firedReason: reason } : {}),
     });
     if (reason === null) {
-      await this.reportState(subscription, error, cursorStateJson);
+      await this.reportState(subscription, error, cursorStateJson, snapshot?.prState === "MERGED");
       return { triggered: 0, error };
     }
     if (!this.canFire()) {
@@ -618,6 +622,7 @@ export class SubscriptionRunner {
         causeKey: `${snapshot?.failedChecks ? "failure" : "pr"}:${config.repo}#${watch.prNumber}`,
       }),
       cursorStateJson,
+      snapshot?.prState === "MERGED",
     );
   }
 
@@ -868,9 +873,15 @@ export class SubscriptionRunner {
     initial: SubscriptionRecord,
     trigger: SubscriptionTriggerPayload,
     cursorStateJson: string | null,
+    prMerged = false,
   ): Promise<PollOutcome> {
     try {
-      await this.deps.recordTrigger({ subscription: initial, trigger, cursorStateJson });
+      await this.deps.recordTrigger({
+        subscription: initial,
+        trigger,
+        cursorStateJson,
+        ...(prMerged ? { prMerged: true } : {}),
+      });
     } catch (err) {
       const latest = this.deps.getSubscription(initial.id);
       if (!latest?.enabled || isSuperseded(initial, latest)) {

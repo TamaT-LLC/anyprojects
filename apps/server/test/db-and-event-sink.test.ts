@@ -171,7 +171,8 @@ describe("MainDb & EventSink", () => {
         now: 2000,
       });
       expect(res2.prevSeq).toBe(1);
-      expect(res2.seq).toBe(4);
+      expect(res2.seq).toBe(5);
+      expect(db.readOrchestratorState().promptIntakes["msg-user-1"]?.status).toBe("unrouted");
 
       const outboxRows = db.listAllOutbox();
       expect(outboxRows).toHaveLength(1);
@@ -227,7 +228,7 @@ describe("MainDb & EventSink", () => {
           ["msg-user-1", "SHOULD_NOT_OVERRIDE_COMPLETED"],
         ]),
       );
-      expect(snapshot.seq).toBe(7);
+      expect(snapshot.seq).toBe(8);
       const asstItem = snapshot.state.items["msg-asst-1"];
       const userItem = snapshot.state.items["msg-user-1"];
       expect(asstItem?.kind === "message" && asstItem.text).toBe("Streaming partial text...");
