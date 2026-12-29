@@ -404,6 +404,15 @@ host.scrollTop=host.scrollHeight
 const pill=room.querySelector("[data-space-thread-id]")
 pill.focus()
 if(pill.getBoundingClientRect().top<bar.getBoundingClientRect().bottom)throw Error("sticky toolbar hides focused pill")
+for(const width of [300,390]){
+ host.style.width=width+"px"
+ if(host.scrollWidth>host.clientWidth)throw Error("floor overflows at "+width)
+ const edge=host.getBoundingClientRect().right
+ for(const el of host.querySelectorAll("[data-space-thread-id],[data-space-booth-id],[data-space-room-button],summary")){
+  const box=el.getBoundingClientRect()
+  if(box.height&&(box.height<44||box.right>edge))throw Error("touch target at "+width)
+ }
+}
 document.body.textContent="focus preserved"
 })
 `;
