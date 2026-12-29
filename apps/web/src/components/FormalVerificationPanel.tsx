@@ -436,7 +436,10 @@ export function FormalVerificationPanel(props: {
                         <div class="fv-row">
                           <For each={m().invariants ?? m().properties}>
                             {(label) => (
-                              <Badge tone="success" class="max-w-full">
+                              <Badge
+                                tone="success"
+                                class="max-w-full shrink whitespace-normal break-words"
+                              >
                                 {label}
                               </Badge>
                             )}

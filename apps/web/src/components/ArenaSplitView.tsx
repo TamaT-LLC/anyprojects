@@ -289,11 +289,11 @@ function CandidateCode(props: {
                   }`}
                 >
                   <span
-                    class={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border text-xs font-bold ${badge().cls}`}
+                    class={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-xs font-bold ${badge().cls}`}
                   >
                     {badge().label}
                   </span>
-                  <span class="truncate">{file.path}</span>
+                  <span class="min-w-0 truncate">{file.path}</span>
                 </button>
               );
             }}

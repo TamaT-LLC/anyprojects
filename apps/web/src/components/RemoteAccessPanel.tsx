@@ -1360,12 +1360,12 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     </dd>
                   </div>
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-(--fg-muted)">{tr("dns name")}</dt>
-                    <dd class="truncate text-(--fg-default)">{ts().dnsName ?? "—"}</dd>
+                    <dt class="shrink-0 text-(--fg-muted)">{tr("dns name")}</dt>
+                    <dd class="min-w-0 truncate text-(--fg-default)">{ts().dnsName ?? "—"}</dd>
                   </div>
                   <div class="flex items-center justify-between gap-2">
-                    <dt class="text-(--fg-muted)">{tr("serve url")}</dt>
-                    <dd class="truncate text-(--accent-fg)">{ts().serveUrl ?? "—"}</dd>
+                    <dt class="shrink-0 text-(--fg-muted)">{tr("serve url")}</dt>
+                    <dd class="min-w-0 truncate text-(--accent-fg)">{ts().serveUrl ?? "—"}</dd>
                   </div>
                   <Show when={ts().error}>
                     {(err) => (
@@ -1537,7 +1537,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                     class="space-y-1 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) px-2.5 py-2"
                   >
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <span class="truncate text-xs font-medium text-(--fg-default)">
+                      <span class="min-w-0 max-w-full truncate text-xs font-medium text-(--fg-default)">
                         {device.deviceName}
                       </span>
                       <div class="flex flex-wrap items-center gap-1">

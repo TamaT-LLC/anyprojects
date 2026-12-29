@@ -391,10 +391,10 @@ function DiffBlobPane(props: {
       class="space-y-1.5 rounded-lg border border-(--border-subtle) bg-(--bg-canvas) p-2"
     >
       <div class="flex items-center justify-between gap-2 text-xs font-mono">
-        <span class="font-semibold uppercase tracking-wider text-(--fg-muted)">
+        <span class="shrink-0 whitespace-nowrap font-semibold uppercase tracking-wider text-(--fg-muted)">
           {tr(props.label)}
         </span>
-        <span class="truncate text-(--fg-default)" title={props.path}>
+        <span class="min-w-0 truncate text-(--fg-default)" title={props.path}>
           {props.path}
         </span>
       </div>

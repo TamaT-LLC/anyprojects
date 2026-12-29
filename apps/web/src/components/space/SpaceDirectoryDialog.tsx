@@ -260,7 +260,9 @@ export function SpaceDirectoryDialog(
                               >
                                 <span class="grid min-w-0 text-left">
                                   <span class="flex min-w-0 flex-wrap items-center gap-1.5">
-                                    <span class="truncate font-medium">{r().title}</span>
+                                    <span class="min-w-0 max-w-full truncate font-medium">
+                                      {r().title}
+                                    </span>
                                     <Show when={r().label}>
                                       <Badge
                                         class="shrink-0"

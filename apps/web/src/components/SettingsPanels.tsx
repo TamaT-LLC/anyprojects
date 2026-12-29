@@ -1139,12 +1139,14 @@ export function SettingsTelemetrySections(props: {
 
               <div class="mt-2.5 space-y-1">
                 <div class="flex items-center justify-between gap-2">
-                  <span>{tr("endpoint")}</span>
-                  <span class="truncate">{props.wsUrl}</span>
+                  <span class="shrink-0">{tr("endpoint")}</span>
+                  <span class="min-w-0 truncate">{props.wsUrl}</span>
                 </div>
                 <div class="flex items-center justify-between gap-2">
-                  <span>{tr("epoch")}</span>
-                  <span class="truncate">{props.epoch ? props.epoch.slice(0, 12) : "—"}</span>
+                  <span class="shrink-0">{tr("epoch")}</span>
+                  <span class="min-w-0 truncate">
+                    {props.epoch ? props.epoch.slice(0, 12) : "—"}
+                  </span>
                 </div>
                 <div class="flex items-center justify-between gap-2">
                   <span>{tr("durable seq")}</span>
@@ -1169,8 +1171,8 @@ export function SettingsTelemetrySections(props: {
                 <Show when={props.worktree}>
                   {(wt) => (
                     <div class="flex items-center justify-between gap-2">
-                      <span>worktree</span>
-                      <span class="truncate">{wt().branchName ?? wt().worktreePath}</span>
+                      <span class="shrink-0">worktree</span>
+                      <span class="min-w-0 truncate">{wt().branchName ?? wt().worktreePath}</span>
                     </div>
                   )}
                 </Show>
@@ -1198,8 +1200,8 @@ export function SettingsTelemetrySections(props: {
                       </div>
                       <Show when={turn().endCheckpointRef || turn().startCheckpointRef}>
                         <div class="flex items-center justify-between gap-2">
-                          <span>{tr("checkpoint")}</span>
-                          <span class="truncate">
+                          <span class="shrink-0">{tr("checkpoint")}</span>
+                          <span class="min-w-0 truncate">
                             {(turn().endCheckpointRef ?? turn().startCheckpointRef ?? "").slice(
                               -16,
                             )}
@@ -1249,7 +1251,9 @@ export function SettingsTelemetrySections(props: {
                         data-circuit-state={circuitState()}
                       >
                         <div class="flex flex-wrap items-center justify-between gap-1.5">
-                          <span class="truncate">{ENGINE_META[engineId].label}</span>
+                          <span class="min-w-0 max-w-full truncate">
+                            {ENGINE_META[engineId].label}
+                          </span>
                           <Show when={props.engineAuth?.[engineId]}>
                             {(auth) => <EngineAuthBadge auth={auth()} />}
                           </Show>

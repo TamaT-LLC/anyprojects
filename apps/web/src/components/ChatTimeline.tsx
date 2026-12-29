@@ -852,7 +852,7 @@ function SettledElicitationCard(props: { readonly elicitation: Elicitation }) {
     >
       <div class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="truncate font-medium ap-ink-default">
+          <span class="min-w-0 max-w-full truncate font-medium ap-ink-default">
             {props.elicitation.message || tr("Agent question")}
           </span>
           <Badge tone={badgeTone()} class="shrink-0 font-mono font-semibold uppercase">

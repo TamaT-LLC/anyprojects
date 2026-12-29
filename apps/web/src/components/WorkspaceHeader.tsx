@@ -332,7 +332,7 @@ export function WorkspaceHeader(props: {
           <h1 class="truncate text-sm font-semibold">{tr("Space")}</h1>
           <Show when={props.focusedProjectName}>
             {(name) => (
-              <Badge class="min-w-0 truncate" style={{ "max-width": "11rem" }}>
+              <Badge class="min-w-0 shrink truncate" style={{ "max-width": "11rem" }}>
                 <span class="truncate">{name()}</span>
               </Badge>
             )}
