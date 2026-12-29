@@ -1212,6 +1212,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       preferredEffort: (row.preferred_effort as string | null) ?? null,
       status: row.status as Thread["status"],
       permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
+      queuedPrompt:
+        typeof row.queued_prompt_json === "string" ? JSON.parse(row.queued_prompt_json) : null,
+      startup: typeof row.startup_json === "string" ? JSON.parse(row.startup_json) : null,
       ...(typeof row.additional_write_repo_ids_json === "string"
         ? { additionalWriteRepoIds: JSON.parse(row.additional_write_repo_ids_json) as string[] }
         : {}),
@@ -1571,12 +1574,13 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           if (!updatedRow) throw new Error("Chat membership has changed");
           this.db.writer
             .prepare(
-              "UPDATE prompt_attachments SET project=? WHERE thread=? AND project=? AND id IN (SELECT json_extract(j.value,'$.id') FROM messages m,json_each(m.attachments_json) j WHERE m.thread_id=?)",
+              "UPDATE prompt_attachments SET project=? WHERE thread=? AND project=? AND id IN (SELECT json_extract(j.value,'$.id') FROM messages m,json_each(m.attachments_json) j WHERE m.thread_id=? UNION ALL SELECT json_extract(j.value,'$.id') FROM threads t,json_each(t.queued_prompt_json,'$.attachments') j WHERE t.id=?)",
             )
             .run(
               event.projectId,
               threadId,
               event.payload.previousProjectId ?? CHAT_SCOPE,
+              threadId,
               threadId,
             );
           this.db.writer
@@ -1612,6 +1616,21 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         break;
       }
 
+      case "ThreadNextPromptChanged":
+      case "ThreadStartupChanged": {
+        const [column, value] =
+          event.eventType === "ThreadNextPromptChanged"
+            ? (["queued_prompt_json", event.payload.queuedPrompt] as const)
+            : (["startup_json", event.payload.startup] as const);
+        const row = this.db.writer
+          .prepare(
+            `UPDATE threads SET ${column}=?, revision=revision+1, updated_at=? WHERE id=? RETURNING *`,
+          )
+          .get(value ? JSON.stringify(value) : null, event.createdAt, event.payload.threadId);
+        const thread = this.mapThreadRow(row as Record<string, unknown> | undefined);
+        if (thread) ops.push({ op: "thread.upserted", thread });
+        break;
+      }
       case "ThreadPermissionModeUpdated": {
         const updated = this.mapThreadRow(
           this.stmtUpdateThreadPermissionMode.get(

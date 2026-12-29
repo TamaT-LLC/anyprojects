@@ -16,7 +16,7 @@ import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { describe, expect, it, vi } from "vitest";
-import { matchesArenaDraft, reviewCautions } from "../src/arena-review.js";
+import { matchesArenaDraft, outcome, reviewCautions } from "../src/arena-review.js";
 import {
   buildArenaWorkerEntries,
   compareTurnsNewestFirst,
@@ -503,6 +503,31 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
     expect(entries[1]?.latestTurn?.status).toBe("completed");
     expect(entries[1]?.hasActiveTurn).toBe(false);
     expect(entries[1]?.hasAdoptableWorktree).toBe(true);
+    const candidate = entries[1];
+    if (!candidate?.thread) throw new Error("Worker がありません");
+    for (const [startup, label] of [
+      [{ phase: "waiting_on_lock" }, "Waiting on lock"],
+      [{ phase: "running_setup" }, "Running setup"],
+      [
+        { phase: "launch_failed", reason: "setup", exitCode: 7 },
+        "Launch failed · Setup exited with code 7",
+      ],
+    ] as const) {
+      expect(outcome({ ...candidate, thread: { ...candidate.thread, startup } })).toBe(label);
+    }
+    expect(
+      outcome({
+        ...candidate,
+        hasActiveTurn: true,
+        thread: {
+          ...candidate.thread,
+          startup: null,
+          finishSummary: null,
+          latestCheckpointSummary: null,
+          status: "running",
+        },
+      }),
+    ).toBe("Work is in progress.");
     const worktreeGatedEntries = buildArenaWorkerEntries(
       initialArena,
       store.state.threads,

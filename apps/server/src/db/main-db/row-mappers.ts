@@ -98,6 +98,8 @@ export interface RawRepoRow {
 }
 
 export interface RawThreadRow extends LibraryRow {
+  queued_prompt_json?: string | null;
+  startup_json?: string | null;
   repo_id: string | null;
   id: string;
   project_id: string | null;
@@ -577,6 +579,9 @@ export function mapThread(row: RawThreadRow): Thread {
     status: row.status,
     ...(row.role === "worker" ? { repoId: row.repo_id } : {}),
     permissionMode: isPermissionMode(row.permission_mode) ? row.permission_mode : null,
+    queuedPrompt:
+      typeof row.queued_prompt_json === "string" ? JSON.parse(row.queued_prompt_json) : null,
+    startup: typeof row.startup_json === "string" ? JSON.parse(row.startup_json) : null,
     ...(row.additional_write_repo_ids_json
       ? { additionalWriteRepoIds: parseStringArray(row.additional_write_repo_ids_json) }
       : {}),

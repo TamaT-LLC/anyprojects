@@ -2132,6 +2132,19 @@ export function createWorkspaceStore(
 
       case "thread.upserted": {
         const cloned = cloneThread(op.thread);
+        const reserved = cloned.queuedPrompt?.userMessageId;
+        // 予約の確定は発話の確定ではない。通常送信と競合した楽観表示だけを取り除く。
+        if (reserved && state.items[reserved] && !confirmedMessageIds.has(reserved)) {
+          timelineSetsByThread.get(cloned.id)?.delete(reserved);
+          setState("timeline", cloned.id, (list) => list?.filter((id) => id !== reserved) ?? []);
+          setState(
+            "items",
+            produce((draft) => {
+              delete draft[reserved];
+            }),
+          );
+          bumpTimelineVersion();
+        }
         setState("threads", op.thread.id, cloned);
         if (op.thread.conflictDetails !== undefined) {
           setState("conflicts", op.thread.id, cloneConflictList(op.thread.conflictDetails));
@@ -2555,7 +2568,7 @@ export function createWorkspaceStore(
 
   /** Single source of truth for UI gating: `isCommandAllowedForAuthContext` from contracts. */
   function isCommandAllowed(commandType: ClientCommandType): boolean {
-    return isCommandAllowedForAuthContext(commandType, state.authContext);
+    return isCommandAllowedForAuthContext(commandType, state.authContext, state.projectId);
   }
 
   function onSnapshot(frame: Extract<ServerFrame, { t: "snapshot" }>): { readonly reset: boolean } {
@@ -2735,7 +2748,11 @@ export function createWorkspaceStore(
       anchorUserMessageId?: string | null,
     ): "confirmed" | "indeterminate" | "missing" => {
       if (!userMessageId) return "confirmed";
-      if (nextItems[userMessageId]) return "confirmed";
+      if (
+        nextItems[userMessageId] ||
+        nextThreads[threadId]?.queuedPrompt?.userMessageId === userMessageId
+      )
+        return "confirmed";
       const olderIds = olderUserMsgIdsByThread.get(threadId);
       if (olderIds?.has(userMessageId)) return "confirmed";
       const pagination = nextTimelinePagination[threadId];

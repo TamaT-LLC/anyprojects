@@ -6,7 +6,7 @@ import { hiddenThread, resolveActiveRemoteContext } from "./auth.js";
 import { updateClientSubscription } from "./client-index.js";
 import type { ClientSubscriptionState } from "./client-state.js";
 import type { GatewayState } from "./gateway-state.js";
-import { WebSocket } from "./platform.js";
+import { randomUUID, WebSocket } from "./platform.js";
 import {
   authorizeDecisionResolution,
   authorizePermissionResolution,
@@ -58,7 +58,22 @@ export async function handleClientCommand(
 ): Promise<void> {
   try {
     gateway.commandAdmissionGuard?.call(gateway.owner, payload);
+    // 旧クライアントの通常発話はメッセージ ID を省略できる。
+    if (
+      payload.type === "SendPrompt" &&
+      payload.surfaceSubmission === undefined &&
+      payload.userMessageId === undefined
+    )
+      payload = { ...payload, userMessageId: randomUUID() };
     validateClientCommandPayloadFields(payload);
+    if (client.authContext.scope === "chat") {
+      if (
+        (payload.type !== "SendPrompt" && payload.type !== "ClearQueuedThreadPrompt") ||
+        payload.projectId !== CHAT_SCOPE ||
+        gateway.commandQueue.getState().threads[payload.threadId]?.role !== "chat"
+      )
+        throw new CommandQueueError(REMOTE_SCOPE_FORBIDDEN_ERROR_CODE, "Chat access only");
+    }
     if (
       (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
       payload.decision !== "approved" &&

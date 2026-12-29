@@ -1003,6 +1003,20 @@ export type DomainEvent =
   | RepositoryChangedEvent
   | ProjectSettingsUpdatedEvent
   | ThreadCreatedEvent
+  | DomainEventBase<
+      "ThreadNextPromptChanged",
+      {
+        readonly threadId: string;
+        readonly queuedPrompt: import("./domain.js").QueuedThreadPrompt | null;
+      }
+    >
+  | DomainEventBase<
+      "ThreadStartupChanged",
+      {
+        readonly threadId: string;
+        readonly startup: import("./domain.js").ThreadStartupState | null;
+      }
+    >
   | ChatLeftEvent
   | ChatMovedEvent
   | LibraryItemChangedEvent

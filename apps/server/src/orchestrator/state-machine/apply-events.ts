@@ -142,6 +142,20 @@ export function applyEventsToState(
       case "ThreadCreated":
         applyThreadCreated(draft, event);
         break;
+      case "ThreadNextPromptChanged":
+      case "ThreadStartupChanged": {
+        const thread = draft.threads[event.payload.threadId];
+        if (thread)
+          draft.mutThreads()[thread.id] = {
+            ...thread,
+            ...(event.eventType === "ThreadNextPromptChanged"
+              ? { queuedPrompt: event.payload.queuedPrompt }
+              : { startup: event.payload.startup }),
+            revision: thread.revision + 1,
+            updatedAt: event.createdAt,
+          };
+        break;
+      }
       case "ThreadPermissionModeUpdated":
         applyThreadPermissionModeUpdated(draft, event);
         break;

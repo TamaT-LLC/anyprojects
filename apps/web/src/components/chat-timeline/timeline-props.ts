@@ -119,6 +119,12 @@ export interface ChatTimelineProps extends ProjectActions {
   /** 会話のメッセージを Project のルールにする操作。権限と信頼度の判定は呼び出し側で行う。 */
   readonly canPromoteRule?: ((message: MessageItem) => boolean) | undefined;
   readonly onPromoteRule?: ((message: MessageItem) => void) | undefined;
+  readonly onClearQueuedPrompt?: (
+    prompt: import("@anyprojects/contracts").QueuedThreadPrompt,
+  ) => boolean;
+  readonly onSendQueuedPrompt?: (
+    prompt: import("@anyprojects/contracts").QueuedThreadPrompt,
+  ) => void;
   readonly onSendPrompt: (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],

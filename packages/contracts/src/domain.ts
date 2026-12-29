@@ -323,7 +323,32 @@ export interface ProjectRepository {
   readonly isPrimary: boolean;
 }
 
+export interface QueuedThreadPrompt {
+  readonly id: string;
+  readonly threadId: string;
+  readonly projectId: string;
+  readonly userMessageId: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
+  readonly targetWorkRequestId?: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly phase: "waiting" | "ready" | "held";
+  readonly respondFirst?: boolean;
+}
+
+export type ThreadStartupState =
+  | { readonly phase: "waiting_on_lock" | "running_setup" }
+  | {
+      readonly phase: "launch_failed";
+      readonly reason: "worktree" | "engine" | "setup";
+      readonly exitCode?: number;
+    };
+
 export interface Thread {
+  readonly queuedPrompt?: QueuedThreadPrompt | null;
+  readonly startup?: ThreadStartupState | null;
   readonly scheduledBy?: "user" | "coordinator";
   readonly additionalWriteRepoIds?: readonly string[];
   readonly permissionMode?: PermissionMode | null;

@@ -224,7 +224,19 @@ export interface ReopenWorkRequestCommand {
   readonly workRequestId: string;
 }
 
+export interface ClearQueuedThreadPromptCommand {
+  readonly type: "ClearQueuedThreadPrompt";
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly queuedPromptId: string;
+}
+
 export interface SendPromptCommand {
+  /** クライアントからの通常発話だけが予約できる。 */
+  readonly queueIfBusy?: boolean;
+  readonly deferAfterInterrupt?: boolean;
+  readonly consumeQueuedPromptId?: string;
+  readonly autoConsume?: boolean;
   readonly backgroundSources?: import("./domain.js").TurnAttention["backgroundSources"];
   readonly type: "SendPrompt";
   readonly targetWorkRequestId?: string | null;
@@ -1384,6 +1396,13 @@ export type Command =
   | RepositorySelectionCommand
   | CreateThreadCommand
   | SendPromptCommand
+  | ClearQueuedThreadPromptCommand
+  | {
+      readonly type: "RecordThreadStartup";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly startup: import("./domain.js").ThreadStartupState | null;
+    }
   | UpdateThreadPermissionModeCommand
   | SwitchEngineCommand
   | DispatchTurnCommand
@@ -1560,8 +1579,10 @@ export type ClientCommandPayload =
       readonly model?: string;
       readonly effort?: string;
     }
+  | ClearQueuedThreadPromptCommand
   | {
       readonly type: "SendPrompt";
+      readonly consumeQueuedPromptId?: string;
       readonly targetWorkRequestId?: string | null;
       readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
       readonly attachments?: readonly import("./attachments.js").PromptAttachment[];

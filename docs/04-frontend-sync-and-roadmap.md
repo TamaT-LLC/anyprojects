@@ -202,3 +202,7 @@ Tailwind v4 の標準色は `@theme { --color-*: initial; }` で無効化した�
 Shell は幅 640px 未満で狭幅レイアウト、1060px 未満で左右のパネルをドロワーにする。粗いポインターの操作領域は画面幅にかかわらず 44px 以上とする。メイン領域と Inspector はそれぞれ `workspace` コンテナを持ち、子要素は 400・600・800px を境界に切り替わる。
 
 `pnpm verify:ui` は 1280×800、800×800、390×844 の各サイズで英語と日本語の `threePaneShellIntegrity` を検査する。
+
+## 予約と起動状態の同期
+
+`snapshot` と `thread.upserted` は `Thread.queuedPrompt` と `Thread.startup` を共有する。実行中の通常の `SendPrompt` は予約の永続化で `command.ack` を返す。予約中はタイムラインに発話を追加しない。上書きは拒否し、取消・編集は `ClearQueuedThreadPrompt.queuedPromptId`、手動送信は `SendPrompt.consumeQueuedPromptId` で対象を照合する。ローカルと `full` に許可し、`chat` は `@chats` の Chat に限定する。`supervisor` からは拒否する。操作画面の送信とスラッシュ操作は予約しない。

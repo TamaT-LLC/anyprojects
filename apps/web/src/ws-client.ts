@@ -3331,6 +3331,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       !workspaceVerified() ||
       (!isMobileWorkspaceCurrent() &&
         (payload.type === "SendPrompt" ||
+          payload.type === "ClearQueuedThreadPrompt" ||
           payload.type === "StartChat" ||
           payload.type === "ResolvePermission" ||
           payload.type === "BatchResolvePermissions" ||
@@ -3491,7 +3492,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendCommand({ type, projectId, workRequestId }, commandId);
   }
 
+  function clearQueuedPrompt(prompt: import("@anyprojects/contracts").QueuedThreadPrompt) {
+    const commandId = ulid();
+    const { threadId, projectId, id: queuedPromptId } = prompt;
+    store.trackPendingCommand({ commandId, type: "ClearQueuedThreadPrompt", threadId, projectId });
+    return sendCommand(
+      { type: "ClearQueuedThreadPrompt", threadId, projectId, queuedPromptId },
+      commandId,
+    );
+  }
   function sendPrompt(input: {
+    readonly consumeQueuedPromptId?: string;
     readonly targetWorkRequestId?: string;
     readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
     readonly projectId: string;
@@ -3502,19 +3513,39 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const userMessageId = ulid();
     const turnId = ulid();
 
-    store.addOptimisticUserMessage({
-      commandId,
-      projectId: input.projectId,
-      threadId: input.threadId,
-      turnId,
-      userMessageId,
-      text: input.text,
-      ...(input.attachments ? { attachments: input.attachments } : {}),
-    });
+    const thread = store.state.threads[input.threadId];
+    const turn = store.state.turns[store.state.latestTurnIdByThread[input.threadId] ?? ""];
+    if (
+      input.consumeQueuedPromptId ||
+      thread?.status === "queued" ||
+      (turn &&
+        ["requested", "dispatched", "streaming"].includes(turn.status) &&
+        (thread?.role !== "coordinator" || turn.triggerKind === "user"))
+    ) {
+      store.trackPendingCommand({
+        commandId,
+        threadId: input.threadId,
+        projectId: input.projectId,
+        type: "SendPrompt",
+        userMessageId,
+      });
+    } else
+      store.addOptimisticUserMessage({
+        commandId,
+        projectId: input.projectId,
+        threadId: input.threadId,
+        turnId,
+        userMessageId,
+        text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+      });
 
     const res = sendCommand(
       {
         type: "SendPrompt",
+        ...(input.consumeQueuedPromptId
+          ? { consumeQueuedPromptId: input.consumeQueuedPromptId }
+          : {}),
         ...(input.targetWorkRequestId ? { targetWorkRequestId: input.targetWorkRequestId } : {}),
         projectId: input.projectId,
         threadId: input.threadId,
@@ -4578,6 +4609,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     getAttachmentHttpTarget,
     markAttachmentHttpUnavailable,
     sendPrompt,
+    clearQueuedPrompt,
     closeWorkRequest: (projectId: string, workRequestId: string) =>
       changeWorkRequest("CloseWorkRequest", projectId, workRequestId),
     reopenWorkRequest: (projectId: string, workRequestId: string) =>

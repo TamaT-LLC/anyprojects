@@ -99,6 +99,29 @@ const route: WorkerRoutingMetadata = {
 };
 
 describe("依頼の所属と状態", () => {
+  it("予約中は受付を作成せず、消費時に指定した依頼へ返信する", () => {
+    const h = setup();
+    h.prompt("one");
+    h.spawn("one", "first");
+    const targetWorkRequestId = h.get("依頼 one").id;
+    const input = {
+      type: "SendPrompt",
+      ...coord,
+      turnId: "two",
+      userMessageId: "next",
+      text: "返信",
+      targetWorkRequestId,
+      queueIfBusy: true,
+    } as const;
+    h.run(input);
+    expect(h.state().promptIntakes.next).toBeUndefined();
+    h.complete("one");
+    const next = h.state().threads.c?.queuedPrompt;
+    if (!next) throw new Error("予約なし");
+    expect(next.targetWorkRequestId).toBe(targetWorkRequestId);
+    h.run({ ...input, consumeQueuedPromptId: next.id, autoConsume: true });
+    expect(h.state().promptIntakes.next?.workRequestId).toBe(targetWorkRequestId);
+  });
   it("発話だけでは起票せず、曖昧な追撃では起動も受付の消費もしない", () => {
     const h = setup();
     h.prompt("one");

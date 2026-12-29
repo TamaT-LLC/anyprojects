@@ -10,6 +10,8 @@ import type {
 import { t as tr } from "./i18n/index.js";
 import { parseSlashCommand } from "./slash-commands.js";
 
+import { startupStatus } from "./thread-startup.js";
+
 /** Only consume the draft that the user actually sent, regardless of checkbox order. */
 export function matchesArenaDraft(
   draft: string,
@@ -185,6 +187,8 @@ export function buildArenaWorkerEntries(
 }
 
 export function outcome(entry: ArenaWorkerEntry) {
+  const startup = startupStatus(entry.thread);
+  if (startup) return [startup.label, startup.detail].filter(Boolean).join(" · ");
   return (
     entry.thread?.finishSummary?.trim() ||
     entry.thread?.latestCheckpointSummary?.trim() ||

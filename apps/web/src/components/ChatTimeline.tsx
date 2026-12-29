@@ -1,6 +1,7 @@
 import { FolderGit2 } from "lucide";
 import { For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
+import { startupStatus } from "../thread-startup.js";
 import { createTimelineComposer } from "./chat-timeline/TimelineComposerDock.js";
 import { TimelineBanners, TurnStatus } from "./chat-timeline/TimelineStatusDocks.js";
 import {
@@ -13,7 +14,7 @@ import type { ChatTimelineProps } from "./chat-timeline/timeline-props.js";
 import { createTimelineScroll } from "./chat-timeline/timeline-scroll.js";
 import { Icon } from "./Icon.js";
 import { TourButton } from "./Tour.js";
-import { Button, Notice } from "./ui/index.js";
+import { Badge, Button, Notice } from "./ui/index.js";
 
 export { BackgroundTrigger, SilentTurnGroup } from "./chat-timeline/TimelineTurnItems.js";
 export {
@@ -209,6 +210,20 @@ export function ChatTimeline(props: ChatTimelineProps) {
         </div>
       </div>
 
+      <Show when={startupStatus(props.thread)}>
+        {(status) => (
+          <div
+            role="status"
+            data-thread-startup={status().phase}
+            class="flex items-center gap-2 px-3 py-2 text-sm"
+          >
+            <Badge tone={status().phase === "launch_failed" ? "danger" : "accent"}>
+              {status().label}
+            </Badge>
+            {status().detail}
+          </div>
+        )}
+      </Show>
       <TimelineComposerDock />
     </div>
   );

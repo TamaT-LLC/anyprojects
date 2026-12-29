@@ -1553,7 +1553,7 @@ export function RemoteAccessPanel(props: RemoteAccessPanelProps) {
                           tone={device.scope === "full" ? "accent" : "privileged"}
                           class="font-mono uppercase"
                         >
-                          {tr(device.scope)}
+                          {device.scope === "chat" ? tr("Chat") : tr(device.scope)}
                         </Badge>
                         <Badge tone={deviceStatusTone(status())} class="font-mono uppercase">
                           {tr(status())}

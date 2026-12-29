@@ -4,6 +4,7 @@ English | [日本語](./ja/workspace-chat.md)
 
 ## Sub-features
 
+- Use `[data-send-mode="queue"]` during a turn. Check Edit and Cancel in `[data-queued-next-prompt="true"]`, then Send now after Stop. Worker startup appears in `[data-thread-startup]`.
 - Above the Coordinator composer, `[data-request-strip]` shows up to three rows in priority order, with ✓ for recent completions. Open all requests with `[data-request-all]` or history with `[data-request-closed]`. On mobile, `[data-request-summary]` opens `[data-request-dialog]`. Select a reply target on a `[data-request-id]` row and clear it with `[data-request-target]`. Use `[data-request-toggle]` to close or reopen and `[data-request-jump]` to navigate history. Check `[data-request-status]` on the original message and `[data-action-request]` on the suggested action. The PR link opens the PR matching the current watch generation. It stays hidden while multiple watches are active.
 - Find unread rows with `[data-unread]`. Select the count on a collapsed project (`[data-project-unread]`) to open its first unread thread. While reading older messages, use `[data-unread-jump]` to reach the bottom. The first new reply keeps its `[data-unread-divider]` until you send or switch threads.
 - On first launch or after **New chat**, type in `main [data-welcome="true"] textarea[aria-label="Message"]`. The first send creates history. Identify the current chat by `main[data-thread-id]`.

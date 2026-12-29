@@ -21,8 +21,7 @@ import {
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
-
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AttachmentStore } from "../src/attachments.js";
 import { EventSink, MainDb } from "../src/db/index.js";
 import { THREAD_COLUMNS_SQL } from "../src/db/schema.js";
@@ -33,6 +32,7 @@ import {
   createEmptyOrchestratorState,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
+import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
 
@@ -96,6 +96,202 @@ function organize(
   };
 }
 
+it("正常完了後に Worker 枠が空くまで予約を保持し、解放時に一度だけ起動する", async () => {
+  const { db, queue, send, cancel } = open();
+  const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue });
+  const projectId = "a";
+  try {
+    await send(create);
+    const settings = { type: "UpdateProjectSettings", projectId, maxConcurrentWorkers: 2 } as const;
+    await send(settings);
+    for (const threadId of ["first", "second"]) {
+      await send({
+        type: "CreateThread",
+        projectId,
+        threadId,
+        role: "worker",
+        title: threadId,
+        preferredEngine: "codex",
+      });
+      await send({
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: threadId,
+        userMessageId: randomUUID(),
+        text: "初回",
+      });
+    }
+    const ids = { projectId, threadId: "first", turnId: "first" };
+    await send({
+      type: "SendPrompt",
+      ...ids,
+      turnId: "next",
+      userMessageId: randomUUID(),
+      text: "次回",
+    });
+    await send({ ...settings, maxConcurrentWorkers: 1 });
+    await queue.enqueue({
+      source: "runtime",
+      command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+    });
+    await queue.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+    await queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...ids } });
+    expect(queue.getState().threads.first?.queuedPrompt?.phase).toBe("ready");
+    expect(queue.getActiveTurnForThread("first")).toBeUndefined();
+    await cancel(projectId, "second");
+    await vi.waitFor(() => expect(queue.getActiveTurnForThread("first")?.id).toBe("next"));
+    expect(queue.getState().threads.first?.queuedPrompt).toBeNull();
+    expect(Object.keys(queue.getState().turns)).toHaveLength(3);
+  } finally {
+    scheduler.close();
+  }
+});
+
+describe.each(["worker", "chat", "coordinator"] as const)("%s の次回送信", (role) => {
+  const projectId = role === "chat" ? CHAT_SCOPE : "a";
+  const threadId = role === "coordinator" ? "main" : role;
+  const prompt = {
+    type: "SendPrompt",
+    threadId,
+    projectId,
+    userMessageId: "next-message",
+    turnId: "next",
+    text: "次の質問",
+  } as const;
+  const start = async () => {
+    const h = open();
+    if (role === "chat") await h.send(begin);
+    else {
+      await h.send(create);
+      if (role === "worker")
+        await h.send({
+          type: "CreateThread",
+          threadId,
+          projectId,
+          role,
+          title: "worker",
+          preferredEngine: "codex",
+        });
+      await h.send({ ...prompt, turnId: "turn", userMessageId: "msg", text: "初回" });
+    }
+    const scheduler = new InboxScheduler({ mainDb: h.db, commandQueue: h.queue });
+    const result =
+      role === "coordinator"
+        ? await scheduler.handleCoordinatorUserPrompt(randomUUID(), prompt)
+        : await h.send(prompt);
+    expect(result.events.map((e) => e.eventType)).toEqual(["ThreadNextPromptChanged"]);
+    expect(result.outboxEffects).toHaveLength(0);
+    expect(h.queue.getState().messages["next-message"]).toBeUndefined();
+    expect(h.db.readWorkspaceSnapshot(projectId).state.threads[threadId]?.queuedPrompt?.text).toBe(
+      prompt.text,
+    );
+    return { ...h, scheduler };
+  };
+  it("予約を保持したスレッドをアーカイブすると予約を消去する", async () => {
+    const { cancel, send, queue, scheduler } = await start();
+    try {
+      await cancel(projectId, threadId);
+      if (role === "coordinator") await send(organize(projectId, null, { kind: "archive" }));
+      else if (role === "chat") await send(organize(projectId, threadId, { kind: "archive" }));
+      else await send({ type: "ArchiveWorkers", projectId, threadIds: [threadId] });
+      expect(queue.getState().threads[threadId]?.queuedPrompt).toBeNull();
+    } finally {
+      scheduler.close();
+    }
+  });
+  it("1 件だけを受け付け、正常完了時に一度だけ起動する", async () => {
+    const { queue, db, send, scheduler } = await start();
+    try {
+      await expect(send({ ...prompt, text: "上書き" })).rejects.toMatchObject({
+        code: "ALREADY_EXISTS",
+      });
+      if (role === "coordinator") {
+        for (const trustLevel of ["trusted", "untrusted"] as const)
+          await queue.enqueue({
+            source: "runtime",
+            command: {
+              type: "EnqueueInboxItem",
+              projectId,
+              threadId,
+              itemId: trustLevel,
+              kind: "worker_finished",
+              refId: trustLevel,
+              refRev: 1,
+              wakes: false,
+              trustLevel,
+            },
+          });
+      }
+      const ids = { projectId, threadId, turnId: "turn" };
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+      });
+      await queue.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+      await queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...ids } });
+      await vi.waitFor(() => expect(queue.getActiveTurnForThread(threadId)?.id).toBe("next"));
+      expect(db.readOrchestratorState().threads[threadId]?.queuedPrompt).toBeNull();
+      expect(Object.keys(queue.getState().turns)).toHaveLength(2);
+      if (role === "coordinator") {
+        expect(queue.getState().inboxItems.trusted?.deliveredTurnId).toBe("next");
+        expect(queue.getState().inboxItems.untrusted?.deliveredTurnId).toBeNull();
+      }
+    } finally {
+      scheduler.close();
+    }
+  });
+  it.each(["CancelTurn", "FailTurn", "InterruptTurn"] as const)(
+    "%s 後は再起動をまたいで保持し、手動で取消・送信できる",
+    async (type) => {
+      const { queue, dir, db, scheduler } = await start();
+      const ids = { projectId, threadId, turnId: "turn" };
+      await queue.enqueue({
+        source: "runtime",
+        command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+      });
+      await queue.enqueue({
+        source: "runtime",
+        command:
+          type === "FailTurn"
+            ? { type, ...ids, errorKind: "UnknownEngineError", errorDetail: "test" }
+            : { type, ...ids, reason: "stop" },
+      });
+      scheduler.close();
+      db.close();
+      const h = open(dir);
+      const restored = new InboxScheduler({ mainDb: h.db, commandQueue: h.queue });
+      try {
+        restored.resumeSubscriptionWindows();
+        expect(h.queue.getActiveTurnForThread(threadId)).toBeUndefined();
+        const queued = h.queue.getState().threads[threadId]?.queuedPrompt;
+        if (!queued) throw new Error("予約が消えています");
+        expect(queued.phase).toBe("held");
+        const clear = {
+          type: "ClearQueuedThreadPrompt",
+          threadId,
+          projectId,
+          queuedPromptId: queued.id,
+        } as const;
+        await expect(h.send({ ...clear, queuedPromptId: "stale" })).rejects.toMatchObject({
+          code: "INVALID_STATE",
+        });
+        if (type === "CancelTurn") {
+          await h.send(clear);
+          await h.send({ ...prompt, text: "編集後" });
+          expect(h.queue.getState().messages["next-message"]?.text).toBe("編集後");
+        } else {
+          await h.send({ ...prompt, text: "改変", consumeQueuedPromptId: queued.id });
+          expect(h.queue.getState().messages["next-message"]?.text).toBe(prompt.text);
+          await expect(h.send(clear)).rejects.toMatchObject({ code: "INVALID_STATE" });
+        }
+        expect(h.queue.getState().threads[threadId]?.queuedPrompt).toBeNull();
+      } finally {
+        restored.close();
+      }
+    },
+  );
+});
 describe("チャットとプロジェクトの整理", () => {
   it("過去の比較の旧テーブル移行・一括移動・復元・期限切れ・完全削除と再生を検証する", async () => {
     const base = open();
@@ -608,6 +804,13 @@ describe("所属が任意のチャット", () => {
     expect(db.readWorkspaceSnapshot("a").state.threads).toEqual({});
     expect(Array.from(chatTitle("🧑".repeat(60)))).toHaveLength(56);
     expect(isCommandAllowedForRemoteScope("StartChat", "supervisor")).toBe(false);
+    for (const type of ["SendPrompt", "ClearQueuedThreadPrompt"] as const) {
+      expect(isCommandAllowedForRemoteScope(type, "supervisor")).toBe(false);
+      expect(isCommandAllowedForRemoteScope(type, "full")).toBe(true);
+      expect(isCommandAllowedForRemoteScope(type, "chat", CHAT_SCOPE)).toBe(true);
+      expect(isCommandAllowedForRemoteScope(type, "chat", "a")).toBe(false);
+      expect(isCommandAllowedForRemoteScope(type, "supervisor", CHAT_SCOPE)).toBe(false);
+    }
     expect(isCommandAllowedForRemoteScope("MoveChat", "supervisor")).toBe(false);
     expect(
       getToolsForRole("chat")
@@ -922,7 +1125,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(28);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(29);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }
@@ -953,6 +1156,21 @@ it("添付のみの発話を投影し、履歴と再起動で保持して未参�
     send({ ...begin, text: "", attachments: [{ ...file, id: "missing" }] }),
   ).rejects.toThrow();
   await send({ ...begin, text: "", attachments: [file] });
+  const reserved = await store.save(
+    CHAT_SCOPE,
+    "chat",
+    "next.txt",
+    "text/plain",
+    Buffer.from("next"),
+  );
+  await send({
+    type: "SendPrompt",
+    threadId: "chat",
+    projectId: CHAT_SCOPE,
+    text: "",
+    userMessageId: "m-next",
+    attachments: [reserved],
+  });
   expect(db.listMessagesForThread("chat")[0]?.attachments).toEqual([file]);
   expect(
     db.reconstructThreadHistoryUpToSeq(CHAT_SCOPE, "chat", db.readLatestSeq()).messages[0]
@@ -973,6 +1191,11 @@ it("添付のみの発話を投影し、履歴と再起動で保持して未参�
   await store.collect(Date.now() + 90000000);
   expect(existsSync(store.stagePath(orphan))).toBe(false);
   expect(() => store.lookup(CHAT_SCOPE, "chat", orphan.id)).toThrow();
+  expect(store.lookup("a", "chat", reserved.id)).toEqual(reserved);
+  expect(db.readWorkspaceSnapshot("a").state.threads.chat?.queuedPrompt).toMatchObject({
+    projectId: "a",
+    attachments: [reserved],
+  });
   expect(store.read(file).toString()).toBe("hello");
   db.close();
   expect(open(dir).queue.getState().messages["msg"]?.attachments).toEqual([file]);

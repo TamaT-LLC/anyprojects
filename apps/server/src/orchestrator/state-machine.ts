@@ -145,6 +145,7 @@ import {
 } from "./state-machine/decide-worktrees.js";
 import { getStateIndex } from "./state-machine/state-index.js";
 import { inboxSubscriptionId } from "./state-machine/subscriptions.js";
+import { decideThreadDelivery, settleThreadDelivery } from "./state-machine/thread-delivery.js";
 import { finalizeTurnAttention } from "./state-machine/turn-attention.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./state-machine/types.js";
 import { workRequestEvents } from "./work-requests.js";
@@ -252,7 +253,13 @@ export function decide(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
-  const result = finalizeTurnAttention(state, decideCommand(state, command, ctx));
+  const result = settleThreadDelivery(
+    state,
+    finalizeTurnAttention(state, decideCommand(state, command, ctx)),
+    ctx,
+  );
+  if (command.type === "SendPrompt" && !result.events.some((e) => e.eventType === "TurnRequested"))
+    return result;
   if (!result.events.length) return result;
   switch (command.type) {
     case "CompleteTurn":
@@ -327,6 +334,9 @@ function decideCommand(
     case "ReopenWorkRequest":
     case "UpdateWorkRequests":
       return finalizeDecision(state, workRequestEvents(state, command, ctx), []);
+    case "ClearQueuedThreadPrompt":
+    case "RecordThreadStartup":
+      return decideThreadDelivery(state, command, ctx);
     case "StartChat":
       return decideStartChat(state, command, ctx);
     case "MoveChat":

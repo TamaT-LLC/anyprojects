@@ -54,18 +54,32 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
       if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.workRequestId))
         throw new CommandQueueError("INVALID_COMMAND", "Invalid work request");
       break;
+    case "ClearQueuedThreadPrompt":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.threadId) ||
+        !isNonEmptyString(payload.queuedPromptId)
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid queue target");
+      break;
     case "SendPrompt":
+      if (
+        payload.consumeQueuedPromptId !== undefined &&
+        (!isNonEmptyString(payload.consumeQueuedPromptId) ||
+          payload.surfaceSubmission !== undefined)
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid queued prompt");
       if (payload.targetWorkRequestId != null && !isNonEmptyString(payload.targetWorkRequestId))
         throw new CommandQueueError("INVALID_COMMAND", "Invalid targetWorkRequestId");
-      if (payload.surfaceSubmission === undefined) break;
+
       if (
         !isNonEmptyString(payload.projectId) ||
         !isNonEmptyString(payload.threadId) ||
         !isNonEmptyString(payload.userMessageId) ||
         typeof payload.text !== "string" ||
         (payload.turnId !== undefined && !isNonEmptyString(payload.turnId)) ||
-        !isSurfaceSubmission(payload.surfaceSubmission) ||
-        payload.attachments !== undefined
+        (payload.surfaceSubmission !== undefined &&
+          (!isSurfaceSubmission(payload.surfaceSubmission) || payload.attachments !== undefined))
       )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid SendPrompt command");
       break;

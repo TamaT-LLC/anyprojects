@@ -481,7 +481,7 @@ export class AttachmentStore {
     if (!sql.open) return;
     sql
       .prepare(
-        "DELETE FROM prompt_attachments WHERE updated<? AND id NOT IN (SELECT json_extract(j.value,'$.id') FROM messages m,json_each(m.attachments_json) j WHERE m.attachments_json IS NOT NULL)",
+        "DELETE FROM prompt_attachments WHERE updated<? AND id NOT IN (SELECT json_extract(j.value,'$.id') FROM messages m,json_each(m.attachments_json) j WHERE m.attachments_json IS NOT NULL UNION ALL SELECT json_extract(j.value,'$.id') FROM threads t,json_each(t.queued_prompt_json,'$.attachments') j WHERE t.queued_prompt_json IS NOT NULL)",
       )
       .run(cutoff);
     const staged = resolve(this.root, "staged");

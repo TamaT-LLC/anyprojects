@@ -266,7 +266,7 @@ it("DB v17 から v23 へ再実行可能で、投影・履歴・再生・移動�
   db.writer.exec("DROP TABLE html_artifacts; PRAGMA user_version=17");
   db.close();
   const upgraded = open(dir);
-  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(28);
+  expect(upgraded.writer.pragma("user_version", { simple: true })).toBe(29);
   expect(upgraded.writer.pragma("table_info(html_artifacts)")).toHaveLength(15);
   expect(upgraded.listMessagesForThread("chat")).toHaveLength(1);
   upgraded.writer.exec("DROP TABLE html_artifacts");
@@ -520,8 +520,8 @@ it("v18 の HTML を保持し、実際の必須スキーマは 104、版の索�
   db.writer.pragma("user_version=18");
   db.close();
   const next = open(dir);
-  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 104 });
-  expect(next.writer.pragma("user_version", { simple: true })).toBe(28);
+  expect(next.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 106 });
+  expect(next.writer.pragma("user_version", { simple: true })).toBe(29);
   expect(next.listHtmlArtifactsForThread("chat")).toEqual([item]);
   expect(next.writer.pragma("index_list(html_artifacts)")).toContainEqual(
     expect.objectContaining({ name: "idx_html_artifacts_surface_rev", unique: 1, partial: 1 }),
