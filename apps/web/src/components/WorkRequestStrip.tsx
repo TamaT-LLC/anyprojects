@@ -1,8 +1,24 @@
 import type { PullRequestInfo, WorkRequestView } from "@anyprojects/contracts";
-import { ArrowUpRight, Check, GitCompare, MessageSquare, Reply, RotateCcw, User } from "lucide";
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import {
+  ArrowUpRight,
+  Check,
+  GitCompare,
+  MessageSquare,
+  Pause,
+  Play,
+  Reply,
+  RotateCcw,
+  User,
+} from "lucide";
+import { createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from "solid-js";
 import { t as tr } from "../i18n/index.js";
-import { closeExplanation, reasonLabel, statusLabel } from "../work-requests.js";
+import {
+  closeExplanation,
+  PlanControlContext,
+  type PlanSummary,
+  reasonLabel,
+  statusLabel,
+} from "../work-requests.js";
 import { Icon } from "./Icon.js";
 import { Badge, Button, Card, Dialog } from "./ui/index.js";
 
@@ -68,6 +84,67 @@ function prLink(r: WorkRequestView, prs: RequestActions["prs"]) {
   return urls.size === 1 ? [...urls][0] : undefined;
 }
 
+function canToggleHold(s: PlanSummary) {
+  return s.status === "running" || (s.status === "blocked" && s.hold);
+}
+
+function visibleSummary(s: PlanSummary | undefined) {
+  return s && (s.totalShards > 0 || canToggleHold(s)) ? s : undefined;
+}
+
+export function PlanControls(props: {
+  projectId: string;
+  summary: PlanSummary;
+  compact?: boolean;
+  disabled?: boolean;
+}) {
+  const controls = useContext(PlanControlContext);
+  const s = () => props.summary;
+  const progress = () =>
+    tr("Approved {p0}/{p1} · Rounds {p2}/{p3}", {
+      p0: s().approvedShards,
+      p1: s().totalShards,
+      p2: s().usedReviewRounds,
+      p3: s().maxReviewRounds,
+    });
+  const label = () => tr(s().hold ? "Resume" : "Hold at next boundary");
+  return (
+    <Show when={visibleSummary(s())}>
+      <div class="flex min-w-0 flex-wrap items-center gap-1 text-xs">
+        <Show when={s().totalShards > 0}>
+          <Badge data-request-swarm-progress={s().planId} title={progress()} tone="accent">
+            <span class="block min-w-0 truncate">
+              {props.compact
+                ? tr("Approved {p0}/{p1}", { p0: s().approvedShards, p1: s().totalShards })
+                : progress()}
+            </span>
+          </Badge>
+        </Show>
+        <Show when={canToggleHold(s())}>
+          <Show when={s().hold}>
+            <Badge tone="privileged">
+              {tr(s().draining ? "Stopping at next boundary" : "Paused at boundary")}
+            </Badge>
+          </Show>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-request-plan-hold={s().planId}
+            disabled={props.disabled || !controls?.canManage}
+            aria-label={label()}
+            title={label()}
+            onClick={() => controls?.setHold(props.projectId, s().planId, !s().hold)}
+          >
+            <Show when={props.compact} fallback={label()}>
+              <Icon name={s().hold ? Play : Pause} size={15} />
+            </Show>
+          </Button>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 interface StripProps {
   requests: readonly WorkRequestView[];
   actions: RequestActions;
@@ -125,7 +202,13 @@ export function WorkRequestStrip(props: StripProps) {
     return (
       <div
         data-request-id={r.id}
-        class={expanded ? "min-w-0 space-y-2" : "flex min-w-0 items-center gap-1 text-xs"}
+        class={
+          expanded
+            ? "min-w-0 space-y-2"
+            : visibleSummary(r.planSummary)
+              ? "flex min-w-0 flex-wrap items-center gap-1 text-xs"
+              : "flex min-w-0 items-center gap-1 text-xs"
+        }
       >
         <RequestBadge request={r} detail compact={compact()} />
         <Show
@@ -270,6 +353,18 @@ export function WorkRequestStrip(props: StripProps) {
             </Button>
           </div>
         </div>
+        <Show when={visibleSummary(r.planSummary)}>
+          {(summary) => (
+            <div class="min-w-0 basis-full">
+              <PlanControls
+                projectId={r.projectId}
+                summary={summary()}
+                compact={compact()}
+                disabled={!props.actions.canManage}
+              />
+            </div>
+          )}
+        </Show>
         <Show when={expanded && blocker()}>
           {(why) => <div class="ap-help wrap-anywhere">{why()}</div>}
         </Show>

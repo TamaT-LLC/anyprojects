@@ -95,6 +95,7 @@ export interface ThreadEvidenceState {
   readonly hasConfiguredSpec: boolean;
   readonly latestRun: VerificationRun | null;
   readonly latestWorkspaceRun: WorkspaceVerificationRun | null;
+  readonly verdictHistory: readonly ReviewVerdict[];
   readonly latestVerdict: ReviewVerdict | null;
   readonly verdictMatchesLatestTree: boolean;
   readonly isStale: boolean;
@@ -396,6 +397,9 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     latestTurn,
     observedBaseSha,
   } = input;
+  const verdictHistory = verdicts
+    .filter((v) => v.targetThreadId === thread?.id && v.verdict !== "comment")
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   const isNonGit = !thread || thread.role === "chat" || thread.repoId === null || !repository;
 
   if (isNonGit) {
@@ -414,6 +418,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
         hasConfiguredSpec: false,
         latestRun: null,
         latestWorkspaceRun: null,
+        verdictHistory,
         latestVerdict: verdictInfo.verdict,
         verdictMatchesLatestTree: false,
         isStale: false,
@@ -471,6 +476,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       hasConfiguredSpec: false,
       latestRun: null,
       latestWorkspaceRun,
+      verdictHistory,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: false,
       isStale: wsStale,
@@ -500,6 +506,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       hasConfiguredSpec: false,
       latestRun,
       latestWorkspaceRun: null,
+      verdictHistory,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: verdictInfo.matchesTree,
       isStale: false,
@@ -527,6 +534,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
       hasConfiguredSpec: true,
       latestRun: null,
       latestWorkspaceRun: null,
+      verdictHistory,
       latestVerdict: verdictInfo.verdict,
       verdictMatchesLatestTree: false,
       isStale: status === "stale",
@@ -592,6 +600,7 @@ export function deriveThreadEvidenceState(input: DeriveThreadEvidenceInput): Thr
     hasConfiguredSpec: true,
     latestRun,
     latestWorkspaceRun: null,
+    verdictHistory,
     latestVerdict: verdictInfo.verdict,
     verdictMatchesLatestTree: verdictInfo.matchesTree,
     isStale,

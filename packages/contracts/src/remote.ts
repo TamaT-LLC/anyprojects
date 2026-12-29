@@ -105,6 +105,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateThread: "full",
   SendPrompt: "full",
   ClearQueuedThreadPrompt: "full",
+  SetExecutionPlanHold: "full",
   CloseWorkRequest: "full",
   ReopenWorkRequest: "full",
   RecordBackgroundTurnFeedback: "full",

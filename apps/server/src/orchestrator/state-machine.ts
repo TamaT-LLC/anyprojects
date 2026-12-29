@@ -2,6 +2,7 @@ import {
   type Command,
   type DomainEvent,
   isHidden,
+  type OutboxEffect,
   parseGithubPrWatchRun,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "./errors.js";
@@ -143,6 +144,11 @@ import {
   decideRecordWorktreeRemoved,
   decideUpdateConflicts,
 } from "./state-machine/decide-worktrees.js";
+import {
+  launchReadyPlanNodes,
+  maybeFinalizePlan,
+  takeOverPendingRepair,
+} from "./state-machine/plan-execution.js";
 import { getStateIndex } from "./state-machine/state-index.js";
 import { inboxSubscriptionId } from "./state-machine/subscriptions.js";
 import { decideThreadDelivery, settleThreadDelivery } from "./state-machine/thread-delivery.js";
@@ -355,8 +361,23 @@ function decideCommand(
       return decideUpdateThreadPermissionMode(state, command, ctx);
     case "SwitchEngine":
       return decideSwitchEngine(state, command, ctx);
-    case "SendPrompt":
-      return decideSendPrompt(state, command, ctx);
+    case "SendPrompt": {
+      const result = decideSendPrompt(state, command, ctx);
+      if (
+        !result.events.some(
+          (e) => e.eventType === "TurnRequested" && e.payload.turn.triggerKind === "user",
+        )
+      )
+        return result;
+      const takeover = takeOverPendingRepair(result.nextState, ctx, command.threadId);
+      return takeover
+        ? {
+            ...result,
+            events: [...result.events, takeover],
+            nextState: applyEventsToState(result.nextState, [takeover]),
+          }
+        : result;
+    }
     case "DispatchTurn":
       return decideDispatchTurn(state, command, ctx);
     case "StartTurnStreaming":
@@ -526,8 +547,16 @@ function decideCommand(
       return decideInterruptInflightVerifications(state, command, ctx);
     case "RecordReviewVerdict":
       return decideRecordReviewVerdict(state, command, ctx);
-    case "SteerWorker":
-      return decideSteerWorker(state, command, ctx);
+    case "SteerWorker": {
+      // 人間の直接操作だけが、予約済みの機械修復を引き継げる。
+      const takeover =
+        !command.coordinatorThreadId &&
+        !command.coordinatorTurnId &&
+        takeOverPendingRepair(state, ctx, command.workerThreadId);
+      if (!takeover) return decideSteerWorker(state, command, ctx);
+      const result = decideSteerWorker(applyEventsToState(state, [takeover]), command, ctx);
+      return { ...result, events: [takeover, ...result.events] };
+    }
     case "RequestIntegrationTrainApproval":
       return decideRequestIntegrationTrainApproval(state, command, ctx);
     case "RecordIntegrationTrain":
@@ -540,6 +569,47 @@ function decideCommand(
       return decideRecordCrossRepoRepoAdopted(state, command, ctx);
     case "RecordWorkspaceVerificationResult":
       return decideRecordWorkspaceVerificationResult(state, command, ctx);
+    case "SetExecutionPlanHold": {
+      const { projectId, planId, hold } = command;
+      const plan = state.executionPlans[planId];
+      if (!plan || plan.projectId !== projectId)
+        throw new OrchestratorError("NOT_FOUND", "Plan not found.");
+      if (hold && (plan.status === "completed" || plan.status === "cancelled"))
+        throw new OrchestratorError("INVALID_STATE", "Cannot hold a finished plan.");
+      if ((plan.hold ?? false) === hold) return finalizeDecision(state, [], []);
+      // 実行制御だけを更新し、承認待ちの構成パッチの基準 revision は変えない。
+      const events: DomainEvent[] = [
+        {
+          eventId: ctx.nextId(),
+          projectId,
+          repoId: null,
+          aggregateKind: "plan",
+          aggregateId: planId,
+          eventType: "ExecutionPlanPatched",
+          eventVersion: 1,
+          commandId: ctx.commandId,
+          createdAt: ctx.now,
+          payload: {
+            plan: { ...plan, hold, updatedAt: ctx.now },
+            nodes: state.executionPlanNodes[planId] ?? [],
+            reason: hold ? "hold" : "resume",
+          },
+        },
+      ];
+      const effects: OutboxEffect[] = [];
+      if (!hold && plan.status === "running") {
+        const resumed = launchReadyPlanNodes(
+          applyEventsToState(state, events),
+          ctx,
+          projectId,
+          planId,
+          events,
+          effects,
+        );
+        maybeFinalizePlan(resumed, ctx, projectId, planId, events, effects);
+      }
+      return finalizeDecision(state, events, effects);
+    }
     case "SubmitExecutionPlan":
       return decideSubmitExecutionPlan(state, command, ctx);
     case "ProposePlanPatch":

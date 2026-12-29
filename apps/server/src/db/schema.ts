@@ -198,6 +198,7 @@ CREATE TABLE IF NOT EXISTS execution_plans (
   permission_envelope_json TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1,
   plan_version INTEGER NOT NULL DEFAULT 1 CHECK (plan_version IN (1, 2)),
+  hold INTEGER NOT NULL DEFAULT 0,
   linked_pr_urls_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -220,6 +221,7 @@ CREATE TABLE IF NOT EXISTS execution_plan_nodes (
     'pending', 'ready', 'running', 'verifying', 'verified', 'blocked', 'failed', 'cancelled'
   )),
   verified_run_id TEXT REFERENCES verification_runs(id),
+  pending_repair_run_id TEXT REFERENCES verification_runs(id),
   proof_mode TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green')),
   repro_command_ids_json TEXT,
   synthesized_for_node_id TEXT,
@@ -1019,8 +1021,8 @@ CREATE TABLE IF NOT EXISTS inflight_messages (
 `;
 
 export const REVIEW_COLUMNS_SQL = `SELECT COUNT(*) FROM pragma_table_info('execution_plan_nodes')
-  WHERE name IN ('synthesized_for_node_id', 'max_review_rounds', 'review_repair_remaining', 'rejected_head_tree_hashes_json')
-  HAVING COUNT(*) = 4`;
+  WHERE name IN ('pending_repair_run_id', 'synthesized_for_node_id', 'max_review_rounds', 'review_repair_remaining', 'rejected_head_tree_hashes_json')
+  HAVING COUNT(*) = 5 AND EXISTS (SELECT 1 FROM pragma_table_info('execution_plans') WHERE name = 'hold')`;
 
 export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
  (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('avatar_assets','avatar_slots')) +

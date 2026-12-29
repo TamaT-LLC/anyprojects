@@ -20,6 +20,7 @@ import {
   type ReviewVerdict,
   ROUTING_UPDATE_PROPOSAL_DECISION_REASON,
   type SubscriptionRecord,
+  summarizeExecutionPlan,
   type Thread,
   type ThreadConflictInfo,
   type ThreadWorktreeInfo,
@@ -27,7 +28,7 @@ import {
   type WorkspaceVerificationRun,
 } from "@anyprojects/contracts";
 import { ArrowUpRight } from "lucide";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show, useContext } from "solid-js";
 import {
   authorizeDecisionForClient,
   deriveThreadEvidenceState,
@@ -39,6 +40,7 @@ import { t as tr } from "../i18n/index.js";
 import { revealInline } from "../motion.js";
 import { type ProjectActivity, waitingThreadLabel } from "../project-activity.js";
 import { isRemoteSupervisorContext } from "../remote-auth.js";
+import { PlanControlContext } from "../work-requests.js";
 import { ConflictBadge, ENGINE_META, PermissionStatusBadge } from "./EngineBadge.js";
 import { EvidenceCard } from "./EvidenceCard.js";
 import { Icon } from "./Icon.js";
@@ -54,6 +56,7 @@ import { ResumeButton } from "./ProjectActivity.js";
 import { RoutingPatchTable } from "./RoutingPatchTable.js";
 import { UntrustedBadge } from "./subscription-meta.js";
 import { Badge, type BadgeProps, Button, Input, Notice } from "./ui/index.js";
+import { PlanControls } from "./WorkRequestStrip.js";
 
 export interface ResolveDecisionFormInput {
   readonly decisionId: string;
@@ -1402,6 +1405,7 @@ export function ExecutionPlanCards(
     pending: readonly Decision[];
   },
 ) {
+  const controls = useContext(PlanControlContext);
   const [expandedPlanIds, setExpandedPlanIds] = createSignal<Record<string, boolean>>({});
   const togglePlanExpanded = (planId: string): void => {
     setExpandedPlanIds((prev) => ({ ...prev, [planId]: !prev[planId] }));
@@ -1435,6 +1439,18 @@ export function ExecutionPlanCards(
                 class="rounded-xl border border-(--border-subtle) bg-(--bg-canvas) p-3 space-y-2 text-xs"
               >
                 <PlanSummary plan={plan} summary={summary()} />
+                <PlanControls
+                  projectId={plan.projectId}
+                  summary={
+                    controls?.summaryFor(plan.id) ??
+                    summarizeExecutionPlan(
+                      plan,
+                      nodes(),
+                      nodes().some((n) => n.status === "running" || n.status === "verifying") ||
+                        planTrains().some((t) => t.status === "running" || t.status === "queued"),
+                    )
+                  }
+                />
                 <Show when={planTrains().length > 0}>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <For each={planTrains()}>

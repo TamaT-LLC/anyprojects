@@ -50,6 +50,14 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
       if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.subscriptionId))
         throw new CommandQueueError("INVALID_COMMAND", "Invalid PR watch");
       break;
+    case "SetExecutionPlanHold":
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.planId) ||
+        typeof payload.hold !== "boolean"
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid plan hold");
+      break;
     case "CloseWorkRequest":
     case "ReopenWorkRequest":
       if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.workRequestId))

@@ -776,6 +776,7 @@ export interface CoordinatorPromptIntake {
 }
 
 export type WorkRequestReason =
+  | "held"
   | "closed"
   | "approval"
   | "decision"
@@ -791,6 +792,7 @@ export type WorkRequestReason =
   | "reminded"
   | "next_step";
 export interface WorkRequestView extends WorkRequest {
+  readonly planSummary?: ReturnType<typeof import("./evidence.js").summarizeExecutionPlan>;
   readonly derivedStatus: "closed" | "waiting_on_user" | "running" | "waiting";
   readonly statusReason: WorkRequestReason;
   readonly subStatus: WorkRequestReason;

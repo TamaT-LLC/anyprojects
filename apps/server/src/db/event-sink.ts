@@ -899,9 +899,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     this.stmtUpsertExecutionPlan = w.prepare(
       `INSERT OR REPLACE INTO execution_plans
          (id, project_id, coordinator_thread_id, title, goal, template, status,
-          permission_envelope_json, revision, plan_version, linked_pr_urls_json,
+          permission_envelope_json, revision, plan_version, linked_pr_urls_json, hold,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtUpdateExecutionPlanApproved = w.prepare(
       `UPDATE execution_plans
@@ -910,7 +910,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
        RETURNING *`,
     );
     this.stmtUpdateExecutionPlanStatus = w.prepare(
-      `UPDATE execution_plans SET status = ?, updated_at = ? WHERE id = ? RETURNING *`,
+      `UPDATE execution_plans SET status = ?, updated_at = ?,
+       hold = CASE WHEN ? IN ('completed', 'cancelled') THEN 0 ELSE hold END WHERE id = ? RETURNING *`,
     );
     this.stmtSelectExecutionPlan = w.prepare(`SELECT * FROM execution_plans WHERE id = ?`);
     this.stmtDeleteExecutionPlanNodes = w.prepare(
@@ -922,8 +923,8 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           scope_hints_json, lock_upstream_tests, locked_test_paths_json,
           requested_slot, assigned_thread_id, status, verified_run_id,
           proof_mode, repro_command_ids_json, synthesized_for_node_id, max_review_rounds,
-          review_repair_remaining, rejected_head_tree_hashes_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          review_repair_remaining, rejected_head_tree_hashes_json, pending_repair_run_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtSelectExecutionPlanNodes = w.prepare(
       `SELECT * FROM execution_plan_nodes WHERE plan_id = ? ORDER BY rowid ASC`,
@@ -2888,7 +2889,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         const { planId, node, planStatus } = event.payload;
         this.upsertExecutionPlanNodeRow(node, event.createdAt, ops);
         if (planStatus !== undefined) {
-          this.stmtUpdateExecutionPlanStatus.run(planStatus, event.createdAt, planId);
+          this.stmtUpdateExecutionPlanStatus.run(planStatus, event.createdAt, planStatus, planId);
         }
         const planRow = this.stmtSelectExecutionPlan.get(planId) as RawExecutionPlanRow | undefined;
         if (planRow) {
@@ -3170,6 +3171,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       plan.revision,
       plan.planVersion ?? 1,
       plan.linkedPrUrlsByRepoId ? JSON.stringify(plan.linkedPrUrlsByRepoId) : null,
+      plan.hold ? 1 : 0,
       plan.createdAt,
       plan.updatedAt,
     );
@@ -3201,6 +3203,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       node.maxReviewRounds ?? null,
       node.reviewRepairRemaining ?? null,
       JSON.stringify(node.rejectedHeadTreeHashes ?? []),
+      node.status === "ready" ? (node.pendingRepairRunId ?? null) : null,
     );
     if (node.assignedThreadId) {
       const updatedThreadRow = this.stmtUpdateThreadPlanAssignment.get(

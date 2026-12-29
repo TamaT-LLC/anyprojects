@@ -1,5 +1,14 @@
 import type { Thread, WorkRequestReason, WorkRequestView } from "@anyprojects/contracts";
+import { createContext } from "solid-js";
 import { type TranslationKey, t as tr } from "./i18n/index.js";
+
+export type PlanSummary = NonNullable<WorkRequestView["planSummary"]>;
+
+export const PlanControlContext = createContext<{
+  canManage: boolean;
+  summaryFor: (planId: string) => PlanSummary | undefined;
+  setHold: (projectId: string, planId: string, hold: boolean) => void;
+}>();
 
 export const statusLabel = {
   waiting_on_user: "Needs you",
@@ -14,6 +23,7 @@ export const reasonLabel = {
   compare: "Choose in Compare",
   reply: "Waiting for a reply",
   stopped: "Work stopped",
+  held: "Paused at boundary",
   worker: "Running",
   coordinator: "Running",
   verification: "Verifying",

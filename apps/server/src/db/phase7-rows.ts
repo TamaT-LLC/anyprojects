@@ -140,6 +140,7 @@ export interface RawDecisionRow {
 }
 
 export interface RawExecutionPlanRow {
+  hold?: number;
   id: string;
   project_id: string;
   coordinator_thread_id: string;
@@ -170,6 +171,7 @@ export interface RawExecutionPlanNodeRow {
   assigned_thread_id: string | null;
   status: string;
   verified_run_id: string | null;
+  pending_repair_run_id?: string | null;
   proof_mode?: string | null;
   repro_command_ids_json?: string | null;
   synthesized_for_node_id?: string | null;
@@ -502,6 +504,7 @@ export function mapExecutionPlanRow(row: RawExecutionPlanRow): ExecutionPlan {
     goal: row.goal,
     template: row.template as ExecutionPlanTemplate,
     status: row.status as ExecutionPlanStatus,
+    hold: row.hold === 1,
     permissionEnvelope,
     revision: Number(row.revision),
     ...(planVersion !== undefined ? { planVersion } : {}),
@@ -533,6 +536,7 @@ export function mapExecutionPlanNodeRow(row: RawExecutionPlanNodeRow): Execution
     assignedThreadId: row.assigned_thread_id ?? null,
     status: row.status as ExecutionPlanNodeStatus,
     verifiedRunId: row.verified_run_id ?? null,
+    pendingRepairRunId: row.status === "ready" ? (row.pending_repair_run_id ?? null) : null,
     ...(row.synthesized_for_node_id
       ? {
           synthesizedForNodeId: row.synthesized_for_node_id,

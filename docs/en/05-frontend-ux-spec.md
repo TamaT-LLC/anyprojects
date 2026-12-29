@@ -8,6 +8,12 @@ Blocking requests use amber and suggestions use a neutral tone. Expand asynchron
 
 In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board. Formal verification loads when first expanded in Evidence or when opened through a direct verification link.
 
+## Hold and resume a plan
+
+The request strip, expanded request list and right-pane plan cards show “Approved 3/6 · Rounds 1/2”. Count verified and total generated audits excluding cancelled ones. Show the largest number of rounds used by a single shard and the largest per-shard limit. Narrow rows keep the approval count and offer the details in a tooltip.
+
+Choose “Hold at next boundary” to see “Stopping at next boundary” while work drains and “Paused at boundary” once it stops. Choose “Resume” at either point. A blocked plan also allows clearing the hold. When Evidence has two or more approvals or change requests in total, show each verdict, model family, short target tree hash and summary in chronological order.
+
 ## Review changes and return feedback
 
 Choose a target in Evidence. The branch panel offers All changes from the base commit, Latest turn from the most recent recorded turn start, and Since last review from the latest reviewed tree for that thread. The comparison includes uncommitted changes. Options without a recorded baseline are disabled. A missing Git tree shows a reason. Changing targets resets the scope to All changes. Disconnecting a repository or changing the Coordinator’s primary repository clears cached diffs and pending requests for affected threads. Responses from the previous repository are ignored. Only local connections and full access over E2EE can fetch diffs.

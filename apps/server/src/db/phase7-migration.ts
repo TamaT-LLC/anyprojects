@@ -189,10 +189,12 @@ export function migratePhase7Schema(db: Database.Database): void {
       ["reason", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "execution_plans", [
+      ["hold", "INTEGER NOT NULL DEFAULT 0"],
       ["plan_version", "INTEGER NOT NULL DEFAULT 1 CHECK (plan_version IN (1, 2))"],
       ["linked_pr_urls_json", "TEXT"],
     ]);
     ensureColumnsIdempotent(db, "execution_plan_nodes", [
+      ["pending_repair_run_id", "TEXT REFERENCES verification_runs(id)"],
       ["proof_mode", "TEXT CHECK (proof_mode IS NULL OR proof_mode IN ('standard', 'red_green'))"],
       ["repro_command_ids_json", "TEXT"],
       ["synthesized_for_node_id", "TEXT"],
