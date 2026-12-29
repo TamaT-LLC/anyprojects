@@ -7,7 +7,7 @@ import { appleJwt, publishAppStore } from "./publish-app-store.mjs";
 import { googleJwt, publishGooglePlay } from "./publish-google-play.mjs";
 import { parseReleaseNotes, readReleaseNotes } from "./store-release-notes.mjs";
 
-const version = "0.5.0";
+const version = "0.6.0";
 const kit = readFileSync(
   new URL("../docs/store/play-store-and-app-store.md", import.meta.url),
   "utf8",
@@ -27,14 +27,14 @@ const account = { client_email: "test@example.invalid", private_key: pem(rsa.pri
 test("提出キットの日英原稿と審査メモは改行込みの見出し文字数と一致する", () => {
   assert.deepEqual(Object.keys(notes), ["ja-JP", "en-US"]);
   for (const text of Object.values(notes)) {
-    assert.ok(text.startsWith("v0.5.0\n") && text.length <= 500 && text.includes("Space"));
+    assert.ok(text.startsWith("v0.6.0\n") && text.length <= 500 && text.includes("Space"));
   }
   const blocks = [...kit.matchAll(/（(\d+)\/500 文字）\n\n```text\n([\s\S]*?)\n```/g)];
   assert.equal(blocks.length, 4);
   for (const [, length, text] of blocks)
     assert.ok(text.length === Number(length) && text.length <= 500);
   assert.deepEqual(parseReleaseNotes(kit.replaceAll("\n", "\r\n")), notes);
-  assert.throws(() => readReleaseNotes("0.5.1"), /バージョン/);
+  assert.throws(() => readReleaseNotes("0.6.1"), /バージョン/);
   assert.throws(() => parseReleaseNotes(kit.replace("## ja-JP", "## ja")), /ja-JP/);
   for (const value of [" ", "😀".repeat(251)]) {
     assert.throws(() => parseReleaseNotes(kit.replace(notes["en-US"], value)), /文字数/);
@@ -107,7 +107,7 @@ function appleMock({
             {
               id: "b",
               attributes: {
-                version: "9",
+                version: "10",
                 processingState: states.shift(),
                 usesNonExemptEncryption: null,
               },
@@ -197,7 +197,7 @@ function appleMock({
     run: (options = {}) =>
       publishAppStore({
         version,
-        buildNumber: 9,
+        buildNumber: 10,
         env,
         fetchImpl,
         submitForReview: true,
@@ -220,7 +220,7 @@ test("更新では処理済みビルドを待ち、既存言語の更新と不�
   assert.equal(calls[0].query["filter[bundleId]"], "com.tamat.anyprojects.mobile");
   assert.deepEqual(calls[1].query, {
     "filter[app]": "app",
-    "filter[version]": "9",
+    "filter[version]": "10",
     include: "preReleaseVersion",
     limit: "50",
   });
@@ -294,7 +294,7 @@ test("提出済みの版が別ビルドまたは未割り当てなら書き込�
 test("公開済みの版があれば別バージョンの下書きも輸出申告も変更しない", async () => {
   for (const state of ["PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "METADATA_REJECTED"]) {
     const { run, calls } = appleMock({
-      versions: [prior, storeVersion("0.6.0", state)],
+      versions: [prior, storeVersion("0.7.0", state)],
     });
     await assert.rejects(run({ usesNonExemptEncryption: false }), /別.*下書き/);
     assert.ok(calls.every((c) => c.route.startsWith("GET")));
@@ -465,7 +465,7 @@ test("ビルド不一致・失敗・処理待ち期限では書き込まない",
   for (const state of ["FAILED", "INVALID", "PROCESSING", "VALID"]) {
     const { run, calls } = appleMock({ states: [state] });
     await assert.rejects(
-      run({ waitSeconds: 0, buildNumber: state === "VALID" ? 10 : 9 }),
+      run({ waitSeconds: 0, buildNumber: state === "VALID" ? 9 : 10 }),
       /TestFlight/,
     );
     assert.equal(calls.length, 2);
@@ -520,7 +520,7 @@ const playSha256 = createHash("sha256").update(playBundle).digest("hex");
 
 function playMock(
   t,
-  { code = 9, bundles = [], message = "Only draft releases are allowed.", failCommit = false } = {},
+  { code = 10, bundles = [], message = "Only draft releases are allowed.", failCommit = false } = {},
 ) {
   const folder = mkdtempSync(
     join(process.env.TMPDIR ?? process.env.TEMP ?? "/tmp", "publish-test-"),
@@ -567,7 +567,7 @@ function playMock(
     run: (options = {}) =>
       publishGooglePlay({
         version,
-        versionCode: 9,
+        versionCode: 10,
         aab,
         fallbackDraft: true,
         fetchImpl,
@@ -582,11 +582,11 @@ test("Google Play は内部テスト済みの同一 AAB を再送せず製品版
   const { run, calls } = playMock(t, {
     bundles: [
       { versionCode: 8, sha256: "0".repeat(64) },
-      { versionCode: 9, sha256: playSha256 },
+      { versionCode: 10, sha256: playSha256 },
     ],
     message: null,
   });
-  await run({ versionCode: "9" });
+  await run({ versionCode: "10" });
   const path = "/androidpublisher/v3/applications/com.tamat.anyprojects.mobile/edits";
   assert.deepEqual(
     calls.map((c) => c.route),
@@ -597,13 +597,13 @@ test("Google Play は内部テスト済みの同一 AAB を再送せず製品版
       "POST " + path + "/edit:commit",
     ],
   );
-  assert.deepEqual(calls[2].data.releases[0].versionCodes, ["9"]);
+  assert.deepEqual(calls[2].data.releases[0].versionCodes, ["10"]);
   assert.equal(calls[2].data.releases[0].status, "completed");
 });
 
 test("Google Play は同じ版番号の SHA-256 が不一致または不明なら一覧取得後に停止する", async (t) => {
   for (const sha256 of ["0".repeat(64), undefined]) {
-    const { run, calls } = playMock(t, { bundles: [{ versionCode: 9, sha256 }], message: null });
+    const { run, calls } = playMock(t, { bundles: [{ versionCode: 10, sha256 }], message: null });
     await assert.rejects(run(), /SHA-256/);
     assert.equal(calls.length, 2);
     assert.match(calls[1].route, /^GET .*\/edit\/bundles$/);
@@ -635,7 +635,7 @@ test("Google Play は draft 要求時のみ状態を変えて再試行し、編�
         {
           name: version,
           status,
-          versionCodes: ["9"],
+          versionCodes: ["10"],
           releaseNotes: [
             { language: "ja-JP", text: notes["ja-JP"] },
             { language: "en-US", text: notes["en-US"] },
@@ -686,7 +686,7 @@ test("Google Play の確定時も draft 指定済み・再試行無効・別エ�
 
 test("Google Play は生 JSON とファイルも受理し、別エラーや版不一致で確定しない", async (t) => {
   const raw = JSON.stringify(account);
-  const plain = playMock(t, { code: 10 });
+  const plain = playMock(t, { code: 9 });
   await assert.rejects(
     plain.run({ env: { GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64: raw } }),
     /versionCode/,

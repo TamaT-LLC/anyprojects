@@ -412,7 +412,7 @@ describe("daemon drain", () => {
   const base: DaemonStatusSnapshot = {
     phase: "draining",
     pid: 42,
-    version: "0.5.0",
+    version: "0.6.0",
     protocolVersion: 1,
     startedAt: 0,
     wsPort: 4000,
