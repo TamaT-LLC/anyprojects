@@ -3397,7 +3397,6 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
               handleClientCommand: (
                 client: {
                   ws: { readyState: number; send: (s: string) => void };
-                  authContext: { mode: "local"; scope: "local" };
                   projectId: string;
                 },
                 commandId: string,
@@ -3407,7 +3406,6 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
           ).handleClientCommand(
             {
               ws: { readyState: 1, send: (raw) => sentFrames.push(raw) },
-              authContext: { mode: "local", scope: "local" },
               projectId: "proj-cr",
             },
             cmdId,

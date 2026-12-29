@@ -11,7 +11,11 @@ export function startupStatus(thread?: Thread) {
         : state.reason === "worktree"
           ? tr("Could not prepare the worktree")
           : tr("Could not start the engine");
-    return { phase: state.phase, label: tr("Launch failed"), detail };
+    return {
+      phase: state.phase,
+      label: state.reason === "setup" ? tr("Setup failed") : tr("Launch failed"),
+      detail,
+    };
   }
   if (state?.phase === "running_setup") return { phase: state.phase, label: tr("Running setup") };
   if (

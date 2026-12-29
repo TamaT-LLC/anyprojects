@@ -7,6 +7,7 @@ import {
   type ThreadStartupState,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "../errors.js";
+import { findLatestTurnForThread } from "../evidence.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { findActiveTurnForThread } from "./state-helpers.js";
 import type { DecisionContext, DecisionResult, OrchestratorState } from "./types.js";
@@ -47,12 +48,26 @@ function startupChanged(
 }
 export function decideThreadDelivery(
   state: OrchestratorState,
-  command: Extract<Command, { type: "RecordThreadStartup" | "ClearQueuedThreadPrompt" }>,
+  command: Extract<
+    Command,
+    { type: "RecordThreadStartup" | "ClearQueuedThreadPrompt" | "HoldQueuedThreadPrompt" }
+  >,
   ctx: DecisionContext,
 ) {
   const thread = state.threads[command.threadId];
   if (!thread || thread.projectId !== command.projectId || thread.status === "archived")
     throw new OrchestratorError("NOT_FOUND", "Thread unavailable");
+  if (command.type === "HoldQueuedThreadPrompt") {
+    // 自動送信と取消、手動送信が競合した場合は新しい予約に触れない。
+    const queued = thread.queuedPrompt;
+    if (queued?.id !== command.queuedPromptId || queued.phase !== "ready")
+      return finalizeDecision(state, [], []);
+    return finalizeDecision(
+      state,
+      [promptChanged(ctx, thread, { ...queued, phase: "held", updatedAt: ctx.now })],
+      [],
+    );
+  }
   if (command.type === "ClearQueuedThreadPrompt") {
     if (!thread.queuedPrompt || thread.queuedPrompt.id !== command.queuedPromptId)
       throw new OrchestratorError("INVALID_STATE", "予約が変更されました");
@@ -109,8 +124,13 @@ export function settleThreadDelivery(
         );
     }
     if (event.eventType === "TurnRequested") {
+      // 枠待ち中に完了したセットアップの終了コードは初回起動でも残す。
       const thread = state.threads[event.payload.turn.threadId];
-      if (thread?.startup?.phase === "launch_failed") extra.push(startupChanged(ctx, thread, null));
+      if (
+        thread?.startup?.phase === "launch_failed" &&
+        (thread.startup.reason !== "setup" || findLatestTurnForThread(state, thread.id))
+      )
+        extra.push(startupChanged(ctx, thread, null));
     }
     if (
       event.eventType !== "TurnCompleted" &&
@@ -136,7 +156,7 @@ export function settleThreadDelivery(
       event.eventType === "TurnFailed" &&
       state.turns[event.payload.turnId]?.status === "requested"
     ) {
-      if (thread.startup?.phase !== "launch_failed")
+      if (thread.startup?.phase !== "launch_failed" || thread.startup.reason === "setup")
         extra.push(startupChanged(ctx, thread, { phase: "launch_failed", reason: "engine" }));
     } else if (
       thread.startup &&

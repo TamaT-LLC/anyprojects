@@ -211,11 +211,8 @@ async function runTurn(
       return;
     }
 
-    if (thread.startup?.phase === "launch_failed" && thread.startup.reason !== "engine") {
-      const detail =
-        thread.startup.reason === "setup"
-          ? `worktree setup script exited with code ${thread.startup.exitCode}`
-          : "Worktree creation failed";
+    if (thread.startup?.phase === "launch_failed" && thread.startup.reason === "worktree") {
+      const detail = "Worktree creation failed";
       await runtime.commandQueue.enqueue({
         source: "runtime",
         command: {

@@ -2964,11 +2964,7 @@ function Workspace(props: {
                       onSelectThread={handleSelectThread}
                       onResumeAutonomousLoop={handleResumeAutonomousLoop}
                       onDismissError={() => store.clearError()}
-                      canControlThread={
-                        canControlThread() ||
-                        (store.state.projectId === CHAT_SCOPE &&
-                          store.isCommandAllowed("SendPrompt"))
-                      }
+                      canControlThread={canControlThread()}
                       composerBlockedReason={composerBlockedReason()}
                       mediaArtifacts={store.state.mediaArtifacts}
                       mediaDeliveryMode={store.state.mediaDeliveryMode}

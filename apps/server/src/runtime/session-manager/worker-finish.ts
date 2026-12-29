@@ -54,7 +54,7 @@ export async function handleWorkerEndTurnFinishCheck(
   const latestThread = runtime.commandQueue.getState().threads[threadId];
   const finishCalled =
     runtime.workerFinishCalledTurns.has(turnId) ||
-    latestThread?.queuedPrompt ||
+    latestThread?.queuedPrompt?.phase === "ready" ||
     runtime.commandQueue.hasActiveTurnForThread(threadId) ||
     runtime.workerFinishCalledThreads.has(threadId) ||
     latestThread?.status === "completed" ||

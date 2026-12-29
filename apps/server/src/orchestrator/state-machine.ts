@@ -334,6 +334,7 @@ function decideCommand(
     case "ReopenWorkRequest":
     case "UpdateWorkRequests":
       return finalizeDecision(state, workRequestEvents(state, command, ctx), []);
+    case "HoldQueuedThreadPrompt":
     case "ClearQueuedThreadPrompt":
     case "RecordThreadStartup":
       return decideThreadDelivery(state, command, ctx);

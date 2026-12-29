@@ -1398,6 +1398,12 @@ export type Command =
   | SendPromptCommand
   | ClearQueuedThreadPromptCommand
   | {
+      readonly type: "HoldQueuedThreadPrompt";
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly queuedPromptId: string;
+    }
+  | {
       readonly type: "RecordThreadStartup";
       readonly projectId: string;
       readonly threadId: string;

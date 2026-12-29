@@ -66,14 +66,6 @@ export async function handleClientCommand(
     )
       payload = { ...payload, userMessageId: randomUUID() };
     validateClientCommandPayloadFields(payload);
-    if (client.authContext.scope === "chat") {
-      if (
-        (payload.type !== "SendPrompt" && payload.type !== "ClearQueuedThreadPrompt") ||
-        payload.projectId !== CHAT_SCOPE ||
-        gateway.commandQueue.getState().threads[payload.threadId]?.role !== "chat"
-      )
-        throw new CommandQueueError(REMOTE_SCOPE_FORBIDDEN_ERROR_CODE, "Chat access only");
-    }
     if (
       (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
       payload.decision !== "approved" &&

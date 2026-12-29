@@ -20,6 +20,6 @@ Remove unwanted items and optionally add notes. Send to Worker requires prompt p
 
 ## Send next
 
-The accessible button name stays “Send” while its tooltip offers “Send next”. Above the composer, show “Queued next”, a preview, attachment count and reply target. Disable Edit when a draft exists. With an empty composer, Edit restores the text, attachments and reply target when it requests cancellation. Sending stays disabled until the server clears the reservation. Cancel removes only the reservation. Send now becomes available after Stop, failure or restart interruption.
+The accessible button name stays “Send” while its tooltip offers “Send next”. Above the composer, show “Queued next”, a preview, attachment count and reply target. Disable Edit when a draft exists. With an empty composer, Edit restores the text, attachments and reply target when it requests cancellation. Sending stays disabled until the server clears the reservation. Cancel removes only the reservation. Send now becomes available after Stop, failure or restart interruption. Send now can interrupt an autonomous Coordinator turn to deliver a held reservation.
 
-Each Compare candidate and the Worker timeline distinguish “Waiting on lock” for Git, folders or capacity, “Running setup” for a setup script and “Launch failed” with a reason or exit code. Clear transient states when waiting or setup ends.
+Each Compare candidate and the Worker timeline distinguish “Waiting on lock” for Git, folders or capacity, “Running setup” for a setup script and “Launch failed” with a reason. When only the script fails, show “Setup failed” and its exit code while launch continues. Clear transient states when waiting or setup ends.

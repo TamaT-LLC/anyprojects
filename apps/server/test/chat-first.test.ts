@@ -16,8 +16,10 @@ import {
   type ClientCommandPayload,
   chatTitle,
   type DomainEvent,
+  isClientFrameAllowedForAuthContext,
   isCommandAllowedForRemoteScope,
   type LibraryAction,
+  LOCAL_AUTH_CONTEXT,
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
@@ -30,9 +32,10 @@ import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import {
   applyEventToState,
   createEmptyOrchestratorState,
+  OrchestratorError,
 } from "../src/orchestrator/state-machine.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
-import { InboxScheduler } from "../src/runtime/inbox-scheduler.js";
+import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
 
@@ -188,6 +191,106 @@ describe.each(["worker", "chat", "coordinator"] as const)("%s の次回送信", 
     );
     return { ...h, scheduler };
   };
+  if (role === "coordinator") {
+    it("自動送信の失敗で予約を保留し、待機中の Inbox を起床して今すぐ送信で割り込める", async () => {
+      const { queue, db, scheduler } = await start();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const enqueue = queue.enqueue.bind(queue);
+      const spy = vi.spyOn(queue, "enqueue").mockImplementation((input) => {
+        if (input.command.type === "SendPrompt" && input.command.autoConsume)
+          return Promise.reject(new OrchestratorError("INVALID_STATE", "送信不可"));
+        return enqueue(input);
+      });
+      try {
+        const ids = { projectId, threadId, turnId: "turn" };
+        await enqueue({
+          source: "runtime",
+          command: {
+            type: "EnqueueInboxItem",
+            projectId,
+            threadId,
+            itemId: "wake",
+            kind: "worker_question",
+            refId: "worker",
+            refRev: 1,
+            wakes: true,
+          },
+        });
+        await enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+        });
+        await enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+        await enqueue({ source: "runtime", command: { type: "CompleteTurn", ...ids } });
+        await vi.waitFor(
+          () => expect(queue.getActiveTurnForThread(threadId)?.triggerKind).toBe("inbox"),
+          { timeout: 3000 },
+        );
+        const held = db.readOrchestratorState().threads[threadId]?.queuedPrompt;
+        if (!held) throw new Error("予約が消えました");
+        expect(held.phase).toBe("held");
+        expect(warn).toHaveBeenCalledWith("予約プロンプトの自動送信に失敗しました", {
+          threadId,
+          reason: "INVALID_STATE",
+        });
+        const system = queue.getActiveTurnForThread(threadId);
+        if (!system) throw new Error("自律ターンがありません");
+        await expect(
+          scheduler.handleCoordinatorUserPrompt("stale", {
+            ...prompt,
+            consumeQueuedPromptId: "old",
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_STATE" });
+        expect(queue.getActiveTurnForThread(threadId)?.id).toBe(system.id);
+        await scheduler.handleCoordinatorUserPrompt("now", {
+          ...prompt,
+          text: "差し替え不可",
+          consumeQueuedPromptId: held.id,
+        });
+        expect(queue.getState().turns[system.id]?.status).toBe("interrupted");
+        expect(queue.getState().inboxItems.wake?.deliveredTurnId).toBe("next");
+        expect(queue.getActiveTurnForThread(threadId)?.triggerKind).toBe("user");
+        expect(scheduler.consumePriorityDirective("next")).toBe(RESPOND_TO_USER_FIRST_DIRECTIVE);
+        expect(queue.getState().messages["next-message"]?.text).toBe(prompt.text);
+        expect(queue.getState().threads[threadId]?.queuedPrompt).toBeNull();
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+        scheduler.close();
+      }
+    });
+  }
+  it("THREAD_BUSY のときは自動送信を保留にせず次の解放時に一度だけ送る", async () => {
+    const { queue, scheduler } = await start();
+    const enqueue = queue.enqueue.bind(queue);
+    let busy = true;
+    const spy = vi.spyOn(queue, "enqueue").mockImplementation((input) => {
+      if (busy && input.command.type === "SendPrompt" && input.command.autoConsume) {
+        busy = false;
+        return Promise.reject(new OrchestratorError("THREAD_BUSY", "ロック待ち"));
+      }
+      return enqueue(input);
+    });
+    try {
+      const ids = { projectId, threadId, turnId: "turn" };
+      await enqueue({
+        source: "runtime",
+        command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+      });
+      await enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+      await enqueue({ source: "runtime", command: { type: "CompleteTurn", ...ids } });
+      expect(busy).toBe(false);
+      expect(queue.getState().threads[threadId]?.queuedPrompt?.phase).toBe("ready");
+      await vi.waitFor(() => {
+        scheduler.resumePendingInboxes();
+        expect(queue.getActiveTurnForThread(threadId)?.id).toBe("next");
+      });
+      expect(queue.getState().threads[threadId]?.queuedPrompt).toBeNull();
+    } finally {
+      spy.mockRestore();
+      scheduler.close();
+    }
+  });
   it("予約を保持したスレッドをアーカイブすると予約を消去する", async () => {
     const { cancel, send, queue, scheduler } = await start();
     try {
@@ -807,9 +910,33 @@ describe("所属が任意のチャット", () => {
     for (const type of ["SendPrompt", "ClearQueuedThreadPrompt"] as const) {
       expect(isCommandAllowedForRemoteScope(type, "supervisor")).toBe(false);
       expect(isCommandAllowedForRemoteScope(type, "full")).toBe(true);
-      expect(isCommandAllowedForRemoteScope(type, "chat", CHAT_SCOPE)).toBe(true);
-      expect(isCommandAllowedForRemoteScope(type, "chat", "a")).toBe(false);
-      expect(isCommandAllowedForRemoteScope(type, "supervisor", CHAT_SCOPE)).toBe(false);
+    }
+    for (const projectId of [CHAT_SCOPE, "a"]) {
+      for (const payload of [
+        { type: "SendPrompt", projectId, threadId: "chat", userMessageId: "msg", text: "次回" },
+        {
+          type: "SendPrompt",
+          projectId,
+          threadId: "chat",
+          userMessageId: "msg",
+          text: "次回",
+          consumeQueuedPromptId: "q",
+        },
+        { type: "ClearQueuedThreadPrompt", projectId, threadId: "chat", queuedPromptId: "q" },
+      ] as const) {
+        const frame = { t: "command", commandId: "cmd", payload } as const;
+        expect(isClientFrameAllowedForAuthContext(frame, LOCAL_AUTH_CONTEXT)).toBe(true);
+        for (const scope of ["full", "supervisor"] as const) {
+          expect(
+            isClientFrameAllowedForAuthContext(frame, {
+              mode: "remote",
+              scope,
+              deviceId: "d",
+              deviceName: "test",
+            }),
+          ).toBe(scope === "full");
+        }
+      }
     }
     expect(isCommandAllowedForRemoteScope("MoveChat", "supervisor")).toBe(false);
     expect(

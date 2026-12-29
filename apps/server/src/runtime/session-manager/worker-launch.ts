@@ -344,9 +344,6 @@ async function ensureApprovedWorkerWorktree(
           created.setupExitCode,
           request.reason === "untrusted_approval" ? "untrusted" : request.trustLevel,
         );
-        runtime.mainDb.deletePendingWorkerLaunch(request.workerThreadId);
-        await markWorkerTaskFailed(runtime, request.projectId, request.taskId);
-        return { worktree: null, outcome: "failed" };
       }
       if (runtime.commandQueue.getState().threads[worker.id]?.startup?.phase === "running_setup")
         await recordStartup(runtime, worker.id, null);
@@ -837,7 +834,7 @@ export async function notifyLaunchFailure(
       ? { phase: "launch_failed", reason: "worktree" }
       : { phase: "launch_failed", reason: "setup", exitCode },
   );
-  if (worker.status === "queued") {
+  if (exitCode === null && worker.status === "queued") {
     const task = Object.values(state.tasks).find(
       (t) => t.assignedThreadId === threadId && t.status === "queued",
     );

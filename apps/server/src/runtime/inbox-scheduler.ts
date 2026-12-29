@@ -284,14 +284,25 @@ export class InboxScheduler {
     }
     if (this.mainDb.getCommandReceipt(commandId))
       return this.commandQueue.enqueueClientCommand(commandId, payload);
-    const queued = this.commandQueue.getState().threads[threadId]?.queuedPrompt;
-    if (queued && !payload.consumeQueuedPromptId)
-      throw new OrchestratorError("ALREADY_EXISTS", "予約済みです");
-    if (payload.consumeQueuedPromptId && this.commandQueue.hasActiveTurnForThread(threadId))
-      throw new OrchestratorError("THREAD_BUSY", "実行中です");
-    this.clearDebounceTimer(threadId);
-
+    const thread = this.commandQueue.getState().threads[threadId];
+    const queued = thread?.queuedPrompt;
     const activeTurn = this.commandQueue.getActiveTurnForThread(threadId);
+    if (payload.consumeQueuedPromptId) {
+      // 古いピルからの操作で自律ターンを中断しない。
+      if (thread?.projectId !== projectId || queued?.id !== payload.consumeQueuedPromptId)
+        throw new OrchestratorError("INVALID_STATE", "予約が変更されました");
+      if (
+        activeTurn &&
+        (activeTurn.triggerKind === "user" ||
+          queued.phase !== "held" ||
+          thread.status === "awaiting_permission" ||
+          this.commandQueue.hasPendingSyncElicitationForThread(threadId))
+      )
+        throw new OrchestratorError("THREAD_BUSY", "実行中です");
+    } else if (queued) {
+      throw new OrchestratorError("ALREADY_EXISTS", "予約済みです");
+    }
+    this.clearDebounceTimer(threadId);
 
     // Case 1: Idle -> immediately merge all pending inbox items with the user message (no debounce)
     if (!activeTurn) {
@@ -334,6 +345,8 @@ export class InboxScheduler {
         this.canDispatchAutonomousTurn?.() === false ||
         this.commandQueue.hasActiveTurnForThread(threadId)
       ) {
+        if (payload.consumeQueuedPromptId)
+          throw new OrchestratorError("THREAD_BUSY", "予約を保持しました。再度送信してください");
         return this.commandQueue.enqueue({
           commandId,
           source: "external",
@@ -607,7 +620,11 @@ export class InboxScheduler {
       if (event.eventType !== "ThreadNextPromptChanged") continue;
       if (event.payload.queuedPrompt?.phase === "ready")
         this.readyThreads.add(event.payload.threadId);
-      else this.readyThreads.delete(event.payload.threadId);
+      else if (this.readyThreads.delete(event.payload.threadId)) {
+        const thread = result.state.threads[event.payload.threadId];
+        if (thread?.role === "coordinator" && !this.commandQueue.hasActiveTurnForThread(thread.id))
+          this.onCoordinatorIdle(event.projectId, thread.id);
+      }
     }
     if (this.readyThreads.size) this.sendReadyPrompts();
     // finish、失敗、キャンセル、アーカイブのどの経路でも最後の兄弟を検出する。
@@ -668,10 +685,35 @@ export class InboxScheduler {
               command: { ...payload, autoConsume: true },
             });
       void sent
-        .catch((error: unknown) => {
-          // 枠・フォルダ解放の確定時に再評価する。取消・手動送信との競合では何もしない。
-          if (!(error instanceof OrchestratorError && error.code === "THREAD_BUSY"))
-            this.readyThreads.delete(threadId);
+        .catch(async (error: unknown) => {
+          // 枠・フォルダの解放は次の確定時に再評価する。
+          if (error && typeof error === "object" && "code" in error && error.code === "THREAD_BUSY")
+            return;
+          const current = this.commandQueue.getState().threads[threadId]?.queuedPrompt;
+          if (current?.id !== queued.id || current.phase !== "ready") return;
+          const reason =
+            error instanceof OrchestratorError
+              ? error.code
+              : error instanceof Error
+                ? error.name
+                : "unknown";
+          console.warn("予約プロンプトの自動送信に失敗しました", { threadId, reason });
+          try {
+            await this.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "HoldQueuedThreadPrompt",
+                projectId: current.projectId,
+                threadId,
+                queuedPromptId: queued.id,
+              },
+            });
+          } catch (holdError) {
+            console.warn("予約プロンプトの保留を記録できませんでした", {
+              threadId,
+              reason: holdError instanceof Error ? holdError.name : "unknown",
+            });
+          }
         })
         .finally(() => this.sendingNext.delete(threadId));
     }

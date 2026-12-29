@@ -673,7 +673,7 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
     }
   }, 20_000);
 
-  it("Compare の Git ロック待ちとセットアップを配信し、終了コードを再接続後も表示する", async () => {
+  it("Compare はセットアップ失敗後も起動を続け、終了コードを再接続後も表示する", async () => {
     const dir = makeTempDir("ap-startup-");
     const repoPath = createTempGitRepo(dir);
     const server = await startAnyProjectsServer({
@@ -730,6 +730,10 @@ describe("Phase 4 E2E — /btw, /fork Arena, Reminders, and Circuit Breaker Quot
               reason: "setup",
               exitCode: 7,
             });
+            expect(server.mainDb.listTurnsForThread(id).map((t) => t.status)).toEqual([
+              "completed",
+            ]);
+            expect(server.mainDb.getThreadWorktree(id)).not.toBeNull();
             expect(queue.hasActiveTurnForThread(id)).toBe(false);
             expect(phases.get(id)).toContain("running_setup");
             expect(phases.get(id)?.at(-1)).toBe("launch_failed");

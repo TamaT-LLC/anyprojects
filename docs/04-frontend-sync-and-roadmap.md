@@ -205,4 +205,4 @@ Shell は幅 640px 未満で狭幅レイアウト、1060px 未満で左右のパ
 
 ## 予約と起動状態の同期
 
-`snapshot` と `thread.upserted` は `Thread.queuedPrompt` と `Thread.startup` を共有する。実行中の通常の `SendPrompt` は予約の永続化で `command.ack` を返す。予約中はタイムラインに発話を追加しない。上書きは拒否し、取消・編集は `ClearQueuedThreadPrompt.queuedPromptId`、手動送信は `SendPrompt.consumeQueuedPromptId` で対象を照合する。ローカルと `full` に許可し、`chat` は `@chats` の Chat に限定する。`supervisor` からは拒否する。操作画面の送信とスラッシュ操作は予約しない。
+`snapshot` と `thread.upserted` は `Thread.queuedPrompt` と `Thread.startup` を共有する。実行中の通常の `SendPrompt` は予約の永続化で `command.ack` を返す。予約中はタイムラインに発話を追加しない。上書きは拒否し、取消・編集は `ClearQueuedThreadPrompt.queuedPromptId`、手動送信は `SendPrompt.consumeQueuedPromptId` で対象を照合する。未分類の Chat（`projectId = "@chats"`）と通常のプロジェクトのどちらも、ローカルと `full` に許可し、`supervisor` からは拒否する。操作画面の送信とスラッシュ操作は予約しない。

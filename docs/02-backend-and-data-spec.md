@@ -790,3 +790,7 @@ Project ごとに非表示の読み取り専用 Chat 行でターン履歴を管
 スキーマ v29 は `threads` に NULL 許容の `queued_prompt_json` と `startup_json` を追加する。v1 の `ThreadNextPromptChanged` と `ThreadStartupChanged` を記録し、値が null なら投影を消す。アーカイブとゴミ箱への移動でも消去する。
 
 Worker・Chat・Coordinator の人間による通常発話は1件だけ予約できる。実行枠待ちの Worker も対象とする。Coordinator の自律ターンには既存の中断と Inbox 再配送を優先する。予約は `waiting` で保存し、正常完了時に `ready`、中断・失敗時に `held` とする。再起動で中断した場合も `held` を自動送信しない。枠や書き込みロックの解放後に再評価し、予約 ID の照合、消費、次の `TurnRequested` を直列キュー内で一括確定する。Coordinator は信頼済みの未配送通知だけを統合し、返信先を発話受付に引き継ぐ。`session/prompt` は再試行しない。
+
+自動送信が `THREAD_BUSY` で待たされた場合は `ready` を維持する。それ以外のエラーは警告に記録し、予約 ID が一致する `ready` の予約を `held` に戻す。Coordinator は待機中の Inbox を再評価する。自律ターン中に保留した予約を「今すぐ送信」すると、自律ターンを中断して Inbox を再配送し、人間への応答を優先する。Worker では `ready` の予約だけが `finish` の呼び出しを促す再通知を抑止する。
+
+Worktree の作成に成功していれば、セットアップの非ゼロ終了を Coordinator に通知し、終了コードを記録して Worker の起動を続ける。リポジトリ不在、Worktree 作成失敗、エンジン起動失敗では起動を中止する。

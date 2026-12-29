@@ -2568,7 +2568,7 @@ export function createWorkspaceStore(
 
   /** Single source of truth for UI gating: `isCommandAllowedForAuthContext` from contracts. */
   function isCommandAllowed(commandType: ClientCommandType): boolean {
-    return isCommandAllowedForAuthContext(commandType, state.authContext, state.projectId);
+    return isCommandAllowedForAuthContext(commandType, state.authContext);
   }
 
   function onSnapshot(frame: Extract<ServerFrame, { t: "snapshot" }>): { readonly reset: boolean } {

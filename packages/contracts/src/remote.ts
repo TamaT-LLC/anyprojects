@@ -1,5 +1,5 @@
 import type { ClientCommandType } from "./commands.js";
-import { CHAT_SCOPE, type PermissionDecision } from "./domain.js";
+import type { PermissionDecision } from "./domain.js";
 import type { DecisionKind, VerificationSandboxMode } from "./evidence.js";
 import type { ClientFrame } from "./protocol.js";
 
@@ -11,7 +11,7 @@ import type { ClientFrame } from "./protocol.js";
  * prompts and every other project command. Pairing / Tailscale configuration commands are
  * local-only for every scope so a remote device can never mint or widen its own credentials.
  */
-export type RemoteScope = "supervisor" | "full" | "chat";
+export type RemoteScope = "supervisor" | "full";
 
 export const DEFAULT_REMOTE_SCOPE: RemoteScope = "supervisor";
 
@@ -258,13 +258,7 @@ export function authorizeDecisionResolution(
 export function isCommandAllowedForRemoteScope(
   commandType: ClientCommandType,
   scope: RemoteScope,
-  projectId?: string | null,
 ): boolean {
-  if (scope === "chat")
-    return (
-      projectId === CHAT_SCOPE &&
-      (commandType === "SendPrompt" || commandType === "ClearQueuedThreadPrompt")
-    );
   if (!Object.hasOwn(REMOTE_COMMAND_ACCESS, commandType)) {
     return false;
   }
@@ -283,12 +277,8 @@ export function isCommandAllowedForRemoteScope(
 export function isCommandAllowedForAuthContext(
   commandType: ClientCommandType,
   context: RemoteAuthContext,
-  projectId?: string | null,
 ): boolean {
-  return (
-    context.mode === "local" ||
-    isCommandAllowedForRemoteScope(commandType, context.scope, projectId)
-  );
+  return context.mode === "local" || isCommandAllowedForRemoteScope(commandType, context.scope);
 }
 
 export function isDiffRequest(value: object): value is Extract<ClientFrame, { t: "requestDiff" }> {
@@ -313,15 +303,6 @@ export function isClientFrameAllowedForAuthContext(
   context: RemoteAuthContext,
   transport?: import("./media.js").DeliveryTransport,
 ): boolean {
-  if (context.mode === "remote" && context.scope === "chat") {
-    if (frame.t === "subscribe") return frame.projectId === CHAT_SCOPE;
-    if (frame.t !== "command") return false;
-    const p = frame.payload;
-    return (
-      (p.type === "SendPrompt" || p.type === "ClearQueuedThreadPrompt") &&
-      isCommandAllowedForAuthContext(p.type, context, p.projectId)
-    );
-  }
   switch (frame.t) {
     case "requestDiff":
       if (!isDiffRequest(frame)) return false;

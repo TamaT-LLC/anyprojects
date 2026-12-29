@@ -510,11 +510,32 @@ describe("Phase 4 Arena, Reminders, Circuit Breaker & Failover Store", () => {
       [{ phase: "running_setup" }, "Running setup"],
       [
         { phase: "launch_failed", reason: "setup", exitCode: 7 },
-        "Launch failed · Setup exited with code 7",
+        "Setup failed · Setup exited with code 7",
       ],
+      [{ phase: "launch_failed", reason: "engine" }, "Launch failed · Could not start the engine"],
     ] as const) {
-      expect(outcome({ ...candidate, thread: { ...candidate.thread, startup } })).toBe(label);
+      expect(
+        outcome({
+          ...candidate,
+          thread: {
+            ...candidate.thread,
+            startup,
+            finishSummary: null,
+            latestCheckpointSummary: null,
+          },
+        }),
+      ).toBe(label);
     }
+    expect(
+      outcome({
+        ...candidate,
+        thread: {
+          ...candidate.thread,
+          startup: { phase: "launch_failed", reason: "setup", exitCode: 7 },
+          finishSummary: "完了",
+        },
+      }),
+    ).toBe("Setup failed · Setup exited with code 7 · 完了");
     expect(
       outcome({
         ...candidate,

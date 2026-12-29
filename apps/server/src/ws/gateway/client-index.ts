@@ -127,7 +127,7 @@ export function broadcastLocks(
         : new Set<string>(),
     };
     for (const client of clients) {
-      if (client.pendingSpaceCatalog || client.authContext.scope === "chat") continue;
+      if (client.pendingSpaceCatalog) continue;
       const authScope = client.authContext.mode === "local" ? "local" : client.authContext.scope;
       gateway.hooks.sendFrame(client.ws, {
         t: "space.folderLocks",

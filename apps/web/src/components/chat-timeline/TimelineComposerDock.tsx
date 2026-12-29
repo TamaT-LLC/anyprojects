@@ -581,7 +581,15 @@ export function createTimelineComposer(
                   </span>
                 )}
               </Show>
-              <Show when={!waiting()}>
+              <Show
+                when={
+                  !waiting() ||
+                  (prompt.phase === "held" &&
+                    props.thread?.role === "coordinator" &&
+                    props.activeTurn &&
+                    props.activeTurn.triggerKind !== "user")
+                }
+              >
                 <Button
                   size="sm"
                   disabled={!props.isConnected || !!submissionBlockedReason() || props.turnPending}

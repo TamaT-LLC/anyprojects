@@ -26,6 +26,14 @@ import {
   TRASH_RETENTION_MS,
 } from "../../packages/contracts/src/library.ts";
 import { MEDIA_TICKET_TTL_MS } from "../../packages/contracts/src/media.ts";
+import {
+  authorizeDecisionResolution,
+  LOCAL_WS_TOKEN_HEADER,
+  LOCAL_WS_TOKEN_PREFIX,
+  LOCAL_WS_TOKEN_QUERY_PARAM,
+  REMOTE_COMMAND_ACCESS,
+  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+} from "../../packages/contracts/src/remote.ts";
 
 const REPO_ROOT_URL = new URL("../../", import.meta.url).href;
 registerHooks({
@@ -49,15 +57,6 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-
-const {
-  authorizeDecisionResolution,
-  LOCAL_WS_TOKEN_HEADER,
-  LOCAL_WS_TOKEN_PREFIX,
-  LOCAL_WS_TOKEN_QUERY_PARAM,
-  isCommandAllowedForRemoteScope,
-  REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
-} = await import("../../packages/contracts/src/remote.ts");
 
 const { ENGINE_LOGIN, isEngineAuthAction } = await import(
   "../../packages/contracts/src/engine-login.ts"
@@ -256,11 +255,14 @@ function timingSafeStringMatch(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function isCommandAllowedForHarnessAuth(payload, authContext) {
+function isCommandAllowedForHarnessAuth(type, authContext) {
   if (!authContext || authContext.mode === "local") {
     return true;
   }
-  return isCommandAllowedForRemoteScope(payload.type, authContext.scope, payload.projectId);
+  const access = REMOTE_COMMAND_ACCESS[type];
+  if (access === "supervisor") return true;
+  if (access === "full") return authContext.scope === "full";
+  return false;
 }
 
 function isOneShotPrWatch(config) {
@@ -3229,7 +3231,7 @@ export async function startHarnessServer(options = {}) {
     }
 
     const authContext = clientAuthContexts.get(ws) ?? LOCAL_AUTH_CONTEXT;
-    if (!isCommandAllowedForHarnessAuth(payload, authContext)) {
+    if (!isCommandAllowedForHarnessAuth(payload.type, authContext)) {
       counters.remote_scope_rejections += 1;
       safeSend(ws, {
         t: "command.error",
