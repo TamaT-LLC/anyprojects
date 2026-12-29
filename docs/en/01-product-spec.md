@@ -168,7 +168,7 @@ An authorized command has root privileges and cannot be forcibly stopped once ex
 
 The strip shows up to three requests in order of priority. **Needs you** covers approvals, decisions, Compare selection, replies and stopped work. **In progress** includes execution, verification and handover. **Waiting** covers PR watches, the Worker queue, reminders and next steps. Each row includes the next step when set. A request completed since the last user message stays visible with a ✓ if there is room. Open **Completed** for the full history or the request count for all rows. Below 640 px, a single bar at least 44 px high opens the same actions in a sheet.
 
-**Reply** selects a request for the next message. Sending or removing the chip clears the selection. Jump to the latest report or original message across history pages, or open the linked Worker, Compare or PR. Close eligible requests and reopen completed ones. The list explains what prevents closing. The original message shows the current status. The single suggested action and Task Board identify the related request by title.
+**Reply** selects a request for the next message. Sending or removing the chip clears the selection. Jump to the latest report or original message across history pages, or open the linked Worker, Compare or PR. The PR link opens the single actively watched PR. It is hidden while multiple watches are active. Once all watches end, it appears only if there is a single related PR. Close eligible requests and reopen completed ones. The list explains what prevents closing. The original message shows the current status. The single suggested action and Task Board identify the related request by title.
 
 ### 3.3 Inspecting and managing work
 

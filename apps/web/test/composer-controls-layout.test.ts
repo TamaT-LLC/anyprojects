@@ -120,14 +120,16 @@ function FixtureApp() {
  const [resumed,setResumed]=createSignal(false);
  window.resumeWorker=setResumed;
  const [requests,setRequests]=createSignal([]);
+ const watchBlockers = ["pr_watch:s7:run7","pr_watch:s8:run8"];
+ window.setWatchBlockers = blockers=>setRequests(rs=>rs.map(r=>r.id==="r0"?{...r,closeBlockers:blockers}:r));
  const [surface,setSurface]=createSignal();
  const [history,setHistory]=createSignal(false);
  window.showRequests=(count=5)=>setRequests(["waiting","running","waiting_on_user","closed","closed"].slice(0,count).map((derivedStatus,i)=>({
    id:"r"+i, projectId:baseProject.id,title:"Request "+i+"x".repeat(120),derivedStatus,
    subStatus:["pr_watch","verification","reply","closed","closed"][i],closedSinceLastUserPrompt:i===3,
-   waits:i===0?[{kind:"pr_watch",repo:"test/app",prNumber:1}]:[],threadIds:i===0?["w"]:i===2?["resumed"]:[],closure:derivedStatus==="closed"?{closedBy:"user",closedAt:1}:null,arenaIds:[],
+   waits:i===0?[7,8].map(n=>({kind:"pr_watch",repo:"test/app",prNumber:n,subscriptionId:"s"+n,runId:"run"+n})):[],threadIds:i===0?["w"]:i===2?["resumed"]:[],closure:derivedStatus==="closed"?{closedBy:"user",closedAt:1}:null,arenaIds:[],
    originMessageId:"origin",latestReportMessageId:"msg-1",planIds:[],updatedAt:100-i,canClose:i===2,
-   closeBlockers:i===2?[]:i===1?["worker_turn:w:turn","future_blocker:internal"]:["worker:w"],next:i===0?"Review":null
+   closeBlockers:i===0?watchBlockers:i===2?[]:i===1?["worker_turn:w:turn","future_blocker:internal"]:["worker:w"],next:i===0?"Review":null
  })));
  const toggle=(id,close)=>setRequests(rs=>rs.map(r=>r.id===id?{...r,closure:close?{closedBy:"user",closedAt:1}:null,derivedStatus:close?"closed":"waiting_on_user",closedSinceLastUserPrompt:close,subStatus:close?"closed":"reply"}:r));
  const config={source:"github_pr",repo:"test/app",events:[],oneShot:{prNumber:42,expiresAt:1000}};
@@ -1017,6 +1019,18 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             'document.querySelector("[data-request-id=r1] [data-request-toggle]").title',
           ),
         ).toBe(blocked);
+        const prUrl = () =>
+          chrome.evaluate('document.querySelector("[data-request-id=r0] a")?.href ?? null');
+        // #7、#8 の順で登録し、#8 の終了後も waits には両方の履歴が残る。
+        expect(await prUrl()).toBeNull();
+        await chrome.evaluate('window.setWatchBlockers(["pr_watch:s7:run7"])');
+        expect(await prUrl()).toBe("https://github.com/test/app/pull/7");
+        await chrome.evaluate('window.setWatchBlockers(["pr_watch:s7:replaced"])');
+        expect(await prUrl()).toBeNull();
+        await chrome.evaluate("window.setWatchBlockers([])");
+        expect(await prUrl()).toBeNull();
+        await chrome.evaluate('window.setWatchBlockers(["pr_watch:s8:run8"])');
+        expect(await prUrl()).toBe("https://github.com/test/app/pull/8");
         await snap("requests-desktop");
         await chrome.evaluate(
           'window.__composerFixture.setPanels({left:true,right:true,panel:"diff"})',

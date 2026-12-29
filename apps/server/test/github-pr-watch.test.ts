@@ -1083,6 +1083,20 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     ).toEqual(["archive", "trash"]);
   });
 
+  it("専用コマンドで停止済み監視だけを削除し、旧形式の条件付き削除は拒否する", async () => {
+    const h = await setup();
+    await h.create();
+    await h.update({ enabled: false });
+    const target = { projectId: "p", subscriptionId: "watch" };
+    const legacy = { type: "DeleteSubscription", ...target, onlyStoppedPrWatch: true } as const;
+    await expect(h.queue.enqueueClientCommand("legacy", legacy)).rejects.toMatchObject({
+      code: "INVALID_COMMAND",
+    });
+    expect(h.subscription()?.enabled).toBe(false);
+    await h.queue.enqueueClientCommand("prune", { type: "PruneStoppedPrWatch", ...target });
+    expect(h.db.listSubscriptions()).toHaveLength(0);
+  });
+
   it("起動時に一件の削除が拒否されても次の監視を整理する", async () => {
     const h = await setup();
     for (const prNumber of [7, 8]) {
@@ -1123,10 +1137,9 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
         deletedCount: 0,
       });
       await h.queue.enqueueClientCommand(`clean-${status}`, {
-        type: "DeleteSubscription",
+        type: "PruneStoppedPrWatch",
         projectId: "p",
         subscriptionId: "watch",
-        onlyStoppedPrWatch: true,
       });
       expect(h.subscription()?.enabled).toBe(false);
     }
@@ -1259,10 +1272,9 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     await h.update({ enabled: true });
     for (const subscriptionId of ["watch", "recurring", "other-watch"]) {
       const result = await h.queue.enqueueClientCommand(`clean-${subscriptionId}`, {
-        type: "DeleteSubscription",
+        type: "PruneStoppedPrWatch",
         projectId: "p",
         subscriptionId,
-        onlyStoppedPrWatch: true,
       });
       expect(result.events).toEqual([]);
     }
@@ -1287,10 +1299,9 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
         deletedCount: 0,
       });
       await h.queue.enqueueClientCommand("prune", {
-        type: "DeleteSubscription",
+        type: "PruneStoppedPrWatch",
         projectId: "p",
         subscriptionId: "watch",
-        onlyStoppedPrWatch: true,
       });
       expect(h.subscription()?.enabled).toBe(false);
       const target = { projectId: "p", threadId: "coord", turnId: "bg" };

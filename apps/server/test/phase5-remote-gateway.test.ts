@@ -326,6 +326,28 @@ describe("クライアントとデーモンの世代差", () => {
     type: "FutureUnknownCommand",
     projectId: "a",
   } as unknown as ClientCommandPayload;
+  it("単発監視の整理は supervisor から拒否し、full でも対象 ID を検証する", async () => {
+    const h = await createHarness();
+    for (const scope of ["supervisor", "full"] as const) {
+      const { token } = h.pairing.issueToken({ deviceName: scope, scope });
+      const client = await TestWsClient.connect(`${h.baseWsUrl}?token=${token}`);
+      h.clients.push(client);
+      client.send({
+        t: "command",
+        commandId: scope,
+        payload: {
+          type: "PruneStoppedPrWatch",
+          projectId: "p",
+          subscriptionId: "",
+        },
+      });
+      expect(
+        await client.waitFor((f) => f.t === "command.error" && f.commandId === scope),
+      ).toMatchObject({
+        code: scope === "supervisor" ? REMOTE_SCOPE_FORBIDDEN_ERROR_CODE : "INVALID_COMMAND",
+      });
+    }
+  });
   it("正規化で未知のコマンドを拒否する", async () => {
     const h = await createHarness();
     expect(() =>

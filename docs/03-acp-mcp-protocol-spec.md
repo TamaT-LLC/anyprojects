@@ -143,7 +143,7 @@ Coordinator のプロンプトと `list_workers` から、同じ Project に接�
 
 信頼済みの Coordinator は `watch_github_pr({ pruneStopped: true })` でプロジェクト内の停止済み単発監視を整理できる。PR 番号を併記しても対象を絞らず、整理だけを行う。戻り値は `{ status: "pruned", deletedCount }`。ほかの操作では `prNumber` が必須となる。
 
-発火またはキャンセル時は無効化にとどめる。起動時はアーカイブ済み・ゴミ箱内のプロジェクトを除いて整理する。通知を受けた Coordinator ターンが正常終了したときは、配達した `runId` と一致する監視だけを整理する。失敗・中断時は整理しない。どの経路でも `DeleteSubscription` に `onlyStoppedPrWatch: true` を指定し、削除時点でプロジェクトの一致、無効状態、有効な単発設定、未配達または稼働中の Coordinator ターン（`requested`、`dispatched`、`streaming`）に配達済みの通知がないことを再確認する。個別の削除が拒否されても起動、ターン完了、ほかの監視の整理は続行する。
+発火またはキャンセル時は無効化にとどめる。起動時はアーカイブ済み・ゴミ箱内のプロジェクトを除いて整理する。通知を受けた Coordinator ターンが正常終了したときは、配達した `runId` と一致する監視だけを整理する。失敗・中断時は整理しない。どの経路でもサーバー内部の `DeleteSubscription` に `onlyStoppedPrWatch: true` を指定し、削除時点でプロジェクトの一致、無効状態、有効な単発設定、未配達または稼働中の Coordinator ターン（`requested`、`dispatched`、`streaming`）に配達済みの通知がないことを再確認する。個別の削除が拒否されても起動、ターン完了、ほかの監視の整理は続行する。
 
 * 発火条件: PR が `OPEN` でなくなる（`state_changed`）、未完了のチェックがなくなる（`checks_settled`）、レビュー、会話コメント、インラインのレビュースレッドのいずれかの件数が初回の値を上回る（`activity_increased`）、期限を過ぎる（`expired`）。同時に成立した場合はこの順で1つを選ぶ。
 * 必須チェックの報告待ちなど、GitHub がチェック全体を未完了としている間は、件数が0でも完了と判定しない。

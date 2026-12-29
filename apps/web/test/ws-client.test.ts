@@ -82,7 +82,7 @@ describe("WorkspaceWsClient", () => {
         text: "follow up",
         targetWorkRequestId: "r",
       });
-      client.deleteSubscription({
+      const cleanup = client.deleteSubscription({
         projectId: "p",
         subscriptionId: "watch",
         onlyStoppedPrWatch: true,
@@ -91,8 +91,21 @@ describe("WorkspaceWsClient", () => {
         { type: "CloseWorkRequest", projectId: "p", workRequestId: "r" },
         { type: "ReopenWorkRequest", projectId: "p", workRequestId: "r" },
         { type: "SendPrompt", threadId: "coord", targetWorkRequestId: "r" },
-        { type: "DeleteSubscription", subscriptionId: "watch", onlyStoppedPrWatch: true },
+        { type: "PruneStoppedPrWatch", projectId: "p", subscriptionId: "watch" },
       ]);
+      socket.simulateMessage({
+        t: "command.error",
+        commandId: cleanup.commandId,
+        code: "UNSUPPORTED_COMMAND",
+        message: "unknown",
+      });
+      expect(store.state.lastError?.message).toContain("Apply & Restart");
+      expect(socket.sent.filter((f) => f.t === "command")).toHaveLength(4);
+      client.deleteSubscription({ projectId: "p", subscriptionId: "manual" });
+      expect(socket.sent.at(-1)).toMatchObject({
+        t: "command",
+        payload: { type: "DeleteSubscription", subscriptionId: "manual" },
+      });
     } finally {
       client.disconnect();
     }

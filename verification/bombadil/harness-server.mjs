@@ -5816,6 +5816,7 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "PruneStoppedPrWatch":
       case "DeleteSubscription": {
         const existing = state.subscriptions[payload.subscriptionId];
         if (!existing || existing.projectId !== payload.projectId) {
@@ -5828,7 +5829,7 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         if (
-          payload.onlyStoppedPrWatch &&
+          payload.type === "PruneStoppedPrWatch" &&
           (existing.enabled || existing.source !== "github_pr" || !existing.config.oneShot)
         )
           return rejectRepository("Expected a stopped one-shot PR watch");

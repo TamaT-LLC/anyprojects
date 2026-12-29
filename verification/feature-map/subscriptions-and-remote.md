@@ -4,7 +4,7 @@ English | [日本語](./ja/subscriptions-and-remote.md)
 
 ## Sub-features
 
-- When stopped one-shot PR watches exist, use `button[data-prune-stopped-watches]` for immediate cleanup without confirmation. Watches with pending or in-progress notifications, active watches and recurring triggers remain.
+- When stopped one-shot PR watches exist, use `button[data-prune-stopped-watches]` for immediate cleanup without confirmation. Watches with pending or in-progress notifications, active watches and recurring triggers remain. When the daemon does not support cleanup, the UI prompts for an update without attempting individual deletion.
 - Individual delete, revoke and pause actions open a confirmation dialog (`button[data-confirm-action]`). Cancel or Escape leaves the resource unchanged.
 
 - `subscriptions-panel`: Lists project Subscriptions (`github_pr`, `github_ci`, `slack`, `cron`) in both `LeftSidebar` (`Subscriptions (enabled/total)`) and the `"Subscriptions"` (`Subs`) right-pane tab (`SubscriptionsPanel`), supporting creation, enable/disable toggle, `"Check now"`, deletion, and live 5-field cron validation.

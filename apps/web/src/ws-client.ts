@@ -4205,11 +4205,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     readonly subscriptionId: string;
   }) {
     const commandId = ulid();
-    store.trackPendingCommand({ commandId, type: "DeleteSubscription" });
+    // 旧デーモンは DeleteSubscription の追加フィールドを無視するため、整理は専用の型で送る。
+    const type = input.onlyStoppedPrWatch ? "PruneStoppedPrWatch" : "DeleteSubscription";
+    store.trackPendingCommand({ commandId, type });
     return sendCommand(
       {
-        type: "DeleteSubscription",
-        ...(input.onlyStoppedPrWatch ? { onlyStoppedPrWatch: true } : {}),
+        type,
         projectId: input.projectId,
         subscriptionId: input.subscriptionId,
       },

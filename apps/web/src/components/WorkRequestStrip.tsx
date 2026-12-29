@@ -46,13 +46,25 @@ export function RequestBadge(props: {
 }
 
 function prLink(r: WorkRequestView, prs: RequestActions["prs"]) {
-  const watch = r.waits.findLast((w) => w.kind === "pr_watch");
-  if (watch) return `https://github.com/${watch.repo}/pull/${watch.prNumber}`;
+  // waits には終了した監視も残る。サーバーが稼働中と判定した世代を優先する。
+  const active = r.closeBlockers.filter((key) => key.startsWith("pr_watch:"));
+  if (active.length > 1) return;
+  const current = active[0];
+  const watches = r.waits.filter((w) => w.kind === "pr_watch");
+  if (current) {
+    const watch = watches.find((w) =>
+      w.runId
+        ? current === `pr_watch:${w.subscriptionId}:${w.runId}`
+        : current.slice(0, current.lastIndexOf(":")) === `pr_watch:${w.subscriptionId}`,
+    );
+    return watch ? `https://github.com/${watch.repo}/pull/${watch.prNumber}` : undefined;
+  }
   const urls = new Set(
     r.threadIds
       .flatMap((id) => (prs[id] ?? []).map((p) => p.prUrl.trim()))
       .filter((url) => /^https?:\/\//i.test(url)),
   );
+  for (const watch of watches) urls.add(`https://github.com/${watch.repo}/pull/${watch.prNumber}`);
   return urls.size === 1 ? [...urls][0] : undefined;
 }
 

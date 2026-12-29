@@ -837,10 +837,13 @@ export function normalizeClientCommand(
       };
     }
 
+    case "PruneStoppedPrWatch":
     case "DeleteSubscription": {
+      if (payload.type === "DeleteSubscription" && "onlyStoppedPrWatch" in payload)
+        throw new CommandQueueError("INVALID_COMMAND", "Use PruneStoppedPrWatch for cleanup");
       return {
         type: "DeleteSubscription",
-        ...(payload.onlyStoppedPrWatch ? { onlyStoppedPrWatch: true } : {}),
+        ...(payload.type === "PruneStoppedPrWatch" ? { onlyStoppedPrWatch: true } : {}),
         projectId: payload.projectId,
         subscriptionId: payload.subscriptionId,
       };
