@@ -1,5 +1,9 @@
 import { isSecretRepositoryPath } from "../../security/secret-paths.js";
-import { resolveGitPathsFast, stageCleanWorktreeTreeUnlocked } from "../checkpoint.js";
+import {
+  CHECKPOINT_REF_PREFIX,
+  resolveGitPathsFast,
+  stageCleanWorktreeTreeUnlocked,
+} from "../checkpoint.js";
 import { resolveLockKey, type WorktreeContext } from "./context.js";
 import {
   extractPatchTargetPaths,
@@ -293,11 +297,31 @@ export async function extractDiff(
   ctx: WorktreeContext,
   options: ExtractDiffOptions,
 ): Promise<ThreadDiffPayload> {
-  assertSafeGitRefArg("baseCommit", options.baseCommit);
-  assertSafeGitRefArg("headRef", options.headRef);
-
   const repoPath = resolve(options.repoPath);
   const threadId = options.threadId ?? "";
+  if (options.scope && options.scope !== "all") {
+    const valid =
+      options.scope === "since_last_review"
+        ? /^[0-9a-f]{40}$/.test(options.baseCommit)
+        : options.baseCommit.startsWith(`${CHECKPOINT_REF_PREFIX}/${threadId}/`);
+    if (
+      !valid ||
+      (await ctx.runGit(repoPath, ["cat-file", "-e", `${options.baseCommit}^{tree}`], true))
+        .exitCode !== 0
+    ) {
+      return {
+        threadId,
+        scope: options.scope,
+        baseCommit: "",
+        headRef: options.headRef,
+        files: [],
+        truncated: false,
+        scopeUnavailableReason: "baseline_missing",
+      };
+    }
+  }
+  assertSafeGitRefArg("baseCommit", options.baseCommit);
+  assertSafeGitRefArg("headRef", options.headRef);
   const maxPatchBytes = Math.max(1024, options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES);
   const resolvedWorktreePath = options.worktreePath ? resolve(options.worktreePath) : null;
 

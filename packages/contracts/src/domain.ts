@@ -493,7 +493,15 @@ export interface DiffFileEntry {
   readonly patch: string;
 }
 
+export type ThreadDiffScope = "all" | "latest_turn" | "since_last_review";
+
 export interface ThreadDiffPayload {
+  readonly scope?: ThreadDiffScope;
+  readonly availableScopes?: readonly ThreadDiffScope[];
+  readonly scopeUnavailableReason?:
+    | "no_turn_checkpoint"
+    | "no_review_baseline"
+    | "baseline_missing";
   readonly repoId?: string | null;
   readonly threadId: string;
   readonly baseCommit: string;

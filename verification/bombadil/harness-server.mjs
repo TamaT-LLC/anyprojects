@@ -1499,7 +1499,15 @@ function createInitialState(origin) {
       independence: "independent",
       reviewerFamily: "anthropic",
       summary: "Token validation logic and unit tests look solid.",
-      findings: [],
+      findings: [
+        {
+          severity: "info",
+          file: "src/auth.ts",
+          line: 2,
+          message: "Document whitespace handling.",
+          suggestion: "Add an example.",
+        },
+      ],
       createdAt: now - 22_000,
     },
   };
@@ -6968,7 +6976,32 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, {
             t: "diff",
             ...(typeof frame.requestId === "string" ? { requestId: frame.requestId } : {}),
-            diff: buildDeterministicDiff(targetThreadId),
+            diff: {
+              ...buildDeterministicDiff(targetThreadId),
+              scope: frame.scope ?? "all",
+              availableScopes:
+                targetThreadId === DEFAULT_FIXTURE.workerThreadId
+                  ? ["all", "latest_turn", "since_last_review"]
+                  : ["all"],
+              ...(frame.scope === "latest_turn" && targetThreadId === DEFAULT_FIXTURE.workerThreadId
+                ? {
+                    files: [
+                      {
+                        path: "src/auth.ts",
+                        status: "added",
+                        binary: false,
+                        additions: 200,
+                        deletions: 0,
+                        patch: [
+                          "@@ -0,0 +1,200 @@",
+                          ...Array.from({ length: 200 }, (_, i) => `+// token example ${i + 1}`),
+                        ].join("\n"),
+                      },
+                    ],
+                  }
+                : {}),
+              ...(frame.scope === "since_last_review" ? { files: [] } : {}),
+            },
           });
           return;
         }

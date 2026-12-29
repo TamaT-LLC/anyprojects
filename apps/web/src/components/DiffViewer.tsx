@@ -2,9 +2,11 @@ import type {
   DiffFileEntry,
   MediaKind,
   PullRequestInfo,
+  ReviewFinding,
   Thread,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadDiffScope,
   ThreadWorktreeInfo,
 } from "@anyprojects/contracts";
 import {
@@ -19,6 +21,12 @@ import {
   Show,
 } from "solid-js";
 import {
+  addFeedback,
+  type FeedbackActions,
+  findingFeedback,
+  lineFeedback,
+} from "../diff-feedback.js";
+import {
   createPlainTokens,
   detectShikiLang,
   type HighlightedLines,
@@ -31,6 +39,7 @@ import { isAdoptionAllowedForThread, type ThreadEvidenceState } from "../evidenc
 import { createMessageSignal, tParts, t as tr } from "../i18n/index.js";
 import { clearMediaElementSrc, type MediaSessionManager } from "../media-session.js";
 import { getSharedShikiHighlightClient, type ShikiHighlightClient } from "../shiki-client.js";
+import { DiffFeedbackBar } from "./DiffFeedbackBar.js";
 import {
   buildPullRequestDraftKey,
   type CreatePullRequestFormInput,
@@ -161,7 +170,10 @@ export interface DiffViewerProps {
   readonly onPrDraftChange?:
     | ((key: string, next: PullRequestDraftState | null) => void)
     | undefined;
-  readonly onRequestDiff: () => void;
+  readonly feedback?: FeedbackActions | undefined;
+  readonly diffScope?: ThreadDiffScope | undefined;
+  readonly availableScopes?: readonly ThreadDiffScope[] | undefined;
+  readonly onRequestDiff: (scope?: ThreadDiffScope) => void;
   readonly onCreatePullRequest: (input: CreatePullRequestFormInput) => void;
   readonly highlightClient?: ShikiHighlightClient;
   readonly evidence?: ThreadEvidenceState | undefined;
@@ -568,7 +580,8 @@ export function UnifiedFilePatch(props: {
   readonly file:
     | DiffFileEntry
     | { readonly binary: false; readonly path: string; readonly patch: string };
-  readonly revealTarget?: PatchTarget;
+  readonly revealTarget?: PatchTarget | undefined;
+  readonly feedback?: FeedbackActions | undefined;
   readonly highlightClient: ShikiHighlightClient;
   readonly threadId?: string | undefined;
   readonly repoId?: string | null | undefined;
@@ -672,6 +685,15 @@ export function UnifiedFilePatch(props: {
     ),
   );
 
+  const inlineItems = createMemo(
+    () =>
+      new Map(
+        props.feedback?.draft.items
+          .filter((item) => item.path === props.file.path && item.side)
+          .map((item) => [item.id, item]),
+      ),
+  );
+  const hasInline = createMemo(() => inlineItems().size > 0);
   const revealed = createMemo(() =>
     props.revealTarget ? resolvePatchTarget(parsedLines(), props.revealTarget) : null,
   );
@@ -686,6 +708,8 @@ export function UnifiedFilePatch(props: {
       );
       setScrollTop(scrollEl.scrollTop);
       scrollEl.scrollIntoView?.({ block: "nearest" });
+      if (hasInline())
+        scrollEl.querySelector?.("[data-diff-revealed]")?.scrollIntoView?.({ block: "center" });
     }),
   );
 
@@ -698,9 +722,11 @@ export function UnifiedFilePatch(props: {
   });
 
   const exceedsVirtualizeThreshold = createMemo(
-    () => parsedLines().length > DIFF_VIRTUALIZE_THRESHOLD,
+    () => parsedLines().length >= DIFF_VIRTUALIZE_THRESHOLD,
   );
-  const isVirtualized = createMemo(() => !showAllLines() && exceedsVirtualizeThreshold());
+  const isVirtualized = createMemo(
+    () => !hasInline() && !showAllLines() && exceedsVirtualizeThreshold(),
+  );
 
   const toggleShowAllLines = () => {
     if (scrollRafId !== null && typeof cancelAnimationFrame === "function") {
@@ -734,7 +760,7 @@ export function UnifiedFilePatch(props: {
 
   const maxVisualColumns = createMemo(() => {
     const all = parsedLines();
-    if (all.length <= DIFF_VIRTUALIZE_THRESHOLD) {
+    if (!exceedsVirtualizeThreshold()) {
       return 0;
     }
     let maxCols = 0;
@@ -753,7 +779,8 @@ export function UnifiedFilePatch(props: {
 
   const horizontalMinWidth = createMemo(() => {
     const cols = maxVisualColumns();
-    const estimated = `calc(${cols}ch + 6.5rem)`;
+    // 行番号と差分記号に加え、コメント操作がある場合は w-11 の幅を確保する。
+    const estimated = `calc(${cols}ch + 6.5rem${props.feedback ? " + 2.75rem" : ""})`;
     const observed = observedScrollWidth();
     return observed > 0 ? `max(${estimated}, ${observed}px)` : estimated;
   });
@@ -797,6 +824,7 @@ export function UnifiedFilePatch(props: {
 
   const handlePatchScroll = (ev: Event) => {
     if (!isVirtualized()) {
+      setScrollTop((ev.currentTarget as HTMLElement).scrollTop);
       return;
     }
     const target = ev.currentTarget as HTMLElement;
@@ -910,7 +938,7 @@ export function UnifiedFilePatch(props: {
               {tr("{count} lines {mode}", {
                 count: parsedLines().length,
 
-                mode: showAllLines()
+                mode: !isVirtualized()
                   ? tr("(all rendered)")
                   : tr("(virtualized — show all for Find)"),
               })}
@@ -929,11 +957,12 @@ export function UnifiedFilePatch(props: {
                 size="sm"
                 type="button"
                 data-diff-toggle-full=""
-                aria-pressed={showAllLines()}
+                disabled={hasInline()}
+                aria-pressed={!isVirtualized()}
                 onClick={toggleShowAllLines}
                 class="min-w-0 h-auto py-1.5 whitespace-normal text-left text-xs text-(--fg-default) hover:border-(--border-strong) hover:text-(--fg-default)"
               >
-                {showAllLines() ? tr("Virtualize") : tr("Show all lines")}
+                {!isVirtualized() ? tr("Virtualize") : tr("Show all lines")}
               </Button>
             </div>
           </div>
@@ -969,6 +998,18 @@ export function UnifiedFilePatch(props: {
               const marker = diffRowMarker(line.kind);
               const isCodeRow =
                 line.kind === "add" || line.kind === "del" || line.kind === "context";
+              const anchor =
+                isCodeRow && props.feedback ? lineFeedback(props.file.path, line) : null;
+              const item = () => anchor && inlineItems().get(anchor.id);
+              let editor: HTMLTextAreaElement | undefined;
+              const edit = (text: string | null) => {
+                const feedback = props.feedback;
+                if (!anchor || !feedback) return;
+                const items = feedback.draft.items.flatMap((i) =>
+                  i.id !== anchor.id ? [i] : text === null ? [] : [{ ...i, text }],
+                );
+                feedback.change({ ...feedback.draft, items });
+              };
               const markerClass =
                 line.kind === "add"
                   ? "text-(--success-fg)"
@@ -977,34 +1018,80 @@ export function UnifiedFilePatch(props: {
                     : "text-(--fg-muted)";
 
               return (
-                <div
-                  class={`ap-diff-line flex items-stretch px-2 ${rowClass}`}
-                  data-diff-revealed={
-                    revealed()?.index === lineIdx() ? revealed()?.kind : undefined
-                  }
-                >
-                  <span class="w-8 shrink-0 select-none pr-1.5 text-right text-xs text-(--fg-muted)">
-                    {line.oldLineNumber ?? ""}
-                  </span>
-                  <span class="w-8 shrink-0 select-none pr-1.5 text-right text-xs text-(--fg-muted)">
-                    {line.newLineNumber ?? ""}
-                  </span>
-                  <Show
-                    when={isCodeRow}
-                    fallback={<span class="flex-1 whitespace-pre">{line.raw}</span>}
+                <>
+                  <div
+                    class={`ap-diff-line flex items-stretch px-2 ${rowClass}`}
+                    data-diff-revealed={
+                      revealed()?.index === lineIdx() ? revealed()?.kind : undefined
+                    }
                   >
-                    <span class={`w-3.5 shrink-0 select-none ${markerClass}`}>{marker}</span>
-                    <span class="flex-1 whitespace-pre">
-                      <For each={resolvedTokens()[lineIdx()] ?? []}>
-                        {(tok) => (
-                          <span style={tok.color ? { color: tok.color } : undefined}>
-                            {tok.content}
-                          </span>
-                        )}
-                      </For>
+                    <span class="w-8 shrink-0 select-none pr-1.5 text-right text-xs text-(--fg-muted)">
+                      {line.oldLineNumber ?? ""}
                     </span>
+                    <span class="w-8 shrink-0 select-none pr-1.5 text-right text-xs text-(--fg-muted)">
+                      {line.newLineNumber ?? ""}
+                    </span>
+                    <Show when={anchor}>
+                      {(a) => (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          class="relative w-11 shrink-0 p-0 text-xs pointer-coarse:before:absolute pointer-coarse:before:inset-y-0 pointer-coarse:before:right-full pointer-coarse:before:w-16"
+                          style={{ "min-height": "0", height: `${DIFF_ROW_HEIGHT_PX}px` }}
+                          data-comment-line={`${a().side}-${a().line}`}
+                          aria-label={tr("Comment on line {p0}", { p0: a().line ?? "" })}
+                          onClick={() => {
+                            const feedback = props.feedback;
+                            if (!feedback) return;
+                            feedback.change(addFeedback(feedback.draft, [a()]));
+                            queueMicrotask(() => editor?.focus?.());
+                          }}
+                        >
+                          {item() ? "●" : "+"}
+                        </Button>
+                      )}
+                    </Show>
+                    <Show
+                      when={isCodeRow}
+                      fallback={<span class="flex-1 whitespace-pre">{line.raw}</span>}
+                    >
+                      <span class={`w-3.5 shrink-0 select-none ${markerClass}`}>{marker}</span>
+                      <span class="flex-1 whitespace-pre">
+                        <For each={resolvedTokens()[lineIdx()] ?? []}>
+                          {(tok) => (
+                            <span style={tok.color ? { color: tok.color } : undefined}>
+                              {tok.content}
+                            </span>
+                          )}
+                        </For>
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={item()}>
+                    {(entry) => (
+                      <div class="sticky left-0 flex items-start gap-1 p-2">
+                        <Textarea
+                          ref={editor}
+                          rows={2}
+                          class="min-w-0 flex-1"
+                          data-line-editor={`${entry().side}-${entry().line}`}
+                          aria-label={tr("Comment on line {p0}", { p0: entry().line ?? "" })}
+                          placeholder={tr("Enter a line comment")}
+                          value={entry().text}
+                          onInput={(e) => edit(e.currentTarget.value)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-remove-line=""
+                          onClick={() => edit(null)}
+                        >
+                          {tr("Remove")}
+                        </Button>
+                      </div>
+                    )}
                   </Show>
-                </div>
+                </>
               );
             }}
           </For>
@@ -1068,6 +1155,59 @@ export function DiffViewer(props: DiffViewerProps) {
   };
 
   const files = createMemo(() => props.diff?.files ?? []);
+  const [selectedFinding, setSelectedFinding] = createSignal<ReviewFinding | undefined>(undefined, {
+    equals: false,
+  });
+  // Evidence の再計算だけでジャンプを繰り返さないよう、比較元との一致だけを追跡する。
+  const reviewMatchesBase = createMemo(() => {
+    const diff = props.diff;
+    return (
+      diff?.scope === "since_last_review" &&
+      !!diff.baseCommit &&
+      diff.baseCommit === props.evidence?.latestVerdict?.targetTreeHash
+    );
+  });
+  function resolveFinding(finding: ReviewFinding) {
+    if (!finding.file) return;
+    const reviewedBase = reviewMatchesBase();
+    const file = files().find((entry) =>
+      reviewedBase
+        ? entry.status !== "added" && (entry.oldPath ?? entry.path) === finding.file
+        : entry.path === finding.file,
+    );
+    if (!file) return;
+    const target: PatchTarget = finding.line
+      ? { side: reviewedBase || file.status === "deleted" ? "old" : "new", line: finding.line }
+      : {};
+    return { file, target };
+  }
+  const findingTarget = createMemo(() => {
+    const finding = selectedFinding();
+    return finding && resolveFinding(finding);
+  });
+  function revealFinding(finding: ReviewFinding) {
+    const location = resolveFinding(finding);
+    if (!location) return;
+    batch(() => {
+      setSelectedFinding(finding);
+      setSelectedFilePath(location.file.path);
+    });
+  }
+  function addFindings(findings: readonly ReviewFinding[]) {
+    const feedback = props.feedback;
+    if (!feedback) return;
+    const patches = new Map<string, readonly ParsedDiffLine[]>();
+    const items = findings.map((finding) => {
+      const location = resolveFinding(finding);
+      if (!location?.target.line || location.file.binary) return findingFeedback(finding);
+      const { file, target } = location;
+      const rows = patches.get(file.path) ?? parseUnifiedPatch(file.patch);
+      patches.set(file.path, rows);
+      const row = resolvePatchTarget(rows, target);
+      return findingFeedback(finding, row ? rows[row.index]?.code : undefined);
+    });
+    feedback.change(addFeedback(feedback.draft, items));
+  }
   const confirmedEmpty = () =>
     !props.diffLoading &&
     !props.diffError &&
@@ -1086,6 +1226,7 @@ export function DiffViewer(props: DiffViewerProps) {
 
   createEffect(
     on(activeDraftKey, () => {
+      setSelectedFinding(undefined);
       setSelectedFilePath(null);
       setOpenGuide(null);
     }),
@@ -1142,6 +1283,9 @@ export function DiffViewer(props: DiffViewerProps) {
             onOpenFormalVerification={props.onOpenFormalVerification}
             threadId={props.thread?.id}
             evidence={ev()}
+            canRevealFinding={(finding) => !!resolveFinding(finding)}
+            onRevealFinding={revealFinding}
+            onAddFindings={props.feedback ? addFindings : undefined}
             isConnected={props.isConnected}
             canRunVerification={props.canRunVerification}
             isTurnActive={props.isTurnActive}
@@ -1204,13 +1348,44 @@ export function DiffViewer(props: DiffViewerProps) {
             type="button"
             aria-label={tr("Refresh Diff")}
             disabled={!props.isConnected || !props.thread || props.diffLoading}
-            onClick={props.onRequestDiff}
+            onClick={() => props.onRequestDiff(props.diffScope ?? props.diff?.scope ?? "all")}
             class="min-w-0 h-auto py-1.5 whitespace-normal text-left shrink-0 text-xs font-medium text-(--fg-default)"
           >
             {props.diffLoading ? tr("Loading…") : tr("Refresh")}
           </Button>
         </div>
 
+        <div class="flex flex-wrap gap-1">
+          <For each={["all", "latest_turn", "since_last_review"] as const}>
+            {(scope) => {
+              const active = () => scope === (props.diffScope ?? props.diff?.scope ?? "all");
+              return (
+                <Button
+                  size="sm"
+                  data-diff-scope={scope}
+                  aria-pressed={active()}
+                  variant={active() ? "primary" : "secondary"}
+                  class="rounded-full px-2 text-xs"
+                  disabled={
+                    !props.isConnected ||
+                    !props.thread ||
+                    (scope !== "all" &&
+                      !(props.availableScopes ?? props.diff?.availableScopes)?.includes(scope))
+                  }
+                  onClick={() => props.onRequestDiff(scope)}
+                >
+                  {tr(
+                    scope === "all"
+                      ? "All changes"
+                      : scope === "latest_turn"
+                        ? "Latest turn"
+                        : "Since last review",
+                  )}
+                </Button>
+              );
+            }}
+          </For>
+        </div>
         <Show when={props.diff}>
           {(diff) => (
             <div class="flex items-center justify-between border-t border-(--border-subtle) pt-2 font-mono text-xs">
@@ -1234,6 +1409,18 @@ export function DiffViewer(props: DiffViewerProps) {
         </Show>
       </div>
 
+      <Show when={props.feedback}>
+        {(actions) => (
+          <DiffFeedbackBar
+            feedback={actions()}
+            worker={
+              props.thread?.title
+                ? `${props.thread.title} (${props.thread.id})`
+                : (props.thread?.id ?? "")
+            }
+          />
+        )}
+      </Show>
       {/* Changed Files List */}
       <Show
         when={files().length > 0}
@@ -1241,11 +1428,19 @@ export function DiffViewer(props: DiffViewerProps) {
           <div class="rounded-xl border border-dashed border-(--border-subtle) bg-(--bg-canvas) px-3.5 py-5 text-center text-xs text-(--fg-muted)">
             {props.diffLoading
               ? tr("Looking for changes…")
-              : confirmedEmpty()
-                ? tr("No changed files in this thread")
-                : props.diff?.truncated && !props.diffError
-                  ? tr("The diff was truncated before any files could be shown.")
-                  : tr("Refresh to check for changes.")}
+              : props.diff?.scopeUnavailableReason
+                ? tr(
+                    props.diff.scopeUnavailableReason === "baseline_missing"
+                      ? "The Git baseline is missing."
+                      : props.diff.scopeUnavailableReason === "no_turn_checkpoint"
+                        ? "No saved turn checkpoint."
+                        : "No saved review yet.",
+                  )
+                : confirmedEmpty()
+                  ? tr("No changed files in this thread")
+                  : props.diff?.truncated && !props.diffError
+                    ? tr("The diff was truncated before any files could be shown.")
+                    : tr("Refresh to check for changes.")}
           </div>
         }
       >
@@ -1297,6 +1492,12 @@ export function DiffViewer(props: DiffViewerProps) {
                       <div class="overflow-hidden rounded-b-lg border border-(--border-subtle) bg-(--bg-well)">
                         <UnifiedFilePatch
                           file={file}
+                          feedback={props.feedback}
+                          revealTarget={
+                            findingTarget()?.file.path === file.path
+                              ? findingTarget()?.target
+                              : undefined
+                          }
                           highlightClient={highlightClient()}
                           threadId={props.thread?.id ?? props.diff?.threadId}
                           repoId={props.diff?.repoId ?? props.thread?.repoId}

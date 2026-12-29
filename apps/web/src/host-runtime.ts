@@ -46,6 +46,7 @@ import {
 } from "./components/shared-context-drafts.js";
 import type { TaskBoardViewMode } from "./components/task-meta.js";
 import { getDesktopHostsBridge, hasDesktopRemoteBootParam } from "./desktop-bridge.js";
+import { createFeedbackDrafts, type FeedbackDraft } from "./diff-feedback.js";
 import { createElicitationDraftManager } from "./elicitation-form.js";
 import { t as tr } from "./i18n/index.js";
 import {
@@ -447,6 +448,7 @@ export function resolveRemoteScopeLanding(input: {
 }
 
 type PendingDraftSettlement =
+  | { readonly kind: "feedback"; readonly key: string; readonly submitted: FeedbackDraft }
   | {
       readonly kind: "chat";
       readonly selectionVersion: number;
@@ -739,6 +741,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     ),
   );
   const [startingComparison, setStartingComparison] = createSignal(false);
+  const feedbackDrafts = createFeedbackDrafts();
   const pendingDraftSettlements = new Map<string, PendingDraftSettlement>();
   let pushSettingsRequestSeq = 0;
 
@@ -755,6 +758,10 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
         return;
       }
       pendingDraftSettlements.delete(commandId);
+      if (settlement.kind === "feedback") {
+        if (ok) feedbackDrafts.acknowledge(settlement.key, settlement.submitted);
+        return;
+      }
       if (settlement.kind === "chat") {
         setStartingChat(false);
         if (!ok) return;
@@ -1127,7 +1134,11 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     elicitationDrafts.clearAll();
     attachmentState.clear();
     for (const [cmdId, settlement] of pendingDraftSettlements.entries()) {
-      if (settlement.kind === "chat" || settlement.kind === "move") {
+      if (
+        settlement.kind === "chat" ||
+        settlement.kind === "move" ||
+        settlement.kind === "feedback"
+      ) {
         pendingDraftSettlements.delete(cmdId);
       } else if (settlement.kind === "library") {
         settlement.settle(tr("Switched hosts before update completed."));
@@ -1140,6 +1151,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     releaseSharedShikiResources({ clearCache: true });
     verificationHarnessTracker.clear();
     requestedStaleBodyByThread.clear();
+    feedbackDrafts.clear();
     setDraftsByThread({});
     setGoalDraftsByProject({});
     setArchNewByProject({});
@@ -1581,6 +1593,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   });
   const hasVolatileInput = createMemo(
     () =>
+      feedbackDrafts.dirty() ||
       hasSurfaceDraft() ||
       hasDraftAnswers() ||
       attachmentState.hasEntries() ||
@@ -2286,6 +2299,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     },
     commands: {
       pendingDraftSettlements,
+      feedbackDrafts,
       pendingEntryCountsByKey,
       setPendingEntryCountsByKey,
       setPendingSetupScriptCountsByProject,

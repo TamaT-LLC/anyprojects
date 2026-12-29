@@ -1737,6 +1737,176 @@ describe("WorkspaceWsClient", () => {
     client.dispose();
   });
 
+  it("デモと同じ接続情報でも通常の非 E2EE リモートには差分を要求しない", () => {
+    const url = "wss://offline.invalid/ws";
+    const ws = new MockWebSocket(url);
+    const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+    const client = createWorkspaceWsClient({
+      store,
+      url,
+      initialProjectId: "acme-shop",
+      createSocket: () => ws,
+    });
+    ws.simulateOpen();
+    ws.simulateMessage({
+      t: "snapshot",
+      epoch: "offline",
+      seq: 1,
+      state: {
+        projectId: "acme-shop",
+        projects: {},
+        repositories: {},
+        threads: {},
+        turns: {},
+        permissions: {},
+        timeline: {},
+        items: {},
+        authContext: {
+          mode: "remote",
+          scope: "full",
+          deviceId: "demo",
+          deviceName: "Offline Demo",
+        },
+      },
+    });
+    expect(store.state.authContext.mode).toBe("remote");
+    expect(client.requestDiff("cart")).toBe(false);
+    expect(ws.sent.some((f) => f.t === "requestDiff")).toBe(false);
+    client.dispose();
+    store.dispose();
+  });
+
+  it.each([
+    ["latest_turn", true, false],
+    ["since_last_review", false, true],
+    ["latest_turn", false, false],
+    ["since_last_review", true, true],
+  ] as const)(
+    "Compare と右ペインの差分を独立に受信する (%s, 全体要求が先 %s, 全体応答が先 %s)",
+    (scope, requestAllFirst, receiveAllFirst) => {
+      vi.useFakeTimers();
+      const url = "ws://127.0.0.1:43120/ws";
+      const ws = new MockWebSocket(url);
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const client = createWorkspaceWsClient({
+        store,
+        url,
+        createSocket: () => ws,
+        diffRequestTimeoutMs: 50,
+      });
+      ws.simulateOpen();
+      const tid = "worker";
+      const request = (all: boolean) => {
+        expect(client.requestDiff(tid, all ? "all" : scope)).toBe(true);
+        const sent = ws.sent.at(-1);
+        if (sent?.t !== "requestDiff" || !sent.requestId) throw new Error("差分要求がありません");
+        const requestId = sent.requestId;
+        return () =>
+          ws.simulateMessage({
+            t: "diff",
+            requestId,
+            diff: {
+              threadId: tid,
+              repoId: "r",
+              baseCommit: all ? "full" : "partial",
+              headRef: "HEAD",
+              files: [],
+              truncated: false,
+              ...(all ? {} : { scope }),
+            },
+          });
+      };
+      const first = request(requestAllFirst);
+      const second = request(!requestAllFirst);
+      const responses =
+        requestAllFirst === receiveAllFirst
+          ? ([first, second] as const)
+          : ([second, first] as const);
+      responses[0]();
+      expect(store.state.diffLoading[tid]).toBe(!receiveAllFirst);
+      expect(Boolean(store.state.scopedDiffStatus)).toBe(receiveAllFirst);
+      responses[1]();
+      expect(store.state.diffs[tid]?.baseCommit).toBe("full");
+      expect(store.state.diffReceivedCount[tid]).toBe(1);
+      expect(store.state.scopedDiff?.baseCommit).toBe("partial");
+      expect(store.state.scopedDiffStatus).toBeNull();
+      expect(store.state.diffLoading[tid]).toBe(false);
+      const late = request(requestAllFirst);
+      vi.advanceTimersByTime(25);
+      const other = request(!requestAllFirst);
+      vi.advanceTimersByTime(25);
+      other();
+      expect(store.state.diffReceivedCount[tid]).toBe(requestAllFirst ? 1 : 2);
+      expect(store.state.diffError[tid]?.includes("timed out") ?? false).toBe(requestAllFirst);
+      expect(store.state.scopedDiffStatus?.error?.includes("timed out") ?? false).toBe(
+        !requestAllFirst,
+      );
+      late();
+      expect(store.state.diffReceivedCount[tid]).toBe(2);
+      expect(store.state.diffError[tid]).toBeNull();
+      expect(store.state.diffLoading[tid]).toBe(false);
+      expect(store.state.scopedDiffStatus).toBeNull();
+      client.dispose();
+      store.dispose();
+    },
+  );
+
+  it.each(["all", "latest_turn", "since_last_review"] as const)(
+    "タイムアウト後も最新の %s 差分だけを一度受理し、再要求前の応答は無視する",
+    (scope) => {
+      vi.useFakeTimers();
+      const url = "ws://127.0.0.1:43120/ws";
+      const ws = new MockWebSocket(url);
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const client = createWorkspaceWsClient({ store, url, createSocket: () => ws });
+      const tid = "worker";
+      const request = () => {
+        expect(client.requestDiff(tid, scope)).toBe(true);
+        const frame = ws.sent.at(-1);
+        if (frame?.t !== "requestDiff" || !frame.requestId) throw new Error("差分要求がありません");
+        const requestId = frame.requestId;
+        return (baseCommit: string) =>
+          ws.simulateMessage({
+            t: "diff",
+            requestId,
+            diff: {
+              threadId: tid,
+              scope,
+              repoId: "r",
+              baseCommit,
+              headRef: "HEAD",
+              files: [],
+              truncated: false,
+            },
+          });
+      };
+      const diff = () => (scope === "all" ? store.state.diffs[tid] : store.state.scopedDiff);
+      const error = () =>
+        scope === "all" ? store.state.diffError[tid] : store.state.scopedDiffStatus?.error;
+      try {
+        ws.simulateOpen();
+        const stale = request();
+        vi.advanceTimersByTime(10_001);
+        expect(error()).toContain("timed out");
+        const latest = request();
+        vi.advanceTimersByTime(10_001);
+        stale("stale");
+        expect(diff()).toBeFalsy();
+        expect(error()).toContain("timed out");
+        latest("current");
+        expect(diff()?.baseCommit).toBe("current");
+        expect(error()).toBeFalsy();
+        expect(store.state.diffLoading[tid]).toBeFalsy();
+        expect(store.state.scopedDiffStatus).toBeNull();
+        latest("duplicate");
+        expect(diff()?.baseCommit).toBe("current");
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    },
+  );
+
   it("clears diffLoading on requestDiff timeout so diffs remain retryable, and cancels timer when diff arrives", () => {
     vi.useFakeTimers();
     const sockets: MockWebSocket[] = [];
@@ -1842,6 +2012,39 @@ describe("WorkspaceWsClient", () => {
     });
     expect(store.state.diffs["w-arena-1"]?.baseCommit).toBe("new-commit");
     expect(store.state.diffReceivedCount["w-arena-1"]).toBe(countAfterNew);
+    const tid = "w-arena-1";
+    const diff = store.state.diffs[tid];
+    if (!diff) throw new Error("全体差分がありません");
+    client.requestDiff(tid, "latest_turn");
+    const pending = ws1.sent.at(-1);
+    client.requestDiff(tid, "since_last_review");
+    const current = ws1.sent.at(-1);
+    if (current?.t !== "requestDiff" || pending?.t !== "requestDiff")
+      throw new Error("差分要求がありません");
+    expect(current.scope).toBe("since_last_review");
+    if (!current.requestId || !pending.requestId) throw new Error("差分要求の ID がありません");
+    for (const requestId of [pending.requestId, current.requestId]) {
+      ws1.simulateMessage({
+        t: "diff",
+        requestId,
+        diff: { ...diff, scope: "latest_turn" },
+      });
+    }
+    expect(store.state.diffLoading[tid]).toBe(false);
+    expect(store.state.scopedDiffStatus).toEqual({
+      threadId: tid,
+      scope: "since_last_review",
+      error: null,
+    });
+    expect(store.state.scopedDiff).toBeNull();
+    ws1.simulateMessage({
+      t: "diff",
+      requestId: current.requestId,
+      diff: { ...diff, scope: "since_last_review", baseCommit: "review" },
+    });
+    expect(store.state.scopedDiff?.baseCommit).toBe("review");
+    expect(store.state.diffs[tid]?.baseCommit).toBe("new-commit");
+    expect(store.state.diffLoading[tid]).toBe(false);
 
     client.dispose();
   });

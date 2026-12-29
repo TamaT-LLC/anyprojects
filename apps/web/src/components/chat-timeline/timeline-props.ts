@@ -102,6 +102,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly mobileSyncNotice?: MobileSyncNoticeState | undefined;
   readonly surfaceTarget?: { threadId: string; id: string } | undefined;
   readonly onSurfaceLocationEnd?: () => void;
+  readonly feedbackReply?: { threadId: string; requestId: string | undefined } | undefined;
+  readonly onFeedbackReplyApplied?: () => void;
   readonly focusComposer: boolean;
   readonly onComposerFocused: () => void;
   readonly hasProjectGoal: boolean;

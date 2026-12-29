@@ -1,5 +1,5 @@
 import { summarizeRecentRoutingOutcomes } from "../../orchestrator/routing-recommendations.js";
-import { hiddenThread, secretOwner } from "./auth.js";
+import { hiddenThread, isClientStillAuthorized, secretOwner } from "./auth.js";
 import type { ClientSubscriptionState } from "./client-state.js";
 import type { GatewayState } from "./gateway-state.js";
 import {
@@ -13,6 +13,7 @@ import {
   type ReviewGuideRequest,
   type ServerFrame,
   type ThreadDiffPayload,
+  type ThreadDiffScope,
 } from "./protocol.js";
 
 export async function handlePrivileged(
@@ -204,12 +205,20 @@ export async function handleRequestDiff(
   client: ClientSubscriptionState,
   threadId: string,
   requestId?: string,
+  scope: ThreadDiffScope = "all",
 ): Promise<void> {
-  if (hiddenThread(gateway, threadId)) return;
+  const project = client.projectId;
+  const allowed = () =>
+    client.subscribed &&
+    client.projectId === project &&
+    project !== CHAT_SCOPE &&
+    gateway.commandQueue.getState().threads[threadId]?.projectId === project &&
+    !hiddenThread(gateway, threadId);
+  if (!allowed()) return;
   let diff: ThreadDiffPayload;
   if (gateway.getThreadDiffHandler) {
     try {
-      diff = await gateway.getThreadDiffHandler.call(gateway.owner, threadId);
+      diff = await gateway.getThreadDiffHandler.call(gateway.owner, threadId, scope);
     } catch {
       diff = {
         threadId,
@@ -228,10 +237,10 @@ export async function handleRequestDiff(
       truncated: false,
     };
   }
-  if (hiddenThread(gateway, threadId)) return;
+  if (!allowed() || !isClientStillAuthorized(gateway, client)) return;
   gateway.hooks.sendFrame(client.ws, {
     t: "diff",
-    diff,
+    diff: { ...diff, scope },
     ...(requestId !== undefined ? { requestId } : {}),
   });
 }

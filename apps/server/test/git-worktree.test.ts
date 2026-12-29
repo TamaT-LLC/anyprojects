@@ -78,6 +78,38 @@ afterEach(() => {
 });
 
 describe("GitWorktreeService", () => {
+  it("各基点の後の未コミット変更だけを取得し、欠損したレビューでも HEAD と index を保持する", async () => {
+    const { repoPath, baseCommit } = createTempRepo();
+    const semaphores = new RepoSemaphorePool();
+    const checkpoints = new GitCheckpointService(semaphores);
+    const service = new GitWorktreeService({ semaphores });
+    const input = { repoId: "r", worktreePath: repoPath, threadId: "w" };
+    const index = readFileSync(join(repoPath, ".git", "index"));
+    writeFileSync(join(repoPath, "before"), "previous");
+    const review = await checkpoints.createCheckpoint({ ...input, turnId: "review" });
+    writeFileSync(join(repoPath, "between"), "after review");
+    const start = await checkpoints.createCheckpoint({ ...input, turnId: "latest-start" });
+    const opts = { ...input, repoPath, headRef: start.refName };
+    const latest = { ...opts, scope: "latest_turn" as const, baseCommit: start.refName };
+    expect((await service.extractDiff(latest)).files).toEqual([]);
+    writeFileSync(join(repoPath, "now"), "live");
+    expect((await service.extractDiff(latest)).files.map((f) => f.path)).toEqual(["now"]);
+    const since = { ...opts, scope: "since_last_review" as const, baseCommit: review.treeSha };
+    expect((await service.extractDiff(since)).files.map((f) => f.path)).toEqual(["between", "now"]);
+    expect((await service.extractDiff({ ...opts, baseCommit })).files.map((f) => f.path)).toEqual([
+      "before",
+      "between",
+      "now",
+    ]);
+    for (const missing of ["0".repeat(40), "HEAD", "--cached"]) {
+      expect(await service.extractDiff({ ...since, baseCommit: missing })).toMatchObject({
+        files: [],
+        scopeUnavailableReason: "baseline_missing",
+      });
+    }
+    expect(runGitSync(["-C", repoPath, "rev-parse", "HEAD"]).trim()).toBe(baseCommit);
+    expect(readFileSync(join(repoPath, ".git", "index"))).toEqual(index);
+  });
   it("sanitizes slugs and builds deterministic ap/<slug>-<shortThreadId> branch names", () => {
     expect(sanitizeBranchSlug("Fix Auth / OAuth2!!")).toBe("fix-auth-oauth2");
     expect(sanitizeBranchSlug("   ---   ")).toBe("work");

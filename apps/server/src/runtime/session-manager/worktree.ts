@@ -9,6 +9,7 @@ import type {
   ProjectRepository,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadDiffScope,
   ThreadWorktreeInfo,
 } from "./contracts.js";
 import { existsSync, join } from "./filesystem.js";
@@ -79,58 +80,68 @@ export function resumePendingOutboxEffects(
 export async function getThreadDiff(
   runtime: SessionRuntime,
   threadId: string,
+  scope: ThreadDiffScope = "all",
 ): Promise<ThreadDiffPayload> {
   const state = runtime.commandQueue.getState();
   const thread = state.threads[threadId];
-  if (!thread) {
-    return {
-      threadId,
-      baseCommit: "",
-      headRef: "HEAD",
-      files: [],
-      truncated: false,
-      trustLevel: resolveThreadTrustLevel(state, threadId),
-    };
-  }
+  const turn = Object.values(state.turns)
+    .filter((t) => t.threadId === threadId && t.startCheckpointRef)
+    .sort(
+      (a, b) =>
+        b.startedAt - a.startedAt ||
+        (b.ordinal ?? 0) - (a.ordinal ?? 0) ||
+        b.id.localeCompare(a.id),
+    )[0];
+  const review = Object.values(state.reviewVerdicts)
+    .filter((v) => v.targetThreadId === threadId && v.projectId === thread?.projectId)
+    .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))[0];
+  const availableScopes: ThreadDiffScope[] = ["all"];
+  if (turn) availableScopes.push("latest_turn");
+  if (review) availableScopes.push("since_last_review");
+  const meta = { scope, availableScopes, trustLevel: resolveThreadTrustLevel(state, threadId) };
+  const empty: ThreadDiffPayload = {
+    ...meta,
+    threadId,
+    baseCommit: "",
+    headRef: thread?.latestCheckpointRef ?? "HEAD",
+    files: [],
+    truncated: false,
+  };
+  if (!thread) return empty;
+  const repo = runtime.commandQueue.getRepositoryForThread(thread, state);
+  const unavailable = { ...empty, repoId: repo?.id ?? thread.repoId ?? null };
+  if (scope === "latest_turn" && !turn)
+    return { ...unavailable, scopeUnavailableReason: "no_turn_checkpoint" };
+  if (scope === "since_last_review" && !review)
+    return { ...unavailable, scopeUnavailableReason: "no_review_baseline" };
 
   const worktree = runtime.mainDb.getThreadWorktree(threadId);
-  const repo = runtime.commandQueue.getRepositoryForThread(thread, state);
   if (worktree && worktree.repoId !== repo?.id) throw new Error("Mismatched worktree");
   if (!repo || repo.kind === "folder" || !existsSync(repo.rootPath)) {
-    return {
-      threadId,
-      baseCommit: worktree?.baseCommit ?? "",
-      headRef: thread.latestCheckpointRef ?? "HEAD",
-      files: [],
-      truncated: false,
-      trustLevel: resolveThreadTrustLevel(state, threadId),
-    };
+    return scope === "all"
+      ? { ...empty, baseCommit: worktree?.baseCommit ?? "" }
+      : { ...unavailable, scopeUnavailableReason: "baseline_missing" };
   }
 
   const baseCommit =
-    worktree?.baseCommit ??
-    (await runReadOnlyGit(repo.rootPath, [
-      "rev-parse",
-      "--verify",
-      `${repo.defaultBaseBranch}^{commit}`,
-    ])) ??
-    (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--verify", "HEAD^{commit}"]));
+    scope === "since_last_review"
+      ? review?.targetTreeHash
+      : scope === "latest_turn"
+        ? turn?.startCheckpointRef
+        : (worktree?.baseCommit ??
+          (await runReadOnlyGit(repo.rootPath, [
+            "rev-parse",
+            "--verify",
+            `${repo.defaultBaseBranch}^{commit}`,
+          ])) ??
+          (await runReadOnlyGit(repo.rootPath, ["rev-parse", "--verify", "HEAD^{commit}"])));
+  if (!baseCommit)
+    return scope === "all" ? empty : { ...unavailable, scopeUnavailableReason: "baseline_missing" };
 
-  if (!baseCommit) {
-    return {
-      threadId,
-      baseCommit: "",
-      headRef: "HEAD",
-      files: [],
-      truncated: false,
-      trustLevel: resolveThreadTrustLevel(state, threadId),
-    };
-  }
-
-  let headRef = thread.latestCheckpointRef;
-  if (!headRef && thread.role === "worker") {
-    headRef = runtime.mainDb.getLatestEndCheckpointRefForThread(threadId);
-  }
+  const headRef =
+    (scope === "latest_turn" ? turn?.endCheckpointRef : null) ??
+    thread.latestCheckpointRef ??
+    (thread.role === "worker" ? runtime.mainDb.getLatestEndCheckpointRefForThread(threadId) : null);
   const targetHeadRef = headRef ?? worktree?.branchName ?? "HEAD";
 
   const diff = await runtime.gitWorktree.extractDiff({
@@ -141,6 +152,7 @@ export async function getThreadDiff(
       : {}),
     baseCommit,
     headRef: targetHeadRef,
+    scope,
   });
   runtime.diffBlobRegistry.registerFromDiff({
     threadId,
@@ -148,7 +160,7 @@ export async function getThreadDiff(
     repoPath: repo.rootPath,
     files: diff.files,
   });
-  return { ...diff, repoId: repo.id, trustLevel: resolveThreadTrustLevel(state, threadId) };
+  return { ...diff, repoId: repo.id, ...meta };
 }
 
 export async function createPullRequest(

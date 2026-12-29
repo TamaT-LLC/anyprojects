@@ -1212,7 +1212,9 @@ export async function startAnyProjectsServer(
         }
 
         wsGateway.bindFolderLocks(sessionManager.folderWriters);
-        wsGateway.setThreadDiffHandler((threadId) => sessionManager.getThreadDiff(threadId));
+        wsGateway.setThreadDiffHandler((threadId, scope) =>
+          sessionManager.getThreadDiff(threadId, scope),
+        );
         wsGateway.setCreatePullRequestHandler((commandId, payload, decisionResolution) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
             sessionManager.createPullRequest(commandId, payload, decisionResolution),

@@ -5,6 +5,7 @@ import type {
   RepositoryVerificationSpec,
   ThreadConflictInfo,
   ThreadDiffPayload,
+  ThreadDiffScope,
   VerificationRun,
 } from "@anyprojects/contracts";
 import type { RepoSemaphorePool } from "../checkpoint.js";
@@ -193,6 +194,7 @@ export interface RemoveWorktreeResult {
 }
 
 export interface ExtractDiffOptions {
+  readonly scope?: ThreadDiffScope;
   readonly repoPath: string;
   readonly threadId?: string;
   readonly worktreePath?: string;

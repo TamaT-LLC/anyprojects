@@ -60,6 +60,7 @@ import {
   type Thread,
   type ThreadConflictInfo,
   type ThreadDiffPayload,
+  type ThreadDiffScope,
   type ThreadTimelinePagination,
   type ThreadWorktreeInfo,
   type TimelineItem,
@@ -200,6 +201,9 @@ export interface WorkspaceStoreState {
   conflicts: Record<string, ThreadConflictInfo[]>;
   prs: Record<string, PullRequestInfo[]>;
   diffs: Record<string, ThreadDiffPayload>;
+  scopedDiff: ThreadDiffPayload | null;
+  /** null は待機中。要求中は error が null、失敗時はエラー文を保持する。 */
+  scopedDiffStatus: { threadId: string; scope: ThreadDiffScope; error: string | null } | null;
   diffLoading: Record<string, boolean>;
   diffError: Record<string, string | null>;
   diffReceivedCount: Record<string, number>;
@@ -955,6 +959,8 @@ function createInitialState(): WorkspaceStoreState {
     conflicts: {},
     prs: {},
     diffs: {},
+    scopedDiff: null,
+    scopedDiffStatus: null,
     diffLoading: {},
     diffError: {},
     diffReceivedCount: {},
@@ -1768,6 +1774,14 @@ export function createWorkspaceStore(
         }
       }),
     );
+    // message.started が先に届くと、後続の ack では pending がもう存在しない。
+    for (const id of idsToDelete) callbacks.onCommandSettled?.(id, true);
+  }
+
+  const diffInvalidationListeners = new Set<(threadId: string) => void>();
+  function subscribeDiffInvalidation(listener: (threadId: string) => void) {
+    diffInvalidationListeners.add(listener);
+    return () => diffInvalidationListeners.delete(listener);
   }
 
   function invalidateRepositoryDiffs(
@@ -1776,6 +1790,8 @@ export function createWorkspaceStore(
     threads: Readonly<Record<string, Thread>>,
   ): void {
     if (
+      !state.scopedDiff &&
+      !state.scopedDiffStatus &&
       Object.keys(state.diffs).length === 0 &&
       Object.keys(state.diffLoading).length === 0 &&
       Object.keys(state.diffError).length === 0
@@ -1806,11 +1822,18 @@ export function createWorkspaceStore(
       if (!thread || thread.projectId !== projectId) continue;
       const target = thread.role === "coordinator" ? primary : thread.repoId;
       const cached = state.diffs[thread.id];
+      const scoped = state.scopedDiff?.threadId === thread.id ? state.scopedDiff : null;
       const changed =
-        (thread.role === "coordinator" && primary !== previousPrimary) ||
+        (thread.role === "coordinator"
+          ? primary !== previousPrimary
+          : state.threads[id]?.repoId !== target) ||
         (target && !connected.has(target)) ||
-        (cached && cached.repoId !== target);
+        (cached && cached.repoId !== target) ||
+        (scoped && scoped.repoId !== target);
       if (!changed) continue;
+      if (scoped) setState("scopedDiff", null);
+      if (state.scopedDiffStatus?.threadId === thread.id) setState("scopedDiffStatus", null);
+      for (const listener of diffInvalidationListeners) listener(thread.id);
       if (
         cached !== undefined ||
         state.diffLoading[thread.id] ||
@@ -2739,11 +2762,10 @@ export function createWorkspaceStore(
         if (projectId) disconnectedPrompts.delete(prompt.commandId);
       } else if (!nextOmittedHistoryThreads[threadId]) {
         disconnectedPrompts.delete(prompt.commandId);
-        if (
-          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) !== "confirmed"
-        ) {
-          undeliveredPrompt = prompt;
-        }
+        const confirmed =
+          checkUserMessageInSnapshot(threadId, userMessageId, anchorUserMessageId) === "confirmed";
+        if (!confirmed) undeliveredPrompt = prompt;
+        callbacks.onCommandSettled?.(prompt.commandId, confirmed);
       }
     }
 
@@ -2770,6 +2792,8 @@ export function createWorkspaceStore(
             !canDaemonAcceptNewTurns(nextDaemonStatus.phase))
         ) {
           settledCommandIds.push(pending.commandId);
+          if (pending.type === "SendPrompt")
+            callbacks.onCommandSettled?.(pending.commandId, promptDelivery === "confirmed");
         }
         if (
           pending.userMessageId &&
@@ -3042,6 +3066,7 @@ export function createWorkspaceStore(
           }),
         );
         diffAccessOrder.clear();
+        clearScopedDiff();
         setState("diffs", reconcile({}, { merge: false }));
         setState("diffLoading", reconcile({}, { merge: false }));
         setState("diffError", reconcile({}, { merge: false }));
@@ -3530,7 +3555,11 @@ export function createWorkspaceStore(
       const tid = frame.diff.threadId;
       const thread = state.threads[tid];
       if (!frame.diff.repoId) {
-        markDiffError(tid, "Could not load the Git diff. Check the repository and refresh.");
+        markDiffError(
+          tid,
+          "Could not load the Git diff. Check the repository and refresh.",
+          frame.diff.scope,
+        );
         return;
       }
       if (thread) {
@@ -3539,10 +3568,21 @@ export function createWorkspaceStore(
           !repo ||
           repo.projectId !== thread.projectId ||
           (thread.role === "coordinator" ? !repo.isPrimary : thread.repoId !== repo.id)
-        )
+        ) {
+          // 要求 ID の照合後に対象外と判明した場合も、該当する読み込みだけを終了する。
+          const status = state.scopedDiffStatus;
+          if (status?.threadId === tid && status.scope === frame.diff.scope)
+            setState("scopedDiffStatus", null);
           return;
+        }
       }
-      setState("diffs", tid, cloneDiffPayload(frame.diff));
+      // Compare は常に全体差分を使う。部分差分はインスペクターの直近 1 件だけ保持する。
+      if (frame.diff.scope && frame.diff.scope !== "all") {
+        setState("scopedDiff", reconcile(cloneDiffPayload(frame.diff)));
+        setState("scopedDiffStatus", null);
+        return;
+      }
+      setState("diffs", tid, reconcile(cloneDiffPayload(frame.diff)));
       touchDiffAccess(tid);
       pruneDiffCache(tid);
       setState("diffLoading", tid, false);
@@ -3551,7 +3591,18 @@ export function createWorkspaceStore(
     });
   }
 
-  function markDiffLoading(threadId: string, loading = true): void {
+  function clearScopedDiff() {
+    batch(() => {
+      setState("scopedDiff", null);
+      setState("scopedDiffStatus", null);
+    });
+  }
+
+  function markDiffLoading(threadId: string, loading = true, scope: ThreadDiffScope = "all"): void {
+    if (scope !== "all") {
+      setState("scopedDiffStatus", loading ? { threadId, scope, error: null } : null);
+      return;
+    }
     batch(() => {
       setState("diffLoading", threadId, loading);
       if (loading) {
@@ -3560,7 +3611,11 @@ export function createWorkspaceStore(
     });
   }
 
-  function markDiffError(threadId: string, message: string): void {
+  function markDiffError(threadId: string, message: string, scope: ThreadDiffScope = "all"): void {
+    if (scope !== "all") {
+      setState("scopedDiffStatus", { threadId, scope, error: message });
+      return;
+    }
     batch(() => {
       setState("diffLoading", threadId, false);
       setState("diffError", threadId, message);
@@ -3940,6 +3995,7 @@ export function createWorkspaceStore(
   }
 
   function clearDiffLoading(): void {
+    setState("scopedDiffStatus", null);
     setState("diffLoading", reconcile({}, { merge: false }));
   }
 
@@ -3991,6 +4047,7 @@ export function createWorkspaceStore(
   }
 
   function dispose(): void {
+    diffInvalidationListeners.clear();
     guideListeners.clear();
     disconnectedPrompts.clear();
     clearHiddenBuffer();
@@ -4042,6 +4099,7 @@ export function createWorkspaceStore(
     },
     refreshDisplayClock: () => scheduleCircuitCooldownTick(state.engineCircuits),
     applyFrame,
+    subscribeDiffInvalidation,
     subscribeReviewGuide,
     onSnapshot,
     onDelta,
@@ -4057,6 +4115,7 @@ export function createWorkspaceStore(
     clearTimelinePageLoading,
     onDiff,
     markDiffLoading,
+    clearScopedDiff,
     markDiffError,
     clearDiffLoading,
     setPinnedDiffThread,

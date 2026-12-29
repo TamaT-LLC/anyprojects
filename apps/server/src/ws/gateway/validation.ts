@@ -4,6 +4,7 @@ import {
   ALL_ROUTING_SLOTS,
   type ClientCommandPayload,
   type ClientFrame,
+  isDiffRequest,
   isElicitationAction,
   isEngineAuthAction,
   isFilePreviewAction,
@@ -514,9 +515,7 @@ export function isClientFrame(value: unknown): value is ClientFrame {
         : isNonEmptyString(f.path) && f.path.length <= 4096)
     );
   }
-  if (obj.t === "requestDiff") {
-    return obj.requestId === undefined || typeof obj.requestId === "string";
-  }
+  if (obj.t === "requestDiff") return isDiffRequest(value);
   if (obj.t === "clientPresence") {
     return (
       "foreground" in value &&

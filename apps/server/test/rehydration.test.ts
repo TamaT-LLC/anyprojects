@@ -1858,6 +1858,9 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
           ),
       );
 
+      expect(await server.sessionManager.getThreadDiff("th-worker-a", "latest_turn")).toMatchObject(
+        { files: [], scopeUnavailableReason: "no_turn_checkpoint" },
+      );
       // Worker A edits shared.txt (uncommitted in its isolated worktree!)
       client.send({
         t: "command",
@@ -1905,6 +1908,8 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
       );
       expect(conflictFrame.t).toBe("delta");
 
+      client.send({ t: "subscribe", projectId: "proj-wt", liveThreads: [] });
+      await client.waitFor((f) => f.t === "snapshot" && f.state.projectId === "proj-wt");
       // Request diff for Worker A over WS -> returns structured diff from invisible checkpoint ref
       client.send({ t: "requestDiff", threadId: "th-worker-a" });
       const diffFrame = await client.waitFor(
@@ -1915,6 +1920,77 @@ describe("Phase 2 Rehydration, 4-Engine Switching, Worktree Conflicts, Diff & PR
         expect(diffFrame.diff.files).toHaveLength(1);
         expect(diffFrame.diff.files[0]?.path).toBe("shared.txt");
         expect(diffFrame.diff.files[0]?.patch).toContain("alpha line 1");
+      }
+
+      expect(diffFrame).toMatchObject({
+        diff: { scope: "all", availableScopes: ["all", "latest_turn"] },
+      });
+      const lastTurn = Object.values(server.commandQueue.getState().turns)
+        .filter((t) => t.threadId === "th-worker-a" && t.startCheckpointRef)
+        .sort((a, b) => b.startedAt - a.startedAt)[0];
+      client.send({
+        t: "requestDiff",
+        threadId: "th-worker-a",
+        scope: "latest_turn",
+        requestId: "latest",
+      });
+      const latest = await client.waitFor((f) => f.t === "diff" && f.requestId === "latest");
+      expect(latest).toMatchObject({
+        diff: {
+          scope: "latest_turn",
+          baseCommit: lastTurn?.startCheckpointRef,
+          files: lastTurn?.id === "ta1" ? [{ path: "shared.txt" }] : [],
+        },
+      });
+      expect(
+        await server.sessionManager.getThreadDiff("th-worker-a", "since_last_review"),
+      ).toMatchObject({ files: [], scopeUnavailableReason: "no_review_baseline" });
+
+      // 複数のレビューのうち、別 Worker の新しい指摘は比較元に使わない。
+      const state = server.commandQueue.getState();
+      const tree = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD^{tree}"], {
+        encoding: "utf8",
+      }).trim();
+      const review = {
+        id: "recent",
+        targetThreadId: "th-worker-a",
+        projectId: "proj-wt",
+        repoId: "repo-wt",
+        reviewerThreadId: "reviewer",
+        createdAt: 2,
+        verdict: "approve",
+        reviewerFamily: "anthropic",
+        independence: "independent",
+        findings: [],
+        summary: "ok",
+        targetTreeHash: tree,
+      } as const;
+      const getState = vi.spyOn(server.commandQueue, "getState");
+      try {
+        getState.mockReturnValueOnce({
+          ...state,
+          reviewVerdicts: {
+            old: { ...review, id: "old", createdAt: 1, targetTreeHash: "0".repeat(40) },
+            recent: review,
+            other: {
+              ...review,
+              id: "other",
+              createdAt: 3,
+              targetThreadId: "th-worker-b",
+              targetTreeHash: "1".repeat(40),
+            },
+          },
+        });
+        expect(
+          await server.sessionManager.getThreadDiff("th-worker-a", "since_last_review"),
+        ).toMatchObject({
+          scope: "since_last_review",
+          availableScopes: ["all", "latest_turn", "since_last_review"],
+          baseCommit: tree,
+          files: [{ path: "shared.txt" }],
+        });
+      } finally {
+        getState.mockRestore();
       }
 
       // Create Pull Request for Worker A over WS -> persists task_prs & emits pr.created!

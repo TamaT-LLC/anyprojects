@@ -268,6 +268,12 @@ export function createTimelineComposer(
     scroll.jumpToLatest();
     setSlashError(null);
   });
+  createEffect(() => {
+    const reply = props.feedbackReply;
+    if (!reply || reply.threadId !== props.thread?.id) return;
+    setReplyId(reply.requestId);
+    props.onFeedbackReplyApplied?.();
+  });
   connectCommands();
   scroll.observeHistory();
 

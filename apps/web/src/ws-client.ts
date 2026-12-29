@@ -18,6 +18,7 @@ import {
   HTML_ARTIFACT_MAX_BYTES,
   type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
+  isDiffRequest,
   isFilePreviewResult,
   isPrivilegedResultFrame,
   isPrivilegedSessionFrame,
@@ -62,6 +63,7 @@ import {
   type SurfaceDraftRequest,
   type SurfaceTarget,
   type TaskStatus,
+  type ThreadDiffScope,
   type ThreadOrigin,
   type ThreadRole,
   type VerificationCommandSpec,
@@ -107,6 +109,8 @@ export class MediaWsRequestError extends Error {
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "reconnecting";
 
 export interface WebSocketLike {
+  /** 通信を行わないモバイルデモ専用。サーバーの snapshot からは設定しない。 */
+  readonly offlineDemo?: true;
   readonly readyState: number;
   onopen: ((ev: Event) => void) | null;
   onclose: ((ev: CloseEvent) => void) | null;
@@ -718,7 +722,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   let pendingResumeRequestId: string | null = null;
   let pendingResumeLegacyEligible = false;
   const resumeVerifyTimeoutMs = options.resumeVerifyTimeoutMs ?? DEFAULT_RESUME_VERIFY_TIMEOUT_MS;
-  const diffTimeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // 全体差分は Compare の候補ごと、部分差分はインスペクターの直近 1 件だけを追跡する。
+  const partialDiffKey = Symbol("inspector");
+  const pendingDiffs = new Map<
+    string | symbol,
+    {
+      threadId: string;
+      scope: ThreadDiffScope;
+      requestId: string;
+      timer: ReturnType<typeof setTimeout> | null;
+    }
+  >();
 
   function clearResumeVerify(): void {
     if (resumeVerifyTimer !== null) {
@@ -728,7 +742,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     pendingResumeRequestId = null;
     pendingResumeLegacyEligible = false;
   }
-  const latestDiffRequestIdByThread = new Map<string, string>();
   let nextDiffRequestSeq = 0;
   const diffRequestTimeoutMs = options.diffRequestTimeoutMs ?? DEFAULT_DIFF_REQUEST_TIMEOUT_MS;
   let disposed = false;
@@ -2363,35 +2376,72 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendFrame({ t: "requestBody", mid });
   }
 
-  function clearDiffTimer(threadId: string): void {
-    const existing = diffTimeoutTimers.get(threadId);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      diffTimeoutTimers.delete(threadId);
+  function clearDiffTimer(key: string | symbol): void {
+    const pending = pendingDiffs.get(key);
+    if (pending) {
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      pendingDiffs.delete(key);
     }
   }
 
   function clearAllDiffTimers(): void {
-    for (const timer of diffTimeoutTimers.values()) {
-      clearTimeout(timer);
-    }
-    diffTimeoutTimers.clear();
+    for (const key of pendingDiffs.keys()) clearDiffTimer(key);
   }
 
-  function requestDiff(threadId: string): boolean {
+  // リポジトリを切り替えたら、旧要求の遅延応答もタイムアウト通知も無効にする。
+  const unsubscribeDiffInvalidation = store.subscribeDiffInvalidation((threadId) => {
+    clearDiffTimer(threadId);
+    if (pendingDiffs.get(partialDiffKey)?.threadId === threadId) clearDiffTimer(partialDiffKey);
+  });
+
+  function requestDiff(threadId: string, scope: ThreadDiffScope = "all"): boolean {
     const requestId = `diff-${++nextDiffRequestSeq}`;
-    const sent = sendFrame({ t: "requestDiff", threadId, requestId });
+    const frame: ClientFrame = {
+      t: "requestDiff",
+      threadId,
+      requestId,
+      ...(scope === "all" ? {} : { scope }),
+    };
+    const ctx = store.state.authContext;
+    if (socket?.offlineDemo) {
+      if (
+        ctx.mode !== "remote" ||
+        ctx.scope !== "full" ||
+        store.state.projectId === CHAT_SCOPE ||
+        scope !== "all" ||
+        !isDiffRequest(frame)
+      )
+        return false;
+    } else if (
+      !isClientFrameAllowedForAuthContext(
+        frame,
+        ctx,
+        ctx.mode === "local"
+          ? "local"
+          : store.state.mediaDeliveryMode === "e2ee_chunk"
+            ? "e2ee"
+            : "direct_remote",
+      )
+    )
+      return false;
+    const sent = sendFrame(frame);
     if (sent) {
-      latestDiffRequestIdByThread.set(threadId, requestId);
-      clearDiffTimer(threadId);
-      store.markDiffLoading(threadId, true);
+      const key = scope === "all" ? threadId : partialDiffKey;
+      clearDiffTimer(key);
       const timer = setTimeout(() => {
-        diffTimeoutTimers.delete(threadId);
-        if (!disposed && latestDiffRequestIdByThread.get(threadId) === requestId) {
-          store.markDiffError(threadId, "Diff refresh timed out. Retry to fetch latest changes.");
+        const pending = pendingDiffs.get(key);
+        if (!disposed && pending?.requestId === requestId) {
+          // タイムアウトは再試行を可能にする。再要求までは最新の遅延応答を受け付ける。
+          pending.timer = null;
+          store.markDiffError(
+            threadId,
+            "Diff refresh timed out. Retry to fetch latest changes.",
+            scope,
+          );
         }
       }, diffRequestTimeoutMs);
-      diffTimeoutTimers.set(threadId, timer);
+      pendingDiffs.set(key, { threadId, scope, requestId, timer });
+      store.markDiffLoading(threadId, true, scope);
     }
     return sent;
   }
@@ -2497,7 +2547,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       setStatus(reconnectAttempt() > 0 ? "reconnecting" : "connecting");
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
     });
@@ -2811,11 +2860,17 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       }
       if (parsed.t === "diff") {
         const tid = parsed.diff.threadId;
-        const latestId = latestDiffRequestIdByThread.get(tid);
-        if (parsed.requestId !== undefined && parsed.requestId !== latestId) {
+        const scope = parsed.diff.scope ?? "all";
+        const key = scope === "all" ? tid : partialDiffKey;
+        const pending = pendingDiffs.get(key);
+        if (
+          (parsed.requestId !== undefined && parsed.requestId !== pending?.requestId) ||
+          (parsed.requestId === undefined &&
+            (scope !== "all" || (parsed.diff.scope !== undefined && pending))) ||
+          (pending && (pending.threadId !== tid || pending.scope !== scope))
+        )
           return;
-        }
-        clearDiffTimer(tid);
+        clearDiffTimer(key);
       }
       if (parsed.t === "threadHistory") {
         const expectedReqId = inFlightThreadHistoryRequests.get(parsed.threadId);
@@ -2916,7 +2971,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       releaseChatCommands();
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       if (disposed) {
         batch(() => {
@@ -3118,7 +3172,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       clearPendingStreams();
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       store.clearDiffLoading();
       store.clearThreadHistoryLoading();
@@ -3200,7 +3253,6 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       setStatus("disconnected");
       clearPendingQueries();
       forgetPreview(false);
-      latestDiffRequestIdByThread.clear();
       clearAllDiffTimers();
       if (!duplicateOf()) store.clearDiffLoading();
     });
@@ -4404,6 +4456,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function dispose(): void {
     flushSurfaceDrafts();
     disposed = true;
+    unsubscribeDiffInvalidation();
     needsReconnectSnapshot = false;
     resetPrivileged();
     disconnect();

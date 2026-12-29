@@ -69,11 +69,19 @@ function saved(target: ReviewGuideRef = ref): ReviewGuideResult {
 let mount: (
   client: Omit<ReviewGuides, "subscribe">,
   canGenerate: boolean,
+  feedbackTest?: {
+    patch: string;
+    reviewBase?: string;
+    renamedTo?: string | undefined;
+    send: (text: string) => void;
+    insert: (text: string) => void;
+  },
 ) => {
   root: TestNode;
   store: ReturnType<typeof createWorkspaceStore>;
   dispose: () => void;
   setConnected: (connected: boolean) => void;
+  refreshEvidence: () => void;
 };
 let locale: (value: string) => void;
 let dispose: (() => void) | undefined;
@@ -92,16 +100,25 @@ beforeAll(async () => {
  import { createWorkspaceStore } from "/src/store.ts";
  import { Suspense, createComponent, createSignal } from "solid-js";
  export { setLocalePreference as locale } from "/src/i18n/index.ts";
- export function mount(client, canGenerate) {
+ import {createFeedbackDrafts} from "/src/diff-feedback.ts";
+ export function mount(client, canGenerate, test) {
    const root=createElement("div");
    const store=createWorkspaceStore({resubscribe(){},requestBody(){}});
    store.selectProject("p");
    const [connected,setConnected]=createSignal(true);
-   const props={projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
+   const drafts=createFeedbackDrafts();
+   const extra=test?{
+     feedback:{get draft(){return drafts.get("p:w")},change:d=>drafts.change("p:w",d),canSend:true,send:test.send,insert:test.insert},
+     diff:{scope:test.reviewBase?"since_last_review":"all",baseCommit:test.reviewBase,
+       files:[{path:test.renamedTo??"file.txt",oldPath:test.renamedTo?"file.txt":undefined,status:test.renamedTo?"renamed":"modified",binary:false,patch:test.patch,additions:1,deletions:1}]},
+     evidence:{status:"unconfigured",verdictMatchesLatestTree:!test.reviewBase,latestVerdict:{targetTreeHash:"a".repeat(40),verdict:"comment",independence:"independent",findings:[{file:"file.txt",line:181,message:"Review this change",severity:"warning",suggestion:"Check the input"}]}}
+   }:{};
+   const [evidence,setEvidence]=createSignal(extra.evidence);
+   const props={...extra,get evidence(){return evidence()},projectId:"p",thread:{id:"w",projectId:"p"},conflicts:[],threads:{},get isConnected(){return connected()},
      prs:[${JSON.stringify(first)},${JSON.stringify(second)}].map(prUrl=>({threadId:"w",repoId:"r",prUrl,title:prUrl,branchName:"dev"})),
      defaultBaseBranch:"main",canCreatePr:false,reviewGuides:{...client,subscribe:store.subscribeReviewGuide},canGenerateGuide:canGenerate,highlightClient:{}};
    const dispose=render(()=>createComponent(Suspense,{fallback:"suspended",get children(){return createComponent(DiffViewer,props)}}),root);
-   return {root,store,dispose(){dispose();store.dispose()},setConnected};
+   return {root,store,dispose(){dispose();store.dispose()},setConnected,refreshEvidence:()=>setEvidence(prev=>({...prev}))};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -117,7 +134,6 @@ beforeAll(async () => {
           if (id === renderer) return `\0${renderer}`;
           if (id.endsWith("/shiki-client.js")) return "\0shiki";
           if (id.endsWith("/MediaGallery.js")) return "\0media";
-          if (id.endsWith("/EvidenceCard.js")) return "\0evidence";
           if (id.endsWith("/EngineBadge.js")) return "\0badge";
           return null;
         },
@@ -125,8 +141,8 @@ beforeAll(async () => {
           if (id === `\0${entry}`) return source;
           if (id === `\0${renderer}`) return universalRendererSource;
           if (id === "\0shiki") return "export const getSharedShikiHighlightClient=()=>({})";
-          if (id === "\0media") return "export const useMediaContext=()=>null";
-          if (id === "\0evidence") return "export const EvidenceCard=()=>null";
+          if (id === "\0media")
+            return "export const useMediaContext=()=>null,MediaGallery=()=>null";
           if (id === "\0badge")
             return "export const ConflictBadge=()=>null, collectConflictFiles=()=>new Set()";
           return null;
@@ -597,4 +613,162 @@ it("supervisor の WS は生成を送信せず、対象が一致する応答と�
     client.dispose();
     store.dispose();
   }
+});
+
+it("指摘から仮想化された181行目に移動し、コメントを保持して一括返送できる", async () => {
+  locale("en");
+  const send = vi.fn();
+  const insert = vi.fn();
+  const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+    patch,
+    send,
+    insert,
+  });
+  dispose = ui.dispose;
+  const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
+  const click = (key: string, value?: string) =>
+    (find(key, value).props["onClick"] as () => void)();
+  const input = (n: TestNode, value: string) =>
+    (n.props["onInput"] as (e: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  const rows = () => collectNodes(ui.root, (n) => hasProp(n, "data-comment-line")).length;
+  expect(find("data-review-findings").tag).toBe("details");
+  expect(getText(find("data-review-finding", "warning"))).toContain("Check the input");
+  click("data-reveal-finding", "file.txt:181");
+  await Promise.resolve();
+  expect(getText(find("data-diff-revealed", "new"))).toContain("added");
+  expect(rows()).toBeLessThan(120);
+  click("data-comment-line", "old-181");
+  expect(rows()).toBeGreaterThan(200);
+  const editor = find("data-line-editor", "old-181");
+  input(editor, "Revise");
+  input(editor, "Revise deletion");
+  expect(find("data-line-editor", "old-181") === editor).toBe(true);
+  click("data-comment-line", "new-181");
+  input(find("data-line-editor", "new-181"), "Keep addition");
+  click("data-review-file", "file.txt");
+  click("data-review-file", "file.txt");
+  expect(find("data-line-editor", "old-181").props["value"]).toBe("Revise deletion");
+  click("data-add-finding");
+  click("data-add-findings");
+  input(find("data-feedback-note"), "Please verify");
+  click("data-insert-feedback");
+  click("data-send-feedback");
+  const text = send.mock.calls[0]?.[0] as string;
+  expect(insert).toHaveBeenCalledWith(text);
+  for (const value of [
+    "file.txt:181",
+    "deleted",
+    "added",
+    "Revise deletion",
+    "Keep addition",
+    "Please verify",
+    "Check the input",
+  ])
+    expect(text).toContain(value);
+  expect(text.match(/Review this change/g)).toHaveLength(1);
+  click("data-remove-line");
+  click("data-remove-line");
+  expect(rows()).toBeLessThan(120);
+  click("data-remove-feedback");
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-diff-feedback"))).toHaveLength(0);
+});
+
+it("前回レビュー以降の指摘は Evidence 更新でスクロールを戻さず、再クリックで同じ行へ戻る", async () => {
+  const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+    patch,
+    reviewBase: "a".repeat(40),
+    send: vi.fn(),
+    insert: vi.fn(),
+  });
+  dispose = ui.dispose;
+  const jump = async () => {
+    const link = findOne(ui.root, (n) => hasProp(n, "data-reveal-finding", "file.txt:181"));
+    (link.props["onClick"] as () => void)();
+    await Promise.resolve();
+    return findOne(ui.root, (n) => hasProp(n, "data-diff-revealed", "old"));
+  };
+  const pane = (await jump()).parent;
+  if (!pane) throw new Error("差分のスクロール領域がありません");
+  expect(pane).toMatchObject({ scrollTop: 181 * 20 });
+  const scrollIntoView = vi.fn();
+  Object.assign(pane, { scrollTop: 200, scrollIntoView });
+  (pane.props["onScroll"] as (event: { currentTarget: TestNode }) => void)({ currentTarget: pane });
+  ui.refreshEvidence();
+  await Promise.resolve();
+  expect(pane).toMatchObject({ scrollTop: 200 });
+  expect(scrollIntoView).not.toHaveBeenCalled();
+  expect((await jump()).parent).toBe(pane);
+  expect(pane).toMatchObject({ scrollTop: 181 * 20 });
+  expect(scrollIntoView).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { reviewBase: "a".repeat(40), renamedTo: undefined, side: "old", action: "data-add-finding" },
+  {
+    reviewBase: "a".repeat(40),
+    renamedTo: "renamed.txt",
+    side: "old",
+    action: "data-add-findings",
+  },
+  { reviewBase: "b".repeat(40), renamedTo: undefined, side: "new", action: "data-add-findings" },
+])(
+  "前回レビュー以降の指摘でジャンプと引用が同じ行を使う ($side, $renamedTo)",
+  async ({ reviewBase, renamedTo, side, action }) => {
+    locale("en");
+    const send = vi.fn();
+    const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+      reviewBase,
+      renamedTo,
+      patch: "@@ -181 +181 @@\n-beforeValue();\n+afterValue();",
+      send,
+      insert: vi.fn(),
+    });
+    dispose = ui.dispose;
+    const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
+    const click = (key: string, value?: string) =>
+      (find(key, value).props["onClick"] as () => void)();
+    click("data-reveal-finding", "file.txt:181");
+    await Promise.resolve();
+    const expected = side === "old" ? "beforeValue();" : "afterValue();";
+    expect(getText(find("data-diff-revealed", side))).toContain(expected);
+    click(action);
+    click("data-send-feedback");
+    const prompt = send.mock.calls[0]?.[0] as string;
+    expect(prompt).toContain("file.txt:181");
+    expect(prompt).toContain(expected);
+    expect(prompt).not.toContain(side === "old" ? "afterValue();" : "beforeValue();");
+  },
+);
+
+it.each([119, 120, 121])("仮想化境界の %i 行でコメント開閉と画面外の最長行の幅を保つ", (count) => {
+  const ui = mount({ read: vi.fn(), file: vi.fn(), generate: vi.fn() }, false, {
+    patch: [
+      `@@ -0,0 +1,${count - 1} @@`,
+      ...Array(count - 2).fill("+x"),
+      `+${"x".repeat(200)}`,
+    ].join("\n"),
+    send: vi.fn(),
+    insert: vi.fn(),
+  });
+  dispose = ui.dispose;
+  const find = (key: string, value?: string) => findOne(ui.root, (n) => hasProp(n, key, value));
+  const click = (key: string, value?: string) =>
+    (find(key, value).props["onClick"] as () => void)();
+  const checkRows = (virtual: boolean) => {
+    const rows = collectNodes(ui.root, (n) => hasProp(n, "data-comment-line"));
+    expect(rows.length < count - 1).toBe(virtual);
+    expect(rows[0]?.props["style"]).toMatchObject({ height: "20px" });
+    const sizers = collectNodes(ui.root, (n) => hasProp(n, "data-diff-width-sizer"));
+    expect(sizers).toHaveLength(virtual ? 1 : 0);
+    if (virtual)
+      expect(sizers[0]?.props["style"]).toMatchObject({ width: "calc(200ch + 6.5rem + 2.75rem)" });
+  };
+  click("data-review-file", "file.txt");
+  checkRows(count >= 120);
+  click("data-comment-line", "new-1");
+  checkRows(false);
+  click("data-remove-line");
+  checkRows(count >= 120);
 });

@@ -280,6 +280,22 @@ export function isCommandAllowedForAuthContext(
   return context.mode === "local" || isCommandAllowedForRemoteScope(commandType, context.scope);
 }
 
+export function isDiffRequest(value: object): value is Extract<ClientFrame, { t: "requestDiff" }> {
+  const frame = value as Record<string, unknown>;
+  return (
+    frame.t === "requestDiff" &&
+    typeof frame.threadId === "string" &&
+    frame.threadId.trim().length > 0 &&
+    frame.threadId.length <= 256 &&
+    (frame.requestId === undefined || typeof frame.requestId === "string") &&
+    (frame.scope === undefined ||
+      frame.scope === "all" ||
+      frame.scope === "latest_turn" ||
+      frame.scope === "since_last_review") &&
+    Object.keys(frame).every((key) => ["t", "threadId", "requestId", "scope"].includes(key))
+  );
+}
+
 /** Arena プレビューは全スコープで購読先に限定し、リモートにはインラインで配信する。ディレクトリ選択はローカル専用。コマンドは認可表に従う。 */
 export function isClientFrameAllowedForAuthContext(
   frame: ClientFrame,
@@ -287,6 +303,11 @@ export function isClientFrameAllowedForAuthContext(
   transport?: import("./media.js").DeliveryTransport,
 ): boolean {
   switch (frame.t) {
+    case "requestDiff":
+      if (!isDiffRequest(frame)) return false;
+      return context.mode === "local"
+        ? transport === undefined || transport === "local"
+        : context.scope === "full" && transport === "e2ee";
     case "requestAntigravityMcpStatus":
     case "updateAntigravityMcpInheritance":
     case "privileged.request":
@@ -325,7 +346,6 @@ export function isClientFrameAllowedForAuthContext(
     case "requestVerificationArtifact":
     case "requestReviewGuide":
     case "requestReviewGuideFile":
-    case "requestDiff":
     case "clientPresence":
     case "media.issueTicket":
     case "media.open":

@@ -104,6 +104,90 @@ function makeSnapshot(
 }
 
 describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
+  it.each(["primary変更", "切断"] as const)(
+    "部分差分の取得中に%sしたら旧応答を破棄し、新しい既定で再取得できる",
+    (change) => {
+      vi.useFakeTimers();
+      const projectId = "proj-1";
+      const a = { id: "a", rootPath: "/a", isPrimary: true, projectId, defaultBaseBranch: "main" };
+      const b = { ...a, id: "b", rootPath: "/b" };
+      const threadId = "t-coord";
+      const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
+      const ws = new MockWebSocket("ws://127.0.0.1:43120/ws");
+      const client = createWorkspaceWsClient({
+        store,
+        url: ws.url,
+        initialProjectId: projectId,
+        createSocket: () => ws,
+        diffRequestTimeoutMs: 50,
+      });
+      const request = (repoId: string) => {
+        expect(client.requestDiff(threadId, "latest_turn")).toBe(true);
+        const req = ws.sent.at(-1);
+        if (req?.t !== "requestDiff" || !req.requestId) throw new Error("差分要求がありません");
+        const requestId = req.requestId;
+        return () =>
+          ws.simulateMessage({
+            t: "diff",
+            requestId,
+            diff: {
+              threadId,
+              repoId,
+              scope: "latest_turn",
+              baseCommit: "base",
+              headRef: "HEAD",
+              truncated: false,
+              files: [],
+            },
+          });
+      };
+      try {
+        ws.simulateOpen();
+        ws.simulateMessage({
+          t: "snapshot",
+          epoch: "e",
+          seq: 1,
+          state: makeSnapshot({ repositories: { a } }),
+        });
+        request("a")();
+        expect(store.state.scopedDiff?.repoId).toBe("a");
+        const oldResponse = request("a");
+        expect(store.state.scopedDiffStatus?.error).toBeNull();
+        ws.simulateMessage({
+          t: "delta",
+          prevSeq: 1,
+          seq: 2,
+          ops: [
+            {
+              op: "repositories.changed",
+              projectId,
+              repositories: change === "切断" ? [] : [{ ...a, isPrimary: false }, b],
+            },
+          ],
+        });
+        if (change === "primary変更") oldResponse();
+        vi.advanceTimersByTime(60);
+        expect(store.state.scopedDiffStatus).toBeNull();
+        expect(store.state.scopedDiff).toBeNull();
+        if (change === "切断") {
+          ws.simulateMessage({
+            t: "delta",
+            prevSeq: 2,
+            seq: 3,
+            ops: [{ op: "repositories.changed", projectId, repositories: [b] }],
+          });
+          oldResponse();
+        }
+        request("b")();
+        expect(store.state.scopedDiff?.repoId).toBe("b");
+        expect(store.state.scopedDiffStatus).toBeNull();
+      } finally {
+        client.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("既定の変更と切断で古い差分だけを破棄し、遅れた応答を無視する", () => {
     const store = createWorkspaceStore({ resubscribe: vi.fn(), requestBody: vi.fn() });
     const projectId = "proj-1";
@@ -135,6 +219,13 @@ describe("Phase 2 Store, Diff, Conflict Badges, and PR State", () => {
     });
     respond("c");
     expect(store.state.diffs.c).toBeUndefined();
+    store.markDiffLoading("c", true, "since_last_review");
+    const oldDiff = { ...diff, scope: "since_last_review" as const };
+    store.onDiff({ t: "diff", diff: { ...oldDiff, threadId: "c", scope: "latest_turn" } });
+    expect(store.state.scopedDiffStatus?.scope).toBe("since_last_review");
+    store.onDiff({ t: "diff", diff: { ...oldDiff, threadId: "c" } });
+    expect(store.state.scopedDiffStatus).toBeNull();
+    expect(store.state.scopedDiff).toBeNull();
     expect(store.state.diffs.w?.baseCommit).toBe("old");
     store.onDelta({
       t: "delta",

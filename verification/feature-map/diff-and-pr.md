@@ -7,6 +7,9 @@ English | [日本語](./ja/diff-and-pr.md)
 - Select **Evidence** in the project tabs (`#tab-diff`) to open `section[aria-label="Diff and Pull Request"]`. **Review changes in** selects a thread independently of the main chat. Arena candidates have a link back to the comparison.
 - `diff-viewer-shiki-worker`: Renders changed files (`+add / -del`, `A`/`M`/`D`/`R` status badges) and unified diffs with fixed `20px` monospace `.ap-diff-line` rows. Plain monospace renders immediately to lock row height (zero layout shift), while `apps/web/src/workers/shiki-worker.ts` highlights syntax tokens off the main thread using Shiki's JS RegExp engine.
 - `diff-refresh`: Clicking `button` `"Refresh Diff"` (or opening **Evidence** on a thread with no cached diff) sends `{ t: "requestDiff", threadId }` and updates `store.state.diffs[threadId]` on `{ t: "diff", diff }`.
+- `[data-diff-scope]` selects `all`, `latest_turn` or `since_last_review`. Check `aria-pressed` and disabled states. Compare retains the full diff. After a repository disconnect or primary change, check that affected threads discard stale responses and can fetch the new diff.
+- Expand `[data-review-findings]` and select `[data-reveal-finding]` to reveal the file and highlight `[data-diff-revealed]`. Use `[data-add-finding]` and `[data-add-findings]` to add a finding once. When the reviewed tree matches the `since_last_review` baseline, check that `[data-diff-revealed="old"]` and the draft use the original line, including after a rename.
+- Use `[data-comment-line]` to edit `[data-line-editor]`. Review items and notes in `[data-diff-feedback]`. Use `[data-send-feedback]` for direct delivery or `[data-insert-feedback]` to append to the active draft and target the linked open request in Coordinator.
 - `worktree-conflict-badges`: Displays a worker warning in `LeftSidebar`, a conflict summary in the Inbox (with a quick `"View Diff"` button), and as a full `Worktree Conflict Warning` banner in `DiffViewer` whenever `conflictThreadIds` or `conflictDetails` are present.
 - `create-pull-request`: Inline PR form (`textbox` `"PR Title"`, `textbox` `"PR Body"`, `textbox` `"Base Branch"`, `checkbox` `"Draft PR"`, submit `button[data-create-pr-button]` `"Create PR"`) dispatches `CreatePullRequest` and renders created PR cards with safe `https?://` `"Open PR ↗"` links on `pr.created`. Locate the form with `[data-pr-form]`.
 - `pr-review-guide` loads saved steps from a PR card via `[data-open-guide]` and `requestReviewGuide`. Check the repository, PR number, `headSha`, `baseSha`, `mergeBaseSha` and `baseRefName`. Generation requires local or full access. Unsupported hosts show recovery instructions and, when available, a separate **Changed files** list sorted by path (`[data-changed-files]`).
@@ -35,6 +38,11 @@ English | [日本語](./ja/diff-and-pr.md)
 - **Scenario 3 — Reopen a guide and check its original diff**
   1. On PR #42 of `thread-worker-01`, click `[data-open-guide]` and `[data-generate-guide]`. After `GenerateReviewGuide`, `reviewGuide.changed` triggers a read. Close and reopen to check that generation does not run again.
   2. Click `[data-refresh-guide]` to simulate a stale revision. Click `[data-guide-file]` to send `requestReviewGuideFile` and verify that deleted line 181 is visible at `[data-diff-revealed="old"]`.
+
+- **Scenario 4 — Review a long patch**
+  1. From Coordinator, select `thread-worker-01`. Open the finding for `src/auth.ts:2` and add it individually and in bulk. Confirm a single entry.
+  2. Choose Latest turn, open the file and scroll to line 181. Activate `[data-comment-line="new-181"]`. Check that all 200 code lines render and typing retains focus. Close and reopen the file.
+  3. Insert into chat and check the existing text and the reply target `request-seed`. Reopen Evidence and send directly to the idle Worker. Confirm the feedback clears on delivery and virtualization resumes.
 
 ## Invariants & Gotchas
 

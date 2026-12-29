@@ -19,6 +19,7 @@ import {
   type ProjectRepository,
   type RemoteAuthContext,
   type ThreadDiffPayload,
+  type ThreadDiffScope,
   type ToolFailureAttribution,
 } from "./session-manager/contracts.js";
 import {
@@ -454,8 +455,8 @@ export class SessionManager {
    * Computes a structured diff for a thread against its base commit and latest checkpoint ref
    * without mutating any working tree.
    */
-  getThreadDiff(threadId: string): Promise<ThreadDiffPayload> {
-    return getThreadDiff(this.runtime, threadId);
+  getThreadDiff(threadId: string, scope?: ThreadDiffScope): Promise<ThreadDiffPayload> {
+    return getThreadDiff(this.runtime, threadId, scope);
   }
 
   /**
