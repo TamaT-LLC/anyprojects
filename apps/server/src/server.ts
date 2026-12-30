@@ -292,7 +292,7 @@ export interface StartServerOptions {
   readonly tailscaleRunner?: CommandRunner;
   /** Phase 5: allow invoking the real `tailscale` CLI when `tailscaleRunner` is omitted (defaults to false under Vitest/test env). */
   readonly enableTailscale?: boolean;
-  /** Phase 5: daemon version reported on `control.sock` status (default "0.6.0"). */
+  /** Phase 5: daemon version reported on `control.sock` status (default "0.6.1"). */
   readonly version?: string;
   readonly buildId?: string;
   /** Phase 5 test hook: invoked once `DaemonLifecycle` is created during startup. */
@@ -1018,7 +1018,7 @@ export async function startAnyProjectsServer(
           commandQueue,
           notifications: notificationHub,
           ...(options.buildId ? { buildId: options.buildId } : {}),
-          version: options.version ?? "0.6.0",
+          version: options.version ?? "0.6.1",
           startedAt,
           getWsPort: () => wsGateway.port,
           isSafeMode: () => safeMode.active,

@@ -212,7 +212,7 @@ describe("Phase 5 Web store, remote auth, subscriptions, and drain UX", () => {
     const daemonStatus: DaemonStatusSnapshot = {
       phase: "running",
       pid: 123,
-      version: "0.6.0",
+      version: "0.6.1",
       protocolVersion: 1,
       startedAt: 1000,
       wsPort: 43120,
