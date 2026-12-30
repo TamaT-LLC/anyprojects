@@ -1148,7 +1148,7 @@ it("追加した Grok のサインインとログアウトは同じ専用ホー�
   expect(readFileSync(join(dir, "account-log"), "utf8").trim().split("\n")).toEqual([path, path]);
 });
 
-it("レビューガイドと通知仕分けの隔離実行はジョブごとに選択中の Claude を使う", async () => {
+async function isolatedClaudeFixture() {
   const dataDir = join(dir, "data");
   const env = { HOME: dir, USERPROFILE: dir };
   const run = vi.spyOn(runner, "runGuide").mockResolvedValue("OK");
@@ -1165,33 +1165,130 @@ it("レビューガイドと通知仕分けの隔離実行はジョブごとに�
     evergreenAdapters: { env, localDirs: [dir] },
     spawnStagger: stagger,
   });
+  const { engineLogin, reviewGuides } = server.wsGateway["state"];
+  const triage = server.inboxScheduler["triage"];
+  if (!engineLogin || !reviewGuides || !triage) {
+    await server.shutdown();
+    throw new Error("隔離ジョブの実行環境がありません");
+  }
+  const job = {
+    attemptId: "test",
+    signal: new AbortController().signal,
+    prompt: "test",
+    repoPath: dir,
+  };
+  const generate = reviewGuides["options"].generate;
+  const request = (action: EngineAuthAction) => engineLogin.request("local", "local", action);
+  return { server, dataDir, env, run, job, generate, triage, request };
+}
+
+it("レビューガイドと通知仕分けの隔離実行はジョブごとに選択中の Claude を使う", async () => {
+  const { server, dataDir, env, run, job, generate, triage, request } =
+    await isolatedClaudeFixture();
   try {
-    const state = server.wsGateway["state"];
-    const job = {
-      attemptId: "test",
-      signal: new AbortController().signal,
-      prompt: "test",
-      repoPath: dir,
-    };
-    const generate = state.reviewGuides?.["options"].generate;
-    await generate?.(job);
+    await generate(job);
     expect(run.mock.calls[0]?.[0].env.CLAUDE_CONFIG_DIR).toBeUndefined();
-    const result = await state.engineLogin?.request("local", "local", {
+    const result = await request({
       kind: "create_account",
       engine: "claude",
       label: "仕事",
     });
     expect(result).toEqual({ ok: true });
     const { path } = new EngineAccountService(dataDir).resolveProfile("claude", env);
-    await generate?.(job);
+    await generate(job);
     rmSync(path, { recursive: true });
-    await server.inboxScheduler["triage"]?.({ ...job, triage: { onUsage: vi.fn() } });
+    await triage({ ...job, triage: { onUsage: vi.fn() } });
     expect(existsSync(path)).toBe(true);
     expect(run).toHaveBeenCalledTimes(3);
     for (const [options] of run.mock.calls.slice(1)) {
       expect(runner.guideEnv(options.env, "cli", "scope").CLAUDE_CONFIG_DIR).toBe(path);
     }
   } finally {
+    await server.shutdown();
+  }
+});
+
+it.each(["delete_account", "select_account"] as const)(
+  "Claude の %s 中に開始したガイドと通知仕分けは変更完了後にアカウントを解決する",
+  async (kind) => {
+    const { server, dataDir, env, run, job, generate, triage, request } =
+      await isolatedClaudeFixture();
+    try {
+      const engine = "claude";
+      expect(await request({ kind: "create_account", engine, label: "仕事" })).toEqual({
+        ok: true,
+      });
+      const { accountId, path } = new EngineAccountService(dataDir).resolveProfile(engine, env);
+      const resolveAccount = vi.spyOn(EngineAccountService.prototype, "effectiveId");
+      // request は最初の await の前に排他を取得する。同じターンで両方のジョブを開始する。
+      const change = request({
+        kind,
+        engine,
+        accountId: kind === "delete_account" ? accountId : "default",
+      });
+      const guide = generate(job);
+      const notification = triage({ ...job, triage: { onUsage: vi.fn() } });
+      const earlyResolutions = resolveAccount.mock.calls.length;
+      const [result] = await Promise.all([change, guide, notification]);
+      expect(result).toEqual({ ok: true });
+      expect(earlyResolutions).toBe(0);
+      expect(existsSync(path)).toBe(kind === "select_account");
+      expect(run).toHaveBeenCalledTimes(2);
+      for (const [options] of run.mock.calls) expect(options.env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    } finally {
+      await server.shutdown();
+    }
+  },
+);
+
+it("Claude の排他が再取得されたら待ち直し、待機中のキャンセルでは起動しない", async () => {
+  const { server, job, generate, run } = await isolatedClaudeFixture();
+  const manager = server.sessionManager;
+  const controller = new AbortController();
+  let release = manager.tryBeginAuthChange("claude");
+  try {
+    expect(release).toBeDefined();
+    const pending = generate({ ...job, signal: controller.signal });
+    release?.();
+    release = manager.tryBeginAuthChange("claude");
+    expect(release).toBeDefined();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    release?.();
+    await server.shutdown();
+  }
+});
+
+it("並行する Claude 隔離ジョブの最後の1件が終了するまで認証変更を拒否する", async () => {
+  const { server, job, generate, triage, request, run } = await isolatedClaudeFixture();
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  run.mockImplementation(async (_options, current) => {
+    if (current.triage) return "OK";
+    await gate;
+    throw new Error("ガイド生成失敗");
+  });
+  const guide = generate(job);
+  try {
+    const manager = server.sessionManager;
+    expect(manager.tryBeginAuthChange("claude")).toBeUndefined();
+    const other = manager.tryBeginAuthChange("codex");
+    expect(other).toBeDefined();
+    other?.();
+    await triage({ ...job, triage: { onUsage: vi.fn() } });
+    const change = { kind: "create_account", engine: "claude", label: "仕事" } as const;
+    expect(await request(change)).toMatchObject({ failure: "engine_busy" });
+    finish();
+    await expect(guide).rejects.toThrow("ガイド生成失敗");
+    expect(await request(change)).toEqual({ ok: true });
+  } finally {
+    finish();
+    await guide.catch(() => undefined);
     await server.shutdown();
   }
 });

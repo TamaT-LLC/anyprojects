@@ -130,6 +130,7 @@ export { ensureWorkspace } from "./session-manager/workspace.js";
 export class SessionManager {
   private readonly runtime: SessionRuntime;
   private readonly unsubscribeQueue: () => void;
+  private readonly isolatedJobs = new Set<{ readonly engine: EngineId }>();
   // アーカイブ・終了処理と各モジュールで同じレジストリを参照する。
   private readonly sessions: SessionRuntime["sessions"];
   private readonly activeTurns: SessionRuntime["activeTurns"];
@@ -356,9 +357,44 @@ export class SessionManager {
     return out;
   }
 
+  // 通常ターンと同様に、排他の再確認から利用登録まで await を挟まない。
+  async withIsolatedEngine<T>(
+    engine: EngineId,
+    signal: AbortSignal,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    for (;;) {
+      signal.throwIfAborted();
+      const change = this.runtime.authChanges.get(engine);
+      if (!change) break;
+      let abort!: () => void;
+      const cancelled = new Promise<void>((resolve) => {
+        abort = resolve;
+      });
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await Promise.race([change, cancelled]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    }
+    const job = { engine };
+    this.isolatedJobs.add(job);
+    try {
+      return await run();
+    } finally {
+      this.isolatedJobs.delete(job);
+    }
+  }
+
+  isEngineAuthBusy(engine: EngineId): boolean {
+    for (const job of this.isolatedJobs) if (job.engine === engine) return true;
+    return this.hasActiveTurnForEngine(engine);
+  }
+
   // 判定と予約は同期的に行う。予約後のターンは既存ハンドルの再利用も含めて待機する。
   tryBeginAuthChange(engine: EngineId): (() => void) | undefined {
-    if (this.runtime.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
+    if (this.runtime.authChanges.has(engine) || this.isEngineAuthBusy(engine)) return;
     for (const route of this.pendingPermissions.values()) {
       if (route.sessionHandle.engine === engine) return;
     }

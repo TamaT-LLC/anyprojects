@@ -715,31 +715,30 @@ export async function startAnyProjectsServer(
               ? commandQueue.getState().projects[projectId]?.engineAccountOverrides?.[engine]
               : undefined,
           );
-        let isolatedClaude = 0;
-        const runIsolated = async (
+        const runIsolated = (
           job: Parameters<typeof runGuide>[1] & { readonly projectId?: string },
-        ) => {
-          // GuideJob の attemptId は、トリアージではターン ID、ガイドでは生成中の試行 ID。
-          const state = commandQueue.getState();
-          const turn = job.triage ? state.turns[job.attemptId] : undefined;
-          const projectId =
-            job.projectId ??
-            (job.triage
-              ? turn && state.threads[turn.threadId]?.projectId
-              : mainDb.reader
-                  .prepare(
-                    "SELECT project_id FROM pr_review_guides WHERE attempt_id=? AND attempt_status='generating'",
-                  )
-                  .pluck()
-                  .get(job.attemptId));
-          const accountId = accountFor(
-            "claude",
-            typeof projectId === "string" ? projectId : undefined,
-          );
-          isolatedClaude++;
-          try {
+        ) =>
+          sessionManager.withIsolatedEngine("claude", job.signal, async () => {
+            // GuideJob の attemptId は、トリアージではターン ID、ガイドでは生成中の試行 ID。
+            const state = commandQueue.getState();
+            const turn = job.triage ? state.turns[job.attemptId] : undefined;
+            const projectId =
+              job.projectId ??
+              (job.triage
+                ? turn && state.threads[turn.threadId]?.projectId
+                : mainDb.reader
+                    .prepare(
+                      "SELECT project_id FROM pr_review_guides WHERE attempt_id=? AND attempt_status='generating'",
+                    )
+                    .pluck()
+                    .get(job.attemptId));
+            const accountId = accountFor(
+              "claude",
+              typeof projectId === "string" ? projectId : undefined,
+            );
             await accounts.prepare("claude", accountId);
-            return await runGuide(
+            job.signal.throwIfAborted();
+            return runGuide(
               {
                 resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
                 db: mainDb,
@@ -749,10 +748,7 @@ export async function startAnyProjectsServer(
               },
               job,
             );
-          } finally {
-            isolatedClaude--;
-          }
-        };
+          });
         const reviewGuides = new ReviewGuideService({
           store: new ReviewGuideStore(mainDb),
           pool: gitCheckpoint.semaphores,
@@ -1261,7 +1257,7 @@ export async function startAnyProjectsServer(
                 engineUsageService.changeAccount(engine);
               } else publishUsage(engineUsageService.getSnapshot());
             },
-            busy: (engine) => (engine === "claude" && isolatedClaude > 0) || isEngineBusy(engine),
+            busy: (engine) => sessionManager.isEngineAuthBusy(engine),
             beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
             running: () => daemonLifecycle.getPhase() === "running",
             recycle: (engine) => sessionManager.recycleIdleSessions(engine),
