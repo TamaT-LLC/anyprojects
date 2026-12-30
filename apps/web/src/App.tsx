@@ -2602,7 +2602,7 @@ function Workspace(props: {
             {(reason) => (
               <div
                 role="alert"
-                class="flex items-center gap-3 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
+                class="ap-top-bar flex items-center gap-3 ap-fill-privileged-surface text-sm ap-ink-privileged"
               >
                 {reason() === "missing"
                   ? tr("This host has been removed.")
@@ -2631,7 +2631,7 @@ function Workspace(props: {
             {(owner) => (
               <div
                 role="alert"
-                class="flex items-center gap-3 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
+                class="ap-top-bar flex items-center gap-3 ap-fill-privileged-surface text-sm ap-ink-privileged"
               >
                 {tr("Connected to the same AnyProjects as {p1}.", {
                   p1: pool?.label(owner()) ?? owner(),
@@ -2654,7 +2654,7 @@ function Workspace(props: {
           <Show when={textOnlyPreview()}>
             <div
               role="alert"
-              class="shrink-0 ap-fill-privileged-surface px-4 py-2 text-sm ap-ink-privileged"
+              class="ap-top-bar shrink-0 ap-fill-privileged-surface text-sm ap-ink-privileged"
             >
               {tr(
                 "Text-only preview mode. The renderer sandbox is disabled. HTML and media previews are blocked.",

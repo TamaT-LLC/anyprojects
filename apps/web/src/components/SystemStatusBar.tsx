@@ -73,7 +73,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
           role="status"
           aria-label={tr("Remote Supervisor Mode")}
           data-remote-supervisor="true"
-          class="flex shrink-0 items-center justify-between gap-3 border-b border-(--privileged-border) bg-(--privileged-surface) px-4 py-1.5 text-xs text-(--privileged-fg)"
+          class="ap-top-bar flex shrink-0 items-center justify-between gap-3 border-b border-(--privileged-border) bg-(--privileged-surface) text-xs text-(--privileged-fg)"
         >
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <Badge
@@ -108,7 +108,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
             data-desktop-update-state={update().kind}
             data-desktop-update-error={lastError() ? "true" : undefined}
             data-desktop-update-manual={update().manualUpdate}
-            class={`flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-4 py-1.5 text-xs ${lastError() ? "border-(--privileged-border) bg-(--privileged-surface) text-(--privileged-fg)" : "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)"}`}
+            class={`ap-top-bar flex min-w-0 shrink-0 items-center justify-between gap-3 border-b text-xs ${lastError() ? "border-(--privileged-border) bg-(--privileged-surface) text-(--privileged-fg)" : "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)"}`}
           >
             <div class="min-w-0 wrap-anywhere">
               <span>
@@ -155,7 +155,7 @@ export function SystemStatusBar(props: SystemStatusBarProps) {
               aria-label={tr("Daemon Drain Banner")}
               data-daemon-draining="true"
               data-drain-ready={ready() ? "true" : "false"}
-              class={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
+              class={`ap-top-bar flex shrink-0 flex-wrap items-center justify-between gap-2 border-b text-xs ${
                 ready()
                   ? "border-(--success-border) bg-(--success-surface) text-(--success-fg)"
                   : "border-(--accent-border) bg-(--accent-surface) text-(--accent-fg)"
