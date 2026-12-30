@@ -1852,6 +1852,20 @@ export const en = {
     "Unable to submit. Reopen usage to check the sign-in session.",
   "Could not confirm sign-out. Refresh the status.":
     "Could not confirm sign-out. Refresh the status.",
+  "Use 1–48 characters without email addresses, paths or control characters.":
+    "Use 1–48 characters without email addresses, paths or control characters.",
+  "Each engine can have up to 8 accounts, including Default.":
+    "Each engine can have up to 8 accounts, including Default.",
+  "This account is unavailable. Refresh the account list.":
+    "This account is unavailable. Refresh the account list.",
+  "Could not update the account. Check the profile directory on this host.":
+    "Could not update the account. Check the profile directory on this host.",
+  "+ Add account": "+ Add account",
+  "Account name": "Account name",
+  "Remove {p0} and delete its profile files on this host?":
+    "Remove {p0} and delete its profile files on this host?",
+  "Antigravity shares one sign-in on this host. Sign out, then sign in to switch accounts.":
+    "Antigravity shares one sign-in on this host. Sign out, then sign in to switch accounts.",
   "Sign in": "Sign in",
   "Sign out": "Sign out",
   "Sign out of {p0} on {p1}?": "Sign out of {p0} on {p1}?",
@@ -4639,6 +4653,20 @@ export const ja = {
     "送信できません。使用量を開き直してログイン状況を確認してください。",
   "Could not confirm sign-out. Refresh the status.":
     "ログアウトを確認できませんでした。認証状態を再確認してください。",
+  "Use 1–48 characters without email addresses, paths or control characters.":
+    "メールアドレス、パス、制御文字を含まない1〜48文字で入力してください。",
+  "Each engine can have up to 8 accounts, including Default.":
+    "各エンジンのアカウントは既定を含めて8件までです。",
+  "This account is unavailable. Refresh the account list.":
+    "このアカウントは利用できません。一覧を更新してください。",
+  "Could not update the account. Check the profile directory on this host.":
+    "アカウントを更新できませんでした。ホストのプロファイル保存先を確認してください。",
+  "+ Add account": "+ アカウントを追加",
+  "Account name": "アカウント名",
+  "Remove {p0} and delete its profile files on this host?":
+    "「{p0}」と、このホストにあるプロファイルのファイルを削除しますか？",
+  "Antigravity shares one sign-in on this host. Sign out, then sign in to switch accounts.":
+    "Antigravity はこのホストで1つのログインを共有します。切り替えるにはログアウトしてから再度ログインしてください。",
   "Sign in": "ログイン",
   "Sign out": "ログアウト",
   "Sign out of {p0} on {p1}?": "{p1} の {p0} からログアウトしますか？",

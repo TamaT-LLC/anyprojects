@@ -37,8 +37,15 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 
 * デーモンごとに各エンジンの直近の証拠をメモリで保持する。任意の `EngineUsageSnapshot.auth` の初期状態は `unknown` とする。再確認時は利用量を独立して返し、認証結果を `EngineUsageUpdated` で配信する。ホスト切替時には前のスナップショットを破棄する。利用量の取得は成否とも認証の証拠にしない。
 * バイナリ未解決なら `not_installed`、ターン完了・CLI の認証済み判定・Claude 以外の `session/new` 成功なら `authenticated` とする。Claude は未ログインでもセッションを作成できる。CLI の明確な未ログイン判定や `-32000 Authentication required` などの明確な RPC 認証拒否は `login_required`、認証済みからは `reauth_required` とする。標準エラー出力だけの一致、403 単独、タイムアウト、クラッシュ、設定エラー、解釈不能な結果では直前の状態を維持する。
-* ACP・利用量・認証確認でバイナリ解決規則とプロファイル環境を共有し、各呼び出し側が lease を解放する。`claude auth status` はログイン有無、`codex login status` はログイン判定、`grok whoami --format json` は認証フィールドだけを参照する。明示した `CODEX_HOME` がなければ作成もプローブも行わず、確認不能時の理由に `profile_dir_missing` を返す。Antigravity は保存先の引数を上書きせず、専用の `initialize` → `session/new` 後に即座に閉じる。
-* 接続先ホストの公式 CLI が認証を管理する。ホストやコンテナの再作成時はプロファイルと OS の資格情報ストアを引き継ぐ。AnyProjects は他クライアントの認証情報を取り込まず、アカウント識別情報や認証確認の生出力を配信・永続化しない。
+* ACP・利用量・認証確認でバイナリ解決規則とプロファイル環境を共有し、各呼び出し側が lease を解放する。`claude auth status` はログイン有無、`codex login status` はログイン判定、`grok whoami --format json` は認証フィールドだけを参照する。既定プロファイルで明示した `CODEX_HOME` のディレクトリが存在しなければ作成もプローブも行わず、確認不能時の理由に `profile_dir_missing` を返す。Antigravity は保存先の引数を上書きせず、専用の `initialize` → `session/new` 後に即座に閉じる。
+* 接続先ホストの公式 CLI が認証を管理する。ホストやコンテナの再作成時はプロファイルと OS の資格情報ストアを引き継ぐ。AnyProjects は他クライアントの認証情報を取り込まず、プロバイダー由来のアカウント識別情報や認証確認の生出力を配信・永続化しない。
+
+#### ホスト共通のアカウント切替
+
+* `EngineUsageSnapshot.accounts` はエンジンごとに `supportsMultiple`、`activeAccountId`、`accounts` を返す。各項目は不透明な ID、表示名、既定かどうか、短縮した保存先、任意の直近の認証状態を持つ。表示名は他の接続端末にも見えるため、秘密や個人情報を入力しない。
+* `engineAuth.request` で `create_account`（追加して選択）、`select_account`、`rename_account`、`delete_account` を受け付ける。すべて `engine` を指定し、追加以外は `accountId`、追加と改名は前後の空白を除いた1〜48文字の `label` を渡す。制御文字、メールアドレス、絶対パスは禁止する。ローカルまたは E2EE の Full 端末に限り、セーフモードでは拒否する。既定を含め各8件までで、既定の改名・削除はできない。選択中のプロファイルを削除すると既定に戻る。
+* デーモンは `engine-accounts.json`（0600）を原子的に更新し、`engine-accounts/<engine>/<id>`（0700）を Claude の `CLAUDE_CONFIG_DIR`、Codex の `CODEX_HOME`、Grok の `GROK_HOME` に指定する。既定からリンクできるのは許可したカスタマイズ項目だけ。Antigravity はホスト共通のログインを使い、切替にはログアウトと再ログインが必要となる。`HOME` は変更しない。
+* 切替はホスト内の全プロジェクトに適用する。ターン実行中は `engine_busy`、ログイン操作中は `in_progress` で拒否する。待機中の ACP を閉じ、保存済みセッションを無効にし、次のターンで履歴を復元する。認証、利用枠、モデル一覧は旧世代を破棄し、認証と利用枠を再取得して `EngineUsageUpdated` を配信する。ローカルの履歴はホスト単位で集計する。
 
 #### 専用のログイン入力とログアウト
 

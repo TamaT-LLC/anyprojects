@@ -2,6 +2,7 @@ import {
   ALL_ENGINE_IDS,
   computeRemainingPercent,
   ENGINE_QUOTA_WARNING_USED_PERCENT,
+  type EngineAccountsState,
   type EngineAuthStatus,
   type EngineCircuitStatus,
   type EngineId,
@@ -183,6 +184,7 @@ function BalanceMeterRow(props: {
 
 function EngineUsageCard(props: {
   readonly engine: EngineId;
+  readonly accounts: EngineAccountsState | undefined;
   readonly auth: EngineAuthStatus | undefined;
   readonly actions: EngineUsageSnapshot["authActions"];
   readonly request: WorkspaceWsClient["requestEngineAuth"] | undefined;
@@ -301,6 +303,7 @@ function EngineUsageCard(props: {
         {(auth) => (
           <EngineAuthDetails
             engine={props.engine}
+            accounts={props.accounts}
             auth={auth()}
             actions={props.actions}
             request={props.request}
@@ -578,6 +581,7 @@ export function EngineUsagePopover(props: EngineUsagePopoverProps) {
             {(engineId) => (
               <EngineUsageCard
                 engine={engineId}
+                accounts={props.usage?.accounts?.[engineId]}
                 actions={props.usage?.authActions}
                 request={client() ? request : undefined}
                 disabled={!props.isConnected || !!client()?.authRequestId()}

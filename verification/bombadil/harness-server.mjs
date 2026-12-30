@@ -59,7 +59,7 @@ registerHooks({
   },
 });
 
-const { ENGINE_LOGIN, isEngineAuthAction } = await import(
+const { ENGINE_ACCOUNT_LIMIT, ENGINE_LOGIN, isEngineAuthAction } = await import(
   "../../packages/contracts/src/engine-login.ts"
 );
 const { isPrivilegedRequestFrame } = await import(
@@ -1790,6 +1790,25 @@ function createInitialState(origin) {
     },
     engineCircuits,
     engineUsage: {
+      accounts: Object.fromEntries(
+        Object.keys(ENGINE_LOGIN).map((engine) => [
+          engine,
+          {
+            supportsMultiple: engine !== "antigravity",
+            activeAccountId: "default",
+            accounts: [
+              {
+                id: "default",
+                label: "Default",
+                isDefault: true,
+                profilePath:
+                  engine === "antigravity" ? "~/.gemini/antigravity-cli" : `~/.${engine}`,
+                authState: engine === "codex" ? "reauth_required" : "login_required",
+              },
+            ],
+          },
+        ]),
+      ),
       authActions: {
         login: Object.keys(ENGINE_LOGIN),
         logout: ["claude", "codex", "antigravity", "grok"],
@@ -1802,7 +1821,7 @@ function createInitialState(origin) {
             reason: engine === "antigravity" ? "rpc_auth_required" : "status_logged_out",
             nextAction: "login",
             checking: false,
-            profilePath: `~/.${engine}`,
+            profilePath: engine === "antigravity" ? "~/.gemini/antigravity-cli" : `~/.${engine}`,
             importsOtherClients: false,
             retention: "persist_profile_and_credential_store",
           },
@@ -7006,6 +7025,43 @@ export async function startHarnessServer(options = {}) {
             return;
           }
           const { kind, engine } = frame.action;
+          if (kind.endsWith("_account")) {
+            const { accountId, label } = frame.action;
+            const usage = state.engineUsage;
+            const group = usage.accounts[engine];
+            const fail = (failure) => safeSend(ws, { ...reply, ok: false, failure });
+            if (!group.supportsMultiple) return fail("unsupported");
+            if (login?.engine === engine) return fail("in_progress");
+            const target = group.accounts.find((a) => a.id === accountId);
+            if (kind === "create_account") {
+              if (group.accounts.length >= ENGINE_ACCOUNT_LIMIT)
+                return fail("account_limit_reached");
+              const id = crypto.randomUUID();
+              group.accounts.push({
+                id,
+                label,
+                isDefault: false,
+                profilePath: `engine-accounts/${engine}/${id}`,
+                authState: "login_required",
+              });
+              group.activeAccountId = id;
+            } else if (!target) return fail("account_not_found");
+            else if (kind === "rename_account") target.label = label;
+            else if (kind === "select_account") group.activeAccountId = accountId;
+            else {
+              group.accounts = group.accounts.filter((a) => a.id !== accountId);
+              if (group.activeAccountId === accountId) group.activeAccountId = "default";
+            }
+            const active = group.accounts.find((a) => a.id === group.activeAccountId);
+            Object.assign(usage.auth[engine], {
+              profilePath: active.profilePath,
+              state: active.authState,
+            });
+            usage.updatedAt = Date.now();
+            broadcastSystemEvent({ type: "EngineUsageUpdated", usage, at: usage.updatedAt });
+            safeSend(ws, reply);
+            return;
+          }
           if (kind === "start")
             login = {
               sessionId: "fixture",

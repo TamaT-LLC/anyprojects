@@ -1,7 +1,12 @@
 import {
+  ALL_ENGINE_IDS,
   CHAT_SCOPE,
   type ClientFrame,
   chatHandoffPrompt,
+  createEmptyEngineUsageSnapshot,
+  type EngineAccountsState,
+  type EngineAuthStatus,
+  type EngineId,
   normalizeWorktreeCopyPaths,
   type ServerFrame,
   type Thread,
@@ -289,6 +294,44 @@ function sample(): WorkspaceProjectionSnapshot {
 
 export function createDemoWorkspace() {
   let state = sample();
+  const auth = {} as Record<EngineId, EngineAuthStatus>;
+  const accounts = {} as Record<EngineId, EngineAccountsState>;
+  for (const engine of ALL_ENGINE_IDS) {
+    const profilePath = engine === "antigravity" ? "~/.gemini/antigravity-cli" : `~/.${engine}`;
+    auth[engine] = {
+      state: "authenticated",
+      reason: "turn_completed",
+      nextAction: "none",
+      profilePath,
+      checking: false,
+      importsOtherClients: false,
+      retention: "persist_profile_and_credential_store",
+    };
+    accounts[engine] = {
+      supportsMultiple: engine !== "antigravity",
+      activeAccountId: "default",
+      accounts: [
+        {
+          id: "default",
+          label: "Default",
+          isDefault: true,
+          profilePath,
+          authState: "authenticated",
+        },
+        ...(engine === "codex"
+          ? [
+              {
+                id: "demo",
+                label: "Demo",
+                isDefault: false,
+                profilePath: "engine-accounts/codex/demo",
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+  const engineUsage = { ...createEmptyEngineUsageSnapshot(Date.now()), auth, accounts };
   let chats: WorkspaceProjectionSnapshot = {
     projectId: CHAT_SCOPE,
     projects: state.projects,
@@ -323,7 +366,7 @@ export function createDemoWorkspace() {
         t: "snapshot",
         epoch: "offline",
         seq: ++seq,
-        state: { ...workspace(scope), projects: state.projects },
+        state: { ...workspace(scope), projects: state.projects, engineUsage },
       });
     const socket: WebSocketLike & { readyState: number; readonly offlineDemo: true } = {
       offlineDemo: true,
@@ -343,6 +386,8 @@ export function createDemoWorkspace() {
         if (frame.t === "subscribe") {
           scope = workspace(frame.projectId).projectId;
           snapshot();
+        } else if (frame.t === "requestEngineUsage") {
+          emit({ t: "engineUsage", requestId: frame.requestId, usage: engineUsage });
         } else if (frame.t === "requestDiff" && scope === projectId) {
           const cart = frame.threadId === "cart";
           emit({

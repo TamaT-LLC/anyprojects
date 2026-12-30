@@ -11,6 +11,7 @@ import {
   engineProfile,
   missingCodexProfile,
   type ProbeContext,
+  probeEnv,
   probeOptions,
 } from "./engine-launch.js";
 
@@ -60,7 +61,9 @@ export async function probeEngineAuth(
 ): Promise<ProbeResult> {
   const { resolver, stagger, cwd, timeoutMs = 8000 } = context;
   try {
-    if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+    const revision = context.accounts?.generation(engine);
+    const profileEnv = probeEnv(engine, context);
+    if (await missingCodexProfile(engine, profileEnv)) return "profile_dir_missing";
     signal?.throwIfAborted();
     const lease = await resolver.resolveForSession(engine, { cwd });
     try {
@@ -68,11 +71,12 @@ export async function probeEngineAuth(
       if (lease.source === "unresolved") return "binary_unresolved";
       const { acp, env } = engineLaunch(
         engine,
-        resolver.env,
+        profileEnv,
         lease,
         await probeOptions(engine, context),
       );
       await stagger.waitTurn(engine);
+      if (revision !== context.accounts?.generation(engine)) return;
       signal?.throwIfAborted();
       if (engine !== "antigravity") {
         const command = lease.commandOverride ?? lease.executablePath;
@@ -187,6 +191,7 @@ export class EngineAuthTracker {
     private readonly probe: (engine: EngineId, signal?: AbortSignal) => Promise<ProbeResult>,
     private readonly notify: () => void,
     managed = false,
+    private readonly accounts?: ProbeContext["accounts"],
   ) {
     for (const engine of ALL_ENGINE_IDS) {
       this.entries[engine] = {
@@ -196,12 +201,30 @@ export class EngineAuthTracker {
         profilePath:
           managed && engine === "antigravity"
             ? "antigravity-profile/antigravity-cli"
-            : engineProfile(engine, env).displayPath,
+            : (accounts?.resolveProfile(engine, env).displayPath ??
+              engineProfile(engine, env).displayPath),
         retention: "persist_profile_and_credential_store",
         importsOtherClients: false,
         checking: false,
       };
     }
+  }
+
+  remember(engine: EngineId) {
+    this.accounts?.remember(engine, this.entries[engine].state);
+  }
+
+  changeAccount(engine: EngineId) {
+    if (!this.accounts) return;
+    this.entries[engine] = {
+      ...this.entries[engine],
+      state: this.accounts.lastState(engine) ?? "unknown",
+      reason: "unchecked",
+      nextAction: "refresh",
+      profilePath: this.accounts.resolveProfile(engine, this.env).displayPath,
+      checking: false,
+    };
+    void this.recheck(engine);
   }
 
   changeAntigravityProfile(managed: boolean) {
@@ -218,10 +241,24 @@ export class EngineAuthTracker {
     void this.recheck("antigravity");
   }
   snapshot(usage: EngineUsageSnapshot): EngineUsageSnapshot {
-    return { ...usage, auth: { ...this.entries } };
+    return {
+      ...usage,
+      auth: { ...this.entries },
+      ...(this.accounts ? { accounts: this.accounts.snapshot(this.env, this.entries) } : {}),
+    };
   }
 
-  record(engine: EngineId, evidence: "turn_completed" | "session_new" | "rpc_auth_required") {
+  record(
+    engine: EngineId,
+    evidence: "turn_completed" | "session_new" | "rpc_auth_required",
+    generation = this.accounts?.generation(engine),
+  ) {
+    if (
+      this.accounts &&
+      engine !== "antigravity" &&
+      generation !== this.accounts.generation(engine)
+    )
+      return;
     const next = transition(engine, this.entries[engine], evidence);
     if (next === this.entries[engine]) return;
     this.entries[engine] = next;
@@ -239,6 +276,7 @@ export class EngineAuthTracker {
   }
 
   async recheck(engine: EngineId, loggedOut = false, signal?: AbortSignal): Promise<ProbeResult> {
+    const revision = this.accounts?.generation(engine);
     const generation = (this.generations.get(engine) ?? 0) + 1;
     this.generations.set(engine, generation);
     this.lastAttempt.set(engine, Date.now());
@@ -251,7 +289,11 @@ export class EngineAuthTracker {
     const result = await Promise.resolve()
       .then(() => this.probe(engine, signal))
       .catch(() => undefined);
-    if (this.generations.get(engine) !== generation) return;
+    if (
+      this.generations.get(engine) !== generation ||
+      revision !== this.accounts?.generation(engine)
+    )
+      return;
     const latest = this.entries[engine];
     const evidence = latest === started && !signal?.aborted ? result : undefined;
     const next = evidence ? transition(engine, latest, evidence) : latest;

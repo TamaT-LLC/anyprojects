@@ -11,7 +11,28 @@ export function supportsEngineLogin(engine: unknown): engine is keyof typeof ENG
   return typeof engine === "string" && Object.hasOwn(ENGINE_LOGIN, engine);
 }
 
+export const ENGINE_ACCOUNT_LIMIT = 8;
+
+export function isEngineAccountLabel(label: unknown): label is string {
+  return (
+    typeof label === "string" &&
+    label.length > 0 &&
+    label.length <= 48 &&
+    label === label.trim() &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label) &&
+    !label.includes("@") &&
+    !/(?:^|\s)(?:\/|[a-z]:[\\/])/i.test(label)
+  );
+}
+
+export type EngineAccountAction =
+  | { kind: "create_account"; engine: EngineId; label: string }
+  | { kind: "select_account"; engine: EngineId; accountId: string }
+  | { kind: "rename_account"; engine: EngineId; accountId: string; label: string }
+  | { kind: "delete_account"; engine: EngineId; accountId: string };
+
 export type EngineAuthAction =
+  | EngineAccountAction
   | { kind: "start"; engine: keyof typeof ENGINE_LOGIN }
   | { kind: "submit"; sessionId: string; input: string }
   | { kind: "cancel"; sessionId: string }
@@ -29,6 +50,10 @@ export type EngineLoginState =
   | "timed_out";
 
 export type EngineAuthFailure =
+  | "invalid_account_label"
+  | "account_limit_reached"
+  | "account_not_found"
+  | "account_update_failed"
   | "forbidden"
   | "unsupported"
   | "in_progress"
@@ -68,6 +93,25 @@ export function isEngineAuthAction(action: unknown): action is EngineAuthAction 
   if (!action || typeof action !== "object" || !("kind" in action)) return false;
   const size = Object.keys(action).length;
   switch (action.kind) {
+    case "create_account":
+    case "select_account":
+    case "rename_account":
+    case "delete_account": {
+      if (!("engine" in action) || !ALL_ENGINE_IDS.some((id) => id === action.engine)) return false;
+      const create = action.kind === "create_account";
+      const rename = action.kind === "rename_account";
+      if ((create || rename) && (!("label" in action) || !isEngineAccountLabel(action.label)))
+        return false;
+      if (
+        !create &&
+        (!("accountId" in action) ||
+          typeof action.accountId !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,64}$/.test(action.accountId) ||
+          (action.kind !== "select_account" && action.accountId === "default"))
+      )
+        return false;
+      return size === (rename ? 4 : 3);
+    }
     case "start":
       return size === 2 && "engine" in action && supportsEngineLogin(action.engine);
     case "logout":

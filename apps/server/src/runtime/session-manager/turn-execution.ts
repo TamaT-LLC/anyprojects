@@ -904,7 +904,11 @@ async function runTurn(
 
     // ローカル専用コマンドはモデル認証なしでも完了できる。
     if (!composed.skipFinishNudge && currentProfile(runtime, session)) {
-      runtime.engineAuth?.record(session.engine, "turn_completed");
+      runtime.engineAuth?.record(
+        session.engine,
+        "turn_completed",
+        runtime.profileGenerations.get(session.client),
+      );
     }
 
     // Advance engine_sessions sync cursor & injected versions on clean completion

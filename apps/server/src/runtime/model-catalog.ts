@@ -10,7 +10,9 @@ import {
   type ModelCatalog,
   type ModelOption,
 } from "@anyprojects/contracts";
+import type { EngineAccountService } from "./engine-accounts.js";
 import type { BinaryLease, EngineBinaryResolver } from "./engine-binary-resolver.js";
+import { engineProfile } from "./engine-launch.js";
 
 const LIMIT = 128;
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9_./:+@[\]-]{0,159}$/i;
@@ -42,11 +44,8 @@ export function configuredModel(engine: "codex" | "claude", text: string): strin
   return null;
 }
 
-async function readConfiguredModel(engine: "codex" | "claude") {
-  const path =
-    engine === "codex"
-      ? join(process.env["CODEX_HOME"] || join(homedir(), ".codex"), "config.toml")
-      : join(process.env["CLAUDE_CONFIG_DIR"] || join(homedir(), ".claude"), "settings.json");
+async function readConfiguredModel(engine: "codex" | "claude", home: string) {
+  const path = join(home, engine === "codex" ? "config.toml" : "settings.json");
   try {
     const info = await stat(path);
     if (!info.isFile() || info.size > 1024 * 1024) return null;
@@ -344,6 +343,7 @@ async function readCliModels(
   engine: "codex" | "antigravity" | "grok",
   runCli: typeof execCliUsageCommand = execCliUsageCommand,
   binary?: BinaryLease,
+  envOverrides?: NodeJS.ProcessEnv,
 ) {
   try {
     if (binary?.source === "unresolved") return { models: [], fetchFailed: true };
@@ -354,7 +354,7 @@ async function readCliModels(
         ["debug", "models", "--bundled"],
         {
           cwd: homedir(),
-          ...(binary ? { envOverrides: binary.envOverrides } : {}),
+          ...(envOverrides ? { envOverrides } : {}),
           timeoutMs: 4_000,
           maxBuffer: 4 * 1024 * 1024,
           sigkillGraceMs: 500,
@@ -368,7 +368,7 @@ async function readCliModels(
       {
         cwd: homedir(),
         // Keep strictly below apps/web ws-client loadModels 8,000ms deadline.
-        ...(binary ? { envOverrides: binary.envOverrides } : {}),
+        ...(envOverrides ? { envOverrides } : {}),
         timeoutMs: 6_500,
         maxBuffer: 128 * 1024,
         sigkillGraceMs: 500,
@@ -390,6 +390,7 @@ async function readCliModels(
 }
 
 export interface CreateModelCatalogOptions {
+  readonly accounts?: EngineAccountService;
   readonly binaryResolver?: EngineBinaryResolver;
   readonly isEngineBusy?: (engine: EngineId) => boolean;
   readonly ttlMs?: number;
@@ -415,13 +416,19 @@ export function createModelCatalog(
     binary?: BinaryLease,
     forceRefresh = false,
   ): Promise<ModelCatalog> {
+    const profile =
+      options?.accounts?.resolveProfile(engine, options.binaryResolver?.env ?? process.env) ??
+      engineProfile(engine, process.env);
+    const envOverrides = options?.accounts
+      ? { ...binary?.envOverrides, ...profile.overrides }
+      : binary?.envOverrides;
     if (engine === "claude")
-      return readConfiguredModel(engine).then((defaultModel) => ({
+      return readConfiguredModel(engine, profile.path).then((defaultModel) => ({
         claude: { models: [], defaultModel },
       }));
     const now = Date.now();
     const cached = cache.get(engine);
-    const key = binary?.generationKey;
+    const key = JSON.stringify([binary?.generationKey, options?.accounts?.generation(engine)]);
     const requestKey = JSON.stringify([engine, key]);
     generation.set(engine, key);
     const active = inflight.get(requestKey);
@@ -442,7 +449,7 @@ export function createModelCatalog(
 
     const pending = (async (): Promise<EngineModels> => {
       if (load === undefined && engine === "codex") {
-        const home = process.env["CODEX_HOME"] || join(homedir(), ".codex");
+        const home = profile.path;
         const cachedModels = await readCodexCacheFile(join(home, "models_cache.json"));
         if (cachedModels.length > 0) {
           if (!binary && !forceRefresh) {
@@ -455,7 +462,7 @@ export function createModelCatalog(
             return { models: cachedModels };
           }
           // ローカルキャッシュには旧版由来の候補やアカウント固有の候補が混在する。
-          const fresh = await readCliModels(engine, runCli, binary);
+          const fresh = await readCliModels(engine, runCli, binary, envOverrides);
           complete = !fresh.fetchFailed;
           const merged = new Map(fresh.models.map((model) => [model.id, model]));
           for (const model of cachedModels) if (!merged.has(model.id)) merged.set(model.id, model);
@@ -465,12 +472,16 @@ export function createModelCatalog(
       if (isEngineBusy?.(engine)) {
         throw new BusyCliDeferredError();
       }
-      return load ? { models: await load(engine) } : readCliModels(engine, runCli, binary);
+      return load
+        ? { models: await load(engine) }
+        : readCliModels(engine, runCli, binary, envOverrides);
     })()
       .then(
         async (group) => {
           const defaults =
-            engine === "codex" ? { defaultModel: await readConfiguredModel(engine) } : {};
+            engine === "codex"
+              ? { defaultModel: await readConfiguredModel(engine, profile.path) }
+              : {};
           const reusable = cacheable && group.models.length > 0 && !group.fetchFailed;
           // 上限まで埋まった一覧は途中で切れている可能性があるため、経路判定には使わない。
           const routingAuthoritative =
@@ -492,7 +503,12 @@ export function createModelCatalog(
               return previous;
             }
             if (engine === "codex")
-              return { codex: { models: [], defaultModel: await readConfiguredModel(engine) } };
+              return {
+                codex: {
+                  models: [],
+                  defaultModel: await readConfiguredModel(engine, profile.path),
+                },
+              };
             return { [engine]: { models: [] } };
           }
           settle(0);
@@ -506,9 +522,13 @@ export function createModelCatalog(
   const loadCatalog = (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {
     if (!options?.binaryResolver || binary || engine === "claude")
       return lookup(engine, binary, forceRefresh);
-    return options.binaryResolver
-      .resolveForSession(engine)
-      .then((lease) => lookup(engine, lease, forceRefresh).finally(lease.release));
+    return options.binaryResolver.resolveForSession(engine).then(async (lease) => {
+      try {
+        return await lookup(engine, lease, forceRefresh);
+      } finally {
+        lease.release();
+      }
+    });
   };
   /**
    * 取得済みの一覧を同期的に返す。取得は始めず、期限切れや再取得中でも直近の結果を使う。
@@ -523,6 +543,11 @@ export function createModelCatalog(
     return current;
   };
   return Object.assign(loadCatalog, {
+    invalidate(engine: EngineId) {
+      generation.delete(engine);
+      cache.delete(engine);
+      if (engine === "codex") cachedCodexFile = undefined;
+    },
     getCachedCatalog,
     /** `getCachedCatalog` のうち、経路判定に使える一覧だけを返す。 */
     getCachedAdvertisedModels: (): AdvertisedModels =>

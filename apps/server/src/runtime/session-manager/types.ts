@@ -170,6 +170,7 @@ export interface SessionManagerOptions {
   readonly gitWorktree?: GitWorktreeService;
   readonly gitHubPr?: GitHubPrService;
   readonly integrationTrainService?: IntegrationTrainService;
+  readonly accounts?: import("../engine-accounts.js").EngineAccountService;
   readonly engineAuth?: EngineAuthTracker;
   readonly engineUsageService?: EngineUsageService;
   readonly dataDir?: string;

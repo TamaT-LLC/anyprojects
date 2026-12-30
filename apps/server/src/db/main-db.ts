@@ -448,6 +448,10 @@ export class MainDb {
     return sessions.createEngineSession(this.db, input);
   }
 
+  supersedeEngineProfile(engine: EngineId): void {
+    sessions.supersedeEngineProfile(this.db, engine);
+  }
+
   supersedeActiveEngineSessions(
     threadId: string,
     nextStatus: "superseded" | "expired" | "crashed" = "superseded",

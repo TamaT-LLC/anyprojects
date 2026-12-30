@@ -18,7 +18,13 @@ export function engineHome(env: NodeJS.ProcessEnv) {
 export function engineProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
   const home = engineHome(env);
   const key =
-    engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : undefined;
+    engine === "claude"
+      ? "CLAUDE_CONFIG_DIR"
+      : engine === "codex"
+        ? "CODEX_HOME"
+        : engine === "grok"
+          ? "GROK_HOME"
+          : undefined;
   const explicit = key && env[key];
   const path = explicit
     ? resolve(explicit)
@@ -26,7 +32,11 @@ export function engineProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
   return {
     path,
     displayPath:
-      path === home ? "~" : path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path,
+      path === home
+        ? "~"
+        : path.startsWith(home + sep)
+          ? `~${path.slice(home.length)}`
+          : "custom-profile",
     overrides: key && explicit ? { [key]: path } : {},
   };
 }
@@ -100,6 +110,7 @@ export async function probeOptions(
   return geminiDir ? { geminiDir } : {};
 }
 export interface ProbeContext {
+  readonly accounts?: import("./engine-accounts.js").EngineAccountService;
   readonly antigravityMcp?: Pick<
     import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
     "probeDirectory"
@@ -109,6 +120,11 @@ export interface ProbeContext {
   readonly cwd: string;
   readonly timeoutMs?: number;
   readonly shimPath?: string | undefined;
+}
+
+export function probeEnv(engine: EngineId, context: ProbeContext) {
+  const env = context.resolver.env;
+  return context.accounts?.resolveProfile(engine, env).env ?? env;
 }
 
 export async function missingCodexProfile(engine: EngineId, env: NodeJS.ProcessEnv) {
@@ -129,18 +145,20 @@ export async function probeResolvedQuota(
 ) {
   const { resolver, cwd, stagger } = context;
   try {
-    if (await missingCodexProfile(engine, resolver.env)) throw new Error();
+    const revision = context.accounts?.generation(engine);
+    const profileEnv = probeEnv(engine, context);
+    if (await missingCodexProfile(engine, profileEnv)) throw new Error();
     const lease = await resolver.resolveForSession(engine, { cwd });
     try {
       if (lease.source === "unresolved") throw new Error();
       const { acp, env } = engineLaunch(
         engine,
-        resolver.env,
+        profileEnv,
         lease,
         await probeOptions(engine, context),
       );
       await stagger.waitTurn(engine);
-      if (isBusy()) throw new Error();
+      if (revision !== context.accounts?.generation(engine) || isBusy()) throw new Error();
       const result = await probeEngineQuota(engine, {
         cwd,
         spec: {
