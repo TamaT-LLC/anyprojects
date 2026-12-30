@@ -1,0 +1,123 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import tailwindcss from "@tailwindcss/vite";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { expect, it } from "vitest";
+
+const chrome =
+  process.env.CHROME_PATH ??
+  (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : "/usr/bin/google-chrome");
+const fixture = `
+import "/src/styles.css";
+import {createSignal} from "solid-js";
+import {render} from "solid-js/web";
+import {EngineUsagePopover} from "/src/components/EngineUsagePopover.tsx";
+import {setLocalePreference} from "/src/i18n/index.ts";
+setLocalePreference("ja");
+const [active,setActive]=createSignal("default");
+const calls=[];
+const client={engineAuth:()=>({ok:true}),authRequestId:()=>null,workspaceVerified:()=>true,isMobileWorkspaceCurrent:()=>true,requestEngineAuth:action=>{
+  if(action.kind==="resume")return;
+  calls.push(action);
+  if(action.kind==="select_account")setActive(action.accountId);
+}};
+const usage={engines:{},refreshingEngines:[],authActions:{login:["codex"],logout:[]},
+  auth:{codex:{state:"login_required",nextAction:"login",profilePath:"~/.codex"}},
+  accounts:{codex:{supportsMultiple:true,get activeAccountId(){return active()},accounts:[
+    {id:"default",label:"Default",isDefault:true,authState:"authenticated"},
+    {id:"work",label:"W".repeat(48),isDefault:false,authState:"reauth_required"}
+  ]}}};
+render(()=><EngineUsagePopover authClient={client} usage={usage} engineCircuits={{}} isConnected={true} nowMs={0}/>,document.body);
+try{
+if(innerWidth!==390)throw Error(String(innerWidth));
+const root=document.querySelector('[data-engine-accounts=codex]');
+const fits=()=>[root,root.closest('dialog'),root.closest('.ap-usage-list')].every(el=>{
+  if(el.scrollWidth>el.clientWidth || el.getBoundingClientRect().right>390)throw Error([innerWidth,el.className,el.scrollWidth,el.clientWidth,el.getBoundingClientRect().right].join(" "));
+  return true;
+});
+const click=name=>root.querySelector(name).click();
+const enter=label=>{
+  const input=root.querySelector('[data-engine-account-label-input=codex]');
+  input.value=label;
+  input.dispatchEvent(new Event("input",{bubbles:true}));
+  if(!fits())throw Error("editor overflow");
+  click('button[type=submit]');
+};
+const work='[data-engine-account-select=work]';
+click(work);
+if(root.querySelector(work).getAttribute("aria-pressed")!=="true"||calls.length!==1||!fits())throw Error("switch");
+click('[data-engine-account-add=codex]');
+enter("  仕事  ");
+click('[data-engine-account-rename=codex]');
+enter("個人");
+window.confirm=()=>false;
+click('[data-engine-account-delete=codex]');
+window.confirm=()=>true;
+click('[data-engine-account-delete=codex]');
+parent.document.body.dataset.result=encodeURIComponent(JSON.stringify(calls));
+}catch(e){parent.document.body.dataset.failure=String(e)}
+`;
+
+it.skipIf(!existsSync(chrome))(
+  "390px で1クリック切替、追加、名前変更、削除の確認と取消ができる",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ap-accounts-dom-"));
+    try {
+      const entry = join(dir, "accounts.tsx");
+      writeFileSync(entry, fixture);
+      await build({
+        root: fileURLToPath(new URL("../", import.meta.url)),
+        configFile: false,
+        logLevel: "silent",
+        resolve: { conditions: ["browser"] },
+        plugins: [tailwindcss(), solidPlugin()],
+        build: {
+          outDir: dir,
+          emptyOutDir: false,
+          lib: {
+            entry,
+            formats: ["iife"],
+            name: "accounts",
+            fileName: () => "accounts.js",
+            cssFileName: "accounts",
+          },
+        },
+      });
+      const page = join(dir, "index.html");
+      writeFileSync(
+        page,
+        '<!doctype html><meta charset="utf-8"><body><iframe width="390" height="844" srcdoc="<link rel=stylesheet href=accounts.css><body><script src=accounts.js></script>"></iframe></body>',
+      );
+      const html = execFileSync(
+        chrome,
+        [
+          "--headless",
+          "--no-first-run",
+          "--disable-background-networking",
+          "--window-size=600,960",
+          `--user-data-dir=${join(dir, "profile")}`,
+          "--dump-dom",
+          pathToFileURL(page).href,
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 12000 },
+      );
+      const result = html.match(/data-result="([^"]+)"/)?.[1];
+      expect(result, html.slice(0, 1200)).toBeDefined();
+      expect(JSON.parse(decodeURIComponent(result ?? ""))).toEqual([
+        { kind: "select_account", engine: "codex", accountId: "work" },
+        { kind: "create_account", engine: "codex", label: "仕事" },
+        { kind: "rename_account", engine: "codex", accountId: "work", label: "個人" },
+        { kind: "delete_account", engine: "codex", accountId: "work" },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+  20000,
+);

@@ -126,7 +126,10 @@ export class EngineUsageService {
   }
 
   changeAntigravityProfile() {
-    const engine = "antigravity";
+    this.changeAccount("antigravity");
+  }
+
+  changeAccount(engine: EngineId) {
     this.inFlight.delete(engine);
     this.lastProbeAttemptAt.delete(engine);
     this.lastLiveOnlyAttemptAt.delete(engine);

@@ -87,6 +87,7 @@ export class SessionRuntime {
   readonly gitWorktree: GitWorktreeService;
   readonly gitHubPr: GitHubPrService;
   readonly integrationTrainService: IntegrationTrainService;
+  readonly accounts: import("../engine-accounts.js").EngineAccountService | undefined;
   readonly engineAuth: EngineAuthTracker | undefined;
   readonly engineUsageService: EngineUsageService | undefined;
   readonly temporaryRoots: string[] = [];
@@ -182,6 +183,12 @@ export class SessionRuntime {
   readonly dbMaintenanceIntervalMs: number;
   shuttingDown = false;
   abortedForCrashTest = false;
+  profileGeneration(engine: EngineId) {
+    return engine === "antigravity"
+      ? this.antigravityMcp?.generation
+      : this.accounts?.generation(engine);
+  }
+
   readonly profileGenerations = new WeakMap<AcpSessionClient, number>();
 
   constructor(
@@ -224,6 +231,7 @@ export class SessionRuntime {
         prs: this.gitHubPr,
         ...(options.now ? { now: options.now } : {}),
       });
+    this.accounts = options.accounts;
     this.engineAuth = options.engineAuth;
     this.engineUsageService = options.engineUsageService;
     this.dataDir =

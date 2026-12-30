@@ -23,6 +23,7 @@ import {
   isHidden,
   isWindowsNamedPipePath,
   MCP_SOCKET_FILE_NAME,
+  type ModelCatalog,
   resolveDaemonSocketPath,
   supportsEngineLogin,
   type TailscaleStatus,
@@ -81,6 +82,7 @@ import { CommandQueue } from "./runtime/command-queue.js";
 import { ControlSocketServer, DesktopNotificationHub } from "./runtime/control-socket.js";
 import { DaemonLifecycle } from "./runtime/daemon-lifecycle.js";
 import { logLifecycle } from "./runtime/daemon-log.js";
+import { EngineAccountService } from "./runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "./runtime/engine-auth.js";
 import { EngineBinaryResolver, type ResolverOptions } from "./runtime/engine-binary-resolver.js";
 import { engineHome, probeResolvedQuota } from "./runtime/engine-launch.js";
@@ -634,7 +636,13 @@ export async function startAnyProjectsServer(
         let sessionManagerRef: SessionManager | null = null;
         const isEngineBusy = (engine: EngineId): boolean =>
           sessionManagerRef?.hasActiveTurnForEngine(engine) ?? false;
-        const catalog = createModelCatalog(undefined, { isEngineBusy, ...resolverOptions });
+        const accounts = new EngineAccountService(canonicalDataDir);
+        for (const engine of ALL_ENGINE_IDS) await accounts.prepare(engine);
+        const catalog = createModelCatalog(undefined, {
+          accounts,
+          isEngineBusy,
+          ...resolverOptions,
+        });
         const commandCatalog = createCommandCatalog();
         const localWsToken = await loadOrCreateLocalWsToken(dataDir);
         const antigravityMcp = new AntigravityMcpProfileService(
@@ -647,6 +655,7 @@ export async function startAnyProjectsServer(
         );
         const probeContext = binaryResolver
           ? {
+              accounts,
               antigravityMcp,
               resolver: binaryResolver,
               stagger: spawnStagger,
@@ -681,6 +690,7 @@ export async function startAnyProjectsServer(
               : Promise.resolve(undefined),
           () => publishUsage(engineUsageService.getSnapshot()),
           antigravityMcp.managedForDisplay,
+          accounts,
         );
         const engineUsageService = new EngineUsageService({
           mainDb,
@@ -731,7 +741,14 @@ export async function startAnyProjectsServer(
           getModelCatalog: async (engine, threadId, forceRefresh) => {
             adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
-            const base = await catalog(engine, lease, forceRefresh).finally(() => lease?.release());
+            const generation = accounts.generation(engine);
+            let base: ModelCatalog;
+            try {
+              base = await catalog(engine, lease, forceRefresh);
+            } finally {
+              lease?.release();
+            }
+            if (generation !== accounts.generation(engine)) return {};
             const ownLive = threadId
               ? sessionManager.getSessionModelOptions(threadId, lease?.generationKey)
               : undefined;
@@ -1114,6 +1131,7 @@ export async function startAnyProjectsServer(
           dataDir,
           spawnStagger,
           inboxScheduler,
+          accounts,
           engineUsageService,
           engineAuth,
           canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
@@ -1187,6 +1205,17 @@ export async function startAnyProjectsServer(
             processScope,
             db: mainDb,
             tracker: engineAuth,
+            beforeSwitch(engine) {
+              mainDb.supersedeEngineProfile(engine);
+              engineAuth.remember(engine);
+            },
+            accountsUpdated(engine, switched) {
+              if (switched) {
+                catalog.invalidate(engine);
+                engineAuth.changeAccount(engine);
+                engineUsageService.changeAccount(engine);
+              } else publishUsage(engineUsageService.getSnapshot());
+            },
             busy: isEngineBusy,
             beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
             running: () => daemonLifecycle.getPhase() === "running",

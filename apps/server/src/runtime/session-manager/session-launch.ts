@@ -207,7 +207,7 @@ async function ensureSessionAttempt(
     latestDbSession.engine === engine &&
     latestDbSession.acpSessionId !== null;
 
-  const revision = runtime.antigravityMcp?.generation;
+  const revision = runtime.profileGeneration(engine);
   let targets: readonly Target[] = [];
   const profile =
     engine === "antigravity"
@@ -556,8 +556,8 @@ async function ensureSessionAttempt(
       timeoutMs: runtime.initTimeoutMs,
     });
     phase = undefined;
-    if (engine !== "antigravity" || revision === runtime.antigravityMcp?.generation)
-      runtime.engineAuth?.record(engine, "session_new");
+    if (revision === runtime.profileGeneration(engine))
+      runtime.engineAuth?.record(engine, "session_new", revision);
 
     const sessionDefaultModel =
       desiredModel === null ? resolvedModel(client.getModelOptions().currentModel) : null;
@@ -705,9 +705,10 @@ function createAcpClient(
       };
 
   // Layer 1 role profile env hints (Coordinator and read-only `/btw` are strictly read-only)
+  const baseEnv = { ...runtime.binaryResolver?.env, ...runtime.extraEnv };
   const launch = engineLaunch(
     engine,
-    { ...runtime.binaryResolver?.env, ...runtime.extraEnv },
+    runtime.accounts?.resolveProfile(engine, baseEnv).env ?? baseEnv,
     binary,
     spawnOptions,
   );
@@ -727,9 +728,8 @@ function createAcpClient(
   )
     throw new Error("Engine CLI not installed");
   if (!specOverride && binary?.commandOverride) specOverride = launch.acp;
-  const generation = runtime.antigravityMcp?.generation;
-  const current = () =>
-    engine !== "antigravity" || generation === runtime.antigravityMcp?.generation;
+  const generation = runtime.profileGeneration(engine);
+  const current = () => generation === runtime.profileGeneration(engine);
   const client = new AcpSessionClient({
     engine,
     cwd,
@@ -771,7 +771,7 @@ function createAcpClient(
     ...(specOverride !== undefined ? { spec: specOverride } : {}),
     env: roleEnv,
     onRpcAuthRequired: () => {
-      if (current()) runtime.engineAuth?.record(engine, "rpc_auth_required");
+      if (current()) runtime.engineAuth?.record(engine, "rpc_auth_required", generation);
     },
     onEvent: (event) => {
       if (!current()) return;
@@ -783,8 +783,7 @@ function createAcpClient(
     },
   });
 
-  if (engine === "antigravity" && generation !== undefined)
-    runtime.profileGenerations.set(client, generation);
+  if (generation !== undefined) runtime.profileGenerations.set(client, generation);
   return { client, getShimmed: () => shimmedRef };
 }
 

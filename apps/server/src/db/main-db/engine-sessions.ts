@@ -1,5 +1,5 @@
 import type { DbConnection, DbReader } from "./connection.js";
-import type { EngineSessionStatus } from "./contracts.js";
+import type { EngineId, EngineSessionStatus } from "./contracts.js";
 import { mapEngineSession, type RawEngineSessionRow } from "./row-mappers.js";
 import type { EngineSessionRow } from "./types.js";
 
@@ -72,6 +72,13 @@ export function createEngineSession(db: DbConnection, input: EngineSessionRow): 
     ...input,
     model,
   };
+}
+
+// ホストの使用アカウントを変更した後は、再起動時の load と高速 fork も旧世代を使えない。
+export function supersedeEngineProfile(db: DbConnection, engine: EngineId): void {
+  db.prepareWrite(
+    "UPDATE engine_sessions SET status = 'superseded' WHERE engine = ? AND status = 'active'",
+  ).run(engine);
 }
 
 export function supersedeActiveEngineSessions(

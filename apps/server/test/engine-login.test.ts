@@ -26,6 +26,7 @@ import {
 import { PROCESS_SCOPE_ENV, spawnWithShim } from "@anyprojects/mcp-bridge";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
 import { EngineBinaryResolver } from "../src/runtime/engine-binary-resolver.js";
 import { EngineLoginService } from "../src/runtime/engine-login.js";
@@ -56,6 +57,7 @@ const fs=require("node:fs");
 const args=process.argv.slice(2);
 const {MODE,HOME}=process.env;
 const gate=HOME+"/gate";
+if (MODE==="account") fs.appendFileSync(HOME+"/account-log",process.env.GROK_HOME+"\\n");
 fs.appendFileSync(HOME+"/args",JSON.stringify(args)+"\\n");
 const input=require("node:readline").createInterface({input:process.stdin});
 if (MODE==="managed"||MODE==="unsupported"||MODE==="rpc-error") {
@@ -246,6 +248,7 @@ function fixture(mode = "", link = url, deadlines: Record<string, number> = {}) 
     ? join(dir, "managed profile")
     : undefined;
   const login = new EngineLoginService({
+    accounts: new EngineAccountService(dir),
     antigravityMcp: {
       captureAuthTarget: () => ({ geminiDir: profile, release: vi.fn() }),
       probeDirectory: async () => profile,
@@ -657,6 +660,13 @@ exec "${process.execPath}" "${script}" "$@"
       const supervisor = connect(device("supervisor"));
       for (const blocked of [direct, supervisor]) {
         expect((await blocked.request(start)).failure).toBe("forbidden");
+        for (const action of [
+          { kind: "create_account", engine: "codex", label: "Work" },
+          { kind: "select_account", engine: "codex", accountId: "default" },
+          { kind: "rename_account", engine: "codex", accountId: "work", label: "New" },
+          { kind: "delete_account", engine: "codex", accountId: "work" },
+        ] as const)
+          expect((await blocked.request(action)).failure).toBe("forbidden");
         expect((await blocked.request({ kind: "logout", engine: "codex" })).failure).toBe(
           "forbidden",
         );
@@ -1114,4 +1124,24 @@ it("ログアウトの回収中に管理先が変わっても既定アカウン�
   expect(existsSync(join(dir, "args"))).toBe(false);
   expect(f.recheck).not.toHaveBeenCalled();
   f.clean();
+});
+
+it("追加した Grok のサインインとログアウトは同じ専用ホームを使い、認証中の切替・削除を拒否する", async () => {
+  const f = fixture("account", links.grok);
+  const engine = "grok";
+  expect(await f.request({ kind: "create_account", engine, label: "仕事" })).toEqual({ ok: true });
+  const accounts = new EngineAccountService(dir);
+  const accountId = accounts.activeId(engine);
+  const { path } = accounts.resolveProfile(engine, f.env);
+  await f.request({ kind: "start", engine });
+  const view = await f.wait("awaiting_browser");
+  expect(await f.request({ kind: "select_account", engine, accountId: "default" })).toMatchObject({
+    failure: "in_progress",
+  });
+  expect(await f.request({ kind: "delete_account", engine, accountId })).toMatchObject({
+    failure: "in_progress",
+  });
+  await f.request({ kind: "cancel", sessionId: view?.sessionId ?? "" });
+  expect((await f.request({ kind: "logout", engine })).ok).toBe(true);
+  expect(readFileSync(join(dir, "account-log"), "utf8").trim().split("\n")).toEqual([path, path]);
 });

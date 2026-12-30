@@ -13,6 +13,12 @@ import { t as tr } from "../i18n/index.js";
 import { ENGINE_META } from "./EngineBadge.js";
 
 const errors = {
+  invalid_account_label:
+    "Use 1–48 characters without email addresses, paths or control characters.",
+  account_limit_reached: "Each engine can have up to 8 accounts, including Default.",
+  account_not_found: "This account is unavailable. Refresh the account list.",
+  account_update_failed: "Could not update the account. Check the profile directory on this host.",
+
   forbidden: "Sign-in changes are unavailable on this connection.",
   unsupported: "This host does not support this action.",
   in_progress: "An authentication operation is already in progress.",

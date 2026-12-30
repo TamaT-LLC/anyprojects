@@ -89,7 +89,22 @@ export interface EngineAuthStatus {
   readonly checking: boolean;
 }
 
+export interface EngineAccountProfileView {
+  readonly id: string;
+  readonly label: string;
+  readonly isDefault: boolean;
+  readonly profilePath: string;
+  readonly authState?: EngineAuthState;
+}
+
+export interface EngineAccountsState {
+  readonly supportsMultiple: boolean;
+  readonly activeAccountId: string;
+  readonly accounts: readonly EngineAccountProfileView[];
+}
+
 export interface EngineUsageSnapshot {
+  readonly accounts?: Readonly<Record<EngineId, EngineAccountsState>>;
   readonly authActions?: {
     readonly login: readonly EngineId[];
     readonly logout: readonly EngineId[];

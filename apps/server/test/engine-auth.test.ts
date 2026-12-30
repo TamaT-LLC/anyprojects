@@ -12,7 +12,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
-import { createEmptyEngineUsageSnapshot, type ServerFrame } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  createEmptyEngineUsageSnapshot,
+  type EngineAccountAction,
+  type EngineUsageSnapshot,
+  type ServerFrame,
+} from "@anyprojects/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
@@ -43,6 +49,7 @@ const fs = require("node:fs");
 const e = process.env;
 const args = process.argv.slice(2);
 fs.appendFileSync(e.TEST_LOG,JSON.stringify([args,e.CODEX_HOME,e.CLAUDE_CONFIG_DIR])+"\\n");
+if(e.LOG_PROFILE)fs.appendFileSync(e.LOG_PROFILE,JSON.stringify([args,e.GROK_HOME])+"\\n");
 if (e.TERM_LOG) {
   process.on("SIGTERM", () => fs.writeFileSync(e.TERM_LOG, String(process.pid)));
   setInterval(() => {},1000);
@@ -53,7 +60,7 @@ if (args[0] === "usage") {
   console.log('{"usedPercent":17}'); process.exit(0);
 }
 if (e.MODE === "timeout") setInterval(() => {},1000);
-else if (args[0] === "acp" || e.MODE === "quota") {
+else if (args[0] === "acp" || args[0] === "agent" || e.MODE === "quota") {
   require("node:readline").createInterface({input:process.stdin}).on("line", line => {
     const {id,method,params}=JSON.parse(line);
     if(method==="initialize") return console.log(JSON.stringify({jsonrpc:"2.0",id,result:{protocolVersion:1,agentCapabilities:{}}}));
@@ -610,3 +617,116 @@ it("プロファイル切替で認証を即時初期化し、旧プローブの�
   tracker.changeAntigravityProfile(false);
   expect(state()?.profilePath).toBe(join("~", ".gemini", "antigravity-cli"));
 });
+
+it.skipIf(process.platform === "win32")(
+  "アカウント切替は待機中の ACP と保存済み世代を破棄し、次のターン・認証・残量に新しいホームを使う",
+  async () => {
+    const gate = join(dir, "ready");
+    const log = join(dir, "profiles");
+    writeFileSync(gate, "");
+    writeFileSync(
+      join(dir, "grok"),
+      `#!/bin/sh
+exec "${process.execPath}" "${script}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const dataDir = join(dir, "data");
+    const server = await startAnyProjectsServer({
+      port: 0,
+      dataDir,
+      scanThreadMarkersOnStartup: false,
+      evergreenAdapters: {
+        env: {
+          ...env,
+          LOG_PROFILE: log,
+          MODE: "chat",
+          GATE: gate,
+          OUT: '{"isAuthenticated":false}',
+        },
+        localDirs: [dir],
+      },
+      spawnStagger: stagger,
+    });
+    const ws = new WebSocket(server.wsUrl);
+    const frames: ServerFrame[] = [];
+    let usage: EngineUsageSnapshot | undefined;
+    ws.on("message", (data) => {
+      const frame: ServerFrame = JSON.parse(data.toString());
+      frames.push(frame);
+      if (frame.t === "system" && frame.event.type === "EngineUsageUpdated")
+        usage = frame.event.usage;
+    });
+    let seq = 0;
+    const request = async (action: EngineAccountAction) => {
+      const requestId = String(++seq);
+      ws.send(JSON.stringify({ t: "engineAuth.request", requestId, action }));
+      return vi.waitUntil(
+        () => frames.find((f) => f.t === "engineAuth.result" && f.requestId === requestId),
+        5000,
+      );
+    };
+    const finished = (id: string) =>
+      vi.waitFor(() => {
+        expect(server.commandQueue.getState().turns[id]?.status).toBe("completed");
+        expect(server.sessionManager.hasActiveTurnForEngine("grok")).toBe(false);
+      }, 5000);
+    try {
+      await once(ws, "open");
+      ws.send(JSON.stringify({ t: "subscribe", projectId: "", liveThreads: [] }));
+      await vi.waitUntil(() => frames.some((f) => f.t === "snapshot"), 5000);
+      await server.commandQueue.enqueueClientCommand("start", {
+        type: "StartChat",
+        threadId: "chat",
+        turnId: "first",
+        engine: "grok",
+        userMessageId: "m1",
+        text: "hello",
+      });
+      await finished("first");
+      expect(server.sessionManager.getActiveSessionGeneration("chat")).not.toBeNull();
+      const create = { kind: "create_account", engine: "grok", label: "仕事" } as const;
+      const busy = vi.spyOn(server.sessionManager, "hasActiveTurnForEngine").mockReturnValue(true);
+      expect(await request(create)).toMatchObject({ failure: "engine_busy" });
+      busy.mockRestore();
+      expect(await request(create)).toMatchObject({ ok: true });
+      expect(server.sessionManager.getActiveSessionGeneration("chat")).toBeNull();
+      expect(server.mainDb.getLatestEngineSession("chat")?.status).toBe("superseded");
+      await vi.waitFor(() => {
+        expect(usage?.auth?.grok.state).toBe("login_required");
+        expect(usage?.engines.grok.quotaSource).toBe("cli_usage");
+      }, 5000);
+      const group = usage?.accounts?.grok;
+      const id = group?.activeAccountId;
+      expect(group?.accounts[0]?.authState).toBe("authenticated");
+      expect(id).toBeTruthy();
+      expect(usage?.auth?.grok.profilePath).toBe(`engine-accounts/grok/${id}`);
+      await server.commandQueue.enqueueClientCommand("next", {
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        turnId: "second",
+        userMessageId: "m2",
+        text: "again",
+      });
+      await finished("second");
+      const path = join(dataDir, "engine-accounts", "grok", String(id));
+      const calls = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      for (const first of ["agent", "whoami", "usage"])
+        expect(calls).toContainEqual([expect.arrayContaining([first]), path]);
+      expect(
+        await request({ kind: "select_account", engine: "grok", accountId: "default" }),
+      ).toMatchObject({ ok: true });
+      expect(server.sessionManager.getActiveSessionGeneration("chat")).toBeNull();
+      expect(usage?.accounts?.grok.activeAccountId).toBe("default");
+      expect(usage?.accounts?.grok.accounts[1]?.authState).toBe("authenticated");
+      await vi.waitFor(() => expect(usage?.refreshingEngines).toEqual([]), 5000);
+    } finally {
+      ws.close();
+      await server.shutdown();
+    }
+  },
+);

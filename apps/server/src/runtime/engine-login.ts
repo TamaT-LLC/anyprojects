@@ -16,7 +16,12 @@ import {
 import { PROCESS_SCOPE_ENV, type ShimmedProcess, spawnWithShim } from "@anyprojects/mcp-bridge";
 import type { MainDb } from "../db/main-db.js";
 import type { EngineAuthTracker } from "./engine-auth.js";
-import { engineAuthLaunch, missingCodexProfile, type ProbeContext } from "./engine-launch.js";
+import {
+  engineAuthLaunch,
+  missingCodexProfile,
+  type ProbeContext,
+  probeEnv,
+} from "./engine-launch.js";
 import { SecretInputBroker } from "./secret-input-broker.js";
 
 interface LoginOptions extends ProbeContext {
@@ -29,6 +34,8 @@ interface LoginOptions extends ProbeContext {
   processScope: string;
   db: Pick<MainDb, "recordProcess" | "deleteProcess">;
   tracker: Pick<EngineAuthTracker, "recheck">;
+  beforeSwitch?(engine: EngineId): void;
+  accountsUpdated?(engine: EngineId, switched: boolean): void;
   busy(engine: EngineId): boolean;
   beginChange(engine: EngineId): (() => void) | undefined;
   running(): boolean;
@@ -67,6 +74,7 @@ function failure(failure: EngineAuthFailure): EngineAuthResult {
 }
 
 export class EngineLoginService {
+  private readonly changing = new Set<EngineId>();
   private readonly active = new Map<EngineId, Operation>();
   private readonly broker = new SecretInputBroker();
   private readonly limits;
@@ -112,8 +120,35 @@ export class EngineLoginService {
     const engine = action.engine;
     const blocked = this.unavailable(engine);
     if (blocked) return failure(blocked);
-    if (this.active.has(engine) || (action.kind === "start" && current))
+    if (
+      this.changing.has(engine) ||
+      this.active.has(engine) ||
+      (action.kind === "start" && current)
+    )
       return failure("in_progress");
+    if (action.kind !== "start" && action.kind !== "logout") {
+      const { accounts, resolver } = this.options;
+      if (!accounts || engine === "antigravity") return failure("unsupported");
+      const release = this.options.beginChange(engine);
+      if (!release) return failure("engine_busy");
+      this.changing.add(engine);
+      try {
+        const previous = accounts.activeId(engine);
+        const error = await accounts.update(action, resolver.env, async () => {
+          await this.options.recycle(engine);
+          if (this.closed || !this.options.running()) throw new Error("Host stopping");
+          this.options.beforeSwitch?.(engine);
+        });
+        if (!error || error === "account_update_failed")
+          this.options.accountsUpdated?.(engine, previous !== accounts.activeId(engine));
+        return error ? failure(error) : { ok: true };
+      } catch {
+        return failure("account_update_failed");
+      } finally {
+        this.changing.delete(engine);
+        release();
+      }
+    }
     const startedAt = Date.now();
     let resolveStop: (outcome: Outcome) => void;
     const stopped = new Promise<Outcome>((resolve) => {
@@ -191,7 +226,9 @@ export class EngineLoginService {
   private async execute(op: Operation): Promise<EngineAuthFailure | undefined> {
     const { engine } = op.view;
     const { resolver, cwd, stagger, db } = this.options;
-    if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+    await this.options.accounts?.prepare(engine);
+    const profileEnv = probeEnv(engine, this.options);
+    if (await missingCodexProfile(engine, profileEnv)) return "profile_dir_missing";
     if (op.outcome) return;
     const pending = resolver.resolveForSession(engine, { cwd });
     const lease = await Promise.race([pending, op.stopped.then(() => undefined)]);
@@ -211,12 +248,12 @@ export class EngineLoginService {
         if (!release) return "engine_busy";
         op.releaseChange = release;
         await Promise.race([this.options.recycle(engine), op.stopped]);
-        if (await missingCodexProfile(engine, resolver.env)) return "profile_dir_missing";
+        if (await missingCodexProfile(engine, profileEnv)) return "profile_dir_missing";
       }
       const dir = op.target?.geminiDir;
       if (op.target && (await this.options.antigravityMcp?.probeDirectory()) !== dir)
         return "profile_dir_missing";
-      const launch = engineAuthLaunch(engine, resolver.env, lease, op.login, dir);
+      const launch = engineAuthLaunch(engine, probeEnv(engine, this.options), lease, op.login, dir);
       if (!launch) return "binary_unresolved";
       if (op.outcome) return;
       if (this.closed || !this.options.running()) return "daemon_draining";

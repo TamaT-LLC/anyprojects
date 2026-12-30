@@ -3,11 +3,7 @@ import type { SessionRuntime } from "./runtime.js";
 import type { ActiveTurnContext, SessionHandle } from "./types.js";
 
 export function currentProfile(runtime: SessionRuntime, handle: SessionHandle) {
-  return (
-    handle.engine !== "antigravity" ||
-    !runtime.antigravityMcp ||
-    runtime.profileGenerations.get(handle.client) === runtime.antigravityMcp.generation
-  );
+  return runtime.profileGenerations.get(handle.client) === runtime.profileGeneration(handle.engine);
 }
 
 export function clearIdleTimer(runtime: SessionRuntime): void {
