@@ -45,7 +45,14 @@ ACP 子プロセスの `stdout` は `@agentclientprotocol/sdk` に渡す前に�
 * `EngineUsageSnapshot.accounts` はエンジンごとに `supportsMultiple`、`activeAccountId`、`accounts` を返す。各項目は不透明な ID、表示名、既定かどうか、短縮した保存先、任意の直近の認証状態を持つ。表示名は他の接続端末にも見えるため、秘密や個人情報を入力しない。
 * `engineAuth.request` で `create_account`（追加して選択）、`select_account`、`rename_account`、`delete_account` を受け付ける。すべて `engine` を指定し、追加以外は `accountId`、追加と改名は前後の空白を除いた1〜48文字の `label` を渡す。制御文字、メールアドレス、絶対パスは禁止する。ローカルまたは E2EE の Full 端末に限り、セーフモードでは拒否する。既定を含め各8件までで、既定の改名・削除はできない。選択中のプロファイルを削除すると既定に戻る。
 * デーモンは `engine-accounts.json`（0600）を原子的に更新し、`engine-accounts/<engine>/<id>`（0700）を Claude の `CLAUDE_CONFIG_DIR`、Codex の `CODEX_HOME`、Grok の `GROK_HOME` に指定する。既定からリンクできるのは許可したカスタマイズ項目だけ。Antigravity はホスト共通のログインを使い、切替にはログアウトと再ログインが必要となる。`HOME` は変更しない。
-* 切替はホスト内の全プロジェクトに適用する。ターン実行中は `engine_busy`、ログイン操作中は `in_progress` で拒否する。待機中の ACP を閉じ、保存済みセッションを無効にし、次のターンで履歴を復元する。認証、利用枠、モデル一覧は旧世代を破棄し、認証と利用枠を再取得して `EngineUsageUpdated` を配信する。ローカルの履歴はホスト単位で集計する。
+* ホストの切替は未所属の Chat と、対象エンジンでホストの選択に従うプロジェクトに適用する。ターン実行中は `engine_busy`、ログイン操作中は `in_progress` で拒否する。待機中の ACP を閉じる際、プロジェクトの固定先と起動時のアカウントが一致する保存済みセッションは再開用に残す。アカウントを削除すると、そのアカウントのセッションは固定の有無にかかわらず無効になる。認証、利用枠、モデル一覧は旧世代を破棄し、認証と利用枠を再取得して `EngineUsageUpdated` を配信する。ローカルの履歴はホスト単位で集計する。
+
+#### プロジェクトごとのアカウント固定
+
+* `UpdateProjectSettings.engineAccountOverrides` は Claude・Codex・Grok ごとの差分を受け取る。未指定のキーは維持し、`null` で固定を解除する。全件解除時は `Project.engineAccountOverrides` を省略する。更新にはローカルまたは Full 権限が必要となる。
+* `"default"` は CLI の既定プロファイル、登録済みの小文字 UUID はそのホストの追加プロファイルに固定する。登録されていない UUID の新規指定は拒否する。固定後に削除された UUID は設定に残し、実行時はホストの選択に従う。
+* `projects.engine_account_overrides_json` と `engine_sessions.account_id` は列追加で移行する。起動時のアカウントが一致する場合だけ、待機中の ACP、`session/load`、高速 fork を再利用できる。移行前の所有者を確認できないセッションは履歴から復元する。固定変更は実行中のターンに影響せず、異なるアカウントで待機中の ACP は閉じる。
+* 認証の証拠は実際の起動先に記録する。ホストの認証表示と利用枠には選択中のアカウントだけを使う。モデル一覧は別アカウントのキャッシュやセッションを参照しない。
 
 #### 専用のログイン入力とログアウト
 

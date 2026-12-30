@@ -82,11 +82,7 @@ import type { VerificationRequest } from "./FormalVerificationPanel.js";
 import { Icon } from "./Icon.js";
 import type { ResolveDecisionFormInput } from "./InspectorInboxPanel.js";
 import type { RequestProjectInstructions } from "./InstructionFilesPanel.js";
-import {
-  type ProjectSettingsUpdateInput,
-  reconcileSetupScriptSync,
-  type UpdateVerificationSpecInput,
-} from "./inspector-helpers.js";
+import { reconcileSetupScriptSync, type UpdateVerificationSpecInput } from "./inspector-helpers.js";
 import { LazyPanelBoundary, PanelErrorBoundary, PanelLoadingFallback } from "./LazyBoundary.js";
 import { MobileSyncNotice, type MobileSyncNoticeState } from "./MobileSyncNotice.js";
 import type {
@@ -97,6 +93,7 @@ import type {
 import { type ChangeRepository, threadTarget } from "./RepositoryControls.js";
 import type { ReviewGuides } from "./ReviewGuidePanel.js";
 import type { RuleDraftActions } from "./RuleDraftCard.js";
+import type { ProjectSettingsUpdateInput } from "./SettingsPanels.js";
 import type { CurationActions } from "./SharedContextPanel.js";
 import type {
   AppendContextEntryInput,
@@ -117,7 +114,6 @@ export {
   formatRoutingCandidateLabel,
   handleRoutingPresetSelectChange,
   type PendingPermissionsByTrust,
-  type ProjectSettingsUpdateInput,
   partitionPendingPermissionsByTrust,
   permissionPrompt,
   type ReminderPreset,
@@ -128,6 +124,7 @@ export {
   shouldClearSetupScriptDraftOnAck,
   type UpdateVerificationSpecInput,
 } from "./inspector-helpers.js";
+export type { ProjectSettingsUpdateInput };
 
 const ExecutionPlanCards = lazy(() =>
   import("./InspectorInboxPanel.js").then((m) => ({ default: m.ExecutionPlanCards })),
@@ -387,6 +384,7 @@ export interface RightInspectorProps {
     | import("../ws-client.js").WorkspaceWsClient["antigravityMcp"]
     | undefined;
   readonly engineAuth?: EngineUsageSnapshot["auth"];
+  readonly engineAccounts?: EngineUsageSnapshot["accounts"];
   readonly modelHistory?: ModelHistory | undefined;
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
   readonly feedback?: import("../diff-feedback.js").FeedbackActions | undefined;
@@ -1424,6 +1422,7 @@ export function RightInspector(props: RightInspectorProps) {
                       </label>
                       <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>
                         <ProjectSettingsExtraFields
+                          engineAccounts={props.engineAccounts}
                           project={project()}
                           repositories={gitRepositories()}
                           verificationSpecs={props.verificationSpecs}

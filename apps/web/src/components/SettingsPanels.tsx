@@ -11,6 +11,7 @@ import {
   DEFAULT_VERIFICATION_NETWORK_MODE,
   DEFAULT_VERIFICATION_SURFACE_GLOBS,
   type DesktopUpdateStatus,
+  type EngineAccountOverridesPatch,
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
@@ -21,6 +22,7 @@ import {
   MAX_VERIFICATION_COMMAND_TIMEOUT_MS,
   type MaxRepairAttempts,
   MIN_FINITE_MAX_AUTONOMOUS_TURNS,
+  MULTI_ACCOUNT_ENGINES,
   normalizeWorktreeCopyPaths,
   type Project,
   type ProjectRepository,
@@ -47,12 +49,12 @@ import { EngineAuthBadge } from "./EngineAuth.js";
 import { ENGINE_META, TurnStatusPill } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
 import {
+  type ProjectSettingsUpdateInput as BaseSettingsInput,
   formatCircuitStateLabel,
   formatRoutingCandidateLabel,
   formatRoutingSelectionReason,
   formatSkippedRouteCandidate,
   handleRoutingPresetSelectChange,
-  type ProjectSettingsUpdateInput,
   permissionModeDescriptions,
   permissionModeLabels,
   resolveEffectiveCircuitState,
@@ -545,7 +547,112 @@ function RepositoryVerificationCommandsEditor(props: {
   );
 }
 
+export interface ProjectSettingsUpdateInput extends BaseSettingsInput {
+  readonly engineAccountOverrides?: EngineAccountOverridesPatch;
+}
+
+export function ProjectEngineAccounts(props: {
+  readonly project: Project;
+  readonly engineAccounts?: EngineUsageSnapshot["accounts"];
+  readonly canEditProjectSettings: boolean;
+  readonly onUpdateProjectSettings: (input: ProjectSettingsUpdateInput) => void;
+}) {
+  return (
+    <section
+      data-project-engine-accounts="true"
+      aria-label={tr("Provider accounts")}
+      class="space-y-2 pt-2.5"
+    >
+      <h3>{tr("Provider accounts")}</h3>
+      <For each={MULTI_ACCOUNT_ENGINES}>
+        {(engine) => {
+          const id = `project-engine-account-${engine}`;
+          const group = () => props.engineAccounts?.[engine];
+          const followLabel = () => {
+            const current = group();
+            const active = current?.accounts.find(
+              (account) => account.id === current.activeAccountId,
+            );
+            return active
+              ? tr("Follow host active ({p0})", {
+                  p0: active.isDefault ? tr("Default") : active.label,
+                })
+              : tr("Follow host active account");
+          };
+          const pin = () => props.project.engineAccountOverrides?.[engine] ?? "";
+          const updatePin = (next: string) => {
+            if (props.canEditProjectSettings && next !== pin())
+              props.onUpdateProjectSettings({
+                targetProjectId: props.project.id,
+                engineAccountOverrides: { [engine]: next || null },
+              });
+          };
+          const missing = () =>
+            pin() !== "" &&
+            pin() !== "default" &&
+            !group()?.accounts.some((account) => account.id === pin());
+          return (
+            <div class="space-y-1">
+              <FieldLabel for={id} class="block">
+                {ENGINE_META[engine].label}
+              </FieldLabel>
+              <Select
+                id={id}
+                class="w-full min-w-0 max-w-full"
+                data-project-engine-account={engine}
+                aria-describedby={missing() ? `${id}-hint` : undefined}
+                value={pin()}
+                disabled={!props.canEditProjectSettings}
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  event.currentTarget.value = pin();
+                  updatePin(next);
+                }}
+              >
+                <option value="">{followLabel()}</option>
+                <option value="default">{tr("Default")}</option>
+                <For each={group()?.accounts.filter((account) => !account.isDefault)}>
+                  {(account) => <option value={account.id}>{account.label}</option>}
+                </For>
+                <Show when={missing()}>
+                  <option value={pin()}>
+                    {group() ? tr("Unavailable account (using host active)") : tr("Pinned account")}
+                  </option>
+                </Show>
+              </Select>
+              <Show when={missing()}>
+                <Notice
+                  tone={group() ? "caution" : "info"}
+                  class="flex flex-wrap items-center gap-2"
+                >
+                  <span id={`${id}-hint`}>
+                    {group()
+                      ? tr("Choose another account or clear the pin to follow the host.")
+                      : tr("Loading accounts…")}
+                  </span>
+                  <Show when={group()}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-clear-project-engine-account={engine}
+                      disabled={!props.canEditProjectSettings}
+                      onClick={() => updatePin("")}
+                    >
+                      {tr("Clear pin")}
+                    </Button>
+                  </Show>
+                </Notice>
+              </Show>
+            </div>
+          );
+        }}
+      </For>
+    </section>
+  );
+}
+
 export function ProjectSettingsExtraFields(props: {
+  readonly engineAccounts?: EngineUsageSnapshot["accounts"];
   readonly project: Project;
   readonly repositories?: readonly ProjectRepository[] | undefined;
   readonly verificationSpecs?: Readonly<Record<string, RepositoryVerificationSpec>> | undefined;
@@ -726,6 +833,7 @@ export function ProjectSettingsExtraFields(props: {
           )}
         </p>
       </div>
+      <ProjectEngineAccounts {...props} />
       <div class="space-y-1.5 pt-2">
         <div>
           <FieldLabel for="project-routing-preset" class="block">

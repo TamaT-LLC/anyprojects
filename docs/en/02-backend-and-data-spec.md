@@ -204,6 +204,7 @@ CREATE TABLE projects (
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT, -- Mirror for older clients (built-in profile IDs only)
   slot_route_overrides_json TEXT,   -- Source of truth: per-slot { engine, model, effort, source, onUnavailable, note?, profileId?, updatedAt }
+  engine_account_overrides_json TEXT, -- Per-engine pins (default or UUID). Omitted engines follow the host selection
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
@@ -280,6 +281,7 @@ CREATE TABLE engine_sessions (
   thread_id TEXT NOT NULL REFERENCES threads(id),
   engine TEXT NOT NULL,
   model TEXT,
+  account_id TEXT NOT NULL DEFAULT 'default', -- Account used to launch ACP
   acp_session_id TEXT,
   generation INTEGER NOT NULL,
   synced_through_seq INTEGER NOT NULL DEFAULT 0,

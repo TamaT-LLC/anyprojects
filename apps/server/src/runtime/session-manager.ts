@@ -45,6 +45,7 @@ import {
 } from "./session-manager/permission-routing.js";
 import { SessionRuntime } from "./session-manager/runtime.js";
 import { resetsRuntimeOverrides } from "./session-manager/session-config.js";
+import { recycleChangedAccount, sessionAccountId } from "./session-manager/session-launch.js";
 import {
   clearIdleTimer,
   closeAllSessions,
@@ -129,6 +130,7 @@ export { ensureWorkspace } from "./session-manager/workspace.js";
 export class SessionManager {
   private readonly runtime: SessionRuntime;
   private readonly unsubscribeQueue: () => void;
+  private readonly isolatedJobs = new Set<{ readonly engine: EngineId }>();
   // アーカイブ・終了処理と各モジュールで同じレジストリを参照する。
   private readonly sessions: SessionRuntime["sessions"];
   private readonly activeTurns: SessionRuntime["activeTurns"];
@@ -355,9 +357,44 @@ export class SessionManager {
     return out;
   }
 
+  // 通常ターンと同様に、排他の再確認から利用登録まで await を挟まない。
+  async withIsolatedEngine<T>(
+    engine: EngineId,
+    signal: AbortSignal,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    for (;;) {
+      signal.throwIfAborted();
+      const change = this.runtime.authChanges.get(engine);
+      if (!change) break;
+      let abort!: () => void;
+      const cancelled = new Promise<void>((resolve) => {
+        abort = resolve;
+      });
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await Promise.race([change, cancelled]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    }
+    const job = { engine };
+    this.isolatedJobs.add(job);
+    try {
+      return await run();
+    } finally {
+      this.isolatedJobs.delete(job);
+    }
+  }
+
+  isEngineAuthBusy(engine: EngineId): boolean {
+    for (const job of this.isolatedJobs) if (job.engine === engine) return true;
+    return this.hasActiveTurnForEngine(engine);
+  }
+
   // 判定と予約は同期的に行う。予約後のターンは既存ハンドルの再利用も含めて待機する。
   tryBeginAuthChange(engine: EngineId): (() => void) | undefined {
-    if (this.runtime.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
+    if (this.runtime.authChanges.has(engine) || this.isEngineAuthBusy(engine)) return;
     for (const route of this.pendingPermissions.values()) {
       if (route.sessionHandle.engine === engine) return;
     }
@@ -399,6 +436,7 @@ export class SessionManager {
       if (
         handle.engine !== engine ||
         !currentProfile(this.runtime, handle) ||
+        sessionAccountId(handle) !== (this.runtime.accounts?.activeId(engine) ?? "default") ||
         handle.client.isClosed()
       ) {
         continue;
@@ -411,9 +449,10 @@ export class SessionManager {
     return null;
   }
 
-  getSessionModelOptions(threadId: string, key?: string) {
+  getSessionModelOptions(threadId: string, key?: string, accountId?: string) {
     const session = this.sessions.get(threadId);
     if (!session || session.client.isClosed()) return;
+    if (accountId !== undefined && sessionAccountId(session) !== accountId) return;
     if (key !== undefined && session.binary?.generationKey !== key) return;
     const options = session.client.getModelOptions();
     return {
@@ -424,10 +463,11 @@ export class SessionManager {
     };
   }
 
-  getAnySessionModelOptionsForEngine(engine: EngineId, key?: string) {
+  getAnySessionModelOptionsForEngine(engine: EngineId, key?: string, accountId?: string) {
     for (const session of this.sessions.values()) {
       if (
         session.engine !== engine ||
+        (accountId !== undefined && sessionAccountId(session) !== accountId) ||
         session.client.isClosed() ||
         (key !== undefined && session.binary?.generationKey !== key)
       ) {
@@ -786,6 +826,18 @@ export class SessionManager {
     await this.runtime.removeTemporaryRoots();
   }
 
+  // EngineLoginService がエンジンを排他中に、削除対象に固定したプロセスだけを終了する。
+  async retireAccount(engine: EngineId, accountId: string): Promise<void> {
+    if (!this.runtime.authChanges.has(engine)) throw new Error("Account change lock required");
+    const disposals = [];
+    for (const [threadId, handle] of this.sessions) {
+      if (handle.engine !== engine || sessionAccountId(handle) !== accountId) continue;
+      this.sessions.delete(threadId);
+      disposals.push(trackSessionDisposal(this.runtime, handle));
+    }
+    await Promise.all(disposals);
+  }
+
   recycleIdleSessions(engine: EngineId): Promise<void> {
     return recycleIdleSessions(this.runtime, engine);
   }
@@ -876,6 +928,12 @@ export class SessionManager {
     }
 
     for (const event of result.events) {
+      if (event.eventType === "ProjectSettingsUpdated") {
+        for (const threadId of this.sessions.keys()) {
+          if (result.state.threads[threadId]?.projectId === event.projectId)
+            recycleChangedAccount(this.runtime, threadId);
+        }
+      }
       if (
         event.eventType === "ChatMoved" ||
         (event.eventType === "LibraryItemChanged" && isHidden(event.payload))

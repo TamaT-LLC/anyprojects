@@ -328,10 +328,10 @@ export class EventSink {
          (id, name, default_coordinator_engine, default_worker_engine,
           auto_failover_enabled, max_concurrent_workers, max_autonomous_turns,
           worktree_setup_script, worktree_copy_paths, routing_preset, require_independent_review,
-          slot_profile_overrides_json, slot_route_overrides_json,
+          slot_profile_overrides_json, slot_route_overrides_json, engine_account_overrides_json,
           auto_repair_enabled, max_repair_attempts, permission_mode,
           created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtInsertRepo = w.prepare(
       `INSERT INTO project_repositories
@@ -637,7 +637,7 @@ export class EventSink {
        SET auto_failover_enabled = ?, worktree_setup_script = ?, worktree_copy_paths = ?,
            max_concurrent_workers = ?, max_autonomous_turns = ?,
            routing_preset = ?, require_independent_review = ?,
-           slot_profile_overrides_json = ?, slot_route_overrides_json = ?,
+           slot_profile_overrides_json = ?, slot_route_overrides_json = ?, engine_account_overrides_json = ?,
            auto_repair_enabled = ?, max_repair_attempts = ?, permission_mode = ?,
            updated_at = ?
        WHERE id = ?`,
@@ -1410,6 +1410,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           project.requireIndependentReview === false ? 0 : 1,
           project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           serializeSlotRouteOverrides(project),
+          project.engineAccountOverrides ? JSON.stringify(project.engineAccountOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
           project.permissionMode ?? "standard",
@@ -2525,6 +2526,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           project.requireIndependentReview === false ? 0 : 1,
           project.slotProfileOverrides ? JSON.stringify(project.slotProfileOverrides) : null,
           serializeSlotRouteOverrides(project),
+          project.engineAccountOverrides ? JSON.stringify(project.engineAccountOverrides) : null,
           project.autoRepairEnabled ? 1 : 0,
           project.maxRepairAttempts ?? 2,
           project.permissionMode ?? "standard",

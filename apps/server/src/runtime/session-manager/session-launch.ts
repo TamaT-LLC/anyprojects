@@ -50,6 +50,55 @@ import {
 } from "./session-pool.js";
 import type { SessionHandle } from "./types.js";
 
+export function sessionAccountId(session: SessionHandle | EngineSessionRow) {
+  return "accountId" in session && typeof session.accountId === "string"
+    ? session.accountId
+    : undefined;
+}
+
+function projectAccount(runtime: SessionRuntime, thread: Thread, engine: EngineId) {
+  const pin =
+    thread.projectId === CHAT_SCOPE
+      ? undefined
+      : runtime.commandQueue.getState().projects[thread.projectId]?.engineAccountOverrides?.[
+          engine
+        ];
+  return runtime.accounts?.effectiveId(engine, pin) ?? "default";
+}
+
+export function recycleChangedAccount(runtime: SessionRuntime, threadId: string) {
+  const handle = runtime.sessions.get(threadId);
+  const thread = runtime.commandQueue.getState().threads[threadId];
+  if (
+    !handle ||
+    !thread ||
+    sessionAccountId(handle) === projectAccount(runtime, thread, handle.engine) ||
+    runtime.activeTurns.has(threadId) ||
+    runtime.commandQueue.hasActiveTurnForThread(threadId) ||
+    runtime.deferredWorkerNudges.has(threadId)
+  )
+    return;
+  for (const route of runtime.pendingPermissions.values()) {
+    if (route.threadId === threadId || route.sessionHandle === handle) return;
+  }
+  runtime.sessions.delete(threadId);
+  void trackSessionDisposal(runtime, handle);
+}
+
+// 新規作成と高速 fork の両方で、セッションと実際の起動先を同じトランザクションに保存する。
+function createAccountSession(runtime: SessionRuntime, accountId: string, input: EngineSessionRow) {
+  const db = runtime.mainDb;
+  return db.writer.transaction(() => {
+    db.supersedeActiveEngineSessions(input.threadId, "superseded");
+    const row = db.createEngineSession(input);
+    if (accountId !== "default")
+      db.writer
+        .prepare("UPDATE engine_sessions SET account_id=? WHERE id=?")
+        .run(accountId, row.id);
+    return { ...row, accountId };
+  })();
+}
+
 export async function ensureSession(
   runtime: SessionRuntime,
   thread: Thread,
@@ -120,6 +169,7 @@ async function ensureSessionAttempt(
   assertCurrentTurn();
   const threadId = thread.id;
   const engine = thread.preferredEngine;
+  const accountId = projectAccount(runtime, thread, engine);
   const desiredModel = thread.preferredModel;
   const desiredEffort = thread.preferredEffort;
 
@@ -132,6 +182,7 @@ async function ensureSessionAttempt(
     if (
       existing.engine === engine &&
       currentProfile(runtime, existing) &&
+      sessionAccountId(existing) === accountId &&
       existing.cwd === cwd &&
       existing.binary?.generationKey === binary?.generationKey
     ) {
@@ -205,6 +256,7 @@ async function ensureSessionAttempt(
     latestDbSession !== null &&
     latestDbSession.status === "active" &&
     latestDbSession.engine === engine &&
+    sessionAccountId(latestDbSession) === accountId &&
     latestDbSession.acpSessionId !== null;
 
   const revision = runtime.profileGeneration(engine);
@@ -243,6 +295,7 @@ async function ensureSessionAttempt(
     threadId,
     thread.role,
     engine,
+    accountId,
     cwd,
     spawnOptions,
     binary,
@@ -394,6 +447,7 @@ async function ensureSessionAttempt(
                   (m) => m.turnId !== turnId && (m.ordinal ?? 0) >= (thread.chatContextStart ?? 0),
                 )));
         return registerSessionHandle(runtime, {
+          accountId,
           catalogRole,
           binary,
           sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
@@ -440,6 +494,7 @@ async function ensureSessionAttempt(
         parentSession.status === "active" &&
         parentSession.contractVersionInjected !== null &&
         parentSession.engine === engine &&
+        sessionAccountId(parentSession) === accountId &&
         parentSession.acpSessionId !== null &&
         (thread.forkFromSeq === null ||
           (parentSession.syncedThroughSeq <= thread.forkFromSeq &&
@@ -491,7 +546,7 @@ async function ensureSessionAttempt(
           assertCurrentTurn();
           const generation = runtime.mainDb.getNextEngineSessionGeneration(threadId);
           const engineSessionId = runtime.nextId();
-          const dbRow = runtime.mainDb.createEngineSession({
+          const dbRow = createAccountSession(runtime, accountId, {
             id: engineSessionId,
             threadId,
             engine,
@@ -509,6 +564,7 @@ async function ensureSessionAttempt(
             createdAt: runtime.now(),
           });
           return registerSessionHandle(runtime, {
+            accountId,
             catalogRole,
             binary,
             sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
@@ -557,7 +613,7 @@ async function ensureSessionAttempt(
     });
     phase = undefined;
     if (revision === runtime.profileGeneration(engine))
-      runtime.engineAuth?.record(engine, "session_new", revision);
+      runtime.engineAuth?.record(engine, "session_new", revision, accountId);
 
     const sessionDefaultModel =
       desiredModel === null ? resolvedModel(client.getModelOptions().currentModel) : null;
@@ -601,26 +657,23 @@ async function ensureSessionAttempt(
 
     const previousEngine = explicitPreviousEngine ?? latestDbSession?.engine ?? null;
 
-    let dbRow!: EngineSessionRow;
-    runtime.mainDb.writer.transaction(() => {
-      runtime.mainDb.supersedeActiveEngineSessions(threadId, "superseded");
-      dbRow = runtime.mainDb.createEngineSession({
-        id: engineSessionId,
-        threadId,
-        engine,
-        model: appliedModel,
-        acpSessionId: newSessRes.sessionId,
-        generation,
-        syncedThroughSeq: latestDbSession?.syncedThroughSeq ?? 0,
-        contractVersionInjected: null,
-        contextVersionInjected: null,
-        cliVersion: caps.agentVersion || "unknown",
-        status: "active",
-        createdAt: runtime.now(),
-      });
-    })();
+    const dbRow = createAccountSession(runtime, accountId, {
+      id: engineSessionId,
+      threadId,
+      engine,
+      model: appliedModel,
+      acpSessionId: newSessRes.sessionId,
+      generation,
+      syncedThroughSeq: latestDbSession?.syncedThroughSeq ?? 0,
+      contractVersionInjected: null,
+      contextVersionInjected: null,
+      cliVersion: caps.agentVersion || "unknown",
+      status: "active",
+      createdAt: runtime.now(),
+    });
 
     return registerSessionHandle(runtime, {
+      accountId,
       catalogRole,
       binary,
       sessionDefaultModel: sessionDefaultModel ?? automaticDefault,
@@ -670,6 +723,7 @@ function createAcpClient(
   threadId: string,
   role: ThreadRole,
   engine: EngineId,
+  accountId: string,
   cwd: string,
   spawnOptions: EngineSpawnOptions,
   binary: BinaryLease | undefined,
@@ -708,7 +762,7 @@ function createAcpClient(
   const baseEnv = { ...runtime.binaryResolver?.env, ...runtime.extraEnv };
   const launch = engineLaunch(
     engine,
-    runtime.accounts?.resolveProfile(engine, baseEnv).env ?? baseEnv,
+    runtime.accounts?.resolveProfile(engine, baseEnv, accountId).env ?? baseEnv,
     binary,
     spawnOptions,
   );
@@ -771,10 +825,11 @@ function createAcpClient(
     ...(specOverride !== undefined ? { spec: specOverride } : {}),
     env: roleEnv,
     onRpcAuthRequired: () => {
-      if (current()) runtime.engineAuth?.record(engine, "rpc_auth_required", generation);
+      if (current()) runtime.engineAuth?.record(engine, "rpc_auth_required", generation, accountId);
     },
     onEvent: (event) => {
-      if (!current()) return;
+      if (!current() || (runtime.accounts && accountId !== runtime.accounts.activeId(engine)))
+        return;
       if (event.type === "QuotaStatusUpdated") {
         runtime.engineUsageService?.recordLiveQuotaPools(event.engine, event.pools, "acp_quota");
       } else if (event.type === "PlanTierDetected") {
@@ -790,6 +845,7 @@ function createAcpClient(
 function registerSessionHandle(
   runtime: SessionRuntime,
   params: {
+    readonly accountId: string;
     readonly catalogRole: McpCatalogRole;
     readonly binary: BinaryLease | undefined;
     readonly sessionDefaultModel: string | null;
@@ -829,7 +885,8 @@ function registerSessionHandle(
 
   const priorTurnsOnSession = runtime.mainDb.countTurnsForEngineSession(dbRow.id);
 
-  const handle: SessionHandle = {
+  const handle: SessionHandle & { readonly accountId: string } = {
+    accountId: params.accountId,
     catalogRole: params.catalogRole,
     binary: params.binary,
     lastContextHygieneHintVersion: null,

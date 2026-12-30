@@ -1,4 +1,4 @@
-import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
+import { isEngineAccountOverridesPatch, normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
 import { CommandQueueError } from "../../runtime/command-queue.js";
 import {
   ALL_ENGINE_IDS,
@@ -340,6 +340,11 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
         throw new CommandQueueError("INVALID_COMMAND", "Invalid fork parameters");
       break;
     case "UpdateProjectSettings": {
+      if (
+        payload.engineAccountOverrides !== undefined &&
+        !isEngineAccountOverridesPatch(payload.engineAccountOverrides)
+      )
+        throw new CommandQueueError("INVALID_INPUT", "Invalid engineAccountOverrides");
       if (
         payload.worktreeCopyPaths !== undefined &&
         !normalizeWorktreeCopyPaths(payload.worktreeCopyPaths)

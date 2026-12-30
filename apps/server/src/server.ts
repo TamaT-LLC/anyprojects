@@ -636,7 +636,10 @@ export async function startAnyProjectsServer(
         let sessionManagerRef: SessionManager | null = null;
         const isEngineBusy = (engine: EngineId): boolean =>
           sessionManagerRef?.hasActiveTurnForEngine(engine) ?? false;
-        const accounts = new EngineAccountService(canonicalDataDir);
+        const accounts = new EngineAccountService(canonicalDataDir, async (engine, accountId) => {
+          await sessionManagerRef?.retireAccount(engine, accountId);
+          mainDb.supersedeDeletedAccountSessions(engine, accountId);
+        });
         for (const engine of ALL_ENGINE_IDS) await accounts.prepare(engine);
         const catalog = createModelCatalog(undefined, {
           accounts,
@@ -705,19 +708,47 @@ export async function startAnyProjectsServer(
             : {}),
           onUpdated: publishUsage,
         });
-        const runIsolated = async (job: Parameters<typeof runGuide>[1]) => {
-          await accounts.prepare("claude");
-          return runGuide(
-            {
-              resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
-              db: mainDb,
-              scope: processScope,
-              env: accounts.resolveProfile("claude", binaryResolver?.env ?? env).env,
-              ...(options.shimPath ? { shimPath: options.shimPath } : {}),
-            },
-            job,
+        const accountFor = (engine: EngineId, projectId?: string) =>
+          accounts.effectiveId(
+            engine,
+            projectId && projectId !== CHAT_SCOPE
+              ? commandQueue.getState().projects[projectId]?.engineAccountOverrides?.[engine]
+              : undefined,
           );
-        };
+        const runIsolated = (
+          job: Parameters<typeof runGuide>[1] & { readonly projectId?: string },
+        ) =>
+          sessionManager.withIsolatedEngine("claude", job.signal, async () => {
+            // GuideJob の attemptId は、トリアージではターン ID、ガイドでは生成中の試行 ID。
+            const state = commandQueue.getState();
+            const turn = job.triage ? state.turns[job.attemptId] : undefined;
+            const projectId =
+              job.projectId ??
+              (job.triage
+                ? turn && state.threads[turn.threadId]?.projectId
+                : mainDb.reader
+                    .prepare(
+                      "SELECT project_id FROM pr_review_guides WHERE attempt_id=? AND attempt_status='generating'",
+                    )
+                    .pluck()
+                    .get(job.attemptId));
+            const accountId = accountFor(
+              "claude",
+              typeof projectId === "string" ? projectId : undefined,
+            );
+            await accounts.prepare("claude", accountId);
+            job.signal.throwIfAborted();
+            return runGuide(
+              {
+                resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
+                db: mainDb,
+                scope: processScope,
+                env: accounts.resolveProfile("claude", binaryResolver?.env ?? env, accountId).env,
+                ...(options.shimPath ? { shimPath: options.shimPath } : {}),
+              },
+              job,
+            );
+          });
         const reviewGuides = new ReviewGuideService({
           store: new ReviewGuideStore(mainDb),
           pool: gitCheckpoint.semaphores,
@@ -744,15 +775,22 @@ export async function startAnyProjectsServer(
             adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
             const generation = accounts.generation(engine);
+            const resolveAccount = () =>
+              accountFor(
+                engine,
+                threadId ? commandQueue.getState().threads[threadId]?.projectId : undefined,
+              );
+            const accountId = resolveAccount();
             let base: ModelCatalog;
             try {
-              base = await catalog(engine, lease, forceRefresh);
+              base = await catalog(engine, lease, forceRefresh, accountId);
             } finally {
               lease?.release();
             }
-            if (generation !== accounts.generation(engine)) return {};
+            if (generation !== accounts.generation(engine) || accountId !== resolveAccount())
+              return {};
             const ownLive = threadId
-              ? sessionManager.getSessionModelOptions(threadId, lease?.generationKey)
+              ? sessionManager.getSessionModelOptions(threadId, lease?.generationKey, accountId)
               : undefined;
             if (ownLive?.engine === engine) {
               return withSessionModels(base, ownLive);
@@ -761,6 +799,7 @@ export async function startAnyProjectsServer(
               const fallbackLive = sessionManager.getAnySessionModelOptionsForEngine(
                 engine,
                 lease?.generationKey,
+                accountId,
               );
               if (fallbackLive?.engine === engine) {
                 return withSessionModels(base, {
@@ -1208,7 +1247,7 @@ export async function startAnyProjectsServer(
             db: mainDb,
             tracker: engineAuth,
             beforeSwitch(engine) {
-              mainDb.supersedeEngineProfile(engine);
+              mainDb.supersedeUnpinnedEngineSessions(engine);
               engineAuth.remember(engine);
             },
             accountsUpdated(engine, switched) {
@@ -1218,7 +1257,7 @@ export async function startAnyProjectsServer(
                 engineUsageService.changeAccount(engine);
               } else publishUsage(engineUsageService.getSnapshot());
             },
-            busy: isEngineBusy,
+            busy: (engine) => sessionManager.isEngineAuthBusy(engine),
             beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
             running: () => daemonLifecycle.getPhase() === "running",
             recycle: (engine) => sessionManager.recycleIdleSessions(engine),

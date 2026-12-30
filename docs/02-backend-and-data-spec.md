@@ -204,6 +204,7 @@ CREATE TABLE projects (
   require_independent_review INTEGER NOT NULL DEFAULT 1,
   slot_profile_overrides_json TEXT, -- 旧クライアント向けの写し（組み込みプロファイルの ID のみ）
   slot_route_overrides_json TEXT,   -- 正本。スロットごとの { engine, model, effort, source, onUnavailable, note?, profileId?, updatedAt }
+  engine_account_overrides_json TEXT, -- エンジンごとの固定先（default または UUID）。未指定ならホストの選択に従う
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   library_status TEXT NOT NULL DEFAULT 'active' CHECK (library_status IN ('active','archived','trashed')),
@@ -280,6 +281,7 @@ CREATE TABLE engine_sessions (
   thread_id TEXT NOT NULL REFERENCES threads(id),
   engine TEXT NOT NULL,
   model TEXT,
+  account_id TEXT NOT NULL DEFAULT 'default', -- ACP 起動時に実際に使ったアカウント
   acp_session_id TEXT,
   generation INTEGER NOT NULL,
   synced_through_seq INTEGER NOT NULL DEFAULT 0,

@@ -8,6 +8,7 @@ import {
   DEFAULT_MAX_AUTONOMOUS_TURNS,
   type DomainEvent,
   isAutonomousTurnLimitEnabled,
+  isEngineAccountOverridesPatch,
   isHidden,
   isPermissionMode,
   isTrashExpired,
@@ -16,6 +17,7 @@ import {
   type LibraryState,
   type ManageLibraryItemCommand,
   type MessageItem,
+  mergeEngineAccountOverrides,
   mirroredSlotProfileId,
   newConversation,
   normalizeWorktreeCopyPaths,
@@ -1153,6 +1155,14 @@ export function decideUpdateProjectSettings(
     );
   }
 
+  const patch = command.engineAccountOverrides;
+  if (patch !== undefined && !isEngineAccountOverridesPatch(patch))
+    throw new OrchestratorError("INVALID_INPUT", "Invalid engineAccountOverrides");
+  const engineAccountOverrides =
+    patch === undefined
+      ? project.engineAccountOverrides
+      : mergeEngineAccountOverrides(project.engineAccountOverrides, patch);
+
   let nextSlotProfileOverrides = project.slotProfileOverrides;
   let nextSlotRouteOverrides = project.slotRouteOverrides;
   if (command.slotProfileOverrides !== undefined || command.slotRouteOverrides !== undefined) {
@@ -1215,6 +1225,7 @@ export function decideUpdateProjectSettings(
 
   const prevRepair = resolveProjectRepairSettings(project);
   const {
+    engineAccountOverrides: _prevAccounts,
     slotProfileOverrides: _prevOverrides,
     slotRouteOverrides: _prevRoutes,
     ...projectBase
@@ -1227,6 +1238,7 @@ export function decideUpdateProjectSettings(
     throw new OrchestratorError("INVALID_STATE", "Invalid worktree copy paths");
   const updatedProject: Project = {
     ...projectBase,
+    ...(engineAccountOverrides ? { engineAccountOverrides } : {}),
     ...(command.permissionMode !== undefined ? { permissionMode: command.permissionMode } : {}),
     autoFailoverEnabled:
       command.autoFailoverEnabled !== undefined

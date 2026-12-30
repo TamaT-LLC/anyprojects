@@ -1,3 +1,4 @@
+import { MULTI_ACCOUNT_ENGINES } from "@anyprojects/contracts";
 import { runWithConcurrency } from "../../git/checkpoint.js";
 import { assertSafeSegment, resolveProjectFolderOrRepository } from "../../git/worktree.js";
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
@@ -79,6 +80,24 @@ export async function handleClientCommand(
     )
       payload = { ...payload, userMessageId: randomUUID() };
     validateClientCommandPayloadFields(payload);
+    if (
+      payload.type === "UpdateProjectSettings" &&
+      payload.engineAccountOverrides &&
+      !gateway.mainDb.getCommandReceipt(commandId)
+    ) {
+      // 認証操作が無効なホストでも、サーバーが保持する最新の登録一覧を使う。
+      const accounts = gateway.getEngineUsageSnapshot?.call(gateway.owner).accounts;
+      for (const engine of MULTI_ACCOUNT_ENGINES) {
+        const id = payload.engineAccountOverrides[engine];
+        if (
+          accounts &&
+          id &&
+          id !== "default" &&
+          !accounts[engine]?.accounts.some((account) => account.id === id)
+        )
+          throw new OrchestratorError("NOT_FOUND", "Provider account not found");
+      }
+    }
     if (payload.type === "HandoffChatToCoordinator") {
       const seq = await handoffChat(gateway, commandId, payload);
       gateway.hooks.sendFrame(client.ws, { t: "command.ack", commandId, ok: true, seq });

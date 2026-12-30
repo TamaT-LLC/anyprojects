@@ -9,7 +9,9 @@ import { chatHandoffPrompt } from "../../packages/contracts/src/chat-handoff.ts"
 import {
   CHAT_SCOPE,
   chatTitle,
+  isEngineAccountOverridesPatch,
   isPermissionMode,
+  mergeEngineAccountOverrides,
   newConversation,
 } from "../../packages/contracts/src/domain.ts";
 import {
@@ -5864,8 +5866,29 @@ export async function startHarnessServer(options = {}) {
           });
           return;
         }
+        const patch = payload.engineAccountOverrides;
+        if (
+          patch !== undefined &&
+          (!isEngineAccountOverridesPatch(patch) ||
+            Object.entries(patch).some(
+              ([engine, id]) =>
+                id &&
+                !state.engineUsage.accounts[engine]?.accounts.some((account) => account.id === id),
+            ))
+        ) {
+          safeSend(ws, {
+            t: "command.error",
+            commandId,
+            code: "INVALID_INPUT",
+            message: "Invalid engineAccountOverrides",
+          });
+          return;
+        }
+        const { engineAccountOverrides: current, ...base } = project;
+        const engineAccountOverrides = mergeEngineAccountOverrides(current, patch ?? {});
         const updatedProject = {
-          ...project,
+          ...base,
+          ...(engineAccountOverrides ? { engineAccountOverrides } : {}),
           ...(payload.permissionMode !== undefined
             ? { permissionMode: payload.permissionMode }
             : {}),

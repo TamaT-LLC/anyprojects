@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -16,11 +17,19 @@ import {
   CHAT_SCOPE,
   createEmptyEngineUsageSnapshot,
   type EngineAccountAction,
+  type EngineAccountOverridesPatch,
   type EngineUsageSnapshot,
+  isClientFrameAllowedForAuthContext,
   type ServerFrame,
+  type UpdateProjectSettingsCommand,
 } from "@anyprojects/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import { EventSink } from "../src/db/event-sink.js";
+import { MainDb } from "../src/db/main-db.js";
+import { applyEventToState } from "../src/orchestrator/state-machine.js";
+import { CommandQueue } from "../src/runtime/command-queue.js";
+import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
 import { EngineBinaryResolver } from "../src/runtime/engine-binary-resolver.js";
 import {
@@ -28,6 +37,7 @@ import {
   type ProbeContext,
   probeResolvedQuota,
 } from "../src/runtime/engine-launch.js";
+import { createModelCatalog } from "../src/runtime/model-catalog.js";
 import { startAnyProjectsServer } from "../src/server.js";
 
 let dir: string;
@@ -729,4 +739,356 @@ exec "${process.execPath}" "${script}" "$@"
       await server.shutdown();
     }
   },
+);
+
+it("プロジェクトの固定をエンジン単位で更新・解除し、再生と SQLite の再読込を一致させる", async () => {
+  const path = join(dir, "pins.db");
+  const previous = new MainDb(path);
+  const queue = new CommandQueue({ mainDb: previous, eventSink: new EventSink(previous) });
+  await queue.enqueueClientCommand("create", {
+    type: "CreateProject",
+    name: "移行元",
+    projectId: "p",
+    primaryThreadId: "t",
+  });
+  previous.writer.exec(`
+    ALTER TABLE projects DROP COLUMN engine_account_overrides_json;
+    ALTER TABLE engine_sessions DROP COLUMN account_id;
+    INSERT INTO engine_sessions(id,thread_id,engine,generation,status,created_at,cli_version)
+      VALUES ('legacy','t','claude',1,'active',0,'old');
+    CREATE INDEX sentinel ON projects(name);
+  `);
+  previous.close();
+  const db = new MainDb(path);
+  try {
+    expect(db.getLatestEngineSession("t")?.status).toBe("superseded");
+    expect(
+      db.writer.prepare("SELECT name FROM sqlite_schema WHERE name='sentinel'").get(),
+    ).toBeTruthy();
+    const q = new CommandQueue({ mainDb: db, eventSink: new EventSink(db) });
+    const cmd = (
+      engineAccountOverrides: EngineAccountOverridesPatch,
+    ): UpdateProjectSettingsCommand => ({
+      type: "UpdateProjectSettings",
+      projectId: "p",
+      engineAccountOverrides,
+    });
+    const account = "a500f4df-ce77-4076-b1c8-5ee45a5917b4";
+    expect(
+      isClientFrameAllowedForAuthContext(
+        { t: "command", commandId: "blocked", payload: cmd({ claude: account }) },
+        { mode: "remote", scope: "supervisor", deviceId: "d", deviceName: "remote" },
+      ),
+    ).toBe(false);
+    let state = q.getState();
+    for (const [patch, expected] of [
+      [{ claude: account }, { claude: account }],
+      [{ codex: "default" }, { claude: account, codex: "default" }],
+      [{ claude: null }, { codex: "default" }],
+      [{ codex: null }, undefined],
+    ] as const) {
+      const { events } = await q.enqueueClientCommand(randomUUID(), cmd(patch));
+      state = events.reduce(applyEventToState, state);
+      for (const project of [
+        state.projects.p,
+        q.getState().projects.p,
+        db.readWorkspaceSnapshot("p").state.projects.p,
+      ]) {
+        expect(project?.engineAccountOverrides).toEqual(expected);
+        expect(Object.hasOwn(project ?? {}, "engineAccountOverrides")).toBe(!!expected);
+      }
+    }
+    for (const patch of [
+      { antigravity: "default" },
+      { other: null },
+      { claude: account.toUpperCase() },
+      { codex: "../profile" },
+      { grok: 1 },
+      [],
+      null,
+    ]) {
+      const command = cmd(patch as EngineAccountOverridesPatch);
+      await expect(q.enqueue({ command, source: "runtime" })).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+      await expect(q.enqueueClientCommand(randomUUID(), command)).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+    }
+  } finally {
+    db.close();
+  }
+  const reopened = new MainDb(path);
+  try {
+    expect(
+      reopened.readWorkspaceSnapshot("p").state.projects.p?.engineAccountOverrides,
+    ).toBeUndefined();
+  } finally {
+    reopened.close();
+  }
+});
+
+it("固定先のモデルと RPC 認証拒否がホスト選択中の状態を変更しない", async () => {
+  const accounts = new EngineAccountService(dir);
+  await accounts.update({ kind: "create_account", engine: "grok", label: "仕事" }, env, () => {});
+  const auth = new EngineAuthTracker(
+    env,
+    async () => undefined,
+    () => {},
+    false,
+    accounts,
+  );
+  auth.record("grok", "session_new", undefined, "default");
+  auth.record("grok", "rpc_auth_required", undefined, "default");
+  const snapshot = auth.snapshot(createEmptyEngineUsageSnapshot());
+  expect(snapshot.auth?.grok.state).toBe("unknown");
+  expect(snapshot.accounts?.grok.accounts[0]?.authState).toBe("reauth_required");
+  const catalog = createModelCatalog(undefined, {
+    accounts,
+    runCli: async (_cmd, _args, options) => ({
+      stdout: options?.envOverrides?.GROK_HOME ? "- host" : "- pinned",
+      stderr: "",
+    }),
+  });
+  const binary = {
+    source: "local_cli",
+    generationKey: "same",
+    envOverrides: {},
+    release() {},
+  } as const;
+  const [host, pinned] = await Promise.all([
+    catalog("grok", binary),
+    catalog("grok", binary, false, "default"),
+  ]);
+  expect(host.grok?.models[0]?.id).toBe("host");
+  expect(pinned.grok?.models[0]?.id).toBe("pinned");
+  expect(catalog.getCachedCatalog().grok?.models[0]?.id).toBe("host");
+});
+
+it.each([
+  ["claude", "CLAUDE_CONFIG_DIR"],
+  ["codex", "CODEX_HOME"],
+  ["grok", "GROK_HOME"],
+] as const)(
+  "%s の並行プロジェクトで認証と高速 fork を分離し、ホスト切替後も固定先を再開し、削除時はホストに従う",
+  async (engine, key) => {
+    const dataDir = join(dir, "data");
+    mkdirSync(dataDir);
+    const accounts = new EngineAccountService(dataDir);
+    const add = async (label: string) => {
+      await accounts.update({ kind: "create_account", engine, label }, env, () => {});
+      return accounts.activeId(engine);
+    };
+    const work = await add("仕事");
+    const host = await add("ホスト");
+    const gate = join(dir, "gate");
+    const calls = join(dir, "sessions");
+    const home = join(dir, "base");
+    mkdirSync(home);
+    const path = (id: string) =>
+      id === "default" ? home : join(dataDir, "engine-accounts", engine, id);
+    writeFileSync(
+      script,
+      `
+      const fs = require("node:fs");
+      const profile = process.env[${JSON.stringify(key)}];
+      require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);
+        if(id == null)return;
+        const reply=result=>console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+        if(method==="initialize")return reply({protocolVersion:1,agentCapabilities:{loadSession:true,sessionCapabilities:{fork:{}}}});
+        if(method==="session/new"||method==="session/load"){
+          fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify([method,profile])+"\\n");
+          return reply({sessionId:params.sessionId||String(process.pid)});
+        }
+        if(method==="session/prompt"){
+          const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(gate)})){clearInterval(timer);reply({stopReason:"end_turn"});}},10);
+        } else reply({});
+      });
+    `,
+    );
+    // 削除時のログアウトも実機の CLI に接続しない。
+    vi.spyOn(EngineBinaryResolver.prototype, "resolveForSession").mockResolvedValue({
+      source: "unresolved",
+      generationKey: "mock",
+      envOverrides: {},
+      release() {},
+    });
+    const server = await startAnyProjectsServer({
+      port: 0,
+      dataDir,
+      scanThreadMarkersOnStartup: false,
+      spawnStagger: stagger,
+      evergreenAdapters: { env: { ...env, [key]: home, PATH: dir }, localDirs: [] },
+      engineSpecs: { [engine]: { engine, command: process.execPath, args: [script] } },
+    });
+    // fork した Worker の完了通知からテスト対象外の Coordinator ターンを起動しない。
+    server.inboxScheduler.setCanDispatchAutonomousTurn(() => false);
+    const { commandQueue: q, mainDb: db, sessionManager: manager } = server;
+    const ws = new WebSocket(server.wsUrl);
+    const frames: ServerFrame[] = [];
+    let usage: EngineUsageSnapshot | undefined;
+    ws.on("message", (data) => {
+      const f: ServerFrame = JSON.parse(data.toString());
+      frames.push(f);
+      if (f.t === "system" && f.event.type === "EngineUsageUpdated") usage = f.event.usage;
+    });
+    const pin = (projectId: string, id: string) =>
+      q.enqueueClientCommand(randomUUID(), {
+        type: "UpdateProjectSettings",
+        projectId,
+        engineAccountOverrides: { [engine]: id },
+      });
+    const prompt = (projectId: string, turnId: string, threadId = projectId) =>
+      q.enqueueClientCommand(randomUUID(), {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId,
+        userMessageId: randomUUID(),
+        text: "こんにちは",
+      });
+    const log = () =>
+      existsSync(calls)
+        ? readFileSync(calls, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line))
+        : [];
+    const request = async (kind: "select_account" | "delete_account", accountId: string) => {
+      const requestId = randomUUID();
+      ws.send(
+        JSON.stringify({ t: "engineAuth.request", requestId, action: { kind, engine, accountId } }),
+      );
+      return vi.waitUntil(
+        () => frames.find((f) => f.t === "engineAuth.result" && f.requestId === requestId),
+        5000,
+      );
+    };
+    const done = (...ids: string[]) =>
+      vi.waitFor(() => {
+        for (const id of ids) expect(q.getState().turns[id]?.status).toBe("completed");
+        expect(manager.hasActiveTurnForEngine(engine)).toBe(false);
+      }, 6000);
+    try {
+      await once(ws, "open");
+      for (const projectId of ["a", "b"])
+        await q.enqueueClientCommand(randomUUID(), {
+          type: "CreateProject",
+          projectId,
+          primaryThreadId: projectId,
+          name: projectId,
+          defaultCoordinatorEngine: engine,
+          defaultWorkerEngine: engine,
+        });
+      ws.send(JSON.stringify({ t: "subscribe", projectId: "a", liveThreads: [] }));
+      await vi.waitUntil(() => frames.some((f) => f.t === "snapshot"), 5000);
+      for (const [id, code] of [
+        [randomUUID(), "NOT_FOUND"],
+        ["bad", "INVALID_INPUT"],
+        [work, "ok"],
+      ] as const) {
+        ws.send(
+          JSON.stringify({
+            t: "command",
+            commandId: code,
+            payload: {
+              type: "UpdateProjectSettings",
+              projectId: "a",
+              engineAccountOverrides: { [engine]: id },
+            },
+          }),
+        );
+        const frame = await vi.waitUntil(
+          () =>
+            frames.find(
+              (f) => (f.t === "command.error" || f.t === "command.ack") && f.commandId === code,
+            ),
+          3000,
+        );
+        expect(frame).toMatchObject(
+          code === "ok" ? { t: "command.ack" } : { t: "command.error", code },
+        );
+      }
+      await pin("b", "default");
+      await Promise.all([prompt("a", "first"), prompt("b", "second")]);
+      await vi.waitFor(() => expect(log()).toHaveLength(2), 6000);
+      expect(log()).toEqual(
+        expect.arrayContaining([
+          ["session/new", path(work)],
+          ["session/new", home],
+        ]),
+      );
+      await pin("b", work);
+      expect(await request("delete_account", work)).toMatchObject({ failure: "engine_busy" });
+      writeFileSync(gate, "");
+      await done("first", "second");
+      expect(db.getLatestEngineSession("a")).toMatchObject({ accountId: work });
+      expect(db.getLatestEngineSession("b")).toMatchObject({ accountId: "default" });
+      await vi.waitFor(() => expect(manager.getActiveSessionGeneration("b")).toBeNull());
+      await vi.waitFor(() =>
+        expect(usage?.accounts?.[engine].accounts.find((a) => a.id === work)?.authState).toBe(
+          "authenticated",
+        ),
+      );
+      expect(usage?.auth?.[engine].state).not.toBe("authenticated");
+      const original = db.getActiveEngineSession("a");
+      expect(original).toMatchObject({ accountId: work });
+      // ホストを既定に戻し、さらに別アカウントへ切り替えても、同じ固定先の世代を再開する。
+      for (const accountId of ["default", host]) {
+        expect(await request("select_account", accountId)).toMatchObject({ ok: true });
+        expect(manager.getActiveSessionGeneration("a")).toBeNull();
+        expect(db.getActiveEngineSession("a")?.id).toBe(original?.id);
+        const turn = `resume-${accountId}`;
+        const before = log().length;
+        await prompt("a", turn);
+        await done(turn);
+        expect(log().slice(before)).toEqual([["session/load", path(work)]]);
+        expect(db.getActiveEngineSession("a")?.id).toBe(original?.id);
+      }
+      await pin("a", "default");
+      expect(manager.getActiveSessionGeneration("a")).toBeNull();
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "ForkThread", projectId: "a", sourceThreadId: "a", newThreadId: "fork" },
+      });
+      await prompt("a", "fork-turn", "fork");
+      await done("fork-turn");
+      expect(log().at(-1)).toEqual(["session/new", home]);
+      await prompt("a", "default");
+      await done("default");
+      expect(log().at(-1)).toEqual(["session/new", home]);
+      await pin("a", work);
+      await prompt("a", "again");
+      await done("again");
+      expect(log().at(-1)).toEqual(["session/new", path(work)]);
+      expect(manager.getActiveSessionGeneration("fork")).toBeNull();
+      await pin("b", "default");
+      await prompt("b", "other");
+      await done("other");
+      const other = manager.getActiveSessionGeneration("b");
+      expect(other).not.toBeNull();
+      expect(await request("delete_account", work)).toMatchObject({ ok: true });
+      expect(db.getLatestEngineSession("a")?.status).toBe("superseded");
+      expect(db.getLatestEngineSession("b")?.status).toBe("active");
+      expect(manager.getActiveSessionGeneration("b")).toBe(other);
+      expect(manager.getActiveSessionGeneration("a")).toBeNull();
+      await prompt("a", "fallback");
+      await done("fallback");
+      expect(log().at(-1)).toEqual(["session/new", path(host)]);
+      expect(q.getState().projects.a?.engineAccountOverrides?.[engine]).toBe(work);
+      await pin("a", host);
+      expect(await request("delete_account", host)).toMatchObject({ ok: true });
+      expect(db.getLatestEngineSession("a")?.status).toBe("superseded");
+      expect(db.getLatestEngineSession("b")?.status).toBe("active");
+      await prompt("b", "resume-after-delete");
+      await done("resume-after-delete");
+      expect(log().at(-1)).toEqual(["session/load", home]);
+    } finally {
+      writeFileSync(gate, "");
+      ws.close();
+      await server.shutdown();
+    }
+  },
+  30000,
 );

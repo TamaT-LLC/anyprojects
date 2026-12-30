@@ -18,7 +18,12 @@ import type {
   ToolFailureAttribution,
   Turn,
 } from "@anyprojects/contracts";
-import { CHAT_SCOPE, isHidden, isPermissionMode } from "@anyprojects/contracts";
+import {
+  CHAT_SCOPE,
+  isEngineAccountOverridesPatch,
+  isHidden,
+  isPermissionMode,
+} from "@anyprojects/contracts";
 import { ulid } from "ulid";
 import { AttachmentStore } from "../attachments.js";
 import { migrateChatThreads } from "../db/chat-migration.js";
@@ -759,11 +764,19 @@ export function normalizeClientCommand(
     }
 
     case "UpdateProjectSettings": {
+      if (
+        payload.engineAccountOverrides !== undefined &&
+        !isEngineAccountOverridesPatch(payload.engineAccountOverrides)
+      )
+        throw new CommandQueueError("INVALID_INPUT", "Invalid engineAccountOverrides");
       if (payload.permissionMode !== undefined && !isPermissionMode(payload.permissionMode)) {
         throw new CommandQueueError("INVALID_COMMAND", "Invalid project permission mode");
       }
       return {
         type: "UpdateProjectSettings",
+        ...(payload.engineAccountOverrides !== undefined
+          ? { engineAccountOverrides: payload.engineAccountOverrides }
+          : {}),
         ...(payload.permissionMode !== undefined ? { permissionMode: payload.permissionMode } : {}),
         projectId: payload.projectId,
         ...(payload.autoFailoverEnabled !== undefined
