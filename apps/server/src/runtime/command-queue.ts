@@ -7,6 +7,7 @@ import type {
   CreateProjectCommand,
   DomainEvent,
   Elicitation,
+  MoveChatCommand,
   OutboxEffect,
   PrivilegedCommandSummary,
   ProjectionOp,
@@ -27,6 +28,7 @@ import { normalizeBranchName } from "../git/worktree.js";
 import { HtmlArtifactStore } from "../html-artifacts.js";
 import {
   decide,
+  findPrimaryCoordinatorThread,
   getOrchestratorStateIndex,
   hasThreadStartedExecution,
   isTurnActive,
@@ -42,7 +44,14 @@ const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
 
+// ゲートウェイだけが生成する。クライアントの SendPrompt からは復元しない。
+export interface ChatHandoff {
+  readonly validate: () => void;
+  readonly move?: MoveChatCommand;
+}
+
 export interface EnqueueCommandInput {
+  readonly handoff?: ChatHandoff;
   readonly commandId?: string;
   readonly command: Command;
   readonly source: CommandSource;
@@ -258,6 +267,8 @@ export function normalizeClientCommand(
         ...(payload.effort ? { effort: payload.effort } : {}),
       };
     }
+    case "HandoffChatToCoordinator":
+      throw new CommandQueueError("INVALID_COMMAND", "Chat handoff requires gateway validation");
     case "MoveChat":
     case "TrashPastArenas":
     case "TrashArchivedWorkers":
@@ -1855,6 +1866,10 @@ export class CommandQueue {
     void exited.then(() => this.privilegedProcesses.delete(lock));
   }
 
+  hasPrivilegedLockForThread(threadId: string) {
+    return this.privilegedLocks(this.state).some((lock) => lock.threadId === threadId);
+  }
+
   private privilegedLocks(state: OrchestratorState) {
     return [...Object.values(state.privilegedCommands), ...this.privilegedProcesses];
   }
@@ -2261,6 +2276,7 @@ export class CommandQueue {
         };
       }
 
+      input.handoff?.validate();
       this.assertNoConflictingOperations(input.command, this.state);
 
       const ts = this.now();
@@ -2278,8 +2294,30 @@ export class CommandQueue {
               }
             : input.command;
 
+      const move = input.handoff?.move;
       const execute = () => {
-        const decision = decide(this.state, this.validatePrompt(decisionCommand), {
+        // MoveChat と SendPrompt の両方が保存できてから状態を公開する。
+        // 自律ターンの中断待ちや別クライアントとの競合でも、移動だけを残さない。
+        let base = this.state;
+        let moveEvents: readonly DomainEvent[] = [];
+        if (move) {
+          const moveId = `${commandId}:move`;
+          this.assertCommandIdAvailable(moveId, move);
+          this.assertNoConflictingOperations(move, base);
+          const moved = decide(base, move, { now: ts, commandId: moveId, nextId: this.nextId });
+          base = moved.nextState;
+          if (
+            decisionCommand.type !== "SendPrompt" ||
+            findPrimaryCoordinatorThread(base, decisionCommand.projectId)?.id !==
+              decisionCommand.threadId
+          )
+            throw new OrchestratorError("NOT_FOUND", "Coordinator not found");
+          const saved = this.commitDecisionWithHooks(moveId, move, moved, ts);
+          if (saved.duplicate)
+            throw new OrchestratorError("ALREADY_EXISTS", "Move command ID already used");
+          moveEvents = moved.events;
+        }
+        const decision = decide(base, this.validatePrompt(decisionCommand), {
           now: ts,
           commandId,
           nextId: this.nextId,
@@ -2294,11 +2332,14 @@ export class CommandQueue {
           ts,
           input.beforeCommitHook,
         );
-        return { decision, commitRes };
+        return {
+          decision: move ? { ...decision, events: [...moveEvents, ...decision.events] } : decision,
+          commitRes,
+        };
       };
       // 採番、イベント保存、スキーマと下書きの更新を同一トランザクションに閉じる。
       const { decision, commitRes } =
-        decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId
+        move || (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 
@@ -2407,12 +2448,21 @@ export class CommandQueue {
   enqueueClientCommand(
     commandId: string,
     payload: ClientCommandPayload,
-    beforeNormalize?: (state: OrchestratorState) => void,
+    beforeNormalize?: ((state: OrchestratorState) => void) | ChatHandoff,
     // ファイルシステムで検証した値だけを使い、クライアントの自己申告は受け取らない。
     checkoutIdentity?: string,
     additionalRepositories: NonNullable<CreateProjectCommand["additionalRepositories"]> = [],
     primaryKind: "git" | "folder" = "git",
   ): Promise<ExecutedCommandResult> {
+    if (typeof beforeNormalize === "object" && payload.type === "SendPrompt") {
+      const command = normalizeClientCommand(
+        payload,
+        this.state,
+        this.nextId,
+        this.getInflightMessagesForTurn,
+      );
+      return this.enqueue({ source: "external", commandId, command, handoff: beforeNormalize });
+    }
     const run = (): ExecutedCommandResult => {
       if (this.rejectingExternal) {
         throw new CommandQueueError(
@@ -2453,7 +2503,7 @@ export class CommandQueue {
           state: this.state,
         };
       }
-      if (beforeNormalize) {
+      if (typeof beforeNormalize === "function") {
         beforeNormalize(this.state);
       }
       const command = normalizeClientCommand(

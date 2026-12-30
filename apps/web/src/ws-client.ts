@@ -3333,6 +3333,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         (payload.type === "SendPrompt" ||
           payload.type === "ClearQueuedThreadPrompt" ||
           payload.type === "StartChat" ||
+          payload.type === "HandoffChatToCoordinator" ||
           payload.type === "ResolvePermission" ||
           payload.type === "BatchResolvePermissions" ||
           payload.type === "ResolveDecision" ||
@@ -3410,6 +3411,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         type:
           | "StartChat"
           | "MoveChat"
+          | "HandoffChatToCoordinator"
           | "ManageLibraryItem"
           | "TrashArchivedWorkers"
           | "TrashPastArenas";

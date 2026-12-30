@@ -13,6 +13,7 @@ import {
   type MobileHostStateSnapshot,
 } from "@anyprojects/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDemoWorkspace } from "../src/demo-workspace.js";
 import { createMobileShellRuntime, PAIRING_NO_ROUTES_ERROR } from "../src/main.js";
 import {
   createInMemorySecureStorageFallback,
@@ -22,6 +23,51 @@ import {
   createMockE2eeServerSocketFactory,
   createTestHostIdentity,
 } from "./server-crypto-helper.js";
+
+it.each(["new", "project"] as const)("デモの未所属 Chat から %s に引き継ぐ", async (kind) => {
+  const ws = createDemoWorkspace()();
+  const frames: ServerFrame[] = [];
+  ws.onmessage = (e) => frames.push(JSON.parse(e.data));
+  await Promise.resolve();
+  const send = async (frame: ClientFrame) => {
+    ws.send(JSON.stringify(frame));
+    await Promise.resolve();
+  };
+  await send({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
+  await send({
+    t: "command",
+    commandId: "start",
+    payload: { type: "StartChat", threadId: "source", userMessageId: "msg", text: "Shipping" },
+  });
+  const destination =
+    kind === "new"
+      ? { kind, projectId: "new", primaryThreadId: "coord", name: "Shipping" }
+      : { kind, projectId: "acme-shop" };
+  await send({
+    t: "command",
+    commandId: "handoff",
+    payload: {
+      type: "HandoffChatToCoordinator",
+      threadId: "source",
+      projectId: CHAT_SCOPE,
+      destination,
+    },
+  });
+  await send({ t: "subscribe", projectId: destination.projectId, liveThreads: [] });
+  expect(frames.at(-1)).toMatchObject({
+    t: "snapshot",
+    state: {
+      threads: { source: { projectId: destination.projectId } },
+      items: {
+        handoff: {
+          threadId: kind === "new" ? "coord" : "lead",
+          text: expect.stringContaining("User: Shipping"),
+        },
+      },
+    },
+  });
+  ws.close();
+});
 
 describe("mobile-shell runtime & MobilePlatformBridge", () => {
   const originalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;

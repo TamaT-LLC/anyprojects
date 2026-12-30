@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -16,16 +17,20 @@ import {
   type ArenaGroup,
   CHAT_SCOPE,
   type ClientCommandPayload,
+  chatHandoffPrompt,
   chatTitle,
   type DomainEvent,
   isClientFrameAllowedForAuthContext,
   isCommandAllowedForRemoteScope,
   type LibraryAction,
   LOCAL_AUTH_CONTEXT,
+  type RemoteScope,
+  type ServerFrame,
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WebSocket } from "ws";
 import { AttachmentStore } from "../src/attachments.js";
 import { EventSink, MainDb } from "../src/db/index.js";
 import { THREAD_COLUMNS_SQL } from "../src/db/schema.js";
@@ -41,6 +46,7 @@ import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
 import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { WsGateway } from "../src/ws/gateway.js";
 
 const dirs: string[] = [];
 const dbs: MainDb[] = [];
@@ -1390,4 +1396,306 @@ it("画像を検証し、非対応なら読み取り専用コピーを渡す", a
   expect(statSync(path).mode & 0o777).toBe(0o600);
   writeFileSync(path, Buffer.alloc(png.length));
   expect(() => store.read(item)).toThrow();
+});
+
+describe("Chat から Coordinator への引き継ぎ", () => {
+  const handoff = { ...move, type: "HandoffChatToCoordinator", turnId: "takeover" } as const;
+  function setup(scope: "local" | RemoteScope = "local", fallback = false) {
+    const ctx = open();
+    const { db, dir, queue } = ctx;
+    const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue });
+    const handler = vi.fn(scheduler.handleCoordinatorUserPrompt.bind(scheduler));
+    const gateway = new WsGateway({
+      epoch: "handoff",
+      port: 0,
+      mainDb: db,
+      commandQueue: queue,
+      dataDir: dir,
+      remoteAuthenticator: { authenticate: () => null, isDeviceActive: () => true },
+      ...(fallback ? {} : { coordinatorPrompt: handler }),
+    });
+    const frames: ServerFrame[] = [];
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (s: string) => frames.push(JSON.parse(s)),
+      close: vi.fn(),
+    });
+    const detach = gateway.attachExternalAuthenticatedClient(
+      socket as unknown as WebSocket,
+      scope === "local"
+        ? LOCAL_AUTH_CONTEXT
+        : { mode: "remote", scope, deviceId: "d", deviceName: "d" },
+      { deliveryTransport: scope === "local" ? "local" : "direct_remote" },
+    );
+    const request = async (payload: object, commandId: string = randomUUID()) => {
+      const start = frames.length;
+      socket.emit("message", Buffer.from(JSON.stringify({ t: "command", commandId, payload })));
+      return vi.waitFor(
+        () => {
+          const response = frames
+            .slice(start)
+            .find(
+              (f) =>
+                (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+            );
+          if (!response) throw new Error("応答なし");
+          return response;
+        },
+        { interval: 5 },
+      );
+    };
+    return {
+      ...ctx,
+      scheduler,
+      handler,
+      request,
+      close: () => {
+        detach();
+        scheduler.close();
+        return gateway.close();
+      },
+    };
+  }
+
+  it("所属後の発話と相対ファイル名だけを送り、同じ ID の再送でターンを重複させない", async () => {
+    const { db, dir, send, cancel, request, queue, handler, close } = setup("full");
+    try {
+      await send(create);
+      await send({ ...begin, projectId: "a", text: "共通のタイトル\n旧プロジェクトの発話" });
+      await cancel("a");
+      await send(release);
+      await send({
+        type: "SendPrompt",
+        projectId: CHAT_SCOPE,
+        threadId: "chat",
+        text: "最新の依頼",
+        userMessageId: "latest",
+      });
+      await cancel(CHAT_SCOPE);
+      await send(move);
+      const path = join(dir, "chats", "chat", "workspace");
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, "summary.md"), "内容は渡さない");
+      writeFileSync(join(path, ".private"), "secret");
+      symlinkSync(dir, join(path, "link"));
+      const payload = {
+        type: handoff.type,
+        projectId: "a",
+        threadId: "chat",
+        userMessageId: "handoff",
+      };
+      const ack = await request(payload, "replay");
+      expect(ack).toMatchObject({ t: "command.ack", ok: true });
+      expect(await request(payload, "replay")).toEqual(ack);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(queue.getActiveTurnForThread("main")?.triggerKind).toBe("user");
+      const messages = db.listMessagesForThread("main");
+      expect(messages).toHaveLength(1);
+      const text = messages[0]?.text;
+      expect(text).toContain("[Chat Handoff]");
+      expect(text).toContain("Chat workspace files (chats/chat/workspace): summary.md");
+      expect(text).toContain("User: 最新の依頼");
+      for (const value of [dir, "旧プロジェクトの発話", ".private", "link", "内容は渡さない"])
+        expect(text).not.toContain(value);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([true, false])(
+    "未所属から新規プロジェクトに移し primaryThreadId に送る（直接キュー %s）",
+    async (fallback) => {
+      const { db, queue, send, cancel, request, close } = setup("local", fallback);
+      try {
+        await send(begin);
+        await cancel(CHAT_SCOPE);
+        const payload = { ...handoff, destination: promote.destination };
+        const ack = await request(payload, "new");
+        expect(ack).toMatchObject({ t: "command.ack" });
+        expect(await request(payload, "new")).toEqual(ack);
+        expect(db.getCommandReceipt("new:move")?.commandType).toBe("MoveChat");
+        expect(queue.getState().threads.chat?.projectId).toBe("a");
+        expect(queue.getActiveTurnForThread("main")?.id).toBe("takeover");
+        expect(db.listMessagesForThread("main")).toHaveLength(1);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  it.each([false, true])("自律ターン中断後に再検証する（待機中の予約競合 %s）", async (race) => {
+    const { queue, send, cancel, request, close, scheduler, db } = setup();
+    try {
+      await send(create);
+      await send(begin);
+      await cancel(CHAT_SCOPE);
+      await queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SendPrompt",
+          projectId: "a",
+          threadId: "main",
+          triggerKind: "inbox",
+          turnId: "auto",
+          userMessageId: "auto-msg",
+          text: "autonomous",
+        },
+      });
+      if (race)
+        scheduler.setWaitForTurnSettled(async () => {
+          for (const userMessageId of ["other", "next"])
+            await send({
+              type: "SendPrompt",
+              projectId: "a",
+              threadId: "main",
+              userMessageId,
+              text: userMessageId,
+            });
+        });
+      const result = await request(handoff, "preempt");
+      expect(queue.getState().turns.auto?.status).toBe("interrupted");
+      if (race) {
+        expect(result).toMatchObject({ code: "ALREADY_EXISTS" });
+        expect(queue.getState().threads.chat?.projectId).toBe(CHAT_SCOPE);
+        expect(db.getCommandReceipt("preempt:move")).toBeNull();
+        expect(queue.getState().threads.main?.queuedPrompt?.text).toBe("next");
+      } else {
+        expect(result).toMatchObject({ t: "command.ack" });
+        expect(queue.getActiveTurnForThread("main")?.id).toBe("takeover");
+        expect(scheduler.consumePriorityDirective("takeover")).toBe(
+          RESPOND_TO_USER_FIRST_DIRECTIVE,
+        );
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("作業場所の親がシンボリックリンクならリンク先を一覧しない", async () => {
+    const { db, dir, send, cancel, request, close } = setup();
+    try {
+      await send(create);
+      await send(begin);
+      await cancel(CHAT_SCOPE);
+      mkdirSync(join(dir, "other", "chat", "workspace"), { recursive: true });
+      writeFileSync(join(dir, "other", "chat", "workspace", "private.txt"), "");
+      symlinkSync(join(dir, "other"), join(dir, "chats"));
+      expect(await request(handoff)).toMatchObject({ t: "command.ack" });
+      expect(db.listMessagesForThread("main")[0]?.text).not.toContain("private.txt");
+    } finally {
+      await close();
+    }
+  });
+
+  it("ユーザーターン中は予約し、満杯なら他の未所属 Chat を移動しない", async () => {
+    const { queue, send, cancel, request, close } = setup();
+    try {
+      await send(create);
+      await send({
+        type: "SendPrompt",
+        projectId: "a",
+        threadId: "main",
+        userMessageId: "busy",
+        text: "進行中",
+      });
+      await send(begin);
+      await cancel(CHAT_SCOPE);
+      expect(await request(handoff)).toMatchObject({ t: "command.ack" });
+      expect(queue.getState().threads.chat?.projectId).toBe("a");
+      expect(queue.getState().threads.main?.queuedPrompt?.text).toContain("日報");
+      await send({ ...begin, threadId: "other", turnId: "second", userMessageId: "second-msg" });
+      await cancel(CHAT_SCOPE, "other");
+      expect(await request({ ...handoff, threadId: "other", turnId: "other-turn" })).toMatchObject({
+        code: "ALREADY_EXISTS",
+      });
+      expect(queue.getState().threads.other?.projectId).toBe(CHAT_SCOPE);
+    } finally {
+      await close();
+    }
+  });
+
+  it("実行中、版競合、応答待ち、空の履歴を移動前に拒否する", async () => {
+    const { db, queue, send, cancel, request, close } = setup();
+    try {
+      await send(create);
+      await send(begin);
+      expect(await request(handoff)).toMatchObject({ code: "THREAD_BUSY" });
+      await cancel(CHAT_SCOPE);
+      expect(await request({ ...handoff, expectedRevision: 500 })).toMatchObject({
+        code: "VERSION_CONFLICT",
+      });
+      expect(await request({ ...handoff, destination: { kind: "unfiled" } })).toMatchObject({
+        code: "INVALID_COMMAND",
+      });
+      const sync = vi
+        .spyOn(queue, "hasPendingSyncElicitationForThread")
+        .mockImplementation((id) => id === "main");
+      expect(await request(handoff)).toMatchObject({ code: "THREAD_BUSY" });
+      sync.mockRestore();
+      db.writer.exec("UPDATE messages SET text='' WHERE thread_id='chat'");
+      expect(await request(handoff)).toMatchObject({ code: "INVALID_STATE" });
+      expect(queue.getState().threads.chat?.projectId).toBe(CHAT_SCOPE);
+    } finally {
+      await close();
+    }
+  });
+
+  it("送信保存の失敗なら新規作成・所属変更・副受付もロールバックする", async () => {
+    const { db, queue, send, cancel, request, close } = setup();
+    try {
+      await send(begin);
+      await cancel(CHAT_SCOPE);
+      db.writer.exec(
+        "CREATE TRIGGER fail_handoff BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'handoff failed'); END",
+      );
+      expect(
+        await request({ ...handoff, destination: promote.destination }, "rollback"),
+      ).toMatchObject({ t: "command.error" });
+      expect(db.getCommandReceipt("rollback:move")).toBeNull();
+      expect(queue.getState().projects.a).toBeUndefined();
+      expect(db.readOrchestratorState().threads.chat?.projectId).toBe(CHAT_SCOPE);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each(["supervisor", "view"])("%s からのコマンドを拒否する", async (scope) => {
+    const { request, close } = setup(scope as RemoteScope);
+    try {
+      expect(await request(handoff)).toMatchObject({ code: "REMOTE_SCOPE_FORBIDDEN" });
+    } finally {
+      await close();
+    }
+  });
+
+  it("長い会話は最初の依頼、添付名、末尾を UTF-16 境界で残す", async () => {
+    const { queue, db, send } = open();
+    await send(begin);
+    const chat = queue.getState().threads.chat;
+    const first = db.listMessagesForThread("chat")[0];
+    if (!chat || !first) throw new Error("Chat がありません");
+    const text = chatHandoffPrompt(chat, [
+      {
+        ...first,
+        attachments: [
+          {
+            name: "note.md",
+            id: "n",
+            kind: "file",
+            byteLength: 1,
+            sha256: "x",
+            mimeType: "text/plain",
+          },
+        ],
+      },
+      { ...first, role: "assistant", text: "🙂".repeat(15000) },
+      { ...first, role: "assistant", text: "最後の応答" },
+    ]);
+    expect(text).toContain("Attachments: note.md");
+    expect(text).toContain("conversation omitted");
+    expect(text).toContain("Assistant: 最後の応答");
+    expect(text?.length).toBeLessThan(20500);
+    expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
 });

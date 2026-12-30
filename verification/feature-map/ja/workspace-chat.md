@@ -50,6 +50,12 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 3. `[data-chat-item="true"]` を既存のプロジェクトにドロップする。再読み込みして選択と履歴を確認する。ローカルサーバーでは「受信トレイ → チャットファイル」に同じフォルダが表示されることを確認する。
 4. Bombadil は `exercisesUnfiledChat` と `exercisesAddChatToProject` で両方の操作を試す。`chatsAreUniqueAndSeparateFromWorkers` で重複と Worker 欄へのチャットの混入を検出する。
 
+## Coordinator への引き継ぎ
+
+1. プロジェクト内の Chat で `button[data-handoff-chat="true"]` を押す。確認なしで送信され、`main[data-thread-id]` が Coordinator に切り替わることを確認する。
+2. 未所属の Chat で同じボタンを押す。`[data-handoff-menu="true"]` は Escape または外側のクリックで閉じる。`button[data-handoff-target-project]` を押すと移動・送信・画面切替が一度に行われる。
+3. プロジェクトが0件でも `button[data-handoff-new-project="true"]` から Chat のタイトルで作成し、Coordinator を開ける。実行中のユーザーターンがあれば送信予約になり、予約済みなら未所属のままエラーが表示される。
+
 ## アーカイブとゴミ箱
 
 1. チャットまたはプロジェクトの操作を開く。名前変更では空白だけの名前を拒否し、日本語の名前は再接続後も残る。

@@ -1,6 +1,7 @@
 import {
   CHAT_SCOPE,
   type ClientFrame,
+  chatHandoffPrompt,
   normalizeWorktreeCopyPaths,
   type ServerFrame,
   type Thread,
@@ -299,6 +300,15 @@ export function createDemoWorkspace() {
     items: {},
     permissions: {},
   };
+  const extraProjects = new Map<string, WorkspaceProjectionSnapshot>();
+  function workspace(id: string) {
+    return id === CHAT_SCOPE ? chats : (extraProjects.get(id) ?? state);
+  }
+  function save(next: WorkspaceProjectionSnapshot) {
+    if (next.projectId === CHAT_SCOPE) chats = next;
+    else if (next.projectId === projectId) state = next;
+    else extraProjects.set(next.projectId, next);
+  }
   let seq = 0;
   const terminalSeqs = new Map(Object.keys(state.turns).map((id) => [id, 1]));
   return (): WebSocketLike => {
@@ -313,7 +323,7 @@ export function createDemoWorkspace() {
         t: "snapshot",
         epoch: "offline",
         seq: ++seq,
-        state: scope === CHAT_SCOPE ? chats : state,
+        state: { ...workspace(scope), projects: state.projects },
       });
     const socket: WebSocketLike & { readyState: number; readonly offlineDemo: true } = {
       offlineDemo: true,
@@ -331,7 +341,7 @@ export function createDemoWorkspace() {
         if (socket.readyState !== 1) return;
         const frame: ClientFrame = JSON.parse(data);
         if (frame.t === "subscribe") {
-          scope = frame.projectId === CHAT_SCOPE ? CHAT_SCOPE : projectId;
+          scope = workspace(frame.projectId).projectId;
           snapshot();
         } else if (frame.t === "requestDiff" && scope === projectId) {
           const cart = frame.threadId === "cart";
@@ -359,7 +369,8 @@ export function createDemoWorkspace() {
             },
           });
         } else if (frame.t === "command") {
-          const { commandId, payload: p } = frame;
+          const { commandId } = frame;
+          let p = frame.payload;
           const reject = () =>
             emit({
               t: "command.error",
@@ -368,6 +379,102 @@ export function createDemoWorkspace() {
               message: "Unavailable in the offline demo.",
             });
           const now = Date.now();
+          let targetScope = scope;
+          if (p.type === "HandoffChatToCoordinator") {
+            const current = workspace(scope);
+            const source = current.threads[p.threadId];
+            const dest = p.destination;
+            if (
+              source?.role !== "chat" ||
+              source.projectId !== p.projectId ||
+              (p.expectedRevision !== undefined && source.revision !== p.expectedRevision) ||
+              (scope === CHAT_SCOPE
+                ? !dest
+                : dest && (dest.kind !== "project" || dest.projectId !== scope))
+            )
+              return reject();
+            const ids = current.timeline[source.id] ?? [];
+            const text = chatHandoffPrompt(
+              source,
+              ids.map((id) => current.items[id]),
+            );
+            if (!text) return reject();
+            targetScope = dest?.projectId ?? scope;
+            if (dest?.kind === "new") {
+              const template = state.projects[projectId];
+              if (!template || state.projects[targetScope]) return reject();
+              const project = {
+                ...template,
+                id: targetScope,
+                name: dest.name,
+                createdAt: now,
+                updatedAt: now,
+              };
+              state = { ...state, projects: { ...state.projects, [targetScope]: project } };
+              const lead = thread(dest.primaryThreadId, "Coordinator", "coordinator", targetScope);
+              save({
+                ...demoConnection,
+                projectId: targetScope,
+                projects: state.projects,
+                threads: { [lead.id]: lead },
+                timeline: { [lead.id]: [] },
+                turns: {},
+                items: {},
+                permissions: {},
+                repositories: {},
+              });
+            }
+            const target = workspace(targetScope);
+            const lead = Object.values(target.threads).find((t) => t.role === "coordinator");
+            if (
+              !lead ||
+              target.projectId !== targetScope ||
+              lead.queuedPrompt ||
+              lead.status === "awaiting_permission"
+            )
+              return reject();
+            if (scope === CHAT_SCOPE) {
+              const threads = { ...chats.threads };
+              const timeline = { ...chats.timeline };
+              delete threads[source.id];
+              delete timeline[source.id];
+              const items = Object.values(chats.items).filter(
+                (item) => item.threadId === source.id,
+              );
+              const turns = Object.values(chats.turns).filter(
+                (turn) => turn.threadId === source.id,
+              );
+              save({
+                ...target,
+                threads: {
+                  ...target.threads,
+                  [source.id]: { ...source, projectId: targetScope, revision: source.revision + 1 },
+                },
+                timeline: { ...target.timeline, [source.id]: ids },
+                items: {
+                  ...target.items,
+                  ...Object.fromEntries(items.map((item) => [item.id, item])),
+                },
+                turns: {
+                  ...target.turns,
+                  ...Object.fromEntries(turns.map((turn) => [turn.id, turn])),
+                },
+              });
+              const remainingItems = { ...chats.items };
+              const remainingTurns = { ...chats.turns };
+              for (const item of items) delete remainingItems[item.id];
+              for (const turn of turns) delete remainingTurns[turn.id];
+              chats = { ...chats, threads, timeline, items: remainingItems, turns: remainingTurns };
+            }
+            p = {
+              type: "SendPrompt",
+              projectId: targetScope,
+              threadId: lead.id,
+              text,
+              userMessageId: p.userMessageId ?? commandId,
+              turnId: p.turnId ?? commandId,
+            };
+          }
           if (p.type === "ResolveDecision" || p.type === "ResolvePermission") {
             const permission = state.permissions.test,
               decision = state.decisions?.run,
@@ -462,7 +569,7 @@ export function createDemoWorkspace() {
               },
             };
           } else if (p.type === "ClearQueuedThreadPrompt") {
-            const current = scope === CHAT_SCOPE ? chats : state;
+            const current = workspace(targetScope);
             const target = current.threads[p.threadId];
             if (
               !target ||
@@ -474,10 +581,9 @@ export function createDemoWorkspace() {
               ...current,
               threads: { ...current.threads, [target.id]: { ...target, queuedPrompt: null } },
             };
-            if (scope === CHAT_SCOPE) chats = next;
-            else state = next;
+            save(next);
           } else if (p.type === "SendPrompt" || p.type === "StartChat") {
-            const current = scope === CHAT_SCOPE ? chats : state;
+            const current = workspace(targetScope);
             const { threadId, userMessageId: id, text } = p;
             const target =
               p.type === "StartChat"
@@ -504,8 +610,7 @@ export function createDemoWorkspace() {
                   ...current,
                   threads: { ...current.threads, [threadId]: { ...target, queuedPrompt } },
                 };
-                if (scope === CHAT_SCOPE) chats = next;
-                else state = next;
+                save(next);
                 emit({ t: "command.ack", commandId, seq: seq + 1, ok: true });
                 snapshot();
                 return;
@@ -539,11 +644,11 @@ export function createDemoWorkspace() {
                 },
               },
             };
-            if (scope === CHAT_SCOPE) chats = next;
-            else state = next;
+            save(next);
           } else return reject();
+          if (targetScope !== scope) snapshot();
           emit({ t: "command.ack", commandId, seq: seq + 1, ok: true });
-          snapshot();
+          if (targetScope === scope) snapshot();
         }
       },
     };

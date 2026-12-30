@@ -458,6 +458,13 @@ type PendingDraftSettlement =
       readonly submitted: string;
     }
   | {
+      readonly kind: "handoff";
+      readonly projectId: string;
+      readonly sourceThreadId: string;
+      readonly coordinatorThreadId?: string | null;
+      readonly followAtVersion: number;
+    }
+  | {
       readonly kind: "move";
       readonly projectId: string;
       readonly threadId: string;
@@ -734,6 +741,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
   );
   const [startingChat, setStartingChat] = createSignal(false);
   const [movingChat, setMovingChat] = createSignal(false);
+  const [handingOffChat, setHandingOffChat] = createSignal(false);
+  let failedHandoffId: string | undefined;
   const [chatOptions, setChatOptions] = createSignal<Record<string, SwitchEngineInput>>(
     initialSession.chatOptions ?? {},
   );
@@ -792,6 +801,21 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
             view?.focusThread(threadId);
           }
         });
+        return;
+      }
+      if (settlement.kind === "handoff") {
+        setHandingOffChat(false);
+        if (!ok) {
+          failedHandoffId = commandId;
+          return;
+        }
+        if (failedHandoffId && store.state.lastError?.commandId === failedHandoffId)
+          store.clearError();
+        failedHandoffId = undefined;
+        if (settlement.followAtVersion === store.getSelectionVersion()) {
+          view?.closePanels();
+          store.selectCoordinator(settlement.projectId, settlement.coordinatorThreadId);
+        }
         return;
       }
       if (settlement.kind === "move") {
@@ -1158,6 +1182,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     appliedScopeLanding = false;
     setStartingChat(false);
     setMovingChat(false);
+    setHandingOffChat(false);
+    failedHandoffId = undefined;
 
     view?.resetForHostSwitch();
     workerDrafts[1]({});
@@ -1167,6 +1193,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       if (
         settlement.kind === "chat" ||
         settlement.kind === "move" ||
+        settlement.kind === "handoff" ||
         settlement.kind === "feedback"
       ) {
         pendingDraftSettlements.delete(cmdId);
@@ -2341,6 +2368,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       setStartingChat,
       movingChat,
       setMovingChat,
+      handingOffChat,
+      setHandingOffChat,
       creatingProject,
       setCreatingProject,
       startingComparison,

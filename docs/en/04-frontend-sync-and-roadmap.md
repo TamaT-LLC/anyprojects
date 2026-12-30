@@ -35,6 +35,8 @@ The single iframe in `ap-chat-stage` becomes full screen at widths below 1060 px
 
 - Initially subscribe to `@chats` and display a draft. `StartChat` takes first body, ID, and engine settings. Start unfiled when `projectId` is absent or `null`. Keep the draft until success notification.
 - `MoveChat` takes source, conversation ID, optional `expectedRevision` and `destination`. Destinations are unfiled (`unfiled`), existing (`project`) or new (`new`). Creation and moves require local or remote `full` access.
+- `HandoffChatToCoordinator` is available locally and to remote devices with `full` access. In a project, one click sends the conversation to its primary Coordinator. For an unfiled Chat, selecting a project or creating one from the Chat title saves the move and the prompt together. A full queue or a pending approval or synchronous question leaves the Chat in place.
+- The prompt includes user and assistant messages from `chatContextStart`, attachment names and up to 20 relative workspace entries. Long transcripts keep the opening request and recent messages. An idle Coordinator starts immediately. A user turn uses the single **Send Next** slot. The scheduler interrupts or defers autonomous work. On success, the client selects the target Coordinator unless the user has navigated elsewhere. Replaying the same `commandId` returns the original receipt.
 - Invalidate both delta caches and synchronize both sets of subscribers to current snapshots. Use global `threadSummaries` in the sidebar and subscribed threads only for bodies. Include parent paths `localChatsPath` and `localProjectsPath` only locally.
 
 #### Sidebar and restoration

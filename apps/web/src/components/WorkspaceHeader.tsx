@@ -1,6 +1,13 @@
-import type { SharedContextSection, Thread } from "@anyprojects/contracts";
+import {
+  type HandoffChatToCoordinatorCommand,
+  isHidden,
+  type Project,
+  type SharedContextSection,
+  type Thread,
+} from "@anyprojects/contracts";
 import {
   ArrowLeft,
+  ArrowRightFromLine,
   Blocks,
   Command,
   FolderInput,
@@ -8,9 +15,11 @@ import {
   Inbox,
   PanelLeft,
   PanelRight,
+  Plus,
   Target,
 } from "lucide";
 import { batch, createSignal, For, onCleanup, Show, useContext } from "solid-js";
+import { ulid } from "ulid";
 import type { EngineUsageFooterSummary } from "../engine-usage.js";
 import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
@@ -105,7 +114,7 @@ export function createWorkspacePanels() {
   };
 }
 
-type Action = { label: string; run: () => void };
+type Action = { label: string; run: () => void; disabled?: boolean };
 export function CommandPaletteDialog(props: { actions: Action[]; close: () => void }) {
   const [query, setQuery] = createSignal("");
   const matches = () =>
@@ -124,7 +133,7 @@ export function CommandPaletteDialog(props: { actions: Action[]; close: () => vo
           onInput={(e) => setQuery(e.currentTarget.value)}
           onKeyDown={(e) => {
             const first = matches()[0];
-            if (first && e.key === "Enter" && !e.isComposing) {
+            if (first && !first.disabled && e.key === "Enter" && !e.isComposing) {
               e.preventDefault();
               choose(first);
             }
@@ -132,7 +141,12 @@ export function CommandPaletteDialog(props: { actions: Action[]; close: () => vo
         />
         <For each={matches()}>
           {(a) => (
-            <Button variant="ghost" class="justify-start" onClick={() => choose(a)}>
+            <Button
+              variant="ghost"
+              class="justify-start"
+              disabled={a.disabled}
+              onClick={() => choose(a)}
+            >
               {a.label}
             </Button>
           )}
@@ -152,6 +166,12 @@ export function WorkspaceHeader(props: {
   onExitSpace: () => void;
   canEdit: boolean;
   movingChat: boolean;
+  handingOffChat: boolean;
+  canHandoffChat: boolean;
+  projects: readonly Project[];
+  onHandoffChat:
+    | ((destination?: HandoffChatToCoordinatorCommand["destination"]) => void)
+    | undefined;
   onNewChat: () => void;
   onMoveChat: (() => void) | undefined;
   otherUnread?: boolean;
@@ -179,11 +199,57 @@ export function WorkspaceHeader(props: {
   const [palette, setPalette] = createSignal(false);
   const count = () => props.blockingAttention || (props.advisoryAttention ?? props.attention);
   let view: HTMLDetailsElement | undefined;
+  let picker: HTMLDivElement | undefined;
+  let trigger: HTMLButtonElement | undefined;
+  const [pickerChat, setPickerChat] = createSignal<string>();
+  const handoffBlocked = () => {
+    if (!props.connected) return tr("Connect to hand off this chat.");
+    if (props.movingChat) return tr("Moving…");
+    if (props.handingOffChat) return tr("Handing off…");
+    if (chatMoveBlockedReason(props.thread?.status))
+      return tr("Finish this chat and resolve pending requests before handing it off.");
+    if (props.projectName !== undefined) {
+      if (props.coordinator?.queuedPrompt) return tr("Coordinator already has a queued message.");
+      if (
+        !props.coordinator ||
+        props.coordinator.status === "awaiting_permission" ||
+        props.coordinator.status === "archived"
+      )
+        return tr("Coordinator is unavailable or waiting for approval.");
+    }
+    return props.canHandoffChat
+      ? undefined
+      : tr("Send a message in this chat before handing it off to Coordinator.");
+  };
+  const pickerOpen = () =>
+    !!pickerChat() &&
+    pickerChat() === props.thread?.id &&
+    props.projectName === undefined &&
+    !handoffBlocked();
+  const handoff = (destination?: HandoffChatToCoordinatorCommand["destination"]) => {
+    if (handoffBlocked()) return;
+    if (!destination && props.projectName === undefined) {
+      setPickerChat(pickerOpen() ? undefined : props.thread?.id);
+      return;
+    }
+    setPickerChat(undefined);
+    if (destination) props.onHandoffChat?.(destination);
+    else props.onHandoffChat?.();
+  };
   const dismissView = (e: PointerEvent) => {
+    if (pickerOpen() && picker && !e.composedPath().includes(picker)) setPickerChat(undefined);
     if (view?.open && !e.composedPath().includes(view)) view.open = false;
   };
   const escapeView = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || !view?.open) return;
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) return;
+    if (pickerOpen()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setPickerChat(undefined);
+      trigger?.focus();
+      return;
+    }
+    if (!view?.open) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     view.open = false;
@@ -239,6 +305,12 @@ export function WorkspaceHeader(props: {
     }
     if (props.projectName && !inSpace())
       items.push({ label: tr("Open Space"), run: props.onFocusInSpace });
+    if (!inSpace() && props.canEdit && chat() && props.onHandoffChat)
+      items.push({
+        label: tr("Hand off to Coordinator"),
+        run: () => handoff(),
+        disabled: !!handoffBlocked(),
+      });
     if (props.canEdit) items.push({ label: tr("New chat"), run: props.onNewChat });
     return items;
   };
@@ -502,6 +574,7 @@ export function WorkspaceHeader(props: {
               disabled={
                 !props.connected ||
                 props.movingChat ||
+                props.handingOffChat ||
                 !!chatMoveBlockedReason(props.thread?.status)
               }
               onClick={() => props.onMoveChat?.()}
@@ -514,6 +587,65 @@ export function WorkspaceHeader(props: {
               <Icon name={FolderInput} size={16} />
               <span>{props.projectName ? tr("Move") : tr("Add to project")}</span>
             </button>
+          </Show>
+          <Show when={props.canEdit && chat() && props.onHandoffChat}>
+            <div class="relative" ref={picker}>
+              <Button
+                ref={trigger}
+                size="sm"
+                variant="ghost"
+                class="ap-shortcut"
+                data-handoff-chat="true"
+                title={handoffBlocked() ?? tr("Hand off to Coordinator")}
+                aria-label={tr("Hand off to Coordinator")}
+                aria-expanded={props.projectName === undefined ? pickerOpen() : undefined}
+                disabled={!!handoffBlocked()}
+                onClick={() => handoff()}
+              >
+                <Icon name={ArrowRightFromLine} size={16} />
+                <span>{props.handingOffChat ? tr("Handing off…") : tr("Hand off")}</span>
+              </Button>
+              <Show when={pickerOpen()}>
+                <div class="absolute top-full -right-12 z-50 mt-2 w-60" data-handoff-menu="true">
+                  <Card padding="sm">
+                    <div class="flex flex-col gap-1 max-h-64 overflow-y-auto">
+                      <For each={props.projects.filter((project) => !isHidden(project))}>
+                        {(project) => (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            class="justify-start"
+                            data-handoff-target-project={project.id}
+                            onClick={() => handoff({ kind: "project", projectId: project.id })}
+                          >
+                            <span class="truncate">{project.name}</span>
+                          </Button>
+                        )}
+                      </For>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        data-handoff-new-project="true"
+                        aria-label={tr("Create project & hand off")}
+                        title={tr("Create project & hand off")}
+                        onClick={() =>
+                          handoff({
+                            kind: "new",
+                            projectId: ulid(),
+                            primaryThreadId: ulid(),
+                            name: props.thread?.title.trim() || tr("New project"),
+                          })
+                        }
+                      >
+                        <Icon name={Plus} size={15} />
+                        {tr("New project")}
+                      </Button>
+                    </div>
+                  </Card>
+                </div>
+              </Show>
+            </div>
           </Show>
           <button
             type="button"

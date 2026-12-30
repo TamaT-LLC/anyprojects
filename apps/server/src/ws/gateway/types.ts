@@ -1,7 +1,11 @@
 import type { MainDb } from "../../db/main-db.js";
 import type { ReviewGuideService } from "../../review-guide/service.js";
 import type { AntigravityMcpProfileService } from "../../runtime/antigravity-mcp-profile.js";
-import type { CommandQueue, ExecutedCommandResult } from "../../runtime/command-queue.js";
+import type {
+  ChatHandoff,
+  CommandQueue,
+  ExecutedCommandResult,
+} from "../../runtime/command-queue.js";
 import type { MediaGatewayBackend } from "../media-ticket.js";
 import type { NativeDirectoryPicker } from "../native-directory-picker.js";
 import type { RemoteAuthenticator } from "../remote-auth.js";
@@ -44,6 +48,7 @@ export type CreatePullRequestHandler = (
 export type CoordinatorPromptHandler = (
   commandId: string,
   payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
+  handoff?: ChatHandoff,
 ) => Promise<ExecutedCommandResult>;
 
 export type StartArenaHandler = (

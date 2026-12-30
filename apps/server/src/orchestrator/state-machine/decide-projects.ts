@@ -406,14 +406,19 @@ export function decideLibraryChange(
   return finalizeDecision(state, events, outboxEffects);
 }
 
-function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
+export function assertChatFinished(state: OrchestratorState, chat: Thread): void {
   const index = getStateIndex(state);
   if (isThreadUnfinished(state, index, chat))
     throw new OrchestratorError(
       "THREAD_BUSY",
       "Finish the turn and resolve pending requests before moving this chat.",
     );
+}
+
+function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
+  assertChatFinished(state, chat);
   if (chat.projectId === CHAT_SCOPE) return;
+  const index = getStateIndex(state);
   const projectThreadIds = index.threadIdsByProject.get(chat.projectId);
   if (!projectThreadIds) return;
   for (const tid of projectThreadIds) {

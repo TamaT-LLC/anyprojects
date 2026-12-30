@@ -87,7 +87,8 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     result.command.type === "TrashPastArenas" ||
     result.command.type === "TrashArchivedWorkers" ||
     result.command.type === "ManageLibraryItem" ||
-    result.command.type === "MoveChat"
+    result.command.type === "MoveChat" ||
+    (result.command.type === "SendPrompt" && result.events.some((e) => e.eventType === "ChatMoved"))
   ) {
     broadcastLocks(gateway);
     refreshLibrary(gateway, result);

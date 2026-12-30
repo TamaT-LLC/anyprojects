@@ -160,6 +160,7 @@ export { OrchestratorError, type OrchestratorErrorCode } from "./errors.js";
 export { isWorkerThreadAdopted } from "./state-machine/adoption.js";
 export { applyEventToState } from "./state-machine/apply-events.js";
 export { parseTriageVerdict } from "./state-machine/decide-inbox.js";
+export { assertChatFinished } from "./state-machine/decide-projects.js";
 export {
   ALLOWED_TURN_TRANSITIONS,
   buildNormalizedSpawnIntentKey,
@@ -169,6 +170,7 @@ export {
   countRunningWorkers,
   createEmptySharedContextState,
   effectiveCircuitState,
+  findPrimaryCoordinatorThread,
   folderWriterBusy,
   getEngineCircuitStatus,
   hasActiveWriterOnFolder,
