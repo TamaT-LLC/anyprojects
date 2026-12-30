@@ -29,8 +29,10 @@ import { E2eeCompanionGateway } from "../src/remote/e2ee-gateway.js";
 import { MdnsAdvertiser } from "../src/remote/mdns.js";
 import { DevicePairingService } from "../src/remote/pairing.js";
 import {
+  DEFAULT_OFFICIAL_PUSH_RELAY_URL,
   PushNotificationDispatcher,
   type PushRelayPayload,
+  resolveCliPushRelayUrl,
 } from "../src/remote/push-dispatcher.js";
 import { TailscaleService } from "../src/remote/tailscale.js";
 import { CaffeinateService } from "../src/runtime/caffeinate.js";
@@ -115,6 +117,78 @@ function connectLocalWs(url: string) {
     },
   };
 }
+
+describe("CLI の Push Relay 設定", () => {
+  it("環境変数が未設定なら公式の中継先を使う", () => {
+    expect(DEFAULT_OFFICIAL_PUSH_RELAY_URL).toBe(
+      "https://anyprojects-push-relay.take-tennis-8227.workers.dev",
+    );
+    expect(resolveCliPushRelayUrl({})).toBe(DEFAULT_OFFICIAL_PUSH_RELAY_URL);
+  });
+
+  it("独自の中継先は前後の空白だけを取り除く", () => {
+    const url = "https://relay.example.com/v1/push";
+    expect(resolveCliPushRelayUrl({ ANYPROJECTS_PUSH_RELAY_URL: `  ${url}  ` })).toBe(url);
+  });
+
+  it.each(["", "  ", "off", "none", "false", "0", " OFF ", "None", "FaLsE"])(
+    "設定値 %j で中継を無効化する",
+    (raw) => {
+      expect(resolveCliPushRelayUrl({ ANYPROJECTS_PUSH_RELAY_URL: raw })).toBe("");
+    },
+  );
+
+  it.each([
+    { name: "CLI 既定", options: { relayUrl: resolveCliPushRelayUrl({}) }, sends: true },
+    {
+      name: "CLI 無効化",
+      options: { relayUrl: resolveCliPushRelayUrl({ ANYPROJECTS_PUSH_RELAY_URL: "off" }) },
+      sends: false,
+    },
+    { name: "直接呼び出しで設定省略", options: {}, sends: false },
+  ])("$name の場合の送信先を確認する", async ({ options, sends }) => {
+    vi.stubEnv("ANYPROJECTS_PUSH_RELAY_URL", undefined);
+    const hub = new DesktopNotificationHub();
+    const fetchFn = vi.fn(async () => new Response("{}"));
+    const dispatcher = new PushNotificationDispatcher({
+      hostId: "host-cli",
+      notificationHub: hub,
+      listActiveSubscriptions: () => [
+        {
+          deviceId: "device-cli",
+          platform: "ios",
+          pushToken: "tok-cli",
+          privacyMode: "redacted",
+          filter: DEFAULT_PUSH_SUBSCRIPTION_FILTER,
+          appVersion: null,
+          relayUrl: null,
+          updatedAt: 1,
+          routeHintKeyHex: null,
+        },
+      ],
+      deleteSubscription: () => undefined,
+      isDeviceForeground: () => false,
+      getActiveRoutes: () => [],
+      ...options,
+      fetchFn,
+    });
+    try {
+      hub.publish({ kind: "worker_finished", projectId: "proj-1", title: "T", body: "B" });
+      await dispatcher.flush();
+      if (sends) {
+        expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+          `${DEFAULT_OFFICIAL_PUSH_RELAY_URL}/v1/push`,
+          expect.objectContaining({ method: "POST" }),
+        );
+      } else {
+        expect(fetchFn).not.toHaveBeenCalled();
+      }
+    } finally {
+      dispatcher.close();
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe("Phase 6 PushNotificationDispatcher, DaemonLifecycle notifications, and server wiring", () => {
   it("dispatches filtered push notifications, redacts private payloads, encrypts route hints, suppresses foreground, and prunes 410", async () => {
