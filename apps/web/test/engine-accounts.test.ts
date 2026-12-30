@@ -75,27 +75,36 @@ render(()=><ProjectEngineAccounts project={{id:"p",engineAccountOverrides:{codex
 const rows=settings.querySelectorAll("section[data-project-engine-accounts=true] select[data-project-engine-account]");
 if(Array.from(rows,el=>el.dataset.projectEngineAccount).join()!=="claude,codex,grok")throw Error("providers");
 const select=rows[1];
+const clearPin=()=>settings.querySelector("button[data-clear-project-engine-account=codex]");
 const chosen=()=>select.selectedOptions[0]?.textContent;
 const choose=value=>{
   select.value=value;
   select.dispatchEvent(new Event("change",{bubbles:true}));
 };
-if(select.value!=="work"||chosen()!=="固定中のアカウント")throw Error("loading "+chosen());
+if(select.value!=="work"||chosen()!=="固定中のアカウント"||clearPin())throw Error("loading "+chosen());
 setAccounts(usage.accounts);
-if(select.value!=="work"||chosen()!=="W".repeat(48))throw Error("loaded "+chosen());
+if(select.value!=="work"||chosen()!=="W".repeat(48)||clearPin())throw Error("loaded "+chosen());
 if(!select.options[0].textContent.includes("W".repeat(48))||select.options.length!==3)throw Error("host");
 choose("default");
 if(select.value!=="default"||chosen()!=="既定")throw Error("default "+chosen());
 choose("work");
 setAccounts({codex:{activeAccountId:"default",accounts:[usage.accounts.codex.accounts[0]]}});
 if(select.value!=="work"||!chosen()?.includes("未登録")||!select.getAttribute("aria-describedby"))throw Error("deleted "+chosen());
+if(clearPin()?.textContent!=="固定を解除"||clearPin().type!=="button"||clearPin().dataset.size!=="sm")throw Error("clear button");
+if(settings.scrollWidth>settings.clientWidth)throw Error("warning overflow");
+setEditable(false);
+if(!clearPin().disabled||!select.disabled)throw Error("disabled");
+clearPin().click();
+choose("default");
+if(changes.length!==2||select.value!=="work")throw Error("read only");
+setEditable(true);
+clearPin().click();
+if(clearPin()||select.hasAttribute("aria-describedby")||select.value!==""||!chosen()?.includes("（既定）"))throw Error("one click");
+choose("default");
 choose("");
 if(select.value!==""||!chosen()?.includes("（既定）")||select.options.length!==2)throw Error("clear "+chosen());
-setEditable(false);
-if(!select.disabled)throw Error("disabled");
-choose("default");
-if(changes.length!==3||changes.some(input=>input.targetProjectId!=="p")||
-  JSON.stringify(changes.map(input=>input.engineAccountOverrides))!==JSON.stringify([{codex:"default"},{codex:"work"},{codex:null}]))throw Error("patch");
+if(changes.some(input=>input.targetProjectId!=="p")||
+  JSON.stringify(changes.map(input=>input.engineAccountOverrides))!==JSON.stringify([{codex:"default"},{codex:"work"},{codex:null},{codex:"default"},{codex:null}]))throw Error("patch");
 if(settings.scrollWidth>settings.clientWidth)throw Error("settings overflow");
 parent.document.body.dataset.result=encodeURIComponent(JSON.stringify(calls));
 }catch(e){parent.document.body.dataset.failure=String(e)}

@@ -580,6 +580,13 @@ export function ProjectEngineAccounts(props: {
               : tr("Follow host active account");
           };
           const pin = () => props.project.engineAccountOverrides?.[engine] ?? "";
+          const updatePin = (next: string) => {
+            if (props.canEditProjectSettings && next !== pin())
+              props.onUpdateProjectSettings({
+                targetProjectId: props.project.id,
+                engineAccountOverrides: { [engine]: next || null },
+              });
+          };
           const missing = () =>
             pin() !== "" &&
             pin() !== "default" &&
@@ -599,11 +606,7 @@ export function ProjectEngineAccounts(props: {
                 onChange={(event) => {
                   const next = event.currentTarget.value;
                   event.currentTarget.value = pin();
-                  if (props.canEditProjectSettings && next !== pin())
-                    props.onUpdateProjectSettings({
-                      targetProjectId: props.project.id,
-                      engineAccountOverrides: { [engine]: next || null },
-                    });
+                  updatePin(next);
                 }}
               >
                 <option value="">{followLabel()}</option>
@@ -618,10 +621,26 @@ export function ProjectEngineAccounts(props: {
                 </Show>
               </Select>
               <Show when={missing()}>
-                <Notice id={`${id}-hint`} tone={group() ? "caution" : "info"}>
-                  {group()
-                    ? tr("Choose another account or follow the host to clear this pin.")
-                    : tr("Loading accounts…")}
+                <Notice
+                  tone={group() ? "caution" : "info"}
+                  class="flex flex-wrap items-center gap-2"
+                >
+                  <span id={`${id}-hint`}>
+                    {group()
+                      ? tr("Choose another account or clear the pin to follow the host.")
+                      : tr("Loading accounts…")}
+                  </span>
+                  <Show when={group()}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-clear-project-engine-account={engine}
+                      disabled={!props.canEditProjectSettings}
+                      onClick={() => updatePin("")}
+                    >
+                      {tr("Clear pin")}
+                    </Button>
+                  </Show>
                 </Notice>
               </Show>
             </div>

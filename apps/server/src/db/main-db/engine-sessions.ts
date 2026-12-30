@@ -74,11 +74,29 @@ export function createEngineSession(db: DbConnection, input: EngineSessionRow): 
   };
 }
 
-// ホストの使用アカウントを変更した後は、再起動時の load と高速 fork も旧世代を使えない。
-export function supersedeEngineProfile(db: DbConnection, engine: EngineId): void {
+// ホスト切替時は、実際の起動先とプロジェクトの固定先が一致する世代だけを残す。
+export function supersedeUnpinnedEngineSessions(db: DbConnection, engine: EngineId): void {
   db.prepareWrite(
-    "UPDATE engine_sessions SET status = 'superseded' WHERE engine = ? AND status = 'active'",
+    `UPDATE engine_sessions SET status = 'superseded'
+     WHERE engine = ? AND status = 'active' AND NOT EXISTS (
+       SELECT 1 FROM threads t JOIN projects p ON p.id = t.project_id
+       WHERE t.id = engine_sessions.thread_id
+         AND json_valid(p.engine_account_overrides_json)
+         AND json_extract(p.engine_account_overrides_json, '$.' || engine_sessions.engine)
+             = engine_sessions.account_id
+     )`,
   ).run(engine);
+}
+
+export function supersedeDeletedAccountSessions(
+  db: DbConnection,
+  engine: EngineId,
+  accountId: string,
+): void {
+  db.prepareWrite(
+    `UPDATE engine_sessions SET status = 'superseded'
+     WHERE engine = ? AND account_id = ? AND status = 'active'`,
+  ).run(engine, accountId);
 }
 
 export function supersedeActiveEngineSessions(

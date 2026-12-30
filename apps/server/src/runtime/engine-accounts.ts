@@ -117,7 +117,7 @@ export class EngineAccountService {
   private readonly states = new Map<string, EngineAuthState>();
   constructor(
     private readonly dataDir: string,
-    private readonly retireInactive?: (engine: EngineId, id: string) => Promise<void>,
+    private readonly retireAccount?: (engine: EngineId, id: string) => Promise<void>,
   ) {
     this.file = join(dataDir, "engine-accounts.json");
     this.registry = readRegistry(this.file);
@@ -317,9 +317,9 @@ export class EngineAccountService {
       if (kind === "create_account")
         this.linkCustomizations(engine, env, this.directory(engine, id));
       if (switched) await beforeSwitch();
-      else if (kind === "delete_account") await this.retireInactive?.(engine, id);
       if (activeAccountId !== "default" && switched) this.directory(engine, activeAccountId);
       if (kind === "delete_account") {
+        await this.retireAccount?.(engine, id);
         await beforeDelete?.(id);
         const source = this.directory(engine, id);
         const target = `${source}.${randomUUID()}`;

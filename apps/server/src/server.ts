@@ -637,7 +637,8 @@ export async function startAnyProjectsServer(
         const isEngineBusy = (engine: EngineId): boolean =>
           sessionManagerRef?.hasActiveTurnForEngine(engine) ?? false;
         const accounts = new EngineAccountService(canonicalDataDir, async (engine, accountId) => {
-          await sessionManagerRef?.retireInactiveAccount(engine, accountId);
+          await sessionManagerRef?.retireAccount(engine, accountId);
+          mainDb.supersedeDeletedAccountSessions(engine, accountId);
         });
         for (const engine of ALL_ENGINE_IDS) await accounts.prepare(engine);
         const catalog = createModelCatalog(undefined, {
@@ -1250,7 +1251,7 @@ export async function startAnyProjectsServer(
             db: mainDb,
             tracker: engineAuth,
             beforeSwitch(engine) {
-              mainDb.supersedeEngineProfile(engine);
+              mainDb.supersedeUnpinnedEngineSessions(engine);
               engineAuth.remember(engine);
             },
             accountsUpdated(engine, switched) {

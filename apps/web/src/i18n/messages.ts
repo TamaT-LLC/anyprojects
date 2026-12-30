@@ -1866,8 +1866,9 @@ export const en = {
   "Follow host active ({p0})": "Follow host active ({p0})",
   "Unavailable account (using host active)": "Unavailable account (using host active)",
   "Pinned account": "Pinned account",
-  "Choose another account or follow the host to clear this pin.":
-    "Choose another account or follow the host to clear this pin.",
+  "Choose another account or clear the pin to follow the host.":
+    "Choose another account or clear the pin to follow the host.",
+  "Clear pin": "Clear pin",
   "Loading accounts…": "Loading accounts…",
   "Account name": "Account name",
   "Remove {p0} and delete its profile files on this host?":
@@ -4675,8 +4676,9 @@ export const ja = {
   "Follow host active ({p0})": "ホストの選択中に従う（{p0}）",
   "Unavailable account (using host active)": "未登録アカウント（ホストの設定を使用）",
   "Pinned account": "固定中のアカウント",
-  "Choose another account or follow the host to clear this pin.":
-    "別のアカウントを選ぶか、ホストの設定に従うと固定を解除できます。",
+  "Choose another account or clear the pin to follow the host.":
+    "別のアカウントを選ぶか、固定を解除してホストの設定に従ってください。",
+  "Clear pin": "固定を解除",
   "Loading accounts…": "アカウントを読み込み中…",
   "Account name": "アカウント名",
   "Remove {p0} and delete its profile files on this host?":

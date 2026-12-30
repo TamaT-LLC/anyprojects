@@ -870,7 +870,7 @@ it.each([
   ["codex", "CODEX_HOME"],
   ["grok", "GROK_HOME"],
 ] as const)(
-  "%s の並行プロジェクトで認証、再開、高速 fork、削除時の代替先を分離する",
+  "%s の並行プロジェクトで認証と高速 fork を分離し、ホスト切替後も固定先を再開し、削除時はホストに従う",
   async (engine, key) => {
     const dataDir = join(dir, "data");
     mkdirSync(dataDir);
@@ -955,14 +955,10 @@ it.each([
             .split("\n")
             .map((line) => JSON.parse(line))
         : [];
-    const remove = async () => {
+    const request = async (kind: "select_account" | "delete_account", accountId: string) => {
       const requestId = randomUUID();
       ws.send(
-        JSON.stringify({
-          t: "engineAuth.request",
-          requestId,
-          action: { kind: "delete_account", engine, accountId: work },
-        }),
+        JSON.stringify({ t: "engineAuth.request", requestId, action: { kind, engine, accountId } }),
       );
       return vi.waitUntil(
         () => frames.find((f) => f.t === "engineAuth.result" && f.requestId === requestId),
@@ -1024,7 +1020,7 @@ it.each([
         ]),
       );
       await pin("b", work);
-      expect(await remove()).toMatchObject({ failure: "engine_busy" });
+      expect(await request("delete_account", work)).toMatchObject({ failure: "engine_busy" });
       writeFileSync(gate, "");
       await done("first", "second");
       expect(db.getLatestEngineSession("a")).toMatchObject({ accountId: work });
@@ -1036,10 +1032,20 @@ it.each([
         ),
       );
       expect(usage?.auth?.[engine].state).not.toBe("authenticated");
-      await manager.recycleIdleSessions(engine);
-      await prompt("a", "same");
-      await done("same");
-      expect(log().at(-1)).toEqual(["session/load", path(work)]);
+      const original = db.getActiveEngineSession("a");
+      expect(original).toMatchObject({ accountId: work });
+      // ホストを既定に戻し、さらに別アカウントへ切り替えても、同じ固定先の世代を再開する。
+      for (const accountId of ["default", host]) {
+        expect(await request("select_account", accountId)).toMatchObject({ ok: true });
+        expect(manager.getActiveSessionGeneration("a")).toBeNull();
+        expect(db.getActiveEngineSession("a")?.id).toBe(original?.id);
+        const turn = `resume-${accountId}`;
+        const before = log().length;
+        await prompt("a", turn);
+        await done(turn);
+        expect(log().slice(before)).toEqual([["session/load", path(work)]]);
+        expect(db.getActiveEngineSession("a")?.id).toBe(original?.id);
+      }
       await pin("a", "default");
       expect(manager.getActiveSessionGeneration("a")).toBeNull();
       await q.enqueue({
@@ -1062,13 +1068,22 @@ it.each([
       await done("other");
       const other = manager.getActiveSessionGeneration("b");
       expect(other).not.toBeNull();
-      expect(await remove()).toMatchObject({ ok: true });
+      expect(await request("delete_account", work)).toMatchObject({ ok: true });
+      expect(db.getLatestEngineSession("a")?.status).toBe("superseded");
+      expect(db.getLatestEngineSession("b")?.status).toBe("active");
       expect(manager.getActiveSessionGeneration("b")).toBe(other);
       expect(manager.getActiveSessionGeneration("a")).toBeNull();
       await prompt("a", "fallback");
       await done("fallback");
       expect(log().at(-1)).toEqual(["session/new", path(host)]);
       expect(q.getState().projects.a?.engineAccountOverrides?.[engine]).toBe(work);
+      await pin("a", host);
+      expect(await request("delete_account", host)).toMatchObject({ ok: true });
+      expect(db.getLatestEngineSession("a")?.status).toBe("superseded");
+      expect(db.getLatestEngineSession("b")?.status).toBe("active");
+      await prompt("b", "resume-after-delete");
+      await done("resume-after-delete");
+      expect(log().at(-1)).toEqual(["session/load", home]);
     } finally {
       writeFileSync(gate, "");
       ws.close();

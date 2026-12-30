@@ -791,7 +791,7 @@ export class SessionManager {
   }
 
   // EngineLoginService がエンジンを排他中に、削除対象に固定したプロセスだけを終了する。
-  async retireInactiveAccount(engine: EngineId, accountId: string): Promise<void> {
+  async retireAccount(engine: EngineId, accountId: string): Promise<void> {
     if (!this.runtime.authChanges.has(engine)) throw new Error("Account change lock required");
     const disposals = [];
     for (const [threadId, handle] of this.sessions) {

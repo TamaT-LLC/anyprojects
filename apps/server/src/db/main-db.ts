@@ -448,8 +448,12 @@ export class MainDb {
     return sessions.createEngineSession(this.db, input);
   }
 
-  supersedeEngineProfile(engine: EngineId): void {
-    sessions.supersedeEngineProfile(this.db, engine);
+  supersedeUnpinnedEngineSessions(engine: EngineId): void {
+    sessions.supersedeUnpinnedEngineSessions(this.db, engine);
+  }
+
+  supersedeDeletedAccountSessions(engine: EngineId, accountId: string): void {
+    sessions.supersedeDeletedAccountSessions(this.db, engine, accountId);
   }
 
   supersedeActiveEngineSessions(
