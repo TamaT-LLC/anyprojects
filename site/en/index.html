@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AnyProjects · A local AI dev team that learns and proves its work</title>
-<meta name="description" content="Run the Claude Code, Codex, Gemini and Grok plans you already have as one team. The Coordinator directs parallel work and cross-vendor audits, then delivers code that has passed 4 layers of verification. Free and open source (MIT).">
+<meta name="description" content="Run the Claude Code, Codex, Gemini and Grok plans you already have as one team. The Coordinator directs parallel work and delivers code checked by a 4-layer verification harness and a cross-vendor audit. Free and open source (MIT).">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#090d14">
 <meta property="og:type" content="website">
@@ -67,7 +67,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">$0 EXTRA API MARKUP</span></p>
 <h1>Beyond parallel agent tabs.<br><span>A team that learns and proves its work.</span></h1>
 <p class="lead">One local control plane for the <b>Claude Code, Codex, Gemini and Grok</b> plans you already pay for.</p>
-<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, and only code that clears the <b>4-layer verification harness</b> and a <b>cross-vendor audit</b> reaches you.</p>
+<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, then delivers code checked by the <b>4‑layer verification harness</b> and a <b>cross‑vendor audit</b>.</p>
 <div class="cta">
 <a class="button primary" href="#download"><span>Download free (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button" href="https://github.com/TamaT-LLC/anyprojects">View on GitHub (MIT)</a>
@@ -132,15 +132,15 @@
 </div>
 <div class="captions">
 <div class="caption team">
-<p>Brief the <b>Coordinator</b> once. Agents from four vendors build in separate Worktrees and audit each other’s diffs. Failures go back for repair, and only passing diffs are merged.</p>
+<p>Brief the <b>Coordinator</b> once. Agents from four vendors build in separate Worktrees and, by default, audit each other’s diffs. Failures go back for repair, and passing diffs are merged.</p>
 <ol class="steps"><li>Request</li><li>Parallel build</li><li>Cross-vendor audit</li><li>Auto send-back</li><li>Merge</li></ol>
 </div>
 <div class="caption learn">
-<p>Traps found during the work arrive as proposals. Accept one and it stays in <b>Shared Context</b>. On the next turn, every agent receives only what changed.</p>
+<p>Traps found during the work arrive as suggested rules. Accept one and it stays in <b>Shared Context</b>. On the next turn, every agent receives just the diff.</p>
 <ol class="steps"><li>Trap found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Diff synced to every agent</li></ol>
 </div>
 <div class="caption prove">
-<p>A merged diff passes through four layers, each a different kind of verification. Defects are stopped in red and repaired. Only what clears every layer comes back green.</p>
+<p>A merged diff passes through the verification layers set up in your repository, up to four. Defects are stopped in red and repaired. Once it clears every layer, it comes back green.</p>
 <ol class="steps"><li>Patch enters</li><li>Bug blocked</li><li>Repaired</li><li>All 4 layers cleared</li></ol>
 </div>
 <button class="pause" type="button" hidden><span>Pause</span><span hidden>Play</span></button>
@@ -344,10 +344,10 @@
 </svg>
 <h3>Next generation: AnyProjects <small>Autonomous team × auto‑learning × 4‑layer verification</small></h3>
 <dl>
-<div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>You talk to <b>one Coordinator</b>. A different vendor’s agent always audits the work, and failures go back automatically until it passes (up to 3 times).</span></dd></div>
+<div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>You talk to <b>one Coordinator</b>. By default, a different vendor’s agent audits the work independently, and failures go back automatically until it passes (up to 3 times).</span></dd></div>
 <div><dt>Screen</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>A <b>simple Lean UI</b> you can’t get lost in. All you watch is one chat window and the Attention tray.</span></dd></div>
 <div><dt>Memory</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Gets smarter with use.</b> Shared Context builds up automatically, and past results recommend the right agent for each job.</span></dd></div>
-<div><dt>Quality</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>The <b>4-layer harness</b> backs quality with machine checks and math, well past unit tests.</span></dd></div>
+<div><dt>Quality</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>The <b>verification layers in your repository (up to 4)</b> go well past unit tests, with machine checks and math.</span></dd></div>
 <div><dt>Safety and continuity</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Safe without YOLO mode.</b> Safe dev commands run automatically, and outside requests are isolated as <code>untrusted</code>. Hit a usage limit and another agent can take over.</span></dd></div>
 </dl>
 </section>
@@ -361,7 +361,7 @@
 <div class="pair">
 <section class="card">
 <h3>Memory that grows<small>Automatic Shared Context curation</small></h3>
-<p>Four tiers, Goal, Architecture, Decisions and Discoveries, keep your project’s ground rules. Traps and design decisions arrive as proposals, and whatever you accept is synced to every agent on its next turn. The same mistake doesn’t happen twice.</p>
+<p>Four tiers of memory keep your project’s ground rules. Changes to Goal, Architecture and Decisions sync to every agent on its next turn. The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Traps and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">Interactive sample</p>
 <ul class="tiers">
@@ -421,7 +421,7 @@
 <div class="wrap">
 <div class="heading">
 <h2>“Tests passed” (it’s actually broken) doesn’t get past 4 layers of machine and math checks.</h2>
-<p>Unit tests only find the failures their author thought of. Four different kinds of verification stack up to stop an agent’s wrong assumptions as well.</p>
+<p>Unit tests only find the failures their author thought of. Four different kinds of verification stack up to find the bugs an agent’s wrong assumptions leave behind.</p>
 </div>
 <fieldset class="viewer layers" id="layers" aria-label="Exploded view of the 4-layer verification harness. Pick a layer to change the explanation">
 <input type="radio" name="layer" id="layer-depgraph" value="0" checked>
@@ -479,7 +479,7 @@
 <div class="bento">
 <div class="column">
 <section class="card arena">
-<h3>Enforced cross-vendor audit &amp; <code>/fork</code> Compare Arena</h3>
+<h3>Cross-vendor audit &amp; <code>/fork</code> Compare Arena</h3>
 <p>Branch agents from 2 to 4 vendors off the same Git checkpoint at once, compare live previews and diffs, and adopt the best one. File conflicts between uncommitted edits are caught in the background before you merge.</p>
 <div class="demo" data-demo="arena">
 <p class="sample">Interactive sample</p>
@@ -586,7 +586,7 @@
 </details>
 <details>
 <summary>How is this different from other multi-agent GUIs, such as Worktree launchers?</summary>
-<p>Lining up agents is the same. What happens next is different. The Coordinator has another vendor’s agent audit the work and handles the send-backs, keeps the traps it finds in Shared Context, and checks well past unit tests with 4 layers of verification. What’s left for you is deciding the plan and adopting the result.</p>
+<p>Lining up agents is the same. What happens next is different. By default, the Coordinator has another vendor’s agent audit the work and handles the send-backs. It keeps the traps it finds in Shared Context, and checks well past unit tests with the verification layers in your repository (up to 4). What’s left for you is deciding the plan and adopting the result.</p>
 </details>
 <details>
 <summary>Are my source code or credentials sent to an external server?</summary>

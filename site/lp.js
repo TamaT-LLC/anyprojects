@@ -129,16 +129,17 @@ function setUpMemory(demo) {
       show(learned);
       show(proposals, proposals[0]);
       say("wait");
-      return;
+    } else {
+      if (answer === "accept") {
+        learned[index].hidden = false;
+        // 同じ動きを続けて再生できるよう、いったん外した状態を反映してから付け直す。
+        void demo.offsetWidth;
+        demo.dataset.synced = "";
+      }
+      show(proposals, proposals[index + 1]);
+      say(answer);
     }
-    if (answer === "accept") {
-      learned[index].hidden = false;
-      // 同じ動きを続けて再生できるよう、いったん外した状態を反映してから付け直す。
-      void demo.offsetWidth;
-      demo.dataset.synced = "";
-    }
-    show(proposals, proposals[index + 1]);
-    say(answer);
+    // 押したボタンは隠れるため、次に押せるボタンへフォーカスを移す。
     find("[data-proposal]:not([hidden]) button", demo).focus({ preventScroll: true });
   });
 }

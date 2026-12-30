@@ -2260,12 +2260,14 @@ footer {
     inset: 4.6rem 1.25rem auto auto;
     display: none;
     width: min(18rem, 100vw - 2.5rem);
+    max-height: calc(100dvh - 5.4rem);
     padding: 1rem 1.3rem;
     border: 1px solid #a9ccff4d;
     border-radius: 14px;
     background: #0f1828;
     box-shadow: 0 24px 60px #000a;
     font-size: 0.98rem;
+    overflow-y: auto;
   }
   .menu:popover-open {
     display: block;

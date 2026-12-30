@@ -35,6 +35,69 @@ test("コミット済みのバンドルは site/src と three から作り直し
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
 });
 
+test("描画の予約は、描画の途中で頼まれても 1 つに保つ", async () => {
+  const code = await bundleScene("site/src/stage.js");
+  const { createLoop } = await import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const queue = new Map();
+  let id = 0;
+  globalThis.requestAnimationFrame = (callback) => {
+    id += 1;
+    queue.set(id, callback);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (key) => queue.delete(key);
+  /** 予約された分だけを、同じ時刻でまとめて呼ぶ。 */
+  const paint = (now = performance.now()) => {
+    const callbacks = [...queue.values()];
+    queue.clear();
+    for (const callback of callbacks) callback(now);
+  };
+
+  let ready = true;
+  let asking = true;
+  let moving = true;
+  const steps = [];
+  const loop = createLoop(
+    () => ready,
+    (dt) => {
+      steps.push(dt);
+      if (asking) loop.request();
+      return moving;
+    },
+  );
+  loop.request();
+  loop.request();
+  assert.equal(queue.size, 1);
+  for (let frame = 1; frame <= 10; frame += 1) {
+    paint();
+    assert.equal(queue.size, 1);
+    assert.equal(steps.length, frame);
+  }
+
+  // 動きが終わっていても、途中で頼まれた 1 枚は描く。頼まれなければ止まる。
+  moving = false;
+  paint();
+  assert.equal(queue.size, 1);
+  asking = false;
+  paint();
+  assert.equal(queue.size, 0);
+
+  // フレームの時刻が頼んだ時刻より前でも、長く止まったあとでも、一度に進める時間を限る。
+  loop.request();
+  paint(performance.now() - 8);
+  assert.equal(steps.at(-1), 0);
+  loop.request();
+  paint(performance.now() + 5000);
+  assert.equal(steps.at(-1), 0.05);
+
+  loop.request();
+  loop.halt();
+  assert.equal(queue.size, 0);
+  ready = false;
+  loop.request();
+  assert.equal(queue.size, 0);
+});
+
 test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
   for (const page of landings) {
     const html = read(page);

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AnyProjects · 育ち・証明するローカル AI 開発チーム</title>
-<meta name="description" content="手元で契約中の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。Coordinator が並列実装と異社AI監査を進め、4層の検証を通ったコードを届けます。無料・MIT オープンソース。">
+<meta name="description" content="手元で契約中の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。Coordinator が並列実装を進め、4層検証ハーネスと異社AIクロス監査で確かめたコードを届けます。無料・MIT オープンソース。">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#090d14">
 <meta property="og:type" content="website">
@@ -67,7 +67,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">追加API従量課金 ¥0</span></p>
 <h1>ただAIを並べる<wbr>時代から、<br><span>育ち・証明する<wbr>開発チームへ。</span></h1>
 <p class="lead">手元で契約中の <b>Claude Code・Codex・Gemini・Grok</b> をそのまま束ねるローカル開発基盤。</p>
-<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、<b>4層検証ハーネス</b>と<b>異社AIクロス監査</b>を通ったコードだけが届きます。</p>
+<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、<b>4層検証ハーネス</b>と<b><span class="keep">異社AI</span>クロス監査</b>で確かめたコードを届けます。</p>
 <div class="cta">
 <a class="button primary" href="#download"><span>無料ダウンロード (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button" href="https://github.com/TamaT-LLC/anyprojects">GitHub で見る (MIT)</a>
@@ -132,15 +132,15 @@
 </div>
 <div class="captions">
 <div class="caption team">
-<p>指示は <b>Coordinator</b> に1回だけ。4社のAIが別々の Worktree で実装し、別の会社のAIが差分を監査します。不合格なら修正へ戻し、合格した差分だけを合流します。</p>
+<p>指示は <b>Coordinator</b> に1回だけ。4社のAIが別々の Worktree で実装し、既定で別の会社のAIが差分を監査します。不合格なら修正へ戻し、合格した差分を合流します。</p>
 <ol class="steps"><li>依頼</li><li>並列実装</li><li>異社AI監査</li><li>自動差し戻し</li><li>合流</li></ol>
 </div>
 <div class="caption learn">
-<p>作業中に見つかった罠は提案として届き、採用すると <b>Shared Context</b> に残ります。変わった部分だけが、次のターンで全AIに届きます。</p>
+<p>作業中に見つかった罠は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで差分だけが全AIに届きます。</p>
 <ol class="steps"><li>罠を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ差分同期</li></ol>
 </div>
 <div class="caption prove">
-<p>合流した差分は、性質の違う4枚の検証レイヤーを順に通ります。不具合があれば赤で止めて直し、すべて通ったものだけが緑になって戻ります。</p>
+<p>合流した差分は、リポジトリに導入した検証層（最大4層）を順に通ります。不具合があれば赤で止めて直し、すべて通ると緑になって戻ります。</p>
 <ol class="steps"><li>パッチ投入</li><li>バグを遮断</li><li>修復</li><li>4層を通過</li></ol>
 </div>
 <button class="pause" type="button" hidden><span>一時停止</span><span hidden>再生</span></button>
@@ -171,7 +171,7 @@
 </div>
 <div class="captions">
 <p class="caption" data-scene="ask">頼むのは <b>Coordinator</b> に1行だけ。実装も監査も差し戻しも裏で進み、その進行は入力欄の上の<b>細いバー1行</b>にまとまります。</p>
-<p class="caption" data-scene="learn">パネルが開くのは、必要なときだけ。見つけた罠はルールの提案として届き、<b>採用</b>すると Shared Context に残って、全AIが守ります。</p>
+<p class="caption" data-scene="learn">パネルが開くのは、必要なときだけ。見つけた罠はルールの提案として届き、<b>採用</b>すると Shared Context に残り、全AIの前提になります。</p>
 <p class="caption" data-scene="verify">並ぶのは結果だけ。別の会社のAIによる監査と4層の検証に<b>合格したかどうか</b>が、ログを読まなくてもひと目でわかります。</p>
 <p class="caption" data-scene="approve">「要対応」に数字が付くのは、あなたの番になったときだけ。差分を見て<b>承認</b>すれば依頼は完了し、進行のバーも消えます。</p>
 </div>
@@ -344,10 +344,10 @@
 </svg>
 <h3>次世代：AnyProjects <small>自律チーム × 自動学習 × 4層検証</small></h3>
 <dl>
-<div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>窓口は <b>Coordinator 1人</b>。異社AIが必ずクロス監査し、合格まで自動で差し戻す（最大3回）。</span></dd></div>
+<div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>窓口は <b>Coordinator 1人</b>。既定で<span class="keep">異社AIが</span>独立クロス監査し、合格まで自動で差し戻す（最大3回）。</span></dd></div>
 <div><dt>画面</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>迷わない<b>シンプルな Lean UI</b>。見るのは、1つのチャット窓口と「要対応」トレイだけ。</span></dd></div>
 <div><dt>記憶</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>使うほど賢くなる</b>。Shared Context に自動で蓄積し、実績から適材適所のAI配分を推薦。</span></dd></div>
-<div><dt>品質</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>4層検証ハーネス</b>で、単体テストの先まで機械と数学で品質を保証。</span></dd></div>
+<div><dt>品質</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>リポジトリの<wbr><span class="keep"><b>検証層（最大4層）</b>で、</span><wbr>単体テストの先まで機械と数学で検査。</span></dd></div>
 <div><dt>安全と継続</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>非YOLOの安全境界</b>。安全な開発コマンドは自動で許可し、外部からの依頼は <code>untrusted</code> として隔離。利用枠に達したら別のAIへ引き継げる。</span></dd></div>
 </dl>
 </section>
@@ -361,7 +361,7 @@
 <div class="pair">
 <section class="card">
 <h3>記憶が育つ<small>Shared Context の自動キュレーション</small></h3>
-<p>Goal・Architecture・Decisions・Discoveries の4階層で、プロジェクトの前提を持ち続けます。見つかった罠や設計判断は提案として届き、採用した分は次のターンで全AIに差分同期。同じミスを二度繰り返しません。</p>
+<p>プロジェクトの前提を、4階層の記憶で持ち続けます。Goal・Architecture・Decisions の変更は次のターンで全AIに差分同期。増えていく Discoveries は必要なときだけ読み出し、コンテキスト枠を圧迫しません。見つかった罠や設計判断は提案として届き、採用すれば同じミスの繰り返しを防げます。</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">操作できるサンプル</p>
 <ul class="tiers">
@@ -421,7 +421,7 @@
 <div class="wrap">
 <div class="heading">
 <h2>「テスト通りました<wbr><span class="keep">（実は壊れている）」を</span><wbr>通さない、<wbr>4層の機械・数学ガード。</h2>
-<p>単体テストが見つけるのは、書いた人が思いついた失敗だけです。性質の違う4つの検証を重ね、AIの思い込みごと止めます。</p>
+<p>単体テストが見つけるのは、書いた人が思いついた失敗だけです。性質の違う4つの検証を重ね、AIの思い込みから生まれた不具合まで探します。</p>
 </div>
 <fieldset class="viewer layers" id="layers" aria-label="4層検証ハーネスの分解図。層を選ぶと説明が切り替わります">
 <input type="radio" name="layer" id="layer-depgraph" value="0" checked>
@@ -479,7 +479,7 @@
 <div class="bento">
 <div class="column">
 <section class="card arena">
-<h3>異社AI強制クロス監査 &amp; <code>/fork</code> Compare Arena</h3>
+<h3>異社AIクロス監査 &amp; <code>/fork</code> Compare Arena</h3>
 <p>同じ Git チェックポイントから2〜4社のAIを同時に分岐し、ライブプレビューと差分を見比べて採用できます。未コミットの編集どうしのファイル衝突も、マージ前に裏で検知します。</p>
 <div class="demo" data-demo="arena">
 <p class="sample">操作できるサンプル</p>
@@ -586,7 +586,7 @@
 </details>
 <details>
 <summary>他のマルチエージェントGUI（Worktree ランチャー等）と何が違いますか？</summary>
-<p>AIを並べるところまでは同じで、違うのはその後です。Coordinator が別の会社のAIに監査を任せて差し戻しまで進め、見つかった罠を Shared Context に残し、4層の検証で単体テストの先まで確かめます。あなたに残るのは、計画を決めることと、最後に採用することです。</p>
+<p>AIを並べるところまでは同じで、違うのはその後です。Coordinator が既定で別の会社のAIに監査を任せて差し戻しまで進め、見つかった罠を Shared Context に残し、リポジトリの検証層（最大4層）で単体テストの先まで確かめます。あなたに残るのは、計画を決めることと、最後に採用することです。</p>
 </details>
 <details>
 <summary>ソースコードや認証情報は外部サーバーに送信されませんか？</summary>

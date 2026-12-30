@@ -22,6 +22,41 @@ export function follow(state, goal, stiffness, dt) {
   return Math.abs(goal - value) + Math.abs(state.speed) * 0.2;
 }
 
+/**
+ * 次のフレームで draw を呼び、true が返る間は続ける。
+ * draw の中で request を呼ばれても描画が二重に走らないよう、予約は常に 1 つまでにする。
+ *
+ * @param {() => boolean} ready 描いてよい状態なら true を返す
+ * @param {(dt: number) => boolean} draw
+ */
+export function createLoop(ready, draw) {
+  let frame = 0;
+  let last = 0;
+
+  function reserve() {
+    if (!frame && ready()) frame = requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    frame = 0;
+    // フレームの時刻は request を呼んだ時刻より前になることがある。
+    const dt = clamp((now - last) / 1000, 0, 0.05);
+    last = now;
+    if (draw(dt)) reserve();
+  }
+
+  return {
+    request() {
+      if (!frame) last = performance.now();
+      reserve();
+    },
+    halt() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    },
+  };
+}
+
 function createRenderer(canvas) {
   const attributes = {
     alpha: true,
@@ -69,26 +104,15 @@ export function createStage(host, { still, update, onPoint }) {
   const point = new Vector3();
   const right = new Vector3();
 
-  let frame = 0;
-  let last = 0;
   let near = false;
   let playing = !still;
   let failed = false;
   let placed = false;
 
-  const available = () => near && !document.hidden && !failed && size.width > 0;
-
-  function request() {
-    if (!frame && available()) {
-      last = performance.now();
-      frame = requestAnimationFrame(tick);
-    }
-  }
-
-  function halt() {
-    cancelAnimationFrame(frame);
-    frame = 0;
-  }
+  const { request, halt } = createLoop(
+    () => near && !document.hidden && !failed && size.width > 0,
+    draw,
+  );
 
   function moveCamera(dt) {
     let rest = 0;
@@ -185,21 +209,17 @@ export function createStage(host, { still, update, onPoint }) {
     },
   };
 
-  function tick(now) {
-    frame = 0;
-    const dt = Math.min((now - last) / 1000, 0.05);
-    last = now;
+  /** 1 フレームを描く。動きが残っていれば true を返す。 */
+  function draw(dt) {
     const { rest, yaw } = moveCamera(dt);
     stage.yaw = yaw;
     const busy = update(dt, playing);
     renderer.render(scene, camera);
     // シェーダーを用意できなかったときは、描画の中で fail が呼ばれている。
-    if (failed) return;
+    if (failed) return false;
     placeLabels();
     host.dataset.live = "true";
-    if (available() && (playing || drag.active || busy || rest > 0.002)) {
-      frame = requestAnimationFrame(tick);
-    }
+    return playing || drag.active || busy || rest > 0.002;
   }
 
   /** 静止画に戻す。ラベルも CSS で決めた位置に戻す。 */

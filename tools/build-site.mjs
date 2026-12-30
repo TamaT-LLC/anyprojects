@@ -28,10 +28,10 @@ const trimShaders = {
   },
 };
 
-export async function bundleScene() {
+export async function bundleScene(path = entry) {
   const { outputFiles } = await build({
     absWorkingDir: root,
-    entryPoints: [entry],
+    entryPoints: [path],
     bundle: true,
     format: "esm",
     minify: true,
