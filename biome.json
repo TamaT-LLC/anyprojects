@@ -17,7 +17,8 @@
       "!apps/mobile/dist",
       "!apps/*/dist",
       "!packages/*/dist",
-      "!services/*/dist"
+      "!services/*/dist",
+      "!site/dist"
     ]
   },
   "css": {

@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { posix, resolve } from "node:path";
+import test from "node:test";
+import { bundlePath, bundleScene } from "./build-site.mjs";
+
+const root = resolve(import.meta.dirname, "..");
+const read = (path) => readFileSync(resolve(root, "site", path), "utf8");
+const landings = ["index.html", "en/index.html"];
+const pages = [
+  ...landings,
+  "support/index.html",
+  "privacy/index.html",
+  "en/support/index.html",
+  "en/privacy/index.html",
+];
+
+/** 開始タグを [要素名, 属性] にする。属性値を二重引用符で囲んだ手書きの HTML だけを対象にする。 */
+const tags = (html) =>
+  [...html.matchAll(/<([a-z][\w-]*)((?:\s+[\w:-]+(?:="[^"]*")?)*)\s*\/?>/gi)].map(
+    ([, name, attributes]) => [
+      name,
+      Object.fromEntries(
+        [...attributes.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)].map(([, key, value = ""]) => [
+          key,
+          value,
+        ]),
+      ),
+    ],
+  );
+const idsIn = (page) => new Set(tags(read(page)).map(([, { id }]) => id));
+
+test("コミット済みのバンドルは site/src と three から作り直したものと一致する", async () => {
+  const committed = readFileSync(bundlePath, "utf8");
+  assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
+});
+
+/** 予約の番号が first から始まる環境で、描画の予約が常に 1 つまでであることを確かめる。 */
+async function keepsOneFrame(first) {
+  const code = await bundleScene("site/src/stage.js");
+  const { createLoop } = await import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const queue = new Map();
+  globalThis.requestAnimationFrame = (callback) => {
+    let id = first;
+    while (queue.has(id)) id += 1;
+    queue.set(id, callback);
+    return id;
+  };
+  // ブラウザは番号を数に直して受け取るため、null は 0 とみなされる。
+  globalThis.cancelAnimationFrame = (id) => queue.delete(Number(id));
+  /** 予約された分だけを、同じ時刻でまとめて呼ぶ。 */
+  const paint = (now = performance.now()) => {
+    const callbacks = [...queue.values()];
+    queue.clear();
+    for (const callback of callbacks) callback(now);
+  };
+
+  let ready = true;
+  let asking = true;
+  let moving = true;
+  const steps = [];
+  const loop = createLoop(
+    () => ready,
+    (dt) => {
+      steps.push(dt);
+      if (asking) loop.request();
+      return moving;
+    },
+  );
+  loop.request();
+  loop.request();
+  assert.equal(queue.size, 1);
+  for (let frame = 1; frame <= 10; frame += 1) {
+    paint();
+    assert.equal(queue.size, 1);
+    assert.equal(steps.length, frame);
+  }
+
+  // 動きが終わっていても、途中で頼まれた 1 枚は描く。頼まれなければ止まる。
+  moving = false;
+  paint();
+  assert.equal(queue.size, 1);
+  asking = false;
+  paint();
+  assert.equal(queue.size, 0);
+
+  // フレームの時刻が頼んだ時刻より前でも、長く止まったあとでも、一度に進める時間を限る。
+  loop.request();
+  paint(performance.now() - 8);
+  assert.equal(steps.at(-1), 0);
+  loop.request();
+  paint(performance.now() + 5000);
+  assert.equal(steps.at(-1), 0.05);
+
+  loop.request();
+  loop.halt();
+  assert.equal(queue.size, 0);
+  // 予約がないときに止めても、ほかの場所の予約は取り消さない。
+  globalThis.requestAnimationFrame(() => {});
+  loop.halt();
+  assert.equal(queue.size, 1);
+  queue.clear();
+
+  // 止めたあとも、頼めばまた予約する。描けない状態なら予約しない。
+  loop.request();
+  assert.equal(queue.size, 1);
+  loop.halt();
+  ready = false;
+  loop.request();
+  assert.equal(queue.size, 0);
+}
+
+test("描画の予約は、描画の途中で頼まれても 1 つに保つ", () => keepsOneFrame(1));
+
+test("描画の予約は、番号が 0 の環境でも 1 つに保つ", () => keepsOneFrame(0));
+
+test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
+  for (const page of landings) {
+    const html = read(page);
+    assert.match(html, /"Content-Security-Policy" content="default-src 'none'; script-src 'self';/);
+    assert.doesNotMatch(html, /<style|\sstyle="|\son[a-z]+="|<script(?![^>]*\ssrc=)/i, page);
+    for (const [name, { src, rel, href }] of tags(html)) {
+      const loaded = src ?? (name === "link" && /^(?:icon|stylesheet)$/.test(rel) ? href : "");
+      assert.doesNotMatch(loaded, /^(?:[a-z]+:|\/\/)/i, page);
+    }
+  }
+  for (const file of ["lp.css", "lp.js", "dist/lp-scene.js"]) {
+    assert.doesNotMatch(read(file), /@import|unpkg|jsdelivr|googleapis|gstatic/, file);
+  }
+});
+
+test("リンクとページ内の参照は、サブパスで公開しても解決する", () => {
+  for (const page of pages) {
+    const ids = idsIn(page);
+    for (const [, attributes] of tags(read(page))) {
+      for (const key of ["for", "popovertarget"]) {
+        if (key in attributes) assert.ok(ids.has(attributes[key]), `${page}: ${attributes[key]}`);
+      }
+      for (const url of [attributes.href, attributes.src]) {
+        if (url === undefined || /^(?:https|mailto):/.test(url)) continue;
+        assert.ok(!url.startsWith("/"), `${page}: ${url}`);
+        const [path, hash] = url.split("#");
+        const target = path ? posix.join(posix.dirname(page), path) : page;
+        const file = /\/$/.test(target) ? `${target}index.html` : target;
+        assert.ok(existsSync(resolve(root, "site", file)), `${page}: ${url}`);
+        if (hash) assert.ok(idsIn(file).has(hash), `${page}: ${url}`);
+      }
+    }
+  }
+});
+
+test("ストア審査用ページへ、ヘッダーとフッターの両方から移動できる", () => {
+  for (const page of landings) {
+    for (const area of ["header", "footer"]) {
+      const [html] = read(page).match(new RegExp(`<${area}>[^]*</${area}>`));
+      const links = tags(html).map(([, { href }]) => href);
+      assert.ok(links.includes("./support/") && links.includes("./privacy/"), `${page}: ${area}`);
+    }
+  }
+});
+
+test("日本語版と英語版は同じ構成で、違うのは文言とリンク先だけ", () => {
+  const localized = /^(?:lang|hreflang|href|src|content|aria-label)$/;
+  const outline = (page) =>
+    tags(read(page))
+      // 改行位置の調整は言語ごとに違ってよい。
+      .filter(([name, attributes]) => name !== "wbr" && attributes.class !== "keep")
+      .map(([name, attributes]) => [
+        name,
+        Object.entries(attributes).filter(([key]) => !localized.test(key)),
+      ]);
+  assert.deepEqual(outline("en/index.html"), outline("index.html"));
+});
+
+test("アプリ画面の見本は、アプリと同じ色を使う", () => {
+  const colors = (css) =>
+    [...css.matchAll(/(--[\w-]+):\s*(#[\da-f]+);/gi)].map(([, name, value]) => [name, value]);
+  const tokens = new Map(colors(readFileSync(resolve(root, "apps/web/src/tokens.css"), "utf8")));
+  const sample = colors(read("lp.css").match(/^\.window \{[^}]*\}/m)[0]);
+  assert.ok(sample.length > 0);
+  for (const [name, value] of sample) assert.equal(value, tokens.get(name), name);
+});
+
+test("見本の場面とボタンには、切り替えた先の表示がある", () => {
+  for (const page of landings) {
+    const elements = tags(read(page)).map(([, attributes]) => attributes);
+    const scenes = elements.filter(({ name }) => name === "scene").map(({ value }) => value);
+    const shown = elements.flatMap((element) => element["data-scene"]?.split(" ") ?? []);
+    assert.deepEqual(new Set(shown), new Set(scenes), page);
+
+    const results = elements.filter((element) => "data-when" in element);
+    const states = new Set(results.map((result) => result["data-when"]));
+    for (const { "data-decide": decision } of elements) {
+      if (decision) assert.ok(states.has(decision), `${page}: ${decision}`);
+    }
+    // 最初に見せるのは、まだ答えていない状態だけ。
+    for (const { "data-when": state, hidden } of results) {
+      assert.equal(hidden === undefined, /(?:^|:)ask$/.test(state), `${page}: ${state}`);
+    }
+  }
+});
+
+test("トップページの版の表記は、リリースする版と一致する", () => {
+  const { version } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
+  for (const page of landings) {
+    const shown = read(page).match(/v\d+\.\d+\.\d+/g);
+    assert.deepEqual(
+      [...new Set(shown)],
+      [`v${version}`],
+      `site/${page} の版の表記を v${version} に直してください`,
+    );
+  }
+});

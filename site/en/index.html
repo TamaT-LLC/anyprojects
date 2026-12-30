@@ -3,59 +3,611 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AnyProjects</title>
+<title>AnyProjects · A local AI dev team that learns and proves its work</title>
+<meta name="description" content="Run the Claude Code, Codex, Gemini and Grok plans you already have as one team. The Coordinator directs parallel work and delivers code checked by a default cross-vendor audit and your repository’s verification harness (up to four layers). Free and open source (MIT).">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#090d14">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AnyProjects">
+<meta property="og:title" content="Beyond parallel agent tabs. A team that learns and proves its work.">
+<meta property="og:description" content="One local control plane for the Claude Code, Codex, Gemini and Grok plans you already have. Free and open source (MIT).">
+<meta property="og:url" content="https://tamat-llc.github.io/anyprojects/en/">
+<link rel="canonical" href="https://tamat-llc.github.io/anyprojects/en/">
+<link rel="alternate" hreflang="ja" href="https://tamat-llc.github.io/anyprojects/">
+<link rel="alternate" hreflang="en" href="https://tamat-llc.github.io/anyprojects/en/">
 <link rel="icon" href="../anyprojects.svg">
-<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../lp.css">
+<script type="module" src="../lp.js"></script>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
+<svg class="defs" aria-hidden="true">
+<symbol id="i-yes" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3.2L13 4.8"/></symbol>
+<symbol id="i-no" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+<symbol id="i-person" viewBox="0 0 40 40"><circle cx="20" cy="12" r="7"/><path d="M6 36c1-10 7-14 14-14s13 4 14 14"/></symbol>
+<symbol id="i-term" viewBox="0 0 52 36"><rect x="1" y="1" width="50" height="34" rx="5"/><path d="M9 11h16M9 18h26M9 25h12"/></symbol>
+<symbol id="i-blocks" viewBox="0 0 16 16"><path d="M2 5.5h4.5V14H2zM2 9.7h9V14H6.5M10 2h4v4h-4z"/></symbol>
+<symbol id="i-pen" viewBox="0 0 16 16"><path d="M8 3H3v10h10V8M6.5 9.5L7 7.4 12.4 2 14 3.6 8.6 9z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 13V3.5h4L7.5 5.5H14V13z"/></symbol>
+<symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2 9l2-5.5h8L14 9v4H2zM2 9h3.6l1 1.8h2.8l1-1.8H14"/></symbol>
+<symbol id="i-panel" viewBox="0 0 16 16"><path d="M2.5 3h11v10h-11zM10 3v10"/></symbol>
+<symbol id="i-tune" viewBox="0 0 16 16"><path d="M2 5h1.5M7.5 5H14M2 11h6.5M12.5 11H14"/><circle cx="5.5" cy="5" r="2"/><circle cx="10.5" cy="11" r="2"/></symbol>
+<symbol id="i-back" viewBox="0 0 16 16"><path d="M13 8H3m4.2-4.2L3 8l4.2 4.2"/></symbol>
+<symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2"/></symbol>
+<symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 16 16"><path d="M3.4 12.6a6 6 0 1 1 9.2 0M8 9.4l2.6-3.2"/></symbol>
+<symbol id="i-screen" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM8 11v2.5M5.5 13.5h5"/></symbol>
+</svg>
 <header>
-<a class="brand" href="./"><img src="../anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
-<nav>
-<a href="./support/">Support</a>
-<a href="./privacy/">Privacy</a>
-<a href="../" hreflang="ja" lang="ja">日本語</a>
+<div class="wrap bar">
+<a class="brand" href="./"><img src="../anyprojects.svg" alt="" width="32" height="32">AnyProjects</a>
+<span class="pill">v0.6.1 · MIT</span>
+<button class="menu-button" type="button" popovertarget="menu" aria-label="Menu"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg></button>
+<nav class="menu" id="menu" popover aria-label="Main">
+<ul class="sections">
+<li><a href="#ui">Simple UI</a></li>
+<li><a href="#why">Why it’s different</a></li>
+<li><a href="#learning">Auto-learning</a></li>
+<li><a href="#harness">4-layer harness</a></li>
+<li><a href="#mobile">Phone approvals</a></li>
+<li><a href="#download">Download</a></li>
+</ul>
+<ul class="pages">
+<li><a href="./support/">Support</a></li>
+<li><a href="./privacy/">Privacy</a></li>
+<li><a href="../" hreflang="ja" lang="ja">日本語</a></li>
+</ul>
 </nav>
-</header>
-<main>
-<div class="hero">
-<div>
-<div class="kicker">ANYPROJECTS / MOBILE</div>
-<h1>Review AI work<br><span>from anywhere.</span></h1>
-<p>Follow coding agents running on your desktop. Check a diff on your phone or tablet before you give a test run the go-ahead.</p>
-<div class="actions"><a class="primary" href="https://github.com/TamaT-LLC/anyprojects/releases">GitHub Releases ↗</a><a href="support/">Try the demo →</a></div>
+<a class="button primary compact" href="#download">Download free</a>
 </div>
-<svg class="map" viewBox="0 0 400 365" aria-hidden="true">
-<g fill="none" stroke="#527196" stroke-width="2">
-<path d="M200 84v42c0 39-125 0-125 49v22m125-71v71m0-71c0 39 125 0 125 49v22M75 248v15q0 24 24 24h202q24 0 24-24v-15m-125 0v65"/>
+</header>
+<main id="main">
+<section class="hero wrap">
+<div class="hero-copy">
+<p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">$0 EXTRA API MARKUP</span></p>
+<h1>Beyond parallel agent tabs.<br><span>A team that learns and proves its work.</span></h1>
+<p class="lead">One local control plane for the <b>Claude Code, Codex, Gemini and Grok</b> plans you already pay for.</p>
+<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, then delivers code checked by a default <b>cross‑vendor audit</b> and your repository’s <b>verification harness (up to four layers)</b>.</p>
+<div class="cta">
+<a class="button primary" href="#download"><span>Download free (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects">View on GitHub (MIT)</a>
+</div>
+</div>
+<fieldset class="viewer overview" id="overview" aria-label="3D diagram of AnyProjects with three views to switch between">
+<input type="radio" name="mode" id="mode-team" value="team" checked>
+<input type="radio" name="mode" id="mode-learn" value="learn">
+<input type="radio" name="mode" id="mode-prove" value="prove">
+<div class="stage" role="img" aria-label="A stacked diagram. From top to bottom: the Coordinator that takes your request, agents working in four Worktrees, four layers of verification, and the Shared Context that stores what was learned">
+<div class="frame">
+<svg class="still" viewBox="0 0 630 700" aria-hidden="true">
+<defs>
+<g class="node" id="node">
+<path class="ghost" d="M-46-53H78q8 0 8 8V27M-38-46H70q8 0 8 8V34"/>
+<rect x="-58" y="-39" width="116" height="78" rx="8"/>
+<path class="ink" d="M-34-28h28M-47-1h46M-40 23h40"/>
+<path class="code" d="M-47-28h2M-47-13h62M-40 11h70"/>
 </g>
-<g fill="#101d30" stroke="#455e80">
-<rect x="116" y="37" width="168" height="52" rx="14"/>
-<rect x="22" y="196" width="106" height="52" rx="14"/>
-<rect x="147" y="196" width="106" height="52" rx="14"/>
-<rect x="272" y="196" width="106" height="52" rx="14"/>
-<rect x="132" y="309" width="136" height="40" rx="20" fill="#102829" stroke="#4d9c94"/>
+</defs>
+<g class="s-mark">
+<path class="s-request" d="M315 0V124"/>
+<path class="s-sky" d="M231.7 180.8L293.9 60.6Q299.2 49.7 311.7 49.8L333.2 49.9 264.7 181.2Z"/>
+<path class="s-indigo" d="M338.6 64.6L399.7 183.2 364.4 182.7 320.6 98.8Z"/>
+<path class="s-core" d="M314.2 124.6L335.2 163.7 293.3 163.1Z"/>
 </g>
-<g fill="#a1daff"><circle cx="200" cy="126" r="5"/><circle cx="75" cy="163" r="4"/><circle cx="325" cy="163" r="4"/></g>
-<g fill="#e3f2ff" font-size="15" font-weight="600" text-anchor="middle">
-<text x="200" y="69">Coordinator</text>
-<text x="75" y="228">Worker 1</text><text x="200" y="228">Worker 2</text><text x="325" y="228">Worker 3</text>
-<text x="200" y="334" fill="#8ae8d2">Compare</text>
+<g class="s-rays">
+<path class="claude" d="M315 164L527 396"/><path class="codex" d="M315 164L213 433"/><path class="gemini" d="M315 164L126 346"/><path class="grok" d="M315 164L394 320"/>
 </g>
+<ellipse class="s-ring" cx="315" cy="378" rx="221" ry="62"/>
+<path class="s-audit" d="M300 440Q430 442 500 412"/>
+<path class="s-roots" d="M527 396L315 655M213 433L315 655M126 346L315 655M394 320L315 655"/>
+<g class="s-plates">
+<path d="M378 582L286 596 254 559 342 546Z"/><path class="s-stop" d="M399 547L276 566 235 519 350 503Z"/><path d="M421 512L266 534 215 479 358 460Z"/><path d="M444 475L255 501 195 438 366 417Z"/>
+<path class="s-patch" d="M317 506l12 17-12 17-12-17Z"/>
+</g>
+<g class="s-crystal">
+<path d="M348.7 578.8L352.8 607 324.5 660 306.6 652.4 325.8 593.2ZM341 603.2L348.7 578.8"/><path d="M307.4 581.6L323.6 599.7 325 653.4 305 656.4 295.5 604.1ZM311.9 599.6L307.4 581.6"/><path d="M276.7 580.2L302.4 595.5 325.5 650.9 304.5 658.8 272.6 607ZM292.1 604.6L276.7 580.2"/><path d="M315 556.8L333.7 588.1 328 657.6 302.1 652.2 296.5 581.2ZM317.1 593.2L315 556.8"/><path d="M337.6 606.4L346.7 622.6 321 663.5 304.2 653.3 315.5 617.9ZM324.3 630.2L337.6 606.4"/><path d="M289.8 607L312 617.9 325.3 653 309.8 663.6 282.2 623.6ZM304.4 630.4L289.8 607"/>
+</g>
+<use class="s-node grok" href="#node" transform="translate(394 320) scale(.88)"/>
+<use class="s-node gemini" href="#node" transform="translate(126 346) scale(.94)"/>
+<use class="s-node claude" href="#node" transform="translate(527 396) scale(1.06)"/>
+<use class="s-node codex" href="#node" transform="translate(213 433) scale(1.14)"/>
+</svg>
+<div class="label" data-label="request"><b>Request</b></div>
+<div class="label" data-label="coordinator" data-state="idle"><b>Coordinator</b><small data-is="idle">Your one contact</small><small data-is="pass">Passing diff delivered</small></div>
+<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">Building</small><small data-is="audit">Auditing Grok’s diff</small><small data-is="block">Sent back by Codex</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
+<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">Building</small><small data-is="audit">Auditing Claude’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
+<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">Building</small><small data-is="audit">Auditing Codex’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
+<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">Building</small><small data-is="audit">Auditing Gemini’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
+<div class="label layer" data-label="depgraph" data-state="pass"><b>Depgraph</b><small data-is="block">Boundary breach blocked</small><small data-is="pass">Cleared</small></div>
+<div class="label layer" data-label="tla" data-state="pass"><b>TLA+</b><small data-is="block">Deadlock blocked</small><small data-is="pass">Cleared</small></div>
+<div class="label layer" data-label="lean" data-state="block"><b>Lean 4</b><small data-is="block">Proof gap blocked</small><small data-is="pass">Cleared</small></div>
+<div class="label layer" data-label="bombadil" data-state="idle"><b>Bombadil</b><small data-is="block">Broken layout blocked</small><small data-is="pass">Cleared</small></div>
+<div class="label" data-label="memory"><b>Shared Context</b><small>What the team has learned</small></div>
+</div>
+</div>
+<div class="tabs">
+<label class="tab" for="mode-team"><span class="keep">① Cross-vendor</span> AI team</label>
+<label class="tab" for="mode-learn"><span class="keep">② Auto-learning</span> workflow</label>
+<label class="tab" for="mode-prove"><span class="keep">③ 4-layer</span> harness</label>
+</div>
+<div class="captions">
+<div class="caption team">
+<p>Brief the <b>Coordinator</b> once. Agents from four vendors build in separate Worktrees and, by default, audit each other’s diffs. Failures go back for repair, and passing diffs are merged.</p>
+<ol class="steps"><li>Request</li><li>Parallel build</li><li>Cross-vendor audit</li><li>Auto send-back</li><li>Merge</li></ol>
+</div>
+<div class="caption learn">
+<p>Newly found traps arrive as suggested rules. Accepted ones stay in <b>Shared Context</b> and auto‑sync to every agent on its next turn. Discoveries are read only when needed.</p>
+<ol class="steps"><li>Trap found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Auto-synced to every agent</li></ol>
+</div>
+<div class="caption prove">
+<p>A merged diff passes through the verification layers set up in your repository, up to four. Defects are stopped in red and repaired. Once it clears every layer, it comes back green.</p>
+<ol class="steps"><li>Patch enters</li><li>Bug blocked</li><li>Repaired</li><li>All 4 layers cleared</li></ol>
+</div>
+<button class="pause" type="button" hidden><span>Pause</span><span hidden>Play</span></button>
+</div>
+</fieldset>
+<ul class="points">
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>Your existing CLI plans ($0 API markup)</li>
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>macOS / Windows / Linux / iOS / Android</li>
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>Local-first &amp; E2EE</li>
+</ul>
+</section>
+
+<section class="simple wrap" id="ui">
+<div class="heading">
+<h2>Four AI engines and four proof layers underneath. <br>One remarkably calm window on top.</h2>
+<p>No wall of split terminals, no raw logs to watch. You ask in <b>one chat box</b>. Accepting a rule the team learned, checking the four proof layers and giving final approval all happen in the same minimal <b>Lean UI</b>.</p>
+</div>
+<fieldset class="viewer workspace" data-demo="workspace" aria-label="A working sample of the AnyProjects desktop window with four scenes to switch between">
+<input type="radio" name="scene" id="scene-ask" value="ask" aria-label="① Ask in one chat" checked>
+<input type="radio" name="scene" id="scene-learn" value="learn" aria-label="② Context suggestion">
+<input type="radio" name="scene" id="scene-verify" value="verify" aria-label="③ Verify: 4 layers pass">
+<input type="radio" name="scene" id="scene-approve" value="approve" aria-label="④ Approve in Attention">
+<div class="tabs">
+<label class="tab" for="scene-ask">① Ask in one chat</label>
+<label class="tab" for="scene-learn">② Context suggestion</label>
+<label class="tab" for="scene-verify">③ Verify: 4 layers pass</label>
+<label class="tab" for="scene-approve">④ Approve in Attention</label>
+</div>
+<div class="captions">
+<p class="caption" data-scene="ask">You give the <b>Coordinator</b> one line. Building, auditing and sending work back all run in the background, summed up in <b>one slim bar</b> above the input.</p>
+<p class="caption" data-scene="learn">The panel opens only when you need it. <b>Accept</b> a suggested rule, and it auto‑syncs to every agent on its next turn. Discoveries are read on demand.</p>
+<p class="caption" data-scene="verify">Only results show up here. One look tells you <b>whether it passed</b> the audit by another vendor’s agent and all four layers of checks, with no logs to read.</p>
+<p class="caption" data-scene="approve">Attention shows a number only when it’s your turn. Read the diff and <b>approve</b> it. The request is done, and the bar goes away.</p>
+</div>
+<div class="window">
+<p class="titlebar" aria-hidden="true"><i></i><i></i><i></i>AnyProjects</p>
+<div class="side" aria-hidden="true">
+<p class="app"><img src="../anyprojects.svg" alt="" width="22" height="22">AnyProjects</p>
+<p class="new"><svg aria-hidden="true"><use href="#i-pen"/></svg>New chat</p>
+<p class="group">Projects</p>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Coffee store</p>
+<ul class="threads">
+<li class="here"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</li>
+<li class="group">Workers · 4</li>
+<li class="worker codex"><b>Server check</b>OpenAI Codex</li>
+<li class="worker claude"><b>Cart screen</b>Claude Code</li>
+<li class="worker gemini"><b>Product page</b>Antigravity (Gemini)</li>
+<li class="worker grok"><b>Order review</b>xAI Grok Build</li>
+</ul>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Expense app</p>
+<ul class="status"><li><svg aria-hidden="true"><use href="#i-gauge"/></svg>Usage</li><li><svg aria-hidden="true"><use href="#i-tune"/></svg>Settings &amp; status</li><li class="online"><svg aria-hidden="true"><use href="#i-screen"/></svg>Local</li></ul>
+</div>
+<div class="chat">
+<div class="chat-head">
+<p><b class="clip">Coffee store</b><span class="clip goal">Use one cart quantity limit on every screen</span></p>
+<label class="inbox" for="scene-approve"><svg aria-hidden="true"><use href="#i-inbox"/></svg><span>Attention</span><i data-scene="learn" data-when="rule:ask">1</i><i data-scene="verify approve" data-when="merge:ask">1</i></label>
+<label class="icon" for="scene-approve" data-scene="ask"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">Open the panel</span></label>
+<label class="icon on" for="scene-ask" data-scene="learn verify approve"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">Close the panel</span></label>
+</div>
+<div class="log">
+<p class="bubble">Set the cart limit to 5 on every screen.</p>
+<div class="reply">
+<p class="author"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</p>
+<p>I’ll split this into four. Agents from four vendors take one part each, and a different vendor’s agent audits every diff. If I need a decision, it will show up in Attention.</p>
+<p data-scene="verify approve">The audit sent one part back, and the fixed diff passed. All four proof layers are clear too.</p>
+<p data-scene="approve" data-when="merge:merge" hidden>Merged into main.</p>
+<p data-scene="approve" data-when="merge:pr" hidden>The PR is open. I’ll tell you when a review comes in.</p>
+</div>
+</div>
+<div class="dock">
+<div class="strip">
+<p data-scene="ask learn"><span class="badge" data-tone="accent"><span class="wide">In progress · </span>Running</span><span class="clip">Align the cart limit<span class="wide"> · Next: cross-vendor audit</span></span></p>
+<p data-scene="verify approve" data-when="merge:ask"><span class="badge" data-tone="privileged"><span class="wide">Needs you · </span>Waiting for a decision</span><span class="clip">Align the cart limit<span class="wide"> · Next: adopt</span></span></p>
+<p data-scene="verify approve" data-when="merge:pr" hidden><span class="badge"><span class="wide">Waiting · </span>Watching PR</span><span class="clip">Align the cart limit</span></p>
+</div>
+<div class="composer">
+<p class="draft">Set the cart limit to 5 on every screen.</p>
+<p class="placeholder">Ask a question or describe a task…</p>
+<p class="controls"><svg aria-hidden="true"><use href="#i-plus"/></svg><span class="model claude">Claude Code</span><span class="badge">Standard · Project</span><span class="send"><svg aria-hidden="true"><use href="#i-send"/></svg></span></p>
+</div>
+</div>
+</div>
+<div class="inspector" data-scene="learn verify approve">
+<div class="pane-head">
+<p><b data-scene="learn">Settings &amp; status</b><b data-scene="verify">Evidence</b><b data-scene="approve">Decisions</b></p>
+<label class="icon" for="scene-approve" data-scene="learn"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="hint">Back to Decisions</span></label>
+<label class="icon" for="scene-learn" data-scene="verify approve"><svg aria-hidden="true"><use href="#i-tune"/></svg><span class="hint">Open Context</span></label>
+<label class="icon" for="scene-ask"><svg aria-hidden="true"><use href="#i-no"/></svg><span class="hint">Close the panel</span></label>
+</div>
+<p class="pane-tabs" data-scene="learn"><span>Tasks</span><b>Context</b><span>General</span></p>
+<p class="pane-tabs" data-scene="verify approve"><label for="scene-approve">Decisions<i data-when="merge:ask">1</i></label><label for="scene-verify">Evidence</label></p>
+<div class="pane" data-scene="learn">
+<p class="pane-title"><b>Suggested updates</b><span data-when="rule:ask">1 pending</span></p>
+<div class="ticket" data-tone="privileged" data-when="rule:ask">
+<p class="ticket-head"><span class="badge" data-tone="accent">Decisions</span><span class="badge" data-tone="privileged">Pending</span></p>
+<p><b>The server decides the quantity limit</b></p>
+<p class="from">From: Server check (OpenAI Codex)</p>
+<p class="well">With the check only on screen, a second tab could still order past the limit.</p>
+<div class="answers"><button type="button" data-decide="rule:accept">Accept</button><button type="button" data-decide="rule:reject" data-tone="danger">Reject</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="rule:accept" hidden><b>Accepted.</b> It auto‑syncs to every agent on its next turn. <button type="button" data-decide="rule:ask">Try again</button></p>
+<p data-when="rule:reject" hidden><b>Rejected.</b> Shared Context stays as it is. <button type="button" data-decide="rule:ask">Try again</button></p>
+</div>
+<dl class="notes">
+<div><dt>Goal</dt><dd>Use one cart quantity limit on every screen</dd></div>
+<div><dt>Architecture</dt><dd>Only <code>inventory</code> calculates stock</dd></div>
+<div class="fresh" data-when="rule:accept" hidden><dt>Decisions</dt><dd>The server decides the quantity limit</dd></div>
+</dl>
+</div>
+<div class="pane" data-scene="verify">
+<p class="pane-title"><b>Review verdict</b><span class="badge" data-tone="accent">Independent</span></p>
+<ol class="rounds">
+<li><span>Round 1</span><span class="badge" data-tone="danger">Request Changes</span><p>Order review still used the old limit.</p></li>
+<li><span>Round 2</span><span class="badge" data-tone="success">Approve</span><p>All three screens now match the server.</p></li>
+</ol>
+<p class="pane-title"><b>Formal verification</b><span class="badge" data-tone="success">Verified (Full)</span></p>
+<ul class="proofs">
+<li><b>Boundaries <small>Depgraph</small></b><span class="passed">Passed</span><p>No backward or circular references</p></li>
+<li><b>TLA+</b><span class="passed">Passed</span><p>No race condition breaks the limit</p></li>
+<li><b>Lean 4</b><span class="passed">Passed</span><p>Proven: no way around the check</p></li>
+<li><b>UI Map <small>Bombadil</small></b><span class="passed">Passed</span><p>All three screens work in JA and EN</p></li>
+</ul>
+</div>
+<div class="pane" data-scene="approve">
+<p class="pane-title"><b>Decision Queue</b><span data-when="merge:ask">1 pending</span></p>
+<div class="ticket" data-when="merge:ask">
+<p class="ticket-head"><span class="badge">Adopt</span><span class="badge">Low risk</span></p>
+<p><b>The audit and verification passed. Adopt this change?</b></p>
+<div class="change">
+<p><code>src/cart.ts</code><ins>+3</ins><del>−1</del></p>
+<pre><del>- const max = 99;</del>
+<ins>+ const max = limitOf(id);</ins>
+<ins>+ if (count &gt; max) {</ins>
+<ins>+   return reject(max);</ins></pre>
+<p>3 more files<ins>+28</ins><del>−8</del></p>
+</div>
+<div class="answers"><button type="button" data-decide="merge:merge" data-tone="accent">Approve and merge into main</button><button type="button" data-decide="merge:pr">Create PR</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="merge:merge" hidden><b>Merged into main.</b> Nothing needs your attention. <button type="button" data-decide="merge:ask">Try again</button></p>
+<p data-when="merge:pr" hidden><b>PR created.</b> Nothing needs your attention. <button type="button" data-decide="merge:ask">Try again</button></p>
+</div>
+</div>
+</div>
+</div>
+<p class="sample">An interactive sample based on the real app’s screens. The content is made up.</p>
+</fieldset>
+</section>
+
+<section class="why wrap" id="why">
+<div class="heading">
+<h2>Why lining up agents in Worktrees still leaves you babysitting.</h2>
+<p>The more agents you add, the more relaying reviews, watching for conflicts and repeating yourself falls to you. AnyProjects takes over all three.</p>
+</div>
+<div class="generations">
+<section>
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="flow" d="M104 84h96"/>
+<use class="who" href="#i-person" x="52" y="62" width="44" height="44"/>
+<use class="term" href="#i-term" x="208" y="58" width="76" height="52"/>
+<path class="bad" d="M290 72c30-8 34 34 4 30m0 0l9-7m-9 7l9 6"/>
+<text class="bad" x="246" y="134">Self-check</text>
+</svg>
+<h3>Single AI editor / CLI</h3>
+<dl>
+<div><dt>How it runs</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You prompt one agent at a time and wait for it to finish.</dd></div>
+<div><dt>Screen</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Each tool has its own screen, so there’s no view of the whole.</dd></div>
+<div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>What it learns stays inside that tool and never reaches other agents.</dd></div>
+<div><dt>Quality</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>It checks its own work, so bugs born of wrong assumptions slip through.</dd></div>
+<div><dt>Safety and continuity</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Work stops when you hit a rate limit.</dd></div>
+</dl>
+</section>
+<section>
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="bad" d="M92 84L190 34M92 84H190M92 84L190 134M92 84C140 22 190 2 230 4S272 14 282 24M92 84C150 52 210 56 246 60S272 72 282 80M92 84C140 146 190 166 230 164S272 154 282 144"/>
+<use class="who worn" href="#i-person" x="44" y="62" width="44" height="44"/>
+<use class="term" href="#i-term" x="192" y="14" width="52" height="36"/><use class="term" href="#i-term" x="192" y="66" width="52" height="36"/><use class="term" href="#i-term" x="192" y="118" width="52" height="36"/>
+<use class="term" href="#i-term" x="284" y="14" width="52" height="36"/><use class="term" href="#i-term" x="284" y="66" width="52" height="36"/><use class="term" href="#i-term" x="284" y="118" width="52" height="36"/>
+<text class="bad" x="66" y="134">Relay &amp; watch</text>
+</svg>
+<h3>First generation: parallel Worktree launcher GUIs</h3>
+<dl>
+<div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>Runs several CLIs in parallel and notifies your phone.</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You are the babysitter, hopping between 6 threads to relay reviews.</dd></div>
+<div><dt>Screen</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You’re left switching between split terminals and thread views to keep watch.</dd></div>
+<div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Starts from zero every time. Traps and design rules from the last session are lost.</dd></div>
+<div><dt>Quality</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Can’t stop broken code that only passed unit tests: boundary breaches, conflicts, broken UI.</dd></div>
+<div><dt>Safety and continuity</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Watching for conflicts between threads is still your job.</dd></div>
+</dl>
+</section>
+<section class="next">
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="flow" d="M56 76h34M126 72C146 40 150 34 166 30M126 78h38M126 82c20 36 24 44 40 50"/>
+<path class="audit" d="M192 48v18M192 96v18M218 30c18 12 18 92 0 104"/>
+<path class="good" d="M246 82h12M328 82h14v70H36v-46m0 0l-6 9m6-9l6 9"/>
+<use class="who" href="#i-person" x="14" y="56" width="40" height="40"/>
+<path class="s-sky" d="M92 92L106 65Q107 62 110 62H115L100 92Z"/><path class="s-indigo" d="M116 65L130 92H122L112 73Z"/><path class="s-core" d="M110.5 79L115 88H106Z"/>
+<use class="term claude" href="#i-term" x="168" y="12" width="48" height="33"/><use class="term codex" href="#i-term" x="168" y="65" width="48" height="33"/><use class="term grok" href="#i-term" x="168" y="117" width="48" height="33"/>
+<path class="gates" d="M264 58v48M280 58v48M296 58v48M312 58v48"/>
+<text class="good" x="288" y="44">4 layers</text>
+</svg>
+<h3>Next generation: AnyProjects <small>Autonomous team × auto‑learning × 4‑layer verification</small></h3>
+<dl>
+<div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>You talk to <b>one Coordinator</b>. By default, a different vendor’s agent audits the work independently, and failures go back automatically until it passes (up to 3 times).</span></dd></div>
+<div><dt>Screen</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>A <b>simple Lean UI</b> you can’t get lost in. All you watch is one chat window and the Attention tray.</span></dd></div>
+<div><dt>Memory</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Gets smarter with use.</b> Shared Context builds up automatically, and past results recommend the right agent for each job.</span></dd></div>
+<div><dt>Quality</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>The <b>verification layers in your repository (up to 4)</b> go well past unit tests, with machine checks and math.</span></dd></div>
+<div><dt>Safety and continuity</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Safe without YOLO mode.</b> Safe dev commands run automatically, and outside requests are isolated as <code>untrusted</code>. Hit a usage limit and another agent can take over.</span></dd></div>
+</dl>
+</section>
+</div>
+</section>
+
+<section class="learning wrap" id="learning">
+<div class="heading">
+<h2>It remembers after the session ends, and learns your workflow the more you use it.</h2>
+</div>
+<div class="pair">
+<section class="card">
+<h3>Memory that grows<small>Automatic Shared Context curation</small></h3>
+<p>Four tiers of memory keep your project’s ground rules. Updates to Goal, Architecture and Decisions auto‑sync to every agent on its next turn (snapshot or delta). The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Traps and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
+<div class="demo memory" data-demo="memory">
+<p class="sample">Interactive sample</p>
+<ul class="tiers">
+<li><b>Goal</b><div><p>Use one cart quantity limit on every screen</p></div></li>
+<li><b>Architecture</b><div><p>Only <code>inventory</code> calculates stock</p><p class="learned" data-learned="0" hidden>Run tests that touch stock data one at a time</p></div></li>
+<li><b>Decisions</b><div><p>The server decides the quantity limit</p><p class="learned" data-learned="1" hidden>Store money as integers in the smallest unit</p></div></li>
+<li><b>Discoveries</b><div><p>Parallel tests fight over the same stock data</p></div></li>
+</ul>
+<div class="proposals">
+<h4>Suggested updates</h4>
+<div class="proposal" data-proposal="0">
+<p><span class="engine codex">OpenAI Codex</span>Run tests that touch stock data one at a time</p>
+<p class="to">Accept to add it to Architecture</p>
+<div class="actions"><button class="button primary" type="button" data-answer="accept">Accept</button><button class="button" type="button" data-answer="reject">Reject</button></div>
+</div>
+<div class="proposal" data-proposal="1" hidden>
+<p><span class="engine claude">Claude Code</span>Store money as integers in the smallest unit</p>
+<p class="to">Accept to add it to Decisions</p>
+<div class="actions"><button class="button primary" type="button" data-answer="accept">Accept</button><button class="button" type="button" data-answer="reject">Reject</button></div>
+</div>
+<div class="proposal" data-proposal="2" hidden>
+<p>You’ve reviewed every proposal.</p>
+<div class="actions"><button class="button" type="button" data-answer="again">Try again</button></div>
+</div>
+</div>
+<div class="sync">
+<p aria-live="polite"><span data-say="wait">Accepted changes auto‑sync on each agent’s next turn.</span><span data-say="accept" hidden>Accepted. It auto‑syncs to every agent on its next turn.</span><span data-say="reject" hidden>Rejected. Shared Context stays as it is.</span></p>
+<ul><li class="peer claude">Claude Code</li><li class="peer codex">Codex</li><li class="peer gemini">Gemini</li><li class="peer grok">Grok</li></ul>
+</div>
+</div>
+</section>
+<section class="card">
+<h3>Routing that improves<small>The right agent for each job, based on results</small></h3>
+<p>First-pass rates and repair counts are measured for each type of work, then used to recommend which agent should take it. Apply the change in one click. The call is yours.</p>
+<div class="demo routing" data-demo="routing">
+<p class="sample">Interactive sample (made-up numbers)</p>
+<h4>Routing outcomes</h4>
+<table>
+<thead><tr><th scope="col">Work</th><th scope="col">Agent</th><th scope="col">1st-pass verify</th><th scope="col">Avg repairs</th></tr></thead>
+<tbody>
+<tr><th scope="row">UI</th><td><span class="engine codex was">Codex</span><span class="engine claude next">Claude</span></td><td><svg class="rate" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><path d="M0 3H100"/><path d="M0 3H92"/></svg>92%</td><td>0.1</td></tr>
+<tr><th scope="row">Core</th><td><span class="engine claude was">Claude</span><span class="engine codex next">Codex</span></td><td><svg class="rate" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><path d="M0 3H100"/><path d="M0 3H89"/></svg>89%</td><td>0.2</td></tr>
+<tr><th scope="row">Audit</th><td colspan="3"><span class="engine was">Auto</span><span class="engine grok next">Always a different vendor</span></td></tr>
+</tbody>
+</table>
+<div class="recommend" aria-live="polite">
+<p data-say="before"><b>Recommended from results</b><span class="keep">UI → Claude,</span> <span class="keep">Core → Codex,</span> <span class="keep">Audit → different vendor</span></p>
+<p data-say="after" hidden><b>Changes applied</b>New Workers use the new routes.</p>
+<div class="actions"><button class="button primary" type="button" data-apply><span>Apply changes</span><span hidden>Undo</span></button></div>
+</div>
+</div>
+</section>
+</div>
+</section>
+
+<section class="harness" id="harness">
+<div class="wrap">
+<div class="heading">
+<h2>“Tests passed” (it’s actually broken) doesn’t get past 4 layers of machine and math checks.</h2>
+<p>Unit tests only find the failures their author thought of. Four different kinds of verification stack up to find the bugs an agent’s wrong assumptions leave behind.</p>
+</div>
+<fieldset class="viewer layers" id="layers" aria-label="Exploded view of the 4-layer verification harness. Pick a layer to change the explanation">
+<input type="radio" name="layer" id="layer-depgraph" value="0" checked>
+<input type="radio" name="layer" id="layer-tla" value="1">
+<input type="radio" name="layer" id="layer-lean" value="2">
+<input type="radio" name="layer" id="layer-bombadil" value="3">
+<div class="stage" role="img" aria-label="Four plates, Depgraph, TLA+, Lean 4 and Bombadil, stacked from top to bottom with the selected one pulled forward">
+<svg class="still" viewBox="0 0 590 550" aria-hidden="true">
+<g class="plate l4"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="ink" d="M-125-120H25V-20H-125ZM-125 5H-10V105H-125ZM50-80H120V80H50Z"/><path class="proof" d="M-100-65L-20-90 5-45-50 45-95 80-40 75 85-55 85-10"/><path class="bug" d="M56 40H146V66H56ZM100 46l14 14m0-14l-14 14"/><text x="-132" y="135">Bombadil</text></g>
+<g class="plate l3"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="proof" d="M-125-75H-25M-95-20H100M-110 72H110M-6 98l7 8 13-16"/><path class="ink" d="M-75-70L-35-36M-2-14V20"/><path class="bug" d="M20-108H125V-68H20ZM35-78H110"/><text class="bug" x="44" y="-86">sorry</text><text class="small" x="-108" y="56">untrusted_mode_never_allows</text><text x="-132" y="135">Lean 4</text></g>
+<g class="plate l2"><rect x="-150" y="-150" width="300" height="300" rx="20"/><circle class="proof" cx="-100" cy="-85" r="22"/><circle class="proof" cx="0" cy="-85" r="22"/><circle class="proof" cx="100" cy="-85" r="22"/><circle class="proof" cx="100" cy="65" r="22"/><path class="ink" d="M-76-85h52M24-85h52M100-61V41"/><path class="bug" d="M-122 65a22 22 0 1044 0 22 22 0 10-44 0M-22 65a22 22 0 1044 0 22 22 0 10-44 0M-82 50q32-22 62 0M-20 82q-32 22-62 0"/><text x="-132" y="135">TLA+</text></g>
+<g class="plate l1"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="ink" d="M-124-124H-10V-58H-124ZM12-124H124V-58H12ZM-124 36H-10V102H-124ZM12 36H124V102H12Z"/><path class="proof" d="M-96-56V34M92-56V34M40-56Q40-30-30 34M10 70H-8"/><path class="bug" d="M-56 34Q-48-16 10-84M-40-26l20 20m0-20l-20 20"/><text x="-132" y="135">Depgraph</text></g>
 </svg>
 </div>
-<div class="steps">
-<section><span class="kicker">01</span><h2>Catch up in chat</h2><p>Ask the Coordinator for an update and check Tasks to see what each Worker is doing.</p></section>
-<section><span class="kicker">02</span><h2>Decide what runs</h2><p>Read pending commands in Inbox and approve or deny execution.</p></section>
-<section><span class="kicker">03</span><h2>Connect your own host</h2><p>Pair by QR code. Conversations and diffs are end-to-end encrypted between devices.</p></section>
+<div class="tabs">
+<label class="tab" for="layer-depgraph"><b>1 Depgraph</b><small>Dependency boundaries and cycles</small></label>
+<label class="tab" for="layer-tla"><b>2 TLA+</b><small>State-transition model checking</small></label>
+<label class="tab" for="layer-lean"><b>3 Lean 4</b><small>Theorem proving</small></label>
+<label class="tab" for="layer-bombadil"><b>4 Bombadil</b><small>Real-browser exploration</small></label>
 </div>
+<div class="captions">
+<dl class="caption l1">
+<div><dt>The bug AI tends to write</dt><dd>To get things working, it crosses module boundaries and creates tight coupling or circular dependencies.</dd></div>
+<div><dt>How it gets stopped</dt><dd>Dependencies are checked as a graph. A cycle, or a reference in a forbidden direction, is blocked on the spot.</dd></div>
+<div class="legend"><dt>Shown in red</dt><dd>A backward reference from the shared <code>contracts</code> package to <code>apps/server</code>, which uses it.</dd></div>
+</dl>
+<dl class="caption l2">
+<div><dt>The bug AI tends to write</dt><dd>It leaves a deadlock that only strikes when parallel runs, restarts and lock contention line up, so tests never reproduce it.</dd></div>
+<div><dt>How it gets stopped</dt><dd>The behavior becomes a model. Every possible state is checked to find the sequence that gets stuck.</dd></div>
+<div class="legend"><dt>Shown in red</dt><dd>Two processes waiting for each other’s lock, so neither can move.</dd></div>
+</dl>
+<dl class="caption l3">
+<div><dt>The bug AI tends to write</dt><dd>Midway through a refactor it drops one permission check, and an action that needed your approval goes through.</dd></div>
+<div><dt>How it gets stopped</dt><dd>Safety conditions that must never break, such as permission separation and stream sync, become theorems with mathematical proofs.</dd></div>
+<div class="legend"><dt>Shown in red</dt><dd>A <code>sorry</code>, the marker for a proof put off until later. Nothing passes while one remains.</dd></div>
+</dl>
+<dl class="caption l4">
+<div><dt>The bug AI tends to write</dt><dd>It looks right on one screen, but at phone width or in another language a button is hidden and can’t be pressed.</dd></div>
+<div><dt>How it gets stopped</dt><dd>A real Chromium is driven at random across several screen widths, in English and Japanese, to find broken layouts and dead controls.</dd></div>
+<div class="legend"><dt>Shown in red</dt><dd>A button pushed off a 390px-wide screen, out of reach.</dd></div>
+</dl>
+</div>
+</fieldset>
+<aside>
+<p>No formal methods background needed. The built-in <code>Verify</code> playbook guides a step-by-step rollout in your repository, and you can view state diagrams and proof trees right in the side pane.</p>
+<p>AnyProjects runs all 4 layers in its own CI. <a href="https://github.com/TamaT-LLC/anyprojects/tree/main/verification">See the verification code on GitHub</a></p>
+</aside>
+</div>
+</section>
+
+<section class="control wrap" id="mobile">
+<div class="heading">
+<h2>Let agents compete, delegate safely, and sign off what matters from your phone.</h2>
+</div>
+<div class="bento">
+<div class="column">
+<section class="card arena">
+<h3>Cross-vendor audit &amp; <code>/fork</code> Compare Arena</h3>
+<p>Branch agents from 2 to 4 vendors off the same Git checkpoint at once, compare live previews and diffs, and adopt the best one. File conflicts between uncommitted edits are caught in the background before you merge.</p>
+<div class="demo" data-demo="arena">
+<p class="sample">Interactive sample</p>
+<div class="candidates" role="radiogroup" aria-label="Versions to compare">
+<label class="candidate claude"><input type="radio" name="candidate" checked><span class="preview"><b>Coffee 200g</b><span class="stepper"><i>−</i><i>5</i><i>+</i></span><small>Limit 5 per order</small></span><b>Claude Code</b><span class="diff"><ins>+64</ins> <del>−18</del></span><span>Audited by Codex</span><span class="ok">Passed first time</span></label>
+<label class="candidate codex"><input type="radio" name="candidate"><span class="preview"><b>Coffee 200g</b><span class="field"><i>5</i><i>Max 5</i></span><small>12 in stock</small></span><b>OpenAI Codex</b><span class="diff"><ins>+41</ins> <del>−22</del></span><span>Audited by Gemini</span><span class="ok">Passed first time</span></label>
+<label class="candidate gemini"><input type="radio" name="candidate"><span class="preview"><b>Coffee 200g</b><span class="banner">Limit of 5 reached</span><span class="go">Go to cart</span></span><b>Google Antigravity (Gemini)</b><span class="diff"><ins>+97</ins> <del>−30</del></span><span>Audited by Claude</span><span class="ok">Passed after 1 repair</span></label>
+</div>
+<div class="actions"><button class="button primary" type="button" data-adopt><span>Adopt this version</span><span hidden>Compare again</span></button><p aria-live="polite"><span data-say="before">Merge your pick into the base branch or open a PR.</span><span data-say="after" hidden>Adopted. The other versions are archived.</span></p></div>
+<p class="conflict"><b>Conflict detected</b>Another Worker also changed <code>src/cart.ts</code>.</p>
+</div>
+</section>
+<section class="card safety">
+<h3>Safe by design, no “skip all permissions” (YOLO) needed</h3>
+<p><code>auto_worktree</code> checks the boundary of every command and auto-allows only the ones that are safe inside the workspace. Requests from GitHub or Slack are isolated as <code>untrusted</code> and always wait for you.</p>
+<ul class="commands">
+<li><code>pnpm lint &amp;&amp; pnpm test</code><span class="ok">Auto-allowed</span></li>
+<li><code>git diff --stat</code><span class="ok">Auto-allowed</span></li>
+<li><code>rm -rf ../shared</code><span class="ask">Needs approval</span></li>
+<li><code>git push origin main</code><span class="ask">Needs approval</span></li>
+<li>Request from Slack<span class="ask">untrusted · approved one by one</span></li>
+</ul>
+</section>
+</div>
+<div class="column">
+<section class="card phone">
+<h3>iOS / Android mobile companion (E2EE)</h3>
+<p>Away from your desk, read the diff on a phone paired by QR code and approve it in one tap. The connection between phone and desktop is end‑to‑end encrypted.</p>
+<div class="device" data-demo="approve">
+<p class="sample">Interactive sample</p>
+<h4>Inbox</h4>
+<div class="request">
+<p class="engine codex">OpenAI Codex</p>
+<p>Allow this test run?</p>
+<pre><code>pnpm test cart</code></pre>
+<p class="file">src/cart.ts <ins>+3</ins> <del>−1</del></p>
+<pre class="patch"><del>- const max = 99;</del>
+<ins>+ const max = limitOf(id);</ins>
+<ins>+ if (count &gt; max) {</ins>
+<ins>+   return reject(max);</ins>
+  }</pre>
+<div class="decision">
+<div class="actions" data-when="ask"><button class="button primary" type="button" data-decide="approve">Approve once</button><button class="button" type="button" data-decide="deny">Deny</button></div>
+<div class="result" aria-live="polite"><span data-when="approve" hidden><b class="ok">Approved</b>Your desktop is running the tests.</span><span data-when="deny" hidden><b class="ask">Denied</b>The command won’t run.</span><button class="again" type="button" data-decide="ask" hidden>Try again</button></div>
+</div>
+</div>
+<ul class="others">
+<li><b>Quantity limit comparison</b>3 versions are ready to review</li>
+<li><b>4-layer verification</b>Everything passed</li>
+</ul>
+</div>
+<p class="note">An offline demo workspace is built in, so you can try the app before connecting. <a href="./support/">Read the setup guide</a></p>
+</section>
+<section class="card accounts">
+<h3>Switch between work and personal in one click</h3>
+<p>Add multiple Claude, Codex and Grok accounts, and pin the one each project uses.</p>
+</section>
+</div>
+</div>
+</section>
+
+<section class="download wrap" id="download">
+<div class="heading">
+<h2>Completely free. MIT&nbsp;open&nbsp;source. $0 extra API charges.</h2>
+<p>It uses the CLI logins you already have. The latest version is v0.6.1.</p>
+</div>
+<div class="platforms">
+<section data-for="macos">
+<h3>macOS</h3>
+<p class="yours">Your device</p>
+<p>Apple Silicon</p>
+<p class="format">Developer ID signed &amp; notarized <code>.zip</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>Download for macOS</span></a>
+</section>
+<section data-for="windows">
+<h3>Windows</h3>
+<p class="yours">Your device</p>
+<p>x64</p>
+<p class="format">Installer <code>.exe</code> / Portable <code>.zip</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>Download for Windows</span></a>
+</section>
+<section data-for="linux">
+<h3>Linux</h3>
+<p class="yours">Your device</p>
+<p>x64 &amp; arm64</p>
+<p class="format">Debian / Ubuntu <code>.deb</code>&nbsp;· <code>AppImage</code>&nbsp;· <code>.tar.gz</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>Download for Linux</span></a>
+</section>
+<section data-for="mobile">
+<h3>iOS &amp; Android</h3>
+<p class="yours">Your device</p>
+<p>Mobile companion app</p>
+<p class="format">QR pairing &amp; offline demo</p>
+<a class="button" href="./support/">Open the setup guide</a>
+<a class="more" href="https://github.com/TamaT-LLC/anyprojects/releases/latest">Android APK (Releases)</a>
+</section>
+</div>
+<div class="faq">
+<h2>FAQ</h2>
+<div>
+<details open>
+<summary>Do I need extra API keys or pay-as-you-go billing?</summary>
+<p>No. AnyProjects uses your existing Claude Code, Codex, Antigravity and Grok Build logins. It adds no charges of its own, and the software is free. Usage limits follow your plan with each service. If you set up a CLI with an API key, that provider bills you under your agreement with them.</p>
+</details>
+<details>
+<summary>How is this different from other multi-agent GUIs, such as Worktree launchers?</summary>
+<p>Lining up agents is the same. What happens next is different. By default, the Coordinator has another vendor’s agent audit the work and handles the send-backs. It keeps the traps it finds in Shared Context, and checks well past unit tests with the verification layers in your repository (up to 4). What’s left for you is deciding the plan and adopting the result.</p>
+</details>
+<details>
+<summary>Are my source code or credentials sent to an external server?</summary>
+<p>There is no AnyProjects server that collects or stores your conversations or code. Work history and Shared Context stay on your computer. Each vendor’s official CLI manages its own login on your machine, and AnyProjects doesn’t import it. Code you hand to an agent goes straight from that vendor’s CLI to the provider you have a plan with. Traffic with your phone is end‑to‑end encrypted. Only if you turn on push notifications do their title and body pass through a delivery relay. See the <a href="./privacy/">privacy policy</a> for details.</p>
+</details>
+</div>
+</div>
+</section>
 </main>
 <footer>
-<span>© TamaT, LLC</span>
-<nav>
-<a href="./support/">Support</a>
-<a href="./privacy/">Privacy</a>
-<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
-</nav>
+<div class="wrap foot">
+<p>© 2026 TamaT, LLC</p>
+<ul class="links">
+<li><a href="./support/">Support</a></li>
+<li><a href="./privacy/">Privacy</a></li>
+<li><a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a></li>
+<li><a href="https://github.com/TamaT-LLC/anyprojects/releases">Releases</a></li>
+<li><a href="../" hreflang="ja" lang="ja">日本語</a></li>
+</ul>
+<p class="legal">Product names are trademarks or registered trademarks of their respective owners.</p>
+</div>
 </footer>
 </body>
 </html>

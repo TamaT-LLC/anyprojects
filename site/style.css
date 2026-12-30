@@ -18,8 +18,7 @@ body {
 header,
 footer,
 nav,
-.brand,
-.actions {
+.brand {
   display: flex;
   align-items: center;
   gap: 1.4rem;
@@ -114,76 +113,11 @@ li::marker,
     monospace;
   letter-spacing: 0.09em;
 }
-.hero {
-  display: grid;
-  grid-template-columns: 3fr 2fr;
-  gap: 4%;
-  align-items: center;
-  padding: clamp(3rem, 9vw, 7rem) 0;
-}
-.hero h1 {
-  font-size: clamp(2.2rem, 5vw, 3.8rem);
-  line-height: 1.21;
-  letter-spacing: -0.055em;
-}
-.hero h1 span {
-  color: #8fdaff;
-}
-.hero p {
-  max-width: 32rem;
-}
-.actions {
-  margin-top: 2rem;
-  font-size: 0.96rem;
-}
-.primary {
-  background: #9ddfff;
-  color: #071a28;
-  padding: 0.65rem 1.15rem;
-  border-radius: 10px;
-  text-decoration: none;
-  font-weight: 700;
-}
-.primary:hover {
-  background: white;
-  color: #071a28;
-}
-.map {
-  background: radial-gradient(#688db447 1px, transparent 1px) center / 20px 20px;
-  width: 100%;
-}
-.steps {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 2rem;
-  margin-bottom: 4rem;
-}
-.steps section {
-  border-top: 1px solid #344258;
-  padding-top: 1.4rem;
-}
-.steps h2 {
-  margin: 0.6rem 0;
-  font-size: 1.15rem;
-}
-.steps p {
-  font-size: 0.95rem;
-}
 @media (max-width: 760px) {
   header,
   nav,
-  footer,
-  .actions {
+  footer {
     gap: 0.9rem;
-  }
-  .steps,
-  .hero {
-    grid-template-columns: 1fr;
-    gap: 1rem;
-  }
-  .map {
-    max-width: 19rem;
-    margin: 1rem auto 0;
   }
   article {
     margin-top: 2.8rem;
