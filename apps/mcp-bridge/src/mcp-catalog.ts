@@ -234,7 +234,7 @@ const SEARCH_FILES_TOOL: McpToolDefinition = {
 export const ARCHIVE_WORKER_TOOL: McpToolDefinition = {
   name: "archive_worker",
   description:
-    "Archive finished/inactive Worker threads, clear symmetric conflict badges, sync linked tasks, and schedule safe worktree cleanup. When allCompleted is true, only adopted, read-only, or non-worktree completed Workers are archived (unmerged worktrees are skipped). Archiving an explicit unmerged Worker preserves its ap/* Git branch.",
+    "Archive finished/inactive Worker threads, clear symmetric conflict badges, sync linked tasks, and schedule cleanup. Explicitly archiving an unadopted writable Git Worker preserves unmerged commits and recovery checkpoints. Archiving a Worker without a repository deletes its private workspace.",
   inputSchema: {
     type: "object",
     properties: {
@@ -251,7 +251,7 @@ export const ARCHIVE_WORKER_TOOL: McpToolDefinition = {
       allCompleted: {
         type: "boolean",
         description:
-          "When true, archive all completed Workers in the current project that are not in an open Arena.",
+          "Archive eligible completed Workers outside open Arenas. Skip unadopted writable Workers with a dedicated worktree or private workspace, and Workers with pending verification.",
       },
     },
     required: [],

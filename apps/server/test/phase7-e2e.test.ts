@@ -454,23 +454,99 @@ afterEach(async () => {
   }
 });
 
+async function startCleanupServer(dataDir: string) {
+  const script = writePhase7MockAcpScript(dataDir);
+  const server = await startAnyProjectsServer({
+    dataDir,
+    port: 0,
+    e2eeLanPort: 0,
+    e2eeTunnelPort: 0,
+    // SKIP_FINISH の後に自動の催促ターンや Coordinator 通知を発生させない。
+    enableWorkerFinishNudge: false,
+    engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [script] }),
+  });
+  activeServers.push(server);
+  return server;
+}
+
+it("archive_worker の一括処理では未採用の非 Git Worker を保護し、明示指定でのみ削除する", async () => {
+  const dataDir = makeShortTempDir("ap-bulk-");
+  const server = await startCleanupServer(dataDir);
+  const projectId = "project";
+  const queue = server.commandQueue;
+  await queue.enqueueClientCommand("create", {
+    type: "CreateProject",
+    projectId,
+    primaryThreadId: "coord",
+    name: "Project",
+  });
+  const note = (id: string) => join(dataDir, "projects", projectId, "workers", id, "note.txt");
+  for (const threadId of ["draft", "adopted"]) {
+    await queue.enqueueClientCommand(`create-${threadId}`, {
+      type: "CreateThread",
+      projectId,
+      threadId,
+      repoId: null,
+      role: "worker",
+      title: threadId,
+      preferredEngine: "codex",
+    });
+    await queue.enqueueClientCommand(`send-${threadId}`, {
+      type: "SendPrompt",
+      projectId,
+      threadId,
+      userMessageId: `msg-${threadId}`,
+      text: "EDIT_FILE:note.txt=note",
+    });
+    await waitFor(
+      () =>
+        queue.getState().threads[threadId]?.status === "completed" &&
+        !queue.hasActiveTurnForThread(threadId),
+    );
+    expect(existsSync(note(threadId))).toBe(true);
+  }
+  await queue.enqueue({
+    source: "runtime",
+    command: {
+      type: "UpsertTask",
+      projectId,
+      task: {
+        id: "task",
+        projectId,
+        title: "採用済み",
+        assignedThreadId: "adopted",
+        arenaGroupId: null,
+        status: "merged",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    },
+  });
+  const socket = server.mcpSockPath;
+  if (!socket || !server.udsMcpServer) throw new Error("MCP unavailable");
+  const { token } = server.udsMcpServer.issueCapabilityToken({
+    projectId,
+    threadId: "coord",
+    role: "coordinator",
+  });
+  const bulk = await callUdsMcpTool(socket, token, "archive_worker", { allCompleted: true });
+  expect(bulk.payload).toMatchObject({
+    archivedThreadIds: ["adopted"],
+    skippedUnmergedThreadIds: ["draft"],
+  });
+  await waitFor(() => !existsSync(note("adopted")));
+  expect(queue.getState().threads["draft"]?.status).toBe("completed");
+  expect(readFileSync(note("draft"), "utf8")).toBe("note");
+  const explicit = await callUdsMcpTool(socket, token, "archive_worker", {
+    workerThreadId: "draft",
+  });
+  expect(explicit.payload["archivedThreadIds"]).toEqual(["draft"]);
+  await waitFor(() => !existsSync(note("draft")));
+});
+
 it("非 Git Worker のアーカイブ、再起動時の残存回収と Outbox 再開、完全削除を分離する", async () => {
   const dataDir = makeShortTempDir("ap-clean-");
-  const script = writePhase7MockAcpScript(dataDir);
-  const start = async () => {
-    const server = await startAnyProjectsServer({
-      dataDir,
-      port: 0,
-      e2eeLanPort: 0,
-      e2eeTunnelPort: 0,
-      // SKIP_FINISH の後に自動の催促ターンや Coordinator 通知を発生させない。
-      enableWorkerFinishNudge: false,
-      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [script] }),
-    });
-    activeServers.push(server);
-    return server;
-  };
-  const server = await start();
+  const server = await startCleanupServer(dataDir);
   const queue = server.commandQueue;
   const projectId = "project";
   await queue.enqueueClientCommand("create", {
@@ -526,7 +602,7 @@ it("非 Git Worker のアーカイブ、再起動時の残存回収と Outbox �
     mkdirSync(workspace(id), { recursive: true });
     mkdirSync(arena(id), { recursive: true });
   }
-  const restarted = await start();
+  const restarted = await startCleanupServer(dataDir);
   await waitFor(
     () =>
       ["sweep", "resume"].every((id) => !existsSync(workspace(id)) && !existsSync(arena(id))) &&
@@ -575,6 +651,36 @@ it("非 Git Worker のアーカイブ、再起動時の残存回収と Outbox �
       !restarted.mainDb.hasPendingProjectWork(projectId) &&
       restarted.mainDb.getThreadWorktree("git-worker"),
   );
+  await next.enqueueClientCommand("edit-git", {
+    type: "SendPrompt",
+    projectId,
+    threadId: "git-worker",
+    userMessageId: "edit-git-msg",
+    text: "SKIP_FINISH\nEDIT_FILE:unique.txt=committed",
+  });
+  const turn = await waitFor(() =>
+    Object.values(next.getState().turns).find(
+      (t) => t.threadId === "git-worker" && t.endCheckpointRef,
+    ),
+  );
+  if (!turn.startCheckpointRef || !turn.endCheckpointRef) throw new Error("Missing checkpoints");
+  runGit(wt.worktreePath, ["add", "unique.txt"]);
+  runGit(wt.worktreePath, ["commit", "-m", "未マージのコミット"]);
+  const tip = runGit(wt.worktreePath, ["rev-parse", "HEAD"]);
+  // 終了 ref の欠損時には Worker のブランチ先端を使う。
+  runGit(repoPath, ["update-ref", "-d", turn.endCheckpointRef]);
+  expect(await restarted.sessionManager.getThreadDiff("git-worker")).toMatchObject({
+    headRef: tip,
+    files: [{ path: "unique.txt" }],
+  });
+  runGit(repoPath, ["update-ref", "-d", turn.startCheckpointRef]);
+  writeFileSync(join(wt.worktreePath, "live.txt"), "未コミット");
+  expect(await restarted.sessionManager.getThreadDiff("git-worker", "latest_turn")).toMatchObject({
+    scope: "latest_turn",
+    baseCommit: tip,
+    files: [{ path: "live.txt" }],
+  });
+  runGit(repoPath, ["update-ref", turn.endCheckpointRef, tip]);
   const target = { kind: "project" } as const;
   await next.enqueueClientCommand("trash", {
     type: "ManageLibraryItem",
@@ -599,6 +705,8 @@ it("非 Git Worker のアーカイブ、再起動時の残存回収と Outbox �
   expect(existsSync(arena("live"))).toBe(false);
   expect(existsSync(wt.worktreePath)).toBe(false);
   expect(restarted.mainDb.getThreadWorktree("git-worker")).toBeNull();
+  expect(runGit(repoPath, ["rev-parse", `refs/heads/${wt.branchName}`])).toBe(tip);
+  expect(runGit(repoPath, ["for-each-ref", "refs/anyprojects/checkpoints/git-worker/"])).toBe("");
   expect(existsSync(coord)).toBe(true);
 });
 
@@ -791,6 +899,8 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
           },
         })
         .catch(() => undefined);
+      // 直近ターンの開始時点とリポジトリの基点を異なる内容にする。
+      writeFileSync(join(wtPath, "app.js"), "export const value = 999;\n");
       await server.commandQueue.enqueue({
         source: "runtime",
         command: {
@@ -911,6 +1021,7 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
           10000,
           "w-701 verification settled before archive",
         );
+        writeFileSync(join(wtPath, "after.txt"), "追記");
         const archived = await callUdsMcpTool(mcpSock, coordinator.token, "archive_worker", {
           workerThreadId: "w-701",
         });
@@ -931,7 +1042,39 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
             "--format=%(refname)",
             `refs/anyprojects/checkpoints/${id}/`,
           ]);
+        const retained = checkpointRefs("w-701").split("\n");
+        expect(retained).toHaveLength(2);
+        expect(retained).toContain(checkpoint);
+        const archiveRef = retained.find((ref) => ref.includes("/archive-"));
+        expect(runGit(repoPath, ["show", `${archiveRef}:after.txt`])).toBe("追記");
+        for (const scope of ["all", "latest_turn"] as const) {
+          const result = await server.sessionManager.getThreadDiff("w-701", scope);
+          expect(result.headRef).toBe(checkpoint);
+          expect(result.files.map((entry) => entry.path)).toEqual(["app.js"]);
+          expect(result.files[0]?.patch).toContain(
+            `-export const value = ${scope === "all" ? 1 : 999};`,
+          );
+          expect(result.files[0]?.patch).toContain("+export const value = 42;");
+        }
+        // Worktree の DB 行を撤去済みでも、完全削除では残りの ref を回収する。
+        for (const kind of ["trash", "delete"] as const) {
+          await server.commandQueue.enqueueClientCommand(`${kind}-701`, {
+            type: "ManageLibraryItem",
+            projectId: "proj-701",
+            target: { kind: "worker", threadId: "w-701" },
+            action: { kind },
+            expectedVersion: kind === "trash" ? 0 : 1,
+          });
+          if (kind === "trash") expect(checkpointRefs("w-701").split("\n")).toEqual(retained);
+        }
+        await waitFor(() => !server.mainDb.hasPendingProjectWork("proj-701"));
         expect(checkpointRefs("w-701")).toBe("");
+        expect(
+          await server.sessionManager.getThreadDiff("w-701", "since_last_review"),
+        ).toMatchObject({
+          scopeUnavailableReason: "baseline_missing",
+          files: [],
+        });
 
         // UI と同じコマンド経由でも、独自コミットがあるブランチは先端ごと保持する。
         const threadId = "w-701-unmerged";
@@ -1285,6 +1428,25 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       // Base advance (app.js = 3) is preserved across subsequent turns & PR updates!
       expect(runGit(repoPath, ["show", `${prHead2}:app.js`])).toBe("export const value = 3;");
       expect(runGit(repoPath, ["show", `${prHead2}:sibling.js`])).toBe("export const sib = 3;");
+
+      // 採用済み Worker の ref を全削除しても、履歴からの差分取得は失敗しない。
+      await server.commandQueue.enqueueClientCommand("archive-a", {
+        type: "ArchiveWorkers",
+        projectId: "proj-702",
+        threadIds: ["wa-702"],
+      });
+      await waitFor(() => !server.mainDb.getThreadWorktree("wa-702"));
+      expect(runGit(repoPath, ["for-each-ref", "refs/anyprojects/checkpoints/wa-702/"])).toBe("");
+      expect(server.commandQueue.getState().threads["wa-702"]?.latestCheckpointRef).toBeTruthy();
+      expect(await server.sessionManager.getThreadDiff("wa-702", "all")).toMatchObject({
+        repoId: "repo-702",
+        baseCommit: newMainSha,
+        files: [],
+      });
+      expect(await server.sessionManager.getThreadDiff("wa-702", "latest_turn")).toMatchObject({
+        scopeUnavailableReason: "baseline_missing",
+        files: [],
+      });
     } finally {
       stopAutoApprove();
       await client.close();

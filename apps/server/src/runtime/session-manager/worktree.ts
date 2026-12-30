@@ -109,6 +109,8 @@ export async function getThreadDiff(
   threadId: string,
   scope: ThreadDiffScope = "all",
 ): Promise<ThreadDiffPayload> {
+  const pendingRemoval = runtime.pendingWorktreeRemovals.get(threadId);
+  if (pendingRemoval) await pendingRemoval;
   const state = runtime.commandQueue.getState();
   const thread = state.threads[threadId];
   const { turn, review } = diffBaselines(state, threadId);
@@ -180,15 +182,40 @@ export async function getThreadDiff(
       ? `${archive}^3`
       : (headRef ?? worktree?.branchName ?? "HEAD");
 
+  // 履歴には整理済みの ref 名も残る。確認後に ref が消えても差分を読めるよう先端を固定する。
+  const resolveCheckpoint = (ref: string) =>
+    ref.startsWith(`${CHECKPOINT_REF_PREFIX}/`)
+      ? runReadOnlyGit(repo.rootPath, ["rev-parse", "--verify", `${ref}^{commit}`])
+      : ref;
+  const [resolvedBase, resolvedHead] = await Promise.all([
+    resolveCheckpoint(baseCommit),
+    resolveCheckpoint(targetHeadRef),
+  ]);
+  const fallback =
+    (!resolvedBase || !resolvedHead) && worktree?.branchName
+      ? await runReadOnlyGit(repo.rootPath, [
+          "rev-parse",
+          "--verify",
+          `refs/heads/${worktree.branchName}^{commit}`,
+        ])
+      : null;
+  const diffBase = resolvedBase ? baseCommit : fallback;
+  const diffHead = resolvedHead ?? fallback;
+  if (!diffBase || !diffHead) {
+    return scope === "all"
+      ? { ...empty, repoId: repo.id, baseCommit }
+      : { ...unavailable, scopeUnavailableReason: "baseline_missing" };
+  }
   const diff = await runtime.gitWorktree.extractDiff({
     repoPath: repo.rootPath,
     threadId,
     ...(worktree?.worktreePath && existsSync(worktree.worktreePath)
       ? { worktreePath: worktree.worktreePath, repoId: repo.id }
       : {}),
-    baseCommit,
-    headRef: targetHeadRef,
-    scope,
+    baseCommit: diffBase,
+    headRef: diffHead,
+    // ターン開始 ref がない場合は検証済みのブランチ先端を直接比較元にする。
+    scope: resolvedBase ? scope : "all",
   });
   runtime.diffBlobRegistry.registerFromDiff({
     threadId,
@@ -196,7 +223,12 @@ export async function getThreadDiff(
     repoPath: repo.rootPath,
     files: diff.files,
   });
-  return { ...diff, repoId: repo.id, ...meta };
+  return {
+    ...diff,
+    headRef: diff.headRef === resolvedHead ? targetHeadRef : diff.headRef,
+    repoId: repo.id,
+    ...meta,
+  };
 }
 
 export async function createPullRequest(
@@ -570,7 +602,9 @@ export function startWorktreeRemoval(
       const fallbackBranchName = effect.payload.branchName ?? null;
       const fallbackWorktreePath = effect.payload.worktreePath ?? null;
 
-      if (!worktree && !fallbackBranchName) {
+      const preserveBranch = effect.payload.preserveBranch === true;
+      const refsOnly = !worktree && !fallbackBranchName;
+      if (refsOnly && (preserveBranch || thread.repoId !== repoId)) {
         runtime.safeUpdateOutboxStatus(effect.id, "done", null);
         return;
       }
@@ -587,7 +621,8 @@ export function startWorktreeRemoval(
         fallbackWorktreePath ??
         join(repo.rootPath, ".anyprojects-removed-worktree");
       const candidateBranchName = worktree?.branchName ?? fallbackBranchName;
-      const preserveBranch = effect.payload.preserveBranch === true;
+      // Library 完全削除で復旧用 ref を破棄しても、未マージブランチの強制削除は認可しない。
+      const protectBranch = preserveBranch || deleted;
       try {
         // 削除直後に停止しても、同じ Outbox の再開時に安全用の ref を特定できる。
         const archiveTurnId = `archive-${effect.id}`;
@@ -610,27 +645,29 @@ export function startWorktreeRemoval(
             return;
           }
         }
-        const removeResult = await runtime.gitWorktree.removeWorktree({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          worktreePath: targetWorktreePath,
-          branchName: preserveBranch ? null : candidateBranchName,
-          cleanup: {
-            checkpointSafe,
-            root: runtime.worktreesRoot,
-            projectId,
-            isIdle,
-          },
-          pruneMergedBranchName: preserveBranch ? candidateBranchName : null,
-          force: force ?? true,
-        });
-        const retain = preserveBranch && !removeResult.deletedBranch;
+        if (!refsOnly) {
+          await runtime.gitWorktree.removeWorktree({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            worktreePath: targetWorktreePath,
+            branchName: protectBranch ? null : candidateBranchName,
+            cleanup: {
+              checkpointSafe,
+              root: runtime.worktreesRoot,
+              projectId,
+              isIdle,
+            },
+            pruneMergedBranchName: protectBranch ? candidateBranchName : null,
+            force: force ?? true,
+          });
+        }
+        // 空の ap/* ブランチは剪定されても、未コミット編集の復旧には ref が必要。
         const latest =
           state.threads[threadId]?.latestCheckpointRef ??
-          (retain ? runtime.mainDb.getLatestEndCheckpointRefForThread(threadId) : null);
-        const { turn, review } = retain ? diffBaselines(state, threadId) : {};
+          (preserveBranch ? runtime.mainDb.getLatestEndCheckpointRefForThread(threadId) : null);
+        const { turn, review } = preserveBranch ? diffBaselines(state, threadId) : {};
         try {
-          const safetyRef = retain ? buildCheckpointRefName(threadId, archiveTurnId) : null;
+          const safetyRef = preserveBranch ? buildCheckpointRefName(threadId, archiveTurnId) : null;
           await runtime.gitCheckpoint.cleanupThreadVerificationRefs({
             repoPath: repo.rootPath,
             repoId: repo.id,

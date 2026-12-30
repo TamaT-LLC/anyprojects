@@ -198,7 +198,8 @@ export function makeWorktreeRemovalEffect(
 ): OutboxEffect {
   const thread = state.threads[threadId];
   const wt = state.worktrees[threadId];
-  const repoId = wt?.repoId ?? (thread?.requiresWorktree ? thread.repoId : null);
+  const repoId =
+    wt?.repoId ?? (thread?.requiresWorktree || thread?.latestCheckpointRef ? thread.repoId : null);
   return {
     id: ctx.nextId(),
     projectId,
@@ -288,10 +289,8 @@ export function decideLibraryChange(
     for (const id of ids ?? []) {
       const thread = state.threads[id];
       if (!thread || thread.role === "coordinator" || id.startsWith("triage:")) continue;
-      // 完全削除自体は未マージブランチの削除を認可しない。
-      outboxEffects.push(
-        makeWorktreeRemovalEffect(state, ctx, projectId, id, thread.readOnly !== true),
-      );
+      // 完全削除ではアーカイブ後に残した復旧用チェックポイントも回収する。
+      outboxEffects.push(makeWorktreeRemovalEffect(state, ctx, projectId, id, false));
     }
   } else if (action.kind === "restore") {
     if (target.kind === "worker" && current.library?.status !== "trashed")
