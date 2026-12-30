@@ -1,4 +1,4 @@
-# AnyProjects モバイルストア提出キット v0.6.0（ビルド 10）
+# AnyProjects モバイルストア提出キット v0.6.1（ビルド 11）
 
 対象は `com.tamat.anyprojects.mobile`（iOS・Android 共通）、運営は TamaT, LLC。日英の原稿は枠内だけを貼り付ける。文字数は空白・改行込み、末尾改行を除く。申告表はリポジトリの構成を基にした入力案で、最終バイナリと運用の確認事項は末尾にまとめた。
 
@@ -71,14 +71,14 @@ Coordinator に状況を聞き、各 Worker が何を進めているかを確認
 実際の作業には、起動中の AnyProjects デスクトップ、接続可能なネットワーク、デスクトップ側で設定した対応エージェントが必要です。指示を送るには Full 権限が必要です。
 ```
 
-### Play リリースノート / Apple 新機能（289/500 文字）
+### Play リリースノート / Apple 新機能（261/500 文字）
 
 ```text
-v0.6.0
-・「依頼」バーで、複数のエンジンに分けて任せた作業の承認件数と差し戻し回数を確認できます。「次の区切りで止める」を選ぶと、作業を一時停止して後から再開できます。
-・コードの差分を「全体」「直近ターン」「前回レビュー以降」で切り替え、レビューの指摘から該当行に移動できます。行コメントや保存画像へのピン注釈で、フィードバックを送れます。
-・実行中のスレッドでも「次に送る」でメッセージを予約できます。Compare で比較できるファイル形式が増え、Space の 2D フロアは部屋の配置がわかりやすい間取り図になりました。
-・安定性とパフォーマンスを改善しました。
+v0.6.1
+・Chat の会話を 1 クリックでプロジェクトの Coordinator に引き継げます。
+・Claude、Codex、Grok のアカウントを 1 クリックで切り替えられます。プロジェクトごとに使うアカウントも固定できます。
+・入力欄の「依頼」バーには未完了の依頼だけを表示します。完了した依頼は ⌘K から確認できます。
+・Worker が使い終えたストレージを自動で解放します。共有フォルダの使用中に Project Chat が止まる問題と、Gemini の使用量が表示されない問題を修正しました。
 ```
 
 ### Play App access / Apple App Review Notes（297/500 文字）
@@ -135,14 +135,14 @@ Choose Try Demo Workspace to explore a sample shop project without an account or
 Live work requires a running AnyProjects desktop, a reachable network and a supported agent configured on the desktop. Sending prompts requires Full access.
 ```
 
-### Play リリースノート / Apple 新機能（493/500 文字）
+### Play リリースノート / Apple 新機能（466/500 文字）
 
 ```text
-v0.6.0
-• Track approved subtasks and revision rounds across engines in the Requests bar. Pause work at the next boundary and resume later.
-• View all code changes, just the latest turn or changes since your last review. Jump from a review finding to the exact line. Send feedback with line comments or pins on saved images.
-• Queue a message in an active thread with “Send next.” Preview more formats in Compare and explore the new 2D floor plan in Space.
-• Improved stability and performance.
+v0.6.1
+• Hand off a Chat conversation to your project’s Coordinator in one click.
+• Switch between accounts for Claude, Codex or Grok in one click, or pin an account to each project.
+• The Requests bar above the input field now shows only open requests. Press ⌘K to see completed requests.
+• AnyProjects now frees up unused Worker storage automatically. We fixed issues that caused Project Chat to stall when a shared folder was in use and Gemini usage to disappear.
 ```
 
 ### Play App access / Apple App Review Notes（444/500 文字）
@@ -245,6 +245,6 @@ node tools/capture-store-screenshots.mjs release/store-assets release/store-asse
 
 - [ ] Pages の Source を GitHub Actions にし、main への反映後に上記 HTTPS URL をログインなしで確認。後から有効にした場合は Store website を main で実行。公開先の事業者名・連絡先を確認する。「ホスト」下部のポリシーリンクから日英それぞれのページを開けることを確認する。
 - [ ] 署名済み AAB と IPA で通知、ペアリング、権限の拒否、デモ、鍵削除を確認。実機と掲載画像の相違、Play の SDK 一覧、iOS の APNs 本番 entitlement、プライバシー集計、ストア側の年齢・暗号・データ申告を確認する。
-- [ ] バージョン 0.6.0、ビルド番号 10 の重複がないか確認。送信前に権限と輸出申告を確認する。
+- [ ] バージョン 0.6.1、ビルド番号 11 の重複がないか確認。送信前に権限と輸出申告を確認する。
 - [ ] [TestFlight の自動送信条件](../07-mobile-store-release-guide.md#testflight-への自動送信)を確認。`IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA と API キー設定が揃うと、`upload-ios-testflight` は非ドラフト指定時に自動送信する。ドラフト指定時は手動実行で `upload_testflight=true` を選んだ場合だけ送信する。`publish-release` とは独立しており、macOS の公証状況に伴うドラフト化は送信条件に影響しない。
 - [ ] Xcode の Validate App、Play の事前チェック、[Apple 入力制限](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information/) を確認する。アイコンを再生成したときは全 18 枚を再度 `sips -g hasAlpha` で点検する。

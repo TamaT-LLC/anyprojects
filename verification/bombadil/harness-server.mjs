@@ -1063,7 +1063,7 @@ function createInitialState(origin) {
   const daemonStatus = {
     phase: "running",
     pid: 4242,
-    version: "0.6.0-harness",
+    version: "0.6.1-harness",
     protocolVersion: 1,
     startedAt: now - 120_000,
     wsPort: 0,
