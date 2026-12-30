@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -23,6 +26,11 @@ import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker } from "../src/runtime/engine-auth.js";
 import { engineProfile, missingCodexProfile } from "../src/runtime/engine-launch.js";
 import { createModelCatalog } from "../src/runtime/model-catalog.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, fsyncSync: vi.fn(fs.fsyncSync), symlinkSync: vi.fn(fs.symlinkSync) };
+});
 
 let dir: string;
 let env: NodeJS.ProcessEnv;
@@ -139,6 +147,7 @@ it.skipIf(process.platform === "win32").each(["root", "engine", "leaf"])(
           : path;
     renameSync(target, join(dir, "other"));
     symlinkSync(join(dir, "other"), target);
+    expect(() => service.resolveProfile("codex", env)).toThrow("Unsafe account directory");
     await expect(update({ kind: "delete_account", engine: "codex", accountId })).rejects.toThrow();
     expect(existsSync(join(path, "marker"))).toBe(true);
     expect(service.activeId("codex")).toBe(accountId);
@@ -198,3 +207,99 @@ it("モデル一覧は選択したホームで取得し旧キャッシュを破�
   expect(catalog.getCachedCatalog().grok).toBeUndefined();
   expect((await catalog("grok", binary)).grok?.models[0]?.id).toBe("work");
 });
+
+it("壊れた登録簿は上書きせず既定で起動し、消失した登録済みディレクトリは復元する", async () => {
+  await update(create);
+  const file = join(dir, "engine-accounts.json");
+  const { accountId, path } = service.resolveProfile("codex", env);
+  rmSync(join(dir, "engine-accounts"), { recursive: true });
+  const restarted = new EngineAccountService(dir);
+  expect(restarted.resolveProfile("codex", env)).toMatchObject({ accountId, path });
+  expect(existsSync(path)).toBe(true);
+  if (process.platform !== "win32") expect(lstatSync(path).mode & 0o777).toBe(0o700);
+  const valid = JSON.parse(readFileSync(file, "utf8"));
+  for (const raw of [
+    "{",
+    JSON.stringify({ ...valid, grok: { activeAccountId: "../bad", accounts: [] } }),
+    "x".repeat(65537),
+  ]) {
+    writeFileSync(file, raw);
+    const fallback = new EngineAccountService(dir);
+    expect(fallback.activeId("codex")).toBe("default");
+    expect(fallback.activeId("grok")).toBe("default");
+    expect(readFileSync(file, "utf8")).toBe(raw);
+  }
+});
+
+it.skipIf(process.platform === "win32").each(["hard", "symbolic"])(
+  "登録簿が %s リンクに変わった場合は保存を拒否する",
+  async (kind) => {
+    const target = join(dir, "original");
+    const file = join(dir, "engine-accounts.json");
+    writeFileSync(target, "{}");
+    (kind === "hard" ? linkSync : symlinkSync)(target, file);
+    await expect(update(create)).rejects.toThrow("Unsafe account registry");
+    expect(readFileSync(target, "utf8")).toBe("{}");
+    expect(service.activeId("codex")).toBe("default");
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "起動時に削除中の残骸だけを掃除しリンクを辿らない",
+  async () => {
+    await update(create);
+    const { path } = service.resolveProfile("codex", env);
+    const staged = `${path}.${randomUUID()}`;
+    const link = `${path}.${randomUUID()}`;
+    const other = `${path}.backup`;
+    mkdirSync(staged);
+    writeFileSync(join(staged, "marker"), "staged");
+    mkdirSync(other);
+    symlinkSync(path, link);
+    new EngineAccountService(dir);
+    expect(existsSync(staged)).toBe(false);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(other)).toBe(true);
+    expect(existsSync(path)).toBe(true);
+    mkdirSync(staged);
+    const parent = join(dir, "engine-accounts", "codex");
+    renameSync(parent, join(dir, "outside"));
+    symlinkSync(join(dir, "outside"), parent);
+    new EngineAccountService(dir);
+    expect(existsSync(staged)).toBe(true);
+  },
+);
+
+it("ファイルリンクが拒否されても他のカスタマイズと作成を継続する", async () => {
+  const base = join(dir, ".codex");
+  mkdirSync(join(base, "skills"), { recursive: true });
+  writeFileSync(join(base, "AGENTS.md"), "test");
+  vi.mocked(symlinkSync).mockImplementationOnce(() => {
+    throw new Error("EPERM");
+  });
+  expect(await update(create)).toBeUndefined();
+  const { path } = service.resolveProfile("codex", env);
+  expect(existsSync(join(path, "AGENTS.md"))).toBe(false);
+  expect(realpathSync(join(path, "skills"))).toBe(join(base, "skills"));
+});
+
+it.each(["beforeSwitch", "fsync"])(
+  "作成中の %s 失敗で新規ディレクトリと一時ファイルを残さない",
+  async (stage) => {
+    await update(create);
+    const id = service.activeId("codex");
+    const file = join(dir, "engine-accounts.json");
+    const original = readFileSync(file, "utf8");
+    const fail = () => {
+      throw new Error("failure");
+    };
+    if (stage === "fsync") vi.mocked(fsyncSync).mockImplementationOnce(fail);
+    await expect(
+      service.update(create, env, stage === "beforeSwitch" ? fail : () => {}),
+    ).rejects.toThrow("failure");
+    expect(service.activeId("codex")).toBe(id);
+    expect(readFileSync(file, "utf8")).toBe(original);
+    expect(readdirSync(join(dir, "engine-accounts", "codex"))).toEqual([id]);
+    expect(readdirSync(dir).sort()).toEqual(["engine-accounts", "engine-accounts.json"]);
+  },
+);

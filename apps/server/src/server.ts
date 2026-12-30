@@ -705,17 +705,19 @@ export async function startAnyProjectsServer(
             : {}),
           onUpdated: publishUsage,
         });
-        const runIsolated = (job: Parameters<typeof runGuide>[1]) =>
-          runGuide(
+        const runIsolated = async (job: Parameters<typeof runGuide>[1]) => {
+          await accounts.prepare("claude");
+          return runGuide(
             {
               resolver: binaryResolver ?? new EngineBinaryResolver(canonicalDataDir, { env }),
               db: mainDb,
               scope: processScope,
-              env,
+              env: accounts.resolveProfile("claude", binaryResolver?.env ?? env).env,
               ...(options.shimPath ? { shimPath: options.shimPath } : {}),
             },
             job,
           );
+        };
         const reviewGuides = new ReviewGuideService({
           store: new ReviewGuideStore(mainDb),
           pool: gitCheckpoint.semaphores,

@@ -3,8 +3,11 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -42,6 +45,8 @@ const customizations: Record<EngineId, readonly string[]> = {
   grok: [],
   antigravity: [],
 };
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
 function validRegistry(value: unknown): value is Registry {
   if (
     !value ||
@@ -57,7 +62,7 @@ function validRegistry(value: unknown): value is Registry {
   for (const account of value.accounts) {
     if (
       typeof account?.id !== "string" ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(account.id) ||
+      !uuid.test(account.id) ||
       ids.has(account.id) ||
       !isEngineAccountLabel(account.label)
     )
@@ -67,25 +72,34 @@ function validRegistry(value: unknown): value is Registry {
   return ids.has(value.activeAccountId);
 }
 
-function readRegistry(path: string) {
-  const registry: Partial<Record<EngineId, Registry>> = {};
+function registryStat(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return registry;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 65536)
-    throw new Error("Unsafe account registry");
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Unsafe account registry");
+  return stat;
+}
+
+function readRegistry(path: string): Partial<Record<EngineId, Registry>> {
+  const registry: Partial<Record<EngineId, Registry>> = {};
+  const stat = registryStat(path);
+  if (!stat || stat.size > 65536) return registry;
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const current = fstatSync(fd);
-    if (current.ino !== stat.ino || current.dev !== stat.dev)
+    if (current.ino !== stat.ino || current.dev !== stat.dev || current.nlink !== 1)
       throw new Error("Changed account registry");
-    const data: unknown = JSON.parse(readFileSync(fd, "utf8"));
-    if (!data || typeof data !== "object" || Array.isArray(data))
-      throw new Error("Invalid account registry");
+    // 破損した登録簿は起動時に書き換えず、全エンジンを既定で開始する。
+    const raw = readFileSync(fd, "utf8");
+    let data: unknown;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return {};
     for (const engine of ALL_ENGINE_IDS) {
       const entry: unknown = Reflect.get(data, engine);
       if (entry === undefined) continue;
-      if (engine === "antigravity" || !validRegistry(entry))
-        throw new Error("Invalid account profiles");
+      if (engine === "antigravity" || !validRegistry(entry)) return {};
       registry[engine] = {
         activeAccountId: entry.activeAccountId,
         accounts: entry.accounts.map(({ id, label }) => ({ id, label })),
@@ -105,6 +119,9 @@ export class EngineAccountService {
   constructor(private readonly dataDir: string) {
     this.file = join(dataDir, "engine-accounts.json");
     this.registry = readRegistry(this.file);
+    for (const engine of ALL_ENGINE_IDS) {
+      if (engine !== "antigravity") this.sweepStaged(engine);
+    }
   }
 
   generation(engine: EngineId) {
@@ -121,22 +138,50 @@ export class EngineAccountService {
     return this.states.get(`${engine}:${id}`);
   }
 
-  private directory(engine: EngineId, id: string, creating = false) {
+  private directory(engine: EngineId, id: string, mode: "check" | "prepare" | "restore" = "check") {
     let path = this.dataDir;
     for (const part of ["engine-accounts", engine, id]) {
       path = join(path, part);
-      const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (!stat && creating) continue;
+      let stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat && mode === "prepare") continue;
+      if (!stat && mode === "restore") {
+        mkdirSync(path, { mode: 0o700 });
+        stat = lstatSync(path);
+      }
       if (!stat?.isDirectory()) throw new Error("Unsafe account directory");
     }
     return path;
+  }
+
+  private sweepStaged(engine: EngineId) {
+    // 削除の途中で停止した場合だけ残る名前に限定し、親や末尾のリンクを辿らない。
+    const root = join(this.dataDir, "engine-accounts");
+    const parent = join(root, engine);
+    try {
+      if (
+        !lstatSync(root, { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()
+      )
+        return;
+      for (const name of readdirSync(parent)) {
+        const parts = name.split(".");
+        if (parts.length !== 2 || !parts.every((part) => uuid.test(part))) continue;
+        try {
+          rmSync(this.directory(engine, name), { recursive: true, force: true });
+        } catch {
+          // リンクや削除できない項目は残し、他の項目を処理する。
+        }
+      }
+    } catch {
+      // 一時領域を読めなくてもデーモンの起動は継続する。
+    }
   }
 
   async prepare(engine: EngineId, id = this.activeId(engine)) {
     if (id === "default") return;
     if (!this.registry[engine]?.accounts.some((a) => a.id === id))
       throw new Error("Unknown account");
-    await ensurePrivateDir(this.directory(engine, id, true));
+    await ensurePrivateDir(this.directory(engine, id, "prepare"));
     this.directory(engine, id);
   }
 
@@ -144,7 +189,7 @@ export class EngineAccountService {
     if (accountId === "default") return { ...engineProfile(engine, env), env, accountId };
     if (!this.registry[engine]?.accounts.some((a) => a.id === accountId))
       throw new Error("Unknown account");
-    const path = this.directory(engine, accountId);
+    const path = this.directory(engine, accountId, "restore");
     const key =
       engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : "GROK_HOME";
     return {
@@ -183,13 +228,40 @@ export class EngineAccountService {
     return result;
   }
 
+  private linkCustomizations(engine: EngineId, env: NodeJS.ProcessEnv, path: string) {
+    const base = engineProfile(engine, env).path;
+    if (!lstatSync(base, { throwIfNoEntry: false })?.isDirectory()) return;
+    for (const name of customizations[engine]) {
+      try {
+        const source = join(base, name);
+        const stat = lstatSync(source, { throwIfNoEntry: false });
+        if (
+          stat &&
+          (name.endsWith(".md") ? stat.isFile() && stat.nlink === 1 : stat.isDirectory())
+        ) {
+          symlinkSync(
+            source,
+            join(path, name),
+            stat.isFile() ? "file" : process.platform === "win32" ? "junction" : "dir",
+          );
+        }
+      } catch {
+        // リンク作成権限がない環境でも、独立した認証先は作成できる。
+      }
+    }
+  }
+
   private save(engine: EngineId, next: Registry) {
     const temp = `${this.file}.${randomUUID()}`;
-    writeFileSync(temp, JSON.stringify({ ...this.registry, [engine]: next }), {
-      flag: "wx",
-      mode: 0o600,
-    });
+    const fd = openSync(temp, "wx", 0o600);
     try {
+      try {
+        writeFileSync(fd, JSON.stringify({ ...this.registry, [engine]: next }));
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      registryStat(this.file);
       renameSync(temp, this.file);
     } catch (err) {
       unlinkSync(temp);
@@ -203,6 +275,7 @@ export class EngineAccountService {
     action: EngineAccountAction,
     env: NodeJS.ProcessEnv,
     beforeSwitch: () => void | Promise<void>,
+    beforeDelete?: (accountId: string) => Promise<void>,
   ): Promise<EngineAuthFailure | undefined> {
     const { engine, kind } = action;
     if (engine === "antigravity") return "unsupported";
@@ -212,22 +285,6 @@ export class EngineAccountService {
     const id = kind === "create_account" ? randomUUID() : action.accountId;
     if (kind === "create_account") {
       if (accounts.length + 1 >= ENGINE_ACCOUNT_LIMIT) return "account_limit_reached";
-      const path = this.directory(engine, id, true);
-      await ensurePrivateDir(path);
-      this.directory(engine, id);
-      const base = engineProfile(engine, env).path;
-      if (lstatSync(base, { throwIfNoEntry: false })?.isDirectory()) {
-        for (const name of customizations[engine]) {
-          const source = join(base, name);
-          const stat = lstatSync(source, { throwIfNoEntry: false });
-          if (
-            stat &&
-            (name.endsWith(".md") ? stat.isFile() && stat.nlink === 1 : stat.isDirectory())
-          ) {
-            symlinkSync(source, join(path, name), stat.isFile() ? "file" : "dir");
-          }
-        }
-      }
       accounts = [...accounts, { id, label: action.label }];
       activeAccountId = id;
     } else if (id === "default" ? kind !== "select_account" : !accounts.some((a) => a.id === id)) {
@@ -238,28 +295,38 @@ export class EngineAccountService {
       await this.prepare(engine, id);
       activeAccountId = id;
     } else {
-      this.directory(engine, id);
+      await this.prepare(engine, id);
       accounts = accounts.filter((a) => a.id !== id);
       if (id === activeAccountId) activeAccountId = "default";
     }
     const switched = activeAccountId !== previous.activeAccountId;
-    if (switched) await beforeSwitch();
-    if (activeAccountId !== "default" && switched) this.directory(engine, activeAccountId);
-    // 登録簿の書き込みに失敗しても、使用中の認証ファイルを消さない。
-    const source = kind === "delete_account" ? this.directory(engine, id) : undefined;
-    const staged = source && `${source}.${randomUUID()}`;
-    if (source && staged) renameSync(source, staged);
+    registryStat(this.file);
+    if (kind === "create_account") await ensurePrivateDir(this.directory(engine, id, "prepare"));
+    let staged: string | undefined;
     try {
+      if (kind === "create_account")
+        this.linkCustomizations(engine, env, this.directory(engine, id));
+      if (switched) await beforeSwitch();
+      if (activeAccountId !== "default" && switched) this.directory(engine, activeAccountId);
+      if (kind === "delete_account") {
+        await beforeDelete?.(id);
+        const source = this.directory(engine, id);
+        const target = `${source}.${randomUUID()}`;
+        renameSync(source, target);
+        staged = target;
+      }
       this.save(engine, { activeAccountId, accounts });
     } catch (error) {
-      if (source && staged) renameSync(staged, source);
+      if (kind === "create_account")
+        rmSync(this.directory(engine, id), { recursive: true, force: true });
+      if (staged) renameSync(staged, join(this.dataDir, "engine-accounts", engine, id));
       throw error;
     }
     if (switched) this.revisions.set(engine, this.generation(engine) + 1);
     if (staged) {
       this.states.delete(`${engine}:${id}`);
       try {
-        rmSync(staged, { recursive: true });
+        rmSync(staged, { recursive: true, force: true });
       } catch {
         return "account_update_failed";
       }

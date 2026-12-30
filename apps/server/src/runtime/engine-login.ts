@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
-import { AcpSessionClient } from "@anyprojects/acp-adapters";
+import { AcpSessionClient, execProbeCommand } from "@anyprojects/acp-adapters";
 import {
   ENGINE_LOGIN,
   type EngineAuthAction,
@@ -50,6 +50,7 @@ const deadlines = {
   awaiting_browser: 600000,
   submitting: 60000,
   logout: 15000,
+  removeLogout: 5000,
   shutdown: 5000,
 };
 type Phase = "starting" | "awaiting_input" | "awaiting_browser" | "submitting";
@@ -74,7 +75,7 @@ function failure(failure: EngineAuthFailure): EngineAuthResult {
 }
 
 export class EngineLoginService {
-  private readonly changing = new Set<EngineId>();
+  private readonly changing = new Map<EngineId, Promise<void>>();
   private readonly active = new Map<EngineId, Operation>();
   private readonly broker = new SecretInputBroker();
   private readonly limits;
@@ -131,14 +132,29 @@ export class EngineLoginService {
       if (!accounts || engine === "antigravity") return failure("unsupported");
       const release = this.options.beginChange(engine);
       if (!release) return failure("engine_busy");
-      this.changing.add(engine);
+      // 削除時のログアウト中に終了しても、登録簿の更新前にホストのロックを解放しない。
+      let done!: () => void;
+      this.changing.set(
+        engine,
+        new Promise<void>((resolve) => {
+          done = resolve;
+        }),
+      );
       try {
         const previous = accounts.activeId(engine);
-        const error = await accounts.update(action, resolver.env, async () => {
-          await this.options.recycle(engine);
-          if (this.closed || !this.options.running()) throw new Error("Host stopping");
-          this.options.beforeSwitch?.(engine);
-        });
+        const error = await accounts.update(
+          action,
+          resolver.env,
+          async () => {
+            await this.options.recycle(engine);
+            if (this.closed || !this.options.running()) throw new Error("Host stopping");
+            this.options.beforeSwitch?.(engine);
+          },
+          (id) =>
+            this.logoutForRemoval(engine, id).catch(() => {
+              // CLI 不在・ログアウト済み・タイムアウトでもプロファイルの削除は続行する。
+            }),
+        );
         if (!error || error === "account_update_failed")
           this.options.accountsUpdated?.(engine, previous !== accounts.activeId(engine));
         return error ? failure(error) : { ok: true };
@@ -146,6 +162,7 @@ export class EngineLoginService {
         return failure("account_update_failed");
       } finally {
         this.changing.delete(engine);
+        done();
         release();
       }
     }
@@ -221,6 +238,43 @@ export class EngineLoginService {
       owner,
       expiresAt: view.expiresAt,
     };
+  }
+
+  // OS の資格情報も破棄できるよう、削除対象のディレクトリが存在する間に実行する。
+  private async logoutForRemoval(engine: EngineId, id: string) {
+    const { accounts, resolver, cwd, stagger } = this.options;
+    if (!accounts || id === "default" || engine === "antigravity") return;
+    const timeoutMs = this.limits.removeLogout;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const deadline = new Promise<undefined>((resolve) => {
+      signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    });
+    const pending = resolver.resolveForSession(engine, { cwd });
+    const lease = await Promise.race([pending, deadline]);
+    if (!lease) {
+      void pending.then((late) => late.release()).catch(() => undefined);
+      return;
+    }
+    try {
+      if (lease.source === "unresolved") return;
+      await Promise.race([stagger.waitTurn(engine), deadline]);
+      if (signal.aborted || this.closed || !this.options.running()) return;
+      const profile = accounts.resolveProfile(engine, resolver.env, id);
+      const launch = engineAuthLaunch(engine, profile.env, lease, false);
+      if (!launch) return;
+      await execProbeCommand(launch.command, launch.args, {
+        cwd,
+        envOverrides: launch.env,
+        assertCurrent: lease.assertCurrent,
+        timeoutMs,
+        signal,
+        sigkillGraceMs: 300,
+        maxBuffer: 64 * 1024,
+        statusOnly: true,
+      });
+    } finally {
+      lease.release();
+    }
   }
 
   private async execute(op: Operation): Promise<EngineAuthFailure | undefined> {
@@ -468,7 +522,10 @@ export class EngineLoginService {
       for (const op of this.active.values()) op.stop({ state: "cancelled" });
     }, this.limits.shutdown);
     try {
-      await Promise.all([...this.active.values()].map((op) => op.done));
+      await Promise.all([
+        ...this.changing.values(),
+        ...[...this.active.values()].map((op) => op.done),
+      ]);
     } finally {
       clearTimeout(timer);
     }

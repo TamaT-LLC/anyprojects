@@ -26,6 +26,7 @@ import {
 import { PROCESS_SCOPE_ENV, spawnWithShim } from "@anyprojects/mcp-bridge";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import * as runner from "../src/review-guide/runner.js";
 import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
 import { EngineBinaryResolver } from "../src/runtime/engine-binary-resolver.js";
@@ -57,6 +58,7 @@ const fs=require("node:fs");
 const args=process.argv.slice(2);
 const {MODE,HOME}=process.env;
 const gate=HOME+"/gate";
+if (MODE==="remove") fs.writeFileSync(HOME+"/logout-log",JSON.stringify([args,process.env.CLAUDE_CONFIG_DIR,fs.existsSync(process.env.CLAUDE_CONFIG_DIR)]));
 if (MODE==="account") fs.appendFileSync(HOME+"/account-log",process.env.GROK_HOME+"\\n");
 fs.appendFileSync(HOME+"/args",JSON.stringify(args)+"\\n");
 const input=require("node:readline").createInterface({input:process.stdin});
@@ -1144,4 +1146,128 @@ it("追加した Grok のサインインとログアウトは同じ専用ホー�
   await f.request({ kind: "cancel", sessionId: view?.sessionId ?? "" });
   expect((await f.request({ kind: "logout", engine })).ok).toBe(true);
   expect(readFileSync(join(dir, "account-log"), "utf8").trim().split("\n")).toEqual([path, path]);
+});
+
+it("レビューガイドと通知仕分けの隔離実行はジョブごとに選択中の Claude を使う", async () => {
+  const dataDir = join(dir, "data");
+  const env = { HOME: dir, USERPROFILE: dir };
+  const run = vi.spyOn(runner, "runGuide").mockResolvedValue("OK");
+  vi.spyOn(EngineBinaryResolver.prototype, "resolveForSession").mockResolvedValue({
+    source: "unresolved",
+    envOverrides: {},
+    generationKey: "test",
+    release: vi.fn(),
+  });
+  const server = await startAnyProjectsServer({
+    port: 0,
+    dataDir,
+    scanThreadMarkersOnStartup: false,
+    evergreenAdapters: { env, localDirs: [dir] },
+    spawnStagger: stagger,
+  });
+  try {
+    const state = server.wsGateway["state"];
+    const job = {
+      attemptId: "test",
+      signal: new AbortController().signal,
+      prompt: "test",
+      repoPath: dir,
+    };
+    const generate = state.reviewGuides?.["options"].generate;
+    await generate?.(job);
+    expect(run.mock.calls[0]?.[0].env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    const result = await state.engineLogin?.request("local", "local", {
+      kind: "create_account",
+      engine: "claude",
+      label: "仕事",
+    });
+    expect(result).toEqual({ ok: true });
+    const { path } = new EngineAccountService(dataDir).resolveProfile("claude", env);
+    await generate?.(job);
+    rmSync(path, { recursive: true });
+    await server.inboxScheduler["triage"]?.({ ...job, triage: { onUsage: vi.fn() } });
+    expect(existsSync(path)).toBe(true);
+    expect(run).toHaveBeenCalledTimes(3);
+    for (const [options] of run.mock.calls.slice(1)) {
+      expect(runner.guideEnv(options.env, "cli", "scope").CLAUDE_CONFIG_DIR).toBe(path);
+    }
+  } finally {
+    await server.shutdown();
+  }
+});
+
+it("非選択 Claude の削除前に対象の専用ディレクトリでのみログアウトする", async () => {
+  const f = fixture("remove");
+  const engine = "claude";
+  await f.request({ kind: "create_account", engine, label: "仕事" });
+  const { path, accountId } = new EngineAccountService(dir).resolveProfile(engine, f.env);
+  await f.request({ kind: "select_account", engine, accountId: "default" });
+  expect(await f.request({ kind: "delete_account", engine, accountId: "default" })).toMatchObject({
+    failure: "account_not_found",
+  });
+  expect(f.resolve).not.toHaveBeenCalled();
+  expect(await f.request({ kind: "delete_account", engine, accountId })).toEqual({ ok: true });
+  expect(JSON.parse(readFileSync(join(dir, "logout-log"), "utf8"))).toEqual([
+    ["auth", "logout"],
+    path,
+    true,
+  ]);
+  expect(existsSync(path)).toBe(false);
+  expect(f.recheck).not.toHaveBeenCalled();
+  f.clean();
+});
+
+it.each(["hang", "unresolved"])(
+  "削除時のログアウトが %s でも期限内に解放し削除を完了する",
+  async (mode) => {
+    const f = fixture(mode, url, { removeLogout: 400 });
+    const engine = "codex";
+    await f.request({ kind: "create_account", engine, label: "仕事" });
+    const { path, accountId } = new EngineAccountService(dir).resolveProfile(engine, f.env);
+    const release = vi.fn();
+    if (mode === "unresolved")
+      f.resolve.mockImplementationOnce(async () => ({
+        source: "unresolved",
+        generationKey: "missing",
+        envOverrides: {},
+        release,
+      }));
+    expect(await f.request({ kind: "delete_account", engine, accountId })).toEqual({ ok: true });
+    expect(existsSync(path)).toBe(false);
+    expect(new EngineAccountService(dir).activeId(engine)).toBe("default");
+    expect(existsSync(join(dir, "args"))).toBe(mode === "hang");
+    if (mode === "hang") f.clean();
+    else expect(release).toHaveBeenCalledOnce();
+  },
+);
+
+it("終了時は削除の完了を待ち、期限後に解決した CLI は起動せず解放する", async () => {
+  const f = fixture("remove", url, { removeLogout: 300 });
+  const engine = "claude";
+  await f.request({ kind: "create_account", engine, label: "仕事" });
+  const { path, accountId } = new EngineAccountService(dir).resolveProfile(engine, f.env);
+  let resume!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const release = vi.fn();
+  f.resolve.mockImplementationOnce(async () => {
+    await pending;
+    return {
+      source: "local_cli",
+      commandOverride: process.execPath,
+      commandArgs: [script],
+      generationKey: "late",
+      envOverrides: {},
+      release,
+    };
+  });
+  const removal = f.request({ kind: "delete_account", engine, accountId });
+  await vi.waitFor(() => expect(f.resolve).toHaveBeenCalledOnce());
+  await f.login.shutdown();
+  expect(existsSync(path)).toBe(false);
+  expect(await removal).toEqual({ ok: true });
+  resume();
+  await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  expect(existsSync(join(dir, "args"))).toBe(false);
 });
