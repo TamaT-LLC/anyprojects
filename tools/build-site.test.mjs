@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { posix, resolve } from "node:path";
+import test from "node:test";
+import { bundlePath, bundleScene } from "./build-site.mjs";
+
+const root = resolve(import.meta.dirname, "..");
+const read = (path) => readFileSync(resolve(root, "site", path), "utf8");
+const landings = ["index.html", "en/index.html"];
+const pages = [
+  ...landings,
+  "support/index.html",
+  "privacy/index.html",
+  "en/support/index.html",
+  "en/privacy/index.html",
+];
+
+/** 開始タグを [要素名, 属性] にする。属性値を二重引用符で囲んだ手書きの HTML だけを対象にする。 */
+const tags = (html) =>
+  [...html.matchAll(/<([a-z][\w-]*)((?:\s+[\w:-]+(?:="[^"]*")?)*)\s*\/?>/gi)].map(
+    ([, name, attributes]) => [
+      name,
+      Object.fromEntries(
+        [...attributes.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)].map(([, key, value = ""]) => [
+          key,
+          value,
+        ]),
+      ),
+    ],
+  );
+const idsIn = (page) => new Set(tags(read(page)).map(([, { id }]) => id));
+
+test("コミット済みのバンドルは site/src と three から作り直したものと一致する", async () => {
+  const committed = readFileSync(bundlePath, "utf8");
+  assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
+});
+
+test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
+  for (const page of landings) {
+    const html = read(page);
+    assert.match(html, /"Content-Security-Policy" content="default-src 'none'; script-src 'self';/);
+    assert.doesNotMatch(html, /<style|\sstyle="|\son[a-z]+="|<script(?![^>]*\ssrc=)/i, page);
+    for (const [name, { src, rel, href }] of tags(html)) {
+      const loaded = src ?? (name === "link" && /^(?:icon|stylesheet)$/.test(rel) ? href : "");
+      assert.doesNotMatch(loaded, /^(?:[a-z]+:|\/\/)/i, page);
+    }
+  }
+  for (const file of ["lp.css", "lp.js", "dist/lp-scene.js"]) {
+    assert.doesNotMatch(read(file), /@import|unpkg|jsdelivr|googleapis|gstatic/, file);
+  }
+});
+
+test("リンクとページ内の参照は、サブパスで公開しても解決する", () => {
+  for (const page of pages) {
+    const ids = idsIn(page);
+    for (const [, attributes] of tags(read(page))) {
+      for (const key of ["for", "popovertarget"]) {
+        if (key in attributes) assert.ok(ids.has(attributes[key]), `${page}: ${attributes[key]}`);
+      }
+      for (const url of [attributes.href, attributes.src]) {
+        if (url === undefined || /^(?:https|mailto):/.test(url)) continue;
+        assert.ok(!url.startsWith("/"), `${page}: ${url}`);
+        const [path, hash] = url.split("#");
+        const target = path ? posix.join(posix.dirname(page), path) : page;
+        const file = /\/$/.test(target) ? `${target}index.html` : target;
+        assert.ok(existsSync(resolve(root, "site", file)), `${page}: ${url}`);
+        if (hash) assert.ok(idsIn(file).has(hash), `${page}: ${url}`);
+      }
+    }
+  }
+});
+
+test("ストア審査用ページへ、ヘッダーとフッターの両方から移動できる", () => {
+  for (const page of landings) {
+    for (const area of ["header", "footer"]) {
+      const [html] = read(page).match(new RegExp(`<${area}>[^]*</${area}>`));
+      const links = tags(html).map(([, { href }]) => href);
+      assert.ok(links.includes("./support/") && links.includes("./privacy/"), `${page}: ${area}`);
+    }
+  }
+});
+
+test("日本語版と英語版は同じ構成で、違うのは文言とリンク先だけ", () => {
+  const localized = /^(?:lang|hreflang|href|src|content|aria-label)$/;
+  const outline = (page) =>
+    tags(read(page))
+      // 改行位置の調整は言語ごとに違ってよい。
+      .filter(([name, attributes]) => name !== "wbr" && attributes.class !== "keep")
+      .map(([name, attributes]) => [
+        name,
+        Object.entries(attributes).filter(([key]) => !localized.test(key)),
+      ]);
+  assert.deepEqual(outline("en/index.html"), outline("index.html"));
+});
+
+test("トップページの版の表記は、リリースする版と一致する", () => {
+  const { version } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
+  for (const page of landings) {
+    const shown = read(page).match(/v\d+\.\d+\.\d+/g);
+    assert.deepEqual(
+      [...new Set(shown)],
+      [`v${version}`],
+      `site/${page} の版の表記を v${version} に直してください`,
+    );
+  }
+});

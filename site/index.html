@@ -3,59 +3,458 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AnyProjects</title>
+<title>AnyProjects · 育ち・証明するローカル AI 開発チーム</title>
+<meta name="description" content="手元で契約中の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。Coordinator が並列実装と異社AI監査を進め、4層の検証を通ったコードを届けます。無料・MIT オープンソース。">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#090d14">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AnyProjects">
+<meta property="og:title" content="ただAIを並べる時代から、育ち・証明する開発チームへ。">
+<meta property="og:description" content="手元の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。無料・MIT オープンソース。">
+<meta property="og:url" content="https://tamat-llc.github.io/anyprojects/">
+<link rel="canonical" href="https://tamat-llc.github.io/anyprojects/">
+<link rel="alternate" hreflang="ja" href="https://tamat-llc.github.io/anyprojects/">
+<link rel="alternate" hreflang="en" href="https://tamat-llc.github.io/anyprojects/en/">
 <link rel="icon" href="anyprojects.svg">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="lp.css">
+<script type="module" src="lp.js"></script>
 </head>
 <body>
+<a class="skip" href="#main">本文へ移動</a>
+<svg class="defs" aria-hidden="true">
+<symbol id="i-yes" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3.2L13 4.8"/></symbol>
+<symbol id="i-no" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+<symbol id="i-person" viewBox="0 0 40 40"><circle cx="20" cy="12" r="7"/><path d="M6 36c1-10 7-14 14-14s13 4 14 14"/></symbol>
+<symbol id="i-term" viewBox="0 0 52 36"><rect x="1" y="1" width="50" height="34" rx="5"/><path d="M9 11h16M9 18h26M9 25h12"/></symbol>
+</svg>
 <header>
-<a class="brand" href="./"><img src="anyprojects.svg" alt="" width="36" height="36">AnyProjects</a>
-<nav>
-<a href="./support/">サポート</a>
-<a href="./privacy/">プライバシー</a>
-<a href="en/./" hreflang="en" lang="en">English</a>
+<div class="wrap bar">
+<a class="brand" href="./"><img src="anyprojects.svg" alt="" width="32" height="32">AnyProjects</a>
+<span class="pill">v0.6.1 · MIT</span>
+<button class="menu-button" type="button" popovertarget="menu" aria-label="メニュー"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg></button>
+<nav class="menu" id="menu" popover aria-label="メイン">
+<ul class="sections">
+<li><a href="#why">なぜ違うのか</a></li>
+<li><a href="#learning">自動学習</a></li>
+<li><a href="#harness">4層ハーネス</a></li>
+<li><a href="#mobile">スマホ承認</a></li>
+<li><a href="#download">ダウンロード</a></li>
+</ul>
+<ul class="pages">
+<li><a href="./support/">サポート</a></li>
+<li><a href="./privacy/">プライバシー</a></li>
+<li><a href="./en/" hreflang="en" lang="en">English</a></li>
+</ul>
 </nav>
-</header>
-<main>
-<div class="hero">
-<div>
-<div class="kicker">ANYPROJECTS / MOBILE</div>
-<h1>AI が書いたコードを<br><span>手元でレビュー。</span></h1>
-<p>デスクトップで動く AI の進捗を、スマートフォンやタブレットから確認。テストの実行を許可する前に、変更内容を自分の目で確かめられます。</p>
-<div class="actions"><a class="primary" href="https://github.com/TamaT-LLC/anyprojects/releases">リリース一覧 ↗</a><a href="support/">デモを試す →</a></div>
+<a class="button primary compact" href="#download">無料ダウンロード</a>
 </div>
-<svg class="map" viewBox="0 0 400 365" aria-hidden="true">
-<g fill="none" stroke="#527196" stroke-width="2">
-<path d="M200 84v42c0 39-125 0-125 49v22m125-71v71m0-71c0 39 125 0 125 49v22M75 248v15q0 24 24 24h202q24 0 24-24v-15m-125 0v65"/>
+</header>
+<main id="main">
+<section class="hero wrap">
+<div class="hero-copy">
+<p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">追加API従量課金 ¥0</span></p>
+<h1>ただAIを並べる<wbr>時代から、<br><span>育ち・証明する<wbr>開発チームへ。</span></h1>
+<p class="lead">手元で契約中の <b>Claude Code・Codex・Gemini・Grok</b> をそのまま束ねるローカル開発基盤。</p>
+<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、<b>4層検証ハーネス</b>と<b>異社AIクロス監査</b>を通ったコードだけが届きます。</p>
+<div class="cta">
+<a class="button primary" href="#download"><span>無料ダウンロード (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects">GitHub で見る (MIT)</a>
+</div>
+</div>
+<fieldset class="viewer overview" id="overview" aria-label="AnyProjects の立体図。3つの見方を切り替えられます">
+<input type="radio" name="mode" id="mode-team" value="team" checked>
+<input type="radio" name="mode" id="mode-learn" value="learn">
+<input type="radio" name="mode" id="mode-prove" value="prove">
+<div class="stage" role="img" aria-label="上から順に、依頼を受ける Coordinator、4つの Worktree で働くAI、4層の検証、学習を貯める Shared Context が積み重なった図">
+<div class="frame">
+<svg class="still" viewBox="0 0 630 700" aria-hidden="true">
+<defs>
+<g class="node" id="node">
+<path class="ghost" d="M-46-53H78q8 0 8 8V27M-38-46H70q8 0 8 8V34"/>
+<rect x="-58" y="-39" width="116" height="78" rx="8"/>
+<path class="ink" d="M-34-28h28M-47-1h46M-40 23h40"/>
+<path class="code" d="M-47-28h2M-47-13h62M-40 11h70"/>
 </g>
-<g fill="#101d30" stroke="#455e80">
-<rect x="116" y="37" width="168" height="52" rx="14"/>
-<rect x="22" y="196" width="106" height="52" rx="14"/>
-<rect x="147" y="196" width="106" height="52" rx="14"/>
-<rect x="272" y="196" width="106" height="52" rx="14"/>
-<rect x="132" y="309" width="136" height="40" rx="20" fill="#102829" stroke="#4d9c94"/>
+</defs>
+<g class="s-mark">
+<path class="s-request" d="M315 0V124"/>
+<path class="s-sky" d="M231.7 180.8L293.9 60.6Q299.2 49.7 311.7 49.8L333.2 49.9 264.7 181.2Z"/>
+<path class="s-indigo" d="M338.6 64.6L399.7 183.2 364.4 182.7 320.6 98.8Z"/>
+<path class="s-core" d="M314.2 124.6L335.2 163.7 293.3 163.1Z"/>
 </g>
-<g fill="#a1daff"><circle cx="200" cy="126" r="5"/><circle cx="75" cy="163" r="4"/><circle cx="325" cy="163" r="4"/></g>
-<g fill="#e3f2ff" font-size="15" font-weight="600" text-anchor="middle">
-<text x="200" y="69">Coordinator</text>
-<text x="75" y="228">Worker 1</text><text x="200" y="228">Worker 2</text><text x="325" y="228">Worker 3</text>
-<text x="200" y="334" fill="#8ae8d2">Compare</text>
+<g class="s-rays">
+<path class="claude" d="M315 164L527 396"/><path class="codex" d="M315 164L213 433"/><path class="gemini" d="M315 164L126 346"/><path class="grok" d="M315 164L394 320"/>
 </g>
+<ellipse class="s-ring" cx="315" cy="378" rx="221" ry="62"/>
+<path class="s-audit" d="M300 440Q430 442 500 412"/>
+<path class="s-roots" d="M527 396L315 655M213 433L315 655M126 346L315 655M394 320L315 655"/>
+<g class="s-plates">
+<path d="M378 582L286 596 254 559 342 546Z"/><path class="s-stop" d="M399 547L276 566 235 519 350 503Z"/><path d="M421 512L266 534 215 479 358 460Z"/><path d="M444 475L255 501 195 438 366 417Z"/>
+<path class="s-patch" d="M317 506l12 17-12 17-12-17Z"/>
+</g>
+<g class="s-crystal">
+<path d="M348.7 578.8L352.8 607 324.5 660 306.6 652.4 325.8 593.2ZM341 603.2L348.7 578.8"/><path d="M307.4 581.6L323.6 599.7 325 653.4 305 656.4 295.5 604.1ZM311.9 599.6L307.4 581.6"/><path d="M276.7 580.2L302.4 595.5 325.5 650.9 304.5 658.8 272.6 607ZM292.1 604.6L276.7 580.2"/><path d="M315 556.8L333.7 588.1 328 657.6 302.1 652.2 296.5 581.2ZM317.1 593.2L315 556.8"/><path d="M337.6 606.4L346.7 622.6 321 663.5 304.2 653.3 315.5 617.9ZM324.3 630.2L337.6 606.4"/><path d="M289.8 607L312 617.9 325.3 653 309.8 663.6 282.2 623.6ZM304.4 630.4L289.8 607"/>
+</g>
+<use class="s-node grok" href="#node" transform="translate(394 320) scale(.88)"/>
+<use class="s-node gemini" href="#node" transform="translate(126 346) scale(.94)"/>
+<use class="s-node claude" href="#node" transform="translate(527 396) scale(1.06)"/>
+<use class="s-node codex" href="#node" transform="translate(213 433) scale(1.14)"/>
+</svg>
+<div class="label" data-label="request"><b>依頼</b></div>
+<div class="label" data-label="coordinator" data-state="idle"><b>Coordinator</b><small data-is="idle">あなたの窓口</small><small data-is="pass">合格した差分が到着</small></div>
+<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">実装中</small><small data-is="audit">Grok の差分を監査</small><small data-is="block">Codex が差し戻し</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">実装中</small><small data-is="audit">Claude の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">実装中</small><small data-is="audit">Codex の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">実装中</small><small data-is="audit">Gemini の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label layer" data-label="depgraph" data-state="pass"><b>Depgraph</b><small data-is="block">境界違反を遮断</small><small data-is="pass">通過</small></div>
+<div class="label layer" data-label="tla" data-state="pass"><b>TLA+</b><small data-is="block">デッドロックを遮断</small><small data-is="pass">通過</small></div>
+<div class="label layer" data-label="lean" data-state="block"><b>Lean 4</b><small data-is="block">証明の穴を遮断</small><small data-is="pass">通過</small></div>
+<div class="label layer" data-label="bombadil" data-state="idle"><b>Bombadil</b><small data-is="block">画面崩れを遮断</small><small data-is="pass">通過</small></div>
+<div class="label" data-label="memory"><b>Shared Context</b><small>学習した知識</small></div>
+</div>
+</div>
+<div class="tabs">
+<label class="tab" for="mode-team">① 異社AI<wbr>自律チーム</label>
+<label class="tab" for="mode-learn">② フロー<wbr>自動学習</label>
+<label class="tab" for="mode-prove">③ 4層検証<wbr>ハーネス</label>
+</div>
+<div class="captions">
+<div class="caption team">
+<p>指示は <b>Coordinator</b> に1回だけ。4社のAIが別々の Worktree で実装し、別の会社のAIが差分を監査します。不合格なら修正へ戻し、合格した差分だけを合流します。</p>
+<ol class="steps"><li>依頼</li><li>並列実装</li><li>異社AI監査</li><li>自動差し戻し</li><li>合流</li></ol>
+</div>
+<div class="caption learn">
+<p>作業中に見つかった罠は提案として届き、採用すると <b>Shared Context</b> に残ります。変わった部分だけが、次のターンで全AIに届きます。</p>
+<ol class="steps"><li>罠を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ差分同期</li></ol>
+</div>
+<div class="caption prove">
+<p>合流した差分は、性質の違う4枚の検証レイヤーを順に通ります。不具合があれば赤で止めて直し、すべて通ったものだけが緑になって戻ります。</p>
+<ol class="steps"><li>パッチ投入</li><li>バグを遮断</li><li>修復</li><li>4層を通過</li></ol>
+</div>
+<button class="pause" type="button" hidden><span>一時停止</span><span hidden>再生</span></button>
+</div>
+</fieldset>
+<ul class="points">
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>手元のCLIサブスクそのまま（API課金 ¥0）</li>
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>macOS / Windows / Linux / iOS / Android</li>
+<li><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>ローカル完結 &amp; E2EE</li>
+</ul>
+</section>
+
+<section class="why wrap" id="why">
+<div class="heading">
+<h2>Worktree で AI を<wbr>並べるだけでは、<wbr><span class="keep">人間の「子守」が</span><wbr>終わらない理由。</h2>
+<p>エージェントを増やすほど、レビューの中継、競合の見張り、同じ説明の繰り返しが人間に集まります。AnyProjects は、その3つを引き受けます。</p>
+</div>
+<div class="generations">
+<section>
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="flow" d="M104 84h96"/>
+<use class="who" href="#i-person" x="52" y="62" width="44" height="44"/>
+<use class="term" href="#i-term" x="208" y="58" width="76" height="52"/>
+<path class="bad" d="M290 72c30-8 34 34 4 30m0 0l9-7m-9 7l9 6"/>
+<text class="bad" x="246" y="134">自己チェック</text>
+</svg>
+<h3>単独 AI エディタ / CLI</h3>
+<dl>
+<div><dt>進め方</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>1体ずつ対話して、終わるまで待つ。</dd></div>
+<div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>学んだことはそのツールの中に留まり、ほかのAIには伝わらない。</dd></div>
+<div><dt>品質</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>自己チェックなので、思い込みのバグが素通り。</dd></div>
+<div><dt>安全と継続</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>レート制限に達すると、作業が止まる。</dd></div>
+</dl>
+</section>
+<section>
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="bad" d="M92 84L190 34M92 84H190M92 84L190 134M92 84C140 22 190 2 230 4S272 14 282 24M92 84C150 52 210 56 246 60S272 72 282 80M92 84C140 146 190 166 230 164S272 154 282 144"/>
+<use class="who worn" href="#i-person" x="44" y="62" width="44" height="44"/>
+<use class="term" href="#i-term" x="192" y="14" width="52" height="36"/><use class="term" href="#i-term" x="192" y="66" width="52" height="36"/><use class="term" href="#i-term" x="192" y="118" width="52" height="36"/>
+<use class="term" href="#i-term" x="284" y="14" width="52" height="36"/><use class="term" href="#i-term" x="284" y="66" width="52" height="36"/><use class="term" href="#i-term" x="284" y="118" width="52" height="36"/>
+<text class="bad" x="66" y="134">中継と見張り</text>
+</svg>
+<h3>第1世代：並列 Worktree <wbr>ランチャー型 GUI</h3>
+<dl>
+<div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>複数CLIの並列実行とスマホ通知までは可能。</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>6つのスレッドを往復してレビューを中継する子守役は、人間。</dd></div>
+<div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>毎回ゼロから忘れる。前のセッションの罠や設計ルールを学習しない。</dd></div>
+<div><dt>品質</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>単体テストだけ通した壊れたコード（境界違反・競合・UI崩れ）を止められない。</dd></div>
+<div><dt>安全と継続</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>スレッドどうしの競合も、人間が警戒し続ける。</dd></div>
+</dl>
+</section>
+<section class="next">
+<svg class="concept" viewBox="0 0 360 168" aria-hidden="true">
+<path class="flow" d="M56 76h34M126 72C146 40 150 34 166 30M126 78h38M126 82c20 36 24 44 40 50"/>
+<path class="audit" d="M192 48v18M192 96v18M218 30c18 12 18 92 0 104"/>
+<path class="good" d="M246 82h12M328 82h14v70H36v-46m0 0l-6 9m6-9l6 9"/>
+<use class="who" href="#i-person" x="14" y="56" width="40" height="40"/>
+<path class="s-sky" d="M92 92L106 65Q107 62 110 62H115L100 92Z"/><path class="s-indigo" d="M116 65L130 92H122L112 73Z"/><path class="s-core" d="M110.5 79L115 88H106Z"/>
+<use class="term claude" href="#i-term" x="168" y="12" width="48" height="33"/><use class="term codex" href="#i-term" x="168" y="65" width="48" height="33"/><use class="term grok" href="#i-term" x="168" y="117" width="48" height="33"/>
+<path class="gates" d="M264 58v48M280 58v48M296 58v48M312 58v48"/>
+<text class="good" x="288" y="44">4層検証</text>
+</svg>
+<h3>次世代：AnyProjects <small>自律チーム × 自動学習 × 4層検証</small></h3>
+<dl>
+<div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>窓口は <b>Coordinator 1人</b>。異社AIが必ずクロス監査し、合格まで自動で差し戻す（最大3回）。</span></dd></div>
+<div><dt>記憶</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>使うほど賢くなる</b>。Shared Context に自動で蓄積し、実績から適材適所のAI配分を推薦。</span></dd></div>
+<div><dt>品質</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>4層検証ハーネス</b>で、単体テストの先まで機械と数学で品質を保証。</span></dd></div>
+<div><dt>安全と継続</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>非YOLOの安全境界</b>。安全な開発コマンドは自動で許可し、外部からの依頼は <code>untrusted</code> として隔離。利用枠に達したら別のAIへ引き継げる。</span></dd></div>
+</dl>
+</section>
+</div>
+</section>
+
+<section class="learning wrap" id="learning">
+<div class="heading">
+<h2>セッションが終わっても<wbr>忘れない。<wbr>使うほど、<wbr>あなたの開発フローを<wbr>自動学習。</h2>
+</div>
+<div class="pair">
+<section class="card">
+<h3>記憶が育つ<small>Shared Context の自動キュレーション</small></h3>
+<p>Goal・Architecture・Decisions・Discoveries の4階層で、プロジェクトの前提を持ち続けます。見つかった罠や設計判断は提案として届き、採用した分は次のターンで全AIに差分同期。同じミスを二度繰り返しません。</p>
+<div class="demo memory" data-demo="memory">
+<p class="sample">操作できるサンプル</p>
+<ul class="tiers">
+<li><b>Goal</b><div><p>カートの数量上限を全画面でそろえる</p></div></li>
+<li><b>Architecture</b><div><p>在庫の計算は <code>inventory</code> だけが持つ</p><p class="learned" data-learned="0" hidden>在庫データを使うテストは直列で実行する</p></div></li>
+<li><b>Decisions</b><div><p>数量の上限はサーバー側で判定する</p><p class="learned" data-learned="1" hidden>金額は最小通貨単位の整数で持つ</p></div></li>
+<li><b>Discoveries</b><div><p>並列テストが同じ在庫データを奪い合う</p></div></li>
+</ul>
+<div class="proposals">
+<h4>更新の提案</h4>
+<div class="proposal" data-proposal="0">
+<p><span class="engine codex">OpenAI Codex</span>在庫データを使うテストは直列で実行する</p>
+<p class="to">採用すると Architecture に追加</p>
+<div class="actions"><button class="button primary" type="button" data-answer="accept">採用</button><button class="button" type="button" data-answer="reject">却下</button></div>
+</div>
+<div class="proposal" data-proposal="1" hidden>
+<p><span class="engine claude">Claude Code</span>金額は最小通貨単位の整数で持つ</p>
+<p class="to">採用すると Decisions に追加</p>
+<div class="actions"><button class="button primary" type="button" data-answer="accept">採用</button><button class="button" type="button" data-answer="reject">却下</button></div>
+</div>
+<div class="proposal" data-proposal="2" hidden>
+<p>提案はすべて確認しました。</p>
+<div class="actions"><button class="button" type="button" data-answer="again">もう一度試す</button></div>
+</div>
+</div>
+<div class="sync">
+<p aria-live="polite"><span data-say="wait">採用した変更は、次のターンで届きます。</span><span data-say="accept" hidden>採用しました。次のターンで全AIに差分を同期します。</span><span data-say="reject" hidden>却下しました。Shared Context は変わりません。</span></p>
+<ul><li class="peer claude">Claude Code</li><li class="peer codex">Codex</li><li class="peer gemini">Gemini</li><li class="peer grok">Grok</li></ul>
+</div>
+</div>
+</section>
+<section class="card">
+<h3>配分が育つ<small>実績ベースの適材適所ルーティング</small></h3>
+<p>作業の種類ごとに一発合格率と差し戻し回数を自動で計測し、どの作業をどのAIに任せるかを推薦します。適用はワンクリック。決めるのはあなたです。</p>
+<div class="demo routing" data-demo="routing">
+<p class="sample">操作できるサンプル（数値は架空）</p>
+<h4>Routing の実績</h4>
+<table>
+<thead><tr><th scope="col">作業</th><th scope="col">担当</th><th scope="col">初回検証<wbr>合格</th><th scope="col">平均修復<wbr>回数</th></tr></thead>
+<tbody>
+<tr><th scope="row">UI 実装</th><td><span class="engine codex was">Codex</span><span class="engine claude next">Claude</span></td><td><svg class="rate" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><path d="M0 3H100"/><path d="M0 3H92"/></svg>92%</td><td>0.1</td></tr>
+<tr><th scope="row">コア実装</th><td><span class="engine claude was">Claude</span><span class="engine codex next">Codex</span></td><td><svg class="rate" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><path d="M0 3H100"/><path d="M0 3H89"/></svg>89%</td><td>0.2</td></tr>
+<tr><th scope="row">独立監査</th><td colspan="3"><span class="engine was">自動選択</span><span class="engine grok next">実装と別の会社のAIに固定</span></td></tr>
+</tbody>
+</table>
+<div class="recommend" aria-live="polite">
+<p data-say="before"><b>実績に基づく推薦</b><span class="keep">UI実装 → Claude、</span><wbr><span class="keep">コア実装 → Codex、</span><wbr><span class="keep">独立監査 → 異社AI固定</span></p>
+<p data-say="after" hidden><b>変更を適用しました</b>以後に起動する Worker から新しい担当を使います。</p>
+<div class="actions"><button class="button primary" type="button" data-apply><span>変更を適用</span><span hidden>元に戻す</span></button></div>
+</div>
+</div>
+</section>
+</div>
+</section>
+
+<section class="harness" id="harness">
+<div class="wrap">
+<div class="heading">
+<h2>「テスト通りました<wbr><span class="keep">（実は壊れている）」を</span><wbr>通さない、<wbr>4層の機械・数学ガード。</h2>
+<p>単体テストが見つけるのは、書いた人が思いついた失敗だけです。性質の違う4つの検証を重ね、AIの思い込みごと止めます。</p>
+</div>
+<fieldset class="viewer layers" id="layers" aria-label="4層検証ハーネスの分解図。層を選ぶと説明が切り替わります">
+<input type="radio" name="layer" id="layer-depgraph" value="0" checked>
+<input type="radio" name="layer" id="layer-tla" value="1">
+<input type="radio" name="layer" id="layer-lean" value="2">
+<input type="radio" name="layer" id="layer-bombadil" value="3">
+<div class="stage" role="img" aria-label="Depgraph、TLA+、Lean 4、Bombadil の4枚の板を上から順に重ね、選んだ1枚を手前に引き出した図">
+<svg class="still" viewBox="0 0 590 550" aria-hidden="true">
+<g class="plate l4"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="ink" d="M-125-120H25V-20H-125ZM-125 5H-10V105H-125ZM50-80H120V80H50Z"/><path class="proof" d="M-100-65L-20-90 5-45-50 45-95 80-40 75 85-55 85-10"/><path class="bug" d="M56 40H146V66H56ZM100 46l14 14m0-14l-14 14"/><text x="-132" y="135">Bombadil</text></g>
+<g class="plate l3"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="proof" d="M-125-75H-25M-95-20H100M-110 72H110M-6 98l7 8 13-16"/><path class="ink" d="M-75-70L-35-36M-2-14V20"/><path class="bug" d="M20-108H125V-68H20ZM35-78H110"/><text class="bug" x="44" y="-86">sorry</text><text class="small" x="-108" y="56">untrusted_mode_never_allows</text><text x="-132" y="135">Lean 4</text></g>
+<g class="plate l2"><rect x="-150" y="-150" width="300" height="300" rx="20"/><circle class="proof" cx="-100" cy="-85" r="22"/><circle class="proof" cx="0" cy="-85" r="22"/><circle class="proof" cx="100" cy="-85" r="22"/><circle class="proof" cx="100" cy="65" r="22"/><path class="ink" d="M-76-85h52M24-85h52M100-61V41"/><path class="bug" d="M-122 65a22 22 0 1044 0 22 22 0 10-44 0M-22 65a22 22 0 1044 0 22 22 0 10-44 0M-82 50q32-22 62 0M-20 82q-32 22-62 0"/><text x="-132" y="135">TLA+</text></g>
+<g class="plate l1"><rect x="-150" y="-150" width="300" height="300" rx="20"/><path class="ink" d="M-124-124H-10V-58H-124ZM12-124H124V-58H12ZM-124 36H-10V102H-124ZM12 36H124V102H12Z"/><path class="proof" d="M-96-56V34M92-56V34M40-56Q40-30-30 34M10 70H-8"/><path class="bug" d="M-56 34Q-48-16 10-84M-40-26l20 20m0-20l-20 20"/><text x="-132" y="135">Depgraph</text></g>
 </svg>
 </div>
-<div class="steps">
-<section><span class="kicker">01</span><h2>会話から進捗をつかむ</h2><p>Coordinator に状況を聞き、Tasks で各 Worker の担当を確認します。</p></section>
-<section><span class="kicker">02</span><h2>実行前に判断する</h2><p>受信トレイで保留中のコマンドを読み、実行を承認または拒否します。</p></section>
-<section><span class="kicker">03</span><h2>自分の環境につなぐ</h2><p>QR コードでペアリング。端末とデスクトップの間の会話や差分はエンドツーエンドで暗号化されます。</p></section>
+<div class="tabs">
+<label class="tab" for="layer-depgraph"><b>1 Depgraph</b><small>依存境界・循環検査</small></label>
+<label class="tab" for="layer-tla"><b>2 TLA+</b><small>状態遷移モデル検査</small></label>
+<label class="tab" for="layer-lean"><b>3 Lean 4</b><small>定理証明</small></label>
+<label class="tab" for="layer-bombadil"><b>4 Bombadil</b><small>実ブラウザ自動探索</small></label>
 </div>
+<div class="captions">
+<dl class="caption l1">
+<div><dt>AIがやりがちなバグ</dt><dd>動かすことを優先してモジュールの境界を越え、密結合や循環依存を作る。</dd></div>
+<div><dt>どう食い止めるか</dt><dd>依存関係をグラフにして調べ、許可していない向きの参照や循環を見つけた時点で即ブロック。</dd></div>
+<div class="legend"><dt>図の赤い部分</dt><dd>共通部品の <code>contracts</code> から、利用する側の <code>apps/server</code> への逆向きの参照。</dd></div>
+</dl>
+<dl class="caption l2">
+<div><dt>AIがやりがちなバグ</dt><dd>並列実行・再起動・ロック競合が重なったときだけ起きるデッドロックを、テストで再現できないまま残す。</dd></div>
+<div><dt>どう食い止めるか</dt><dd>動作をモデルにして、起こりうる全状態を総当たりで調べ、止まってしまう順番を見つけ出す。</dd></div>
+<div class="legend"><dt>図の赤い部分</dt><dd>互いの解放を待ち続けて、どちらも進めなくなった2つの処理。</dd></div>
+</dl>
+<dl class="caption l3">
+<div><dt>AIがやりがちなバグ</dt><dd>リファクタリングの途中で権限チェックの条件を1つ落とし、確認が必要な操作を通してしまう。</dd></div>
+<div><dt>どう食い止めるか</dt><dd>権限分離やストリーム同期など「絶対に壊してはいけない安全条件」を定理にして、数学的に証明する。</dd></div>
+<div class="legend"><dt>図の赤い部分</dt><dd>証明を後回しにした印の <code>sorry</code>。残っている限り合格にならない。</dd></div>
+</dl>
+<dl class="caption l4">
+<div><dt>AIがやりがちなバグ</dt><dd>手元の画面では正しく見えるのに、スマホ幅や英語表示でボタンが隠れて押せなくなる。</dd></div>
+<div><dt>どう食い止めるか</dt><dd>実際の Chromium を複数の画面幅と日英表示でランダムに操作し、画面崩れや操作不能を見つける。</dd></div>
+<div class="legend"><dt>図の赤い部分</dt><dd>390px 幅の画面からはみ出し、押せなくなったボタン。</dd></div>
+</dl>
+</div>
+</fieldset>
+<aside>
+<p>形式検証の事前知識はゼロでOK。内蔵の <code>Verify</code> プレイブックが、あなたのリポジトリへの段階的な導入をガイドし、右ペインで状態遷移図や証明木をそのまま閲覧できます。</p>
+<p>AnyProjects 自身の CI でも、この4層を動かしています。<a href="https://github.com/TamaT-LLC/anyprojects/tree/main/verification">検証コードを GitHub で見る</a></p>
+</aside>
+</div>
+</section>
+
+<section class="control wrap" id="mobile">
+<div class="heading">
+<h2>複数AIを競わせ、<wbr>安全に任せ、<wbr>要所だけ<wbr>スマホの手元で決裁。</h2>
+</div>
+<div class="bento">
+<div class="column">
+<section class="card arena">
+<h3>異社AI強制クロス監査 &amp; <code>/fork</code> Compare Arena</h3>
+<p>同じ Git チェックポイントから2〜4社のAIを同時に分岐し、ライブプレビューと差分を見比べて採用できます。未コミットの編集どうしのファイル衝突も、マージ前に裏で検知します。</p>
+<div class="demo" data-demo="arena">
+<p class="sample">操作できるサンプル</p>
+<div class="candidates" role="radiogroup" aria-label="比較する案">
+<label class="candidate claude"><input type="radio" name="candidate" checked><span class="preview"><b>コーヒー豆 200g</b><span class="stepper"><i>−</i><i>5</i><i>+</i></span><small>注文は5個まで</small></span><b>Claude Code</b><span class="diff"><ins>+64</ins> <del>−18</del></span><span>Codex が監査</span><span class="ok">一発で合格</span></label>
+<label class="candidate codex"><input type="radio" name="candidate"><span class="preview"><b>コーヒー豆 200g</b><span class="field"><i>5</i><i>最大 5</i></span><small>在庫 12</small></span><b>OpenAI Codex</b><span class="diff"><ins>+41</ins> <del>−22</del></span><span>Gemini が監査</span><span class="ok">一発で合格</span></label>
+<label class="candidate gemini"><input type="radio" name="candidate"><span class="preview"><b>コーヒー豆 200g</b><span class="banner">上限5個に到達</span><span class="go">カートへ進む</span></span><b>Google Antigravity (Gemini)</b><span class="diff"><ins>+97</ins> <del>−30</del></span><span>Claude が監査</span><span class="ok">差し戻し1回で合格</span></label>
+</div>
+<div class="actions"><button class="button primary" type="button" data-adopt><span>この案を採用</span><span hidden>もう一度比べる</span></button><p aria-live="polite"><span data-say="before">選んだ案をベースへマージするか、PR にします。</span><span data-say="after" hidden>採用しました。ほかの案はアーカイブされます。</span></p></div>
+<p class="conflict"><b>衝突を検知</b>別の Worker も <code>src/cart.ts</code> を変更しています。</p>
+</div>
+</section>
+<section class="card safety">
+<h3><span class="keep">「権限全スキップ（YOLO）」が</span><wbr>要らない<wbr>安全設計</h3>
+<p><code>auto_worktree</code> がコマンドを1つずつ境界検査し、作業領域の中で安全なものだけを自動で許可します。GitHub や Slack から届いた依頼は <code>untrusted</code> として隔離し、必ずあなたが確認します。</p>
+<ul class="commands">
+<li><code>pnpm lint &amp;&amp; pnpm test</code><span class="ok">自動で許可</span></li>
+<li><code>git diff --stat</code><span class="ok">自動で許可</span></li>
+<li><code>rm -rf ../shared</code><span class="ask">承認待ち</span></li>
+<li><code>git push origin main</code><span class="ask">承認待ち</span></li>
+<li>Slack からの依頼<span class="ask">untrusted · 個別に承認</span></li>
+</ul>
+</section>
+</div>
+<div class="column">
+<section class="card phone">
+<h3>iOS / Android モバイルコンパニオン（E2EE）</h3>
+<p>外出先でも、QR でペアリングしたスマホから変更差分を読んでワンタップで承認。端末とデスクトップの間はエンドツーエンドで暗号化します。</p>
+<div class="device" data-demo="approve">
+<p class="sample">操作できるサンプル</p>
+<h4>受信トレイ</h4>
+<div class="request">
+<p class="engine codex">OpenAI Codex</p>
+<p>テストの実行を許可しますか？</p>
+<pre><code>pnpm test cart</code></pre>
+<p class="file">src/cart.ts <ins>+3</ins> <del>−1</del></p>
+<pre class="patch"><del>- const max = 99;</del>
+<ins>+ const max = limitOf(id);</ins>
+<ins>+ if (count &gt; max) {</ins>
+<ins>+   return reject(max);</ins>
+  }</pre>
+<div class="decision">
+<div class="actions" data-when="ask"><button class="button primary" type="button" data-decide="approve">今回だけ承認</button><button class="button" type="button" data-decide="deny">拒否</button></div>
+<div class="result" aria-live="polite"><span data-when="approve" hidden><b class="ok">承認しました</b>デスクトップでテストを実行します。</span><span data-when="deny" hidden><b class="ask">拒否しました</b>このコマンドは実行されません。</span><button class="again" type="button" data-decide="ask" hidden>もう一度試す</button></div>
+</div>
+</div>
+<ul class="others">
+<li><b>数量上限の比較</b>3案がそろい、採用待ちです</li>
+<li><b>4層検証</b>すべて合格しました</li>
+</ul>
+</div>
+<p class="note">オフラインのデモワークスペース内蔵。接続する前に、アプリの中ですぐ試せます。<a href="./support/">導入ガイドを読む</a></p>
+</section>
+<section class="card accounts">
+<h3>仕事用と個人用を<wbr>1クリックで<wbr>切り替え</h3>
+<p>Claude・Codex・Grok は複数アカウントを登録でき、プロジェクトごとに使うアカウントを固定できます。</p>
+</section>
+</div>
+</div>
+</section>
+
+<section class="download wrap" id="download">
+<div class="heading">
+<h2>完全無料・<wbr>MIT&nbsp;オープンソース・<wbr>追加API従量課金 ¥0</h2>
+<p>手元の CLI ログインをそのまま使います。最新版は v0.6.1 です。</p>
+</div>
+<div class="platforms">
+<section data-for="macos">
+<h3>macOS</h3>
+<p class="yours">お使いの環境</p>
+<p>Apple Silicon</p>
+<p class="format">Developer ID 署名 &amp; 公証済み <code>.zip</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>macOS 版を<wbr>ダウンロード</span></a>
+</section>
+<section data-for="windows">
+<h3>Windows</h3>
+<p class="yours">お使いの環境</p>
+<p>x64</p>
+<p class="format">Installer <code>.exe</code> / Portable <code>.zip</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>Windows 版を<wbr>ダウンロード</span></a>
+</section>
+<section data-for="linux">
+<h3>Linux</h3>
+<p class="yours">お使いの環境</p>
+<p>x64 &amp; arm64</p>
+<p class="format">Debian / Ubuntu <code>.deb</code>&nbsp;· <code>AppImage</code>&nbsp;· <code>.tar.gz</code></p>
+<a class="button" href="https://github.com/TamaT-LLC/anyprojects/releases/latest"><span>Linux 版を<wbr>ダウンロード</span></a>
+</section>
+<section data-for="mobile">
+<h3>iOS &amp; Android</h3>
+<p class="yours">お使いの環境</p>
+<p>モバイル連携アプリ</p>
+<p class="format">QR ペアリング &amp; オフラインデモ搭載</p>
+<a class="button" href="./support/">導入ガイドを開く</a>
+<a class="more" href="https://github.com/TamaT-LLC/anyprojects/releases/latest">Android 版 APK（Releases）</a>
+</section>
+</div>
+<div class="faq">
+<h2>よくある質問</h2>
+<div>
+<details open>
+<summary>追加のAPIキーや従量課金は必要ですか？</summary>
+<p>必要ありません。手元の Claude Code・Codex・Antigravity・Grok Build のログインをそのまま使うため、AnyProjects からの追加請求はなく、ソフトウェアも無料です。利用枠は各サービスの契約に従います。CLI を API キーで設定している場合は、その提供元との契約どおりに課金されます。</p>
+</details>
+<details>
+<summary>他のマルチエージェントGUI（Worktree ランチャー等）と何が違いますか？</summary>
+<p>AIを並べるところまでは同じで、違うのはその後です。Coordinator が別の会社のAIに監査を任せて差し戻しまで進め、見つかった罠を Shared Context に残し、4層の検証で単体テストの先まで確かめます。あなたに残るのは、計画を決めることと、最後に採用することです。</p>
+</details>
+<details>
+<summary>ソースコードや認証情報は外部サーバーに送信されませんか？</summary>
+<p>会話やコードを集めて保存する AnyProjects のサーバーはありません。作業履歴と Shared Context は手元のコンピューターに残ります。ログイン情報は各社の公式 CLI が手元で管理し、AnyProjects は取り込みません。AIに渡すコードは、契約中の各社の CLI がその提供元へ直接送ります。スマホとの通信はエンドツーエンドで暗号化されます。プッシュ通知を有効にした場合だけ、件名と本文が配信用の中継を通ります。詳しくは<a href="./privacy/">プライバシーポリシー</a>をご覧ください。</p>
+</details>
+</div>
+</div>
+</section>
 </main>
 <footer>
-<span>© TamaT, LLC</span>
-<nav>
-<a href="./support/">サポート</a>
-<a href="./privacy/">プライバシー</a>
-<a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a>
-</nav>
+<div class="wrap foot">
+<p>© 2026 TamaT, LLC</p>
+<ul class="links">
+<li><a href="./support/">サポート</a></li>
+<li><a href="./privacy/">プライバシー</a></li>
+<li><a href="https://github.com/TamaT-LLC/anyprojects">GitHub</a></li>
+<li><a href="https://github.com/TamaT-LLC/anyprojects/releases">Releases</a></li>
+<li><a href="./en/" hreflang="en" lang="en">English</a></li>
+</ul>
+<p class="legal">記載の製品名は、各社の商標または登録商標です。</p>
+</div>
 </footer>
 </body>
 </html>
