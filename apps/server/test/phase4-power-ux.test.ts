@@ -270,7 +270,18 @@ describe("Phase 4 Pure Orchestrator — /btw, /fork Arena, Reminders, Circuit Br
       /workspace/,
     );
     const result = decide(state, adopt, makeCtx("select", 2600));
-    expect(result.outboxEffects).toEqual([]);
+    expect(result.outboxEffects).toMatchObject([
+      { effectType: "REMOVE_WORKTREE", payload: { threadId: "w2", repoId: null } },
+    ]);
+    const discarded = decide(
+      state,
+      { type: "DiscardArena", projectId: "proj-1", arenaGroupId: "a" },
+      makeCtx("discard", 2600),
+    );
+    expect(discarded.outboxEffects).toMatchObject([
+      { effectType: "REMOVE_WORKTREE", payload: { threadId: "w1", repoId: null } },
+      { effectType: "REMOVE_WORKTREE", payload: { threadId: "w2", repoId: null } },
+    ]);
     expect(result.nextState.arenas.a).toMatchObject({
       status: "adopted",
       winnerThreadId: "w1",

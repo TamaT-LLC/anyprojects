@@ -1515,6 +1515,17 @@ export interface CleanupThreadVerificationRefsOptions {
   readonly repoId?: string;
   readonly threadId: string;
   readonly includeCheckpoints?: boolean;
+  readonly keepCheckpointRefs?: readonly string[];
+  readonly archiveDiff?: {
+    readonly safetyRef: string;
+    readonly startRef: string | null;
+    readonly endRef: string | null;
+    readonly reviewTree: string | undefined;
+  };
+  readonly maintenance?: {
+    readonly isIdle: () => boolean;
+    readonly looseObjectThreshold?: number;
+  };
   readonly semaphores?: RepoSemaphorePool;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -1988,6 +1999,40 @@ async function findUnresolvedMergeConflictPaths(
   };
 }
 
+const ARCHIVE_DIFF_PREFIX = "anyprojects archive diff ";
+export function archiveDiffSubject(start: string | null, end: string | null): string {
+  return `${ARCHIVE_DIFF_PREFIX}${start ?? "-"} ${end ?? "-"}`;
+}
+
+const lastRepack = new WeakMap<AsyncSemaphore, number>();
+const REPACK_COOLDOWN_MS = 60 * 60 * 1000;
+
+/** ref 整理と同じ物理リポジトリのロックを保持したまま呼ぶ。 */
+async function maintainObjectsLocked(
+  repoPath: string,
+  lock: AsyncSemaphore,
+  options: CleanupThreadVerificationRefsOptions,
+): Promise<void> {
+  const maintenance = options.maintenance;
+  if (
+    !maintenance?.isIdle() ||
+    Date.now() - (lastRepack.get(lock) ?? -Infinity) < REPACK_COOLDOWN_MS
+  )
+    return;
+  const env = { ...createIsolatedGitEnv(), LC_ALL: "C" };
+  const git = (args: string[], allowNonZero = false) =>
+    runGit(repoPath, args, env, allowNonZero, true, options.signal, options.timeoutMs);
+  const count = /^(\d+) objects?\b/.exec((await git(["count-objects"])).stdout);
+  if (!count || Number(count[1]) < (maintenance.looseObjectThreshold ?? 1024)) return;
+  const config = await git(["config", "--get", "gc.auto"], true);
+  if (config.exitCode !== 0 || config.stdout !== "0" || !maintenance.isIdle()) return;
+
+  lastRepack.set(lock, Date.now());
+  await git(["repack", "-Adq"]);
+  // 別 Worktree で作成され、まだ ref に到達していないオブジェクトを保護する。
+  if (maintenance.isIdle()) await git(["prune", "--expire=2.weeks.ago"]);
+}
+
 export class GitCheckpointService {
   readonly semaphores: RepoSemaphorePool;
   private readonly commitIdentityCache = new Map<
@@ -2431,6 +2476,51 @@ export class GitCheckpointService {
     );
   }
 
+  // 直近ターンの開始・終了と最終レビューの比較元だけを安全用コミットから到達可能にする。
+  // 元の安全用コミットが第1親。ブランチや作業ツリーの履歴には触れない。
+  private async retainArchiveDiff(
+    repoPath: string,
+    diff: NonNullable<CleanupThreadVerificationRefsOptions["archiveDiff"]>,
+    checkpoints: ReadonlySet<string>,
+    baseEnv: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const { safetyRef, startRef, endRef, reviewTree } = diff;
+    if (!checkpoints.has(safetyRef) || (!startRef && !reviewTree)) return;
+    const current = await runGit(repoPath, ["show", "-s", "--format=%H%x00%s", safetyRef], baseEnv);
+    const [previous, subject] = current.stdout.split("\0");
+    if (!previous || subject?.startsWith(ARCHIVE_DIFF_PREFIX)) return;
+    const { env } = await this.buildCommitIdentityEnv(repoPath, baseEnv);
+    const parents = [previous];
+    const start = startRef && checkpoints.has(startRef) ? startRef : null;
+    const end = start && endRef && checkpoints.has(endRef) ? endRef : null;
+    if (start) parents.push(start);
+    if (end) parents.push(end);
+    if (reviewTree && HEX_OID_RE.test(reviewTree)) {
+      const tree = await runGit(repoPath, ["cat-file", "-t", reviewTree], env, true);
+      if (tree.stdout === "tree") {
+        const review = await runGit(
+          repoPath,
+          ["commit-tree", reviewTree, "-m", "anyprojects review baseline"],
+          env,
+        );
+        parents.push(review.stdout);
+      }
+    }
+    if (parents.length === 1) return;
+    const snapshot = await runGit(
+      repoPath,
+      [
+        "commit-tree",
+        `${previous}^{tree}`,
+        ...parents.flatMap((parent) => ["-p", parent]),
+        "-m",
+        archiveDiffSubject(start, end),
+      ],
+      env,
+    );
+    await runGit(repoPath, ["update-ref", "--no-deref", safetyRef, snapshot.stdout, previous], env);
+  }
+
   /**
    * Removes `refs/anyprojects/verified/<threadId>/*` and `refs/anyprojects/pr-heads/<threadId>`
    * (and optionally `refs/anyprojects/checkpoints/<threadId>/*`) under per-repo `Semaphore(1)`.
@@ -2452,9 +2542,12 @@ export class GitCheckpointService {
           return { deletedRefs: [] };
         }
         const baseEnv = createIsolatedGitEnv();
+        const checkpointPrefix = `${CHECKPOINT_REF_PREFIX}/${options.threadId}/`;
+        const keep = new Set(options.keepCheckpointRefs);
+        const checkpoints = new Set<string>();
         const prefixes = [
           `${VERIFIED_REF_PREFIX}/${options.threadId}/`,
-          ...(options.includeCheckpoints ? [`${CHECKPOINT_REF_PREFIX}/${options.threadId}/`] : []),
+          ...(options.includeCheckpoints ? [checkpointPrefix] : []),
         ];
         const refsToDelete = new Set<string>();
         for (const prefix of prefixes) {
@@ -2462,18 +2555,18 @@ export class GitCheckpointService {
             repoPath,
             ["for-each-ref", "--format=%(refname)", prefix],
             baseEnv,
-            true,
+            false,
             true,
             options.signal,
             options.timeoutMs,
           );
-          if (listRes.exitCode === 0 && listRes.stdout.trim().length > 0) {
-            for (const line of listRes.stdout.split(/\r?\n/)) {
-              const ref = line.trim();
-              if (ref.length > 0) {
-                refsToDelete.add(ref);
-              }
+          for (const ref of listRes.stdout.split(/\r?\n/)) {
+            if (!ref.startsWith(prefix)) continue;
+            if (prefix === checkpointPrefix) {
+              checkpoints.add(ref);
+              if (keep.has(ref)) continue;
             }
+            refsToDelete.add(ref);
           }
         }
         const prHeadRef = buildPrHeadRefName(options.threadId);
@@ -2490,21 +2583,25 @@ export class GitCheckpointService {
           refsToDelete.add(prHeadRef);
         }
 
+        if (options.archiveDiff && keep.has(options.archiveDiff.safetyRef)) {
+          await this.retainArchiveDiff(repoPath, options.archiveDiff, checkpoints, baseEnv);
+        }
         const deletedRefs: string[] = [];
         for (const ref of refsToDelete) {
-          const delRes = await runGit(
+          await runGit(
             repoPath,
-            ["update-ref", "-d", ref],
+            ["update-ref", "--no-deref", "-d", ref],
             baseEnv,
-            true,
+            false,
             true,
             options.signal,
             options.timeoutMs,
           );
-          if (delRes.exitCode === 0) {
-            deletedRefs.push(ref);
-          }
+          deletedRefs.push(ref);
         }
+        await maintainObjectsLocked(repoPath, this.semaphores.get(lockKey), options).catch(
+          (error) => console.warn("Git object maintenance failed", error),
+        );
         return { deletedRefs };
       },
       options.signal,

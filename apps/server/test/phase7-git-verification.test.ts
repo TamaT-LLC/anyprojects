@@ -7,6 +7,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -165,6 +166,71 @@ afterEach(() => {
 });
 
 describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () => {
+  it("チェックポイントの保持指定は対象 Worker に限り、他の検証 ref には適用しない", async () => {
+    const { repoPath, baseSha } = createRepoWithBareRemote();
+    const prefix = "refs/anyprojects/checkpoints/w/";
+    const latest = `${prefix}latest`;
+    const archive = `${prefix}archive-1`;
+    const old = `${prefix}old`;
+    const other = "refs/anyprojects/checkpoints/w2/old";
+    const verified = buildVerifiedRefName("w", "run");
+    for (const ref of [old, latest, archive, other, verified])
+      runGitSync(repoPath, ["update-ref", ref, baseSha]);
+    const options = { repoPath, threadId: "w", includeCheckpoints: true };
+    const result = await cleanupThreadVerificationRefs({
+      ...options,
+      keepCheckpointRefs: [archive, latest, verified],
+    });
+    expect(result.deletedRefs.toSorted()).toEqual([old, verified]);
+    expect((await cleanupThreadVerificationRefs(options)).deletedRefs.toSorted()).toEqual([
+      archive,
+      latest,
+    ]);
+    expect((await cleanupThreadVerificationRefs(options)).deletedRefs).toEqual([]);
+    expect(runGitSync(repoPath, ["rev-parse", other])).toBe(baseSha);
+  });
+
+  it("gc.auto=0 で閾値に達した時だけ圧縮し、直近の未参照オブジェクトとクールダウンを守る", async () => {
+    const { repoPath } = createRepoWithBareRemote();
+    const git = (...args: string[]) => runGitSync(repoPath, args);
+    git("config", "gc.auto", "0");
+    const loose = () => Number.parseInt(git("count-objects"), 10);
+    const orphan = (name: string) => {
+      writeFileSync(join(repoPath, name), name);
+      const oid = git("hash-object", "-w", name);
+      return join(repoPath, ".git", "objects", oid.slice(0, 2), oid.slice(2));
+    };
+    const recent = orphan("recent");
+    const old = orphan("old");
+    const expired = new Date(Date.now() - 21 * 86400000);
+    utimesSync(old, expired, expired);
+    const cleanup = (looseObjectThreshold: number, idle = true, repoId = "repo") =>
+      cleanupThreadVerificationRefs({
+        repoPath,
+        repoId,
+        threadId: "w",
+        includeCheckpoints: true,
+        maintenance: { isIdle: () => idle, looseObjectThreshold },
+      });
+    const before = loose();
+    await cleanup(before + 1);
+    await cleanup(before, false);
+    git("config", "gc.auto", "6700");
+    await cleanup(before);
+    expect(loose()).toBe(before);
+    git("config", "gc.auto", "0");
+    await cleanup(before);
+    expect(loose()).toBe(1);
+    expect(existsSync(recent)).toBe(true);
+    expect(existsSync(old)).toBe(false);
+    expect(git("count-objects", "-v")).toMatch(/in-pack: [1-9]/);
+    git("commit", "--allow-empty", "-m", "次のコミット");
+    const after = loose();
+    expect(after).toBeGreaterThan(1);
+    await cleanup(1, true, "alias");
+    expect(loose()).toBe(after);
+  });
+
   it("computes live tree hash with setup-artifact exclusion and captures manual checkpoint only on change", async () => {
     const { repoPath } = createRepoWithBareRemote();
     const worktreesRoot = makeTempDir("anyprojects-p7-wts-");

@@ -88,6 +88,7 @@ import {
   resumePendingOutboxEffects,
   startWorktreeCreation,
   startWorktreeRemoval,
+  sweepArchivedWorkerWorkspaces,
 } from "./session-manager/worktree.js";
 
 export { buildContextHygieneHint, uncachedTurnTokens } from "./session-manager/context-hygiene.js";
@@ -287,6 +288,12 @@ export class SessionManager {
 
   resumePendingOutboxEffects(rows: readonly OutboxRow[]): void {
     resumePendingOutboxEffects(this.runtime, rows);
+  }
+
+  sweepArchivedWorkerWorkspaces(): void {
+    void sweepArchivedWorkerWorkspaces(this.runtime).catch((error) =>
+      console.warn("Archived workspace sweep failed", error),
+    );
   }
 
   async waitForTurnSettled(threadId: string, timeoutMs = 1_500): Promise<void> {

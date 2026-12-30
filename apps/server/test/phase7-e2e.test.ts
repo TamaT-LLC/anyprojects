@@ -21,6 +21,7 @@ import {
   defaultExecFileRunner,
 } from "../src/git/pr.js";
 import { hasInflightVerificationForThread } from "../src/orchestrator/evidence.js";
+import { ensureWorkspace } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 import { buildVerifyScopeRoot, resolveSandboxBackend } from "../src/verification/sandbox.js";
 
@@ -453,6 +454,154 @@ afterEach(async () => {
   }
 });
 
+it("非 Git Worker のアーカイブ、再起動時の残存回収と Outbox 再開、完全削除を分離する", async () => {
+  const dataDir = makeShortTempDir("ap-clean-");
+  const script = writePhase7MockAcpScript(dataDir);
+  const start = async () => {
+    const server = await startAnyProjectsServer({
+      dataDir,
+      port: 0,
+      e2eeLanPort: 0,
+      e2eeTunnelPort: 0,
+      // SKIP_FINISH の後に自動の催促ターンや Coordinator 通知を発生させない。
+      enableWorkerFinishNudge: false,
+      engineSpecFactory: (engine) => ({ engine, command: process.execPath, args: [script] }),
+    });
+    activeServers.push(server);
+    return server;
+  };
+  const server = await start();
+  const queue = server.commandQueue;
+  const projectId = "project";
+  await queue.enqueueClientCommand("create", {
+    type: "CreateProject",
+    projectId,
+    primaryThreadId: "coord",
+    name: "Project",
+  });
+  const coord = await ensureWorkspace(dataDir, { role: "coordinator", projectId, id: "coord" });
+  const workspace = (id: string) => join(dataDir, "projects", projectId, "workers", id);
+  const arena = (id: string) => join(dataDir, "workspaces", projectId, id);
+  for (const threadId of ["sweep", "resume", "live"]) {
+    await queue.enqueueClientCommand(`create-${threadId}`, {
+      type: "CreateThread",
+      projectId,
+      threadId,
+      repoId: null,
+      role: "worker",
+      title: threadId,
+      preferredEngine: "codex",
+    });
+    if (threadId !== "sweep") mkdirSync(workspace(threadId), { recursive: true });
+    mkdirSync(arena(threadId), { recursive: true });
+  }
+  await queue.enqueueClientCommand("send", {
+    type: "SendPrompt",
+    projectId,
+    threadId: "sweep",
+    userMessageId: "msg",
+    text: "SKIP_FINISH\nEDIT_FILE:note.txt=note",
+  });
+  await waitFor(
+    () =>
+      existsSync(join(workspace("sweep"), "note.txt")) && !queue.hasActiveTurnForThread("sweep"),
+  );
+  const result = await queue.enqueueClientCommand("archive", {
+    type: "ArchiveWorkers",
+    projectId,
+    threadIds: ["sweep", "resume"],
+  });
+  const removals = result.outboxEffects.filter((fx) => fx.effectType === "REMOVE_WORKTREE");
+  expect(removals.map((fx) => fx.payload.repoId)).toEqual([null, null]);
+  await waitFor(() => !server.mainDb.hasPendingProjectWork(projectId));
+  for (const { id, payload } of removals) {
+    expect(server.mainDb.listAllOutbox().find((row) => row.id === id)?.status).toBe("done");
+    expect(existsSync(workspace(payload.threadId))).toBe(false);
+    expect(existsSync(arena(payload.threadId))).toBe(false);
+    if (payload.threadId === "resume") server.mainDb.updateOutboxStatus(id, "processing");
+  }
+  await server.shutdown();
+  activeServers.pop();
+  for (const id of ["sweep", "resume"]) {
+    mkdirSync(workspace(id), { recursive: true });
+    mkdirSync(arena(id), { recursive: true });
+  }
+  const restarted = await start();
+  await waitFor(
+    () =>
+      ["sweep", "resume"].every((id) => !existsSync(workspace(id)) && !existsSync(arena(id))) &&
+      !restarted.mainDb.hasPendingProjectWork(projectId),
+  );
+  expect(
+    restarted.mainDb
+      .listAllOutbox()
+      .filter((row) => row.effectType === "REMOVE_WORKTREE")
+      .map((row) => row.status),
+  ).toEqual(["done", "done"]);
+  expect(existsSync(workspace("live"))).toBe(true);
+  expect(existsSync(arena("live"))).toBe(true);
+  expect(existsSync(coord)).toBe(true);
+
+  const next = restarted.commandQueue;
+  await next.enqueueClientCommand("chat", {
+    type: "StartChat",
+    projectId,
+    threadId: "chat",
+    userMessageId: "chat-msg",
+    text: "SKIP_FINISH",
+    engine: "codex",
+  });
+  const chat = join(dataDir, "chats", "chat", "workspace");
+  await waitFor(() => existsSync(chat) && !next.hasActiveTurnForThread("chat"));
+  const { repoPath } = createRepoWithBareRemote();
+  await next.enqueueClientCommand("attach", {
+    type: "AttachRepository",
+    projectId,
+    repoId: "git",
+    rootPath: repoPath,
+  });
+  await next.enqueueClientCommand("git-worker", {
+    type: "CreateThread",
+    projectId,
+    repoId: "git",
+    threadId: "git-worker",
+    role: "worker",
+    title: "Git",
+    createWorktree: true,
+  });
+  const wt = await waitFor(
+    () =>
+      next.getActiveTurnCount() === 0 &&
+      !restarted.mainDb.hasPendingProjectWork(projectId) &&
+      restarted.mainDb.getThreadWorktree("git-worker"),
+  );
+  const target = { kind: "project" } as const;
+  await next.enqueueClientCommand("trash", {
+    type: "ManageLibraryItem",
+    projectId,
+    target,
+    action: { kind: "trash", chats: "trash" },
+    expectedVersion: 0,
+  });
+  expect(existsSync(chat)).toBe(true);
+  expect(existsSync(workspace("live"))).toBe(true);
+  expect(existsSync(wt.worktreePath)).toBe(true);
+  await next.enqueueClientCommand("delete", {
+    type: "ManageLibraryItem",
+    projectId,
+    target,
+    action: { kind: "delete" },
+    expectedVersion: 1,
+  });
+  await waitFor(() => !restarted.mainDb.hasPendingProjectWork(projectId));
+  expect(existsSync(chat)).toBe(false);
+  expect(existsSync(workspace("live"))).toBe(false);
+  expect(existsSync(arena("live"))).toBe(false);
+  expect(existsSync(wt.worktreePath)).toBe(false);
+  expect(restarted.mainDb.getThreadWorktree("git-worker")).toBeNull();
+  expect(existsSync(coord)).toBe(true);
+});
+
 describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)", () => {
   it("AC-701: delays verification until CompleteTurn(endCheckpointRef), blocks adopt/PR on failed or contract_partial runs, and supports role=review submit_review", async () => {
     const dataDir = makeShortTempDir("ap7-701-");
@@ -776,6 +925,13 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         );
         expect(wt?.branchName).toMatch(/^ap\//);
         expect(runGit(repoPath, ["branch", "--list", wt?.branchName ?? ""])).toBe("");
+        const checkpointRefs = (id: string) =>
+          runGit(repoPath, [
+            "for-each-ref",
+            "--format=%(refname)",
+            `refs/anyprojects/checkpoints/${id}/`,
+          ]);
+        expect(checkpointRefs("w-701")).toBe("");
 
         // UI と同じコマンド経由でも、独自コミットがあるブランチは先端ごと保持する。
         const threadId = "w-701-unmerged";
@@ -798,6 +954,24 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         expect(unique.branchName).toMatch(/^ap\//);
         runGit(unique.worktreePath, ["commit", "--allow-empty", "-m", "未マージのコミット"]);
         const tip = runGit(unique.worktreePath, ["rev-parse", "HEAD"]);
+        await client.sendCommand("cmd-edit-unmerged", {
+          type: "SendPrompt",
+          projectId: "proj-701",
+          threadId,
+          userMessageId: "edit-unmerged",
+          text: "EDIT_FILE:app.js=export const value = 42;",
+        });
+        const verified = await waitFor(
+          () => server.mainDb.listVerificationRuns({ threadId, status: "passed" })[0],
+        );
+        const prefix = `refs/anyprojects/checkpoints/${threadId}/`;
+        runGit(repoPath, ["update-ref", `${prefix}old`, tip]);
+        writeFileSync(join(unique.worktreePath, "extra.txt"), "追記");
+        const workspace = await ensureWorkspace(dataDir, {
+          id: threadId,
+          role: "worker",
+          projectId: "proj-701",
+        });
         await client.sendCommand("cmd-archive-701", {
           type: "ArchiveWorkers",
           projectId: "proj-701",
@@ -811,6 +985,19 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
         expect(runGit(repoPath, ["rev-parse", "--verify", `refs/heads/${unique.branchName}`])).toBe(
           tip,
         );
+        expect(existsSync(workspace)).toBe(false);
+        const kept = checkpointRefs(threadId).split("\n");
+        expect(kept).toHaveLength(2);
+        expect(kept).toContain(verified.checkpointRef);
+        const safety = kept.find((ref) => ref.startsWith(`${prefix}archive-`));
+        expect(safety).toBeDefined();
+        expect(runGit(repoPath, ["show", `${safety}:extra.txt`])).toBe("追記");
+        const diffAfterArchive = await server.sessionManager.getThreadDiff(threadId);
+        expect(diffAfterArchive.headRef).toBe(verified.checkpointRef);
+        expect(diffAfterArchive.files.map((f) => f.path)).toContain("app.js");
+        const lastTurn = await server.sessionManager.getThreadDiff(threadId, "latest_turn");
+        expect(lastTurn.scopeUnavailableReason).toBeUndefined();
+        expect(lastTurn.files.map((f) => f.path)).toEqual(["app.js"]);
       }
     } finally {
       stopAutoApprove();
