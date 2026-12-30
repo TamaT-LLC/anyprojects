@@ -6,6 +6,7 @@ import {
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   type EngineSpawnStagger,
+  isCliQuotaEngine,
   probeEngineQuota,
 } from "@anyprojects/acp-adapters";
 import type { EngineId } from "@anyprojects/contracts";
@@ -158,7 +159,8 @@ export async function probeResolvedQuota(
         await probeOptions(engine, context),
       );
       await stagger.waitTurn(engine);
-      if (revision !== context.accounts?.generation(engine) || isBusy()) throw new Error();
+      if (revision !== context.accounts?.generation(engine)) throw new Error();
+      if (!isCliQuotaEngine(engine) && isBusy()) throw new Error();
       const result = await probeEngineQuota(engine, {
         cwd,
         spec: {

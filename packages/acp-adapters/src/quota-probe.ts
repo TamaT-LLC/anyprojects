@@ -1092,9 +1092,12 @@ async function probeAntigravityCliQuota(
   }
 }
 
-/**
- * Runs a 0-token quota/tier probe for the requested engine when no live ACP session is active.
- */
+/** ターン実行中も読み取り専用の usage コマンドを実行できるエンジン。 */
+export function isCliQuotaEngine(engine: EngineId): boolean {
+  return engine === "antigravity" || engine === "grok";
+}
+
+/** 既存の ACP セッションから利用枠を取得できなかった場合に問い合わせる。 */
 export async function probeEngineQuota(
   engine: EngineId,
   options?: QuotaLaunchOptions & {
@@ -1114,8 +1117,7 @@ export async function probeEngineQuota(
     );
   }
   if (engine === "antigravity") {
-    // agy usage は --gemini-dir 非対応。管理モードでは既定アカウントを参照しない。
-    if (options?.spec?.args.includes("--gemini-dir")) return probeAcpEngineQuota(engine, options);
+    // 管理プロファイルもホストのログインを共有する。--gemini-dir は ACP にだけ渡す。
     const cliResult = await probeAntigravityCliQuota(
       options?.timeoutMs ?? DEFAULT_CLI_USAGE_TIMEOUT_MS,
       sigkillGraceMs,

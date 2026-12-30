@@ -2,6 +2,30 @@ import { describe, expect, it, vi } from "vitest";
 import { MainDb } from "../src/db/main-db.js";
 import { EngineUsageService } from "../src/runtime/engine-usage-service.js";
 
+const geminiPools = [
+  {
+    poolId: "gemini_models",
+    label: "Gemini Models",
+    description: null,
+    state: "available" as const,
+    modelHint: null,
+    meters: [
+      {
+        meterId: "gemini-5h",
+        label: "5-hour limit",
+        usedPercent: 10,
+        used: null,
+        limit: null,
+        remaining: null,
+        unit: null,
+        window: "PT5H",
+        resetsAt: null,
+        status: "ok" as const,
+      },
+    ],
+  },
+] as const;
+
 describe("EngineUsageService & MainDb consumption aggregation", () => {
   it("aggregates per-model token usage and prefers live ACP session quotas over subprocess probes", async () => {
     const db = new MainDb(":memory:");
@@ -117,59 +141,41 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
     db.close();
   });
 
-  it("clears stale quota pools when a subsequent probe succeeds with empty pools", async () => {
-    const db = new MainDb(":memory:");
-    let nowMs = 1_800_000_000_000;
-    let returnPools = true;
+  it.each(["tier_only", "unavailable"] as const)(
+    "同じアカウントで利用枠が空のときは前回のメーターと取得元・取得時刻を保持する (%s)",
+    async (source) => {
+      const db = new MainDb(":memory:");
+      let nowMs = 1_800_000_000_000;
+      const planLabel = source === "tier_only" ? "Google AI Ultra" : null;
+      const service = new EngineUsageService({
+        mainDb: db,
+        probeQuota: async (engine) => ({
+          engine,
+          ok: true,
+          quotaSource: source,
+          planLabel,
+          pools: [],
+          fetchedAt: nowMs,
+        }),
+        now: () => nowMs,
+      });
+      service.recordLiveQuotaPools("antigravity", geminiPools, "cli_usage");
+      const first = service.getSnapshot().engines.antigravity;
+      nowMs += 20_000;
+      const second = await service.refresh({ engine: "antigravity" });
+      expect(second.engines.antigravity).toMatchObject({
+        pools: geminiPools,
+        quotaSource: "cli_usage",
+        quotaFetchedAt: first.quotaFetchedAt,
+        planLabel,
+      });
 
-    const service = new EngineUsageService({
-      mainDb: db,
-      probeQuota: async (engine) => ({
-        engine,
-        ok: true,
-        quotaSource: returnPools ? "cli_usage" : "unavailable",
-        planLabel: null,
-        pools: returnPools
-          ? [
-              {
-                poolId: "plan",
-                label: "Plan usage",
-                description: null,
-                state: "available",
-                modelHint: null,
-                meters: [
-                  {
-                    meterId: "monthly",
-                    label: "Monthly limit",
-                    usedPercent: 95,
-                    used: null,
-                    limit: null,
-                    remaining: null,
-                    unit: null,
-                    window: "P1M",
-                    resetsAt: nowMs + 86_400_000,
-                    status: "warning",
-                  },
-                ],
-              },
-            ]
-          : [],
-        fetchedAt: nowMs,
-      }),
-      now: () => nowMs,
-    });
-
-    const first = await service.refresh({ engine: "grok", force: true });
-    expect(first.engines.grok.pools).toHaveLength(1);
-
-    returnPools = false;
-    nowMs += 20_000;
-    const second = await service.refresh({ engine: "grok", force: true });
-    expect(second.engines.grok.pools).toHaveLength(0);
-    expect(second.engines.grok.quotaSource).toBe("unavailable");
-
-    db.close();
-  });
+      service.changeAccount("antigravity");
+      const switched = await service.refresh({ engine: "antigravity" });
+      expect(switched.engines.antigravity).toMatchObject({ pools: [], quotaSource: source });
+      db.close();
+    },
+  );
 
   it("merges turn counts and token counts under the reported model instead of splitting into Default", () => {
     const db = new MainDb(":memory:");
@@ -217,78 +223,78 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
     db.close();
   });
 
-  it("defers subprocess quota probes while an engine has an active turn without burning refresh cooldown", async () => {
-    const db = new MainDb(":memory:");
-    let nowMs = 1_800_000_000_000;
-    let antigravityBusy = true;
+  it.each(["antigravity", "grok"] as const)(
+    "実行中も %s の CLI で利用枠を取得し、通常のクールダウンを適用する",
+    async (engine) => {
+      const db = new MainDb(":memory:");
+      let nowMs = 1_800_000_000_000;
+      const probeQuota = vi.fn(async () => ({
+        engine,
+        ok: true,
+        quotaSource: "cli_usage" as const,
+        planLabel: null,
+        pools: geminiPools,
+        fetchedAt: nowMs,
+      }));
+      const service = new EngineUsageService({
+        mainDb: db,
+        requestLiveQuota: async () => null,
+        isEngineBusy: () => true,
+        probeQuota,
+        now: () => nowMs,
+      });
 
-    const probeQuota = vi.fn(async (engine) => ({
-      engine,
-      ok: true,
-      quotaSource: "cli_usage" as const,
-      planLabel: engine === "antigravity" ? "Google AI Ultra" : null,
-      pools: [
-        {
-          poolId: "gemini_models",
-          label: "Gemini Models",
-          description: null,
-          state: "available" as const,
-          modelHint: null,
-          meters: [
-            {
-              meterId: "gemini-5h",
-              label: "5-hour limit",
-              usedPercent: 10,
-              used: null,
-              limit: null,
-              remaining: null,
-              unit: null,
-              window: "PT5H",
-              resetsAt: nowMs + 3_600_000,
-              status: "ok" as const,
-            },
-          ],
-        },
-      ],
-      fetchedAt: nowMs,
-    }));
+      await service.refresh({ engine, allowSubprocessProbe: false });
+      expect(probeQuota).not.toHaveBeenCalled();
+      const result = await service.refresh({ engine, allowSubprocessProbe: true });
+      expect(probeQuota).toHaveBeenCalledExactlyOnceWith(engine);
+      expect(result.engines[engine]).toMatchObject({
+        quotaSource: "cli_usage",
+        pools: geminiPools,
+      });
 
-    const service = new EngineUsageService({
-      mainDb: db,
-      isEngineBusy: (engine) => engine === "antigravity" && antigravityBusy,
-      probeQuota,
-      now: () => nowMs,
-    });
+      nowMs += 4_000;
+      await service.refresh({ engine });
+      expect(probeQuota).toHaveBeenCalledOnce();
+      db.close();
+    },
+  );
 
-    const whileBusy = await service.refresh({ engine: "antigravity", force: false });
-    expect(probeQuota).not.toHaveBeenCalled();
-    expect(whileBusy.engines.antigravity.pools).toHaveLength(0);
+  it.each(["claude", "codex"] as const)(
+    "実行中の %s は既存セッションだけに問い合わせ、終了直後に ACP プローブを許可する",
+    async (engine) => {
+      const db = new MainDb(":memory:");
+      let nowMs = 1_800_000_000_000;
+      let busy = true;
+      const probeQuota = vi.fn(async () => ({
+        engine,
+        ok: true,
+        quotaSource: "unavailable" as const,
+        planLabel: null,
+        pools: [],
+        fetchedAt: nowMs,
+      }));
+      const requestLiveQuota = vi.fn(async () => null);
+      const service = new EngineUsageService({
+        mainDb: db,
+        requestLiveQuota,
+        isEngineBusy: () => busy,
+        probeQuota,
+        now: () => nowMs,
+      });
+      await service.refresh({ engine });
+      nowMs += 500;
+      await service.refresh({ engine });
+      expect(requestLiveQuota).toHaveBeenCalledTimes(1);
+      expect(probeQuota).not.toHaveBeenCalled();
 
-    // Rapid repeated live-only refresh while busy is throttled for 3s,
-    // yet once busy clears, non-forced subprocess probe still runs immediately!
-    const requestLiveQuota = vi.fn(async () => null);
-    const throttledService = new EngineUsageService({
-      mainDb: db,
-      requestLiveQuota,
-      isEngineBusy: (engine) => engine === "antigravity" && antigravityBusy,
-      probeQuota,
-      now: () => nowMs,
-    });
-    await throttledService.refresh({ engine: "antigravity", force: false });
-    nowMs += 500;
-    await throttledService.refresh({ engine: "antigravity", force: false });
-    expect(requestLiveQuota).toHaveBeenCalledTimes(1);
-
-    // 1 second later the turn finishes: non-forced refresh must still run immediately because
-    // the skipped busy refresh did not consume the 15s subprocess probe cooldown.
-    antigravityBusy = false;
-    nowMs += 500;
-    const afterTurn = await throttledService.refresh({ engine: "antigravity", force: false });
-    expect(probeQuota).toHaveBeenCalledTimes(1);
-    expect(afterTurn.engines.antigravity.pools).toHaveLength(1);
-
-    db.close();
-  });
+      busy = false;
+      nowMs += 500;
+      await service.refresh({ engine });
+      expect(probeQuota).toHaveBeenCalledExactlyOnceWith(engine);
+      db.close();
+    },
+  );
 });
 
 it("切替時に使用量を破棄して再取得し、古いプローブの完了を無視する", async () => {

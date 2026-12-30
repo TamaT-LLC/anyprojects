@@ -1,4 +1,8 @@
-import { type EngineQuotaProbeResult, probeEngineQuota } from "@anyprojects/acp-adapters";
+import {
+  type EngineQuotaProbeResult,
+  isCliQuotaEngine,
+  probeEngineQuota,
+} from "@anyprojects/acp-adapters";
 import {
   ALL_ENGINE_IDS,
   createEmptyEngineUsageEntry,
@@ -159,8 +163,7 @@ export class EngineUsageService {
         // Protect CLIs from rapid-fire double clicks while still allowing responsive manual refresh.
         continue;
       }
-      const liveOnly = !allowSubprocessProbe || Boolean(this.isEngineBusy?.(engine));
-      if (liveOnly) {
+      if (this.liveOnly(engine, allowSubprocessProbe)) {
         const lastLiveOnly = this.lastLiveOnlyAttemptAt.get(engine) ?? 0;
         if (lastLiveOnly > 0 && this.now() - lastLiveOnly < 3_000) {
           continue;
@@ -183,6 +186,12 @@ export class EngineUsageService {
     }
 
     return this.getSnapshot();
+  }
+
+  private liveOnly(engine: EngineId, allowSubprocessProbe: boolean): boolean {
+    return (
+      !allowSubprocessProbe || (!isCliQuotaEngine(engine) && Boolean(this.isEngineBusy?.(engine)))
+    );
   }
 
   private async refreshSingleEngine(
@@ -212,30 +221,31 @@ export class EngineUsageService {
         }
       }
 
-      if (!allowSubprocessProbe || this.isEngineBusy?.(engine)) {
+      if (this.liveOnly(engine, allowSubprocessProbe)) {
         this.lastLiveOnlyAttemptAt.set(engine, this.now());
         return;
       }
 
       this.lastProbeAttemptAt.set(engine, this.now());
-      // 2. Fallback to 0-token CLI/ACP probe when no live session answered and engine has no active turn.
+      // 2. ターン実行中は読み取り専用の CLI に限定し、新しい ACP は起動しない。
       const probed = await this.probeQuota(engine);
       if (!current()) return;
       const prev = this.entries.get(engine) ?? createEmptyEngineUsageEntry(engine);
       const ts = probed.fetchedAt || this.now();
       if (probed.ok) {
         const nextPlanLabel = probed.planLabel ?? prev.planLabel;
+        const keepPools = probed.pools.length === 0 && prev.pools.length > 0;
+        const emptySource = nextPlanLabel !== null ? "tier_only" : "unavailable";
         this.entries.set(engine, {
           ...prev,
-          quotaSource:
-            probed.pools.length > 0
+          quotaSource: keepPools
+            ? prev.quotaSource
+            : probed.pools.length > 0
               ? probed.quotaSource
-              : nextPlanLabel !== null
-                ? "tier_only"
-                : "unavailable",
+              : emptySource,
           planLabel: nextPlanLabel,
-          pools: probed.pools,
-          quotaFetchedAt: ts,
+          pools: keepPools ? prev.pools : probed.pools,
+          quotaFetchedAt: keepPools ? prev.quotaFetchedAt : ts,
           quotaError: null,
         });
       } else {
