@@ -28,6 +28,7 @@ import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { applyEventToState } from "../src/orchestrator/state-machine.js";
+import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
@@ -287,18 +288,40 @@ it("未解決・未ログイン・Claude の session/new をプローブ経由�
   });
 });
 
-it.each(["success", "busy", "stale", "account"])(
+async function switchToManagedProfile(service: AntigravityMcpProfileService) {
+  const config = join(dir, ".gemini", "config");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "mcp_config.json"), JSON.stringify({ mcpServers: {} }));
+  await service.request({ mode: "managed_profile", inheritedServerNames: [] });
+}
+
+it("Antigravity の起動待ちにプロファイルが切り替わったら usage を起動しない", async () => {
+  const { context, release } = fixture();
+  const antigravityMcp = new AntigravityMcpProfileService(dir, dir);
+  vi.spyOn(context.stagger, "waitTurn").mockImplementationOnce(async () => {
+    await switchToManagedProfile(antigravityMcp);
+    return 0;
+  });
+  await expect(
+    probeResolvedQuota("antigravity", { ...context, antigravityMcp }, () => false),
+  ).rejects.toThrow("Quota probe failed");
+  expect(antigravityMcp.generation).toBe(1);
+  expect(existsSync(join(dir, "args"))).toBe(false);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each(["success", "busy", "stale", "プロファイル切替"])(
   "Antigravity の CLI 即失敗後、ACP 専用の起動枠を待ってから再検証する (%s)",
   async (mode) => {
     const { context, release, assertCurrent } = fixture();
     env.FAIL = "1";
     env.MODE = "success";
-    const accounts = new EngineAccountService(dir);
+    const antigravityMcp = new AntigravityMcpProfileService(dir, dir);
     let busy = false;
     const sleep = vi.fn(async () => {
       await Promise.resolve();
       busy = mode === "busy";
-      if (mode === "account") vi.spyOn(accounts, "generation").mockReturnValue(1);
+      if (mode === "プロファイル切替") await switchToManagedProfile(antigravityMcp);
       if (mode === "stale")
         assertCurrent.mockImplementationOnce(() => {
           throw new Error("generation changed");
@@ -312,13 +335,16 @@ it.each(["success", "busy", "stale", "account"])(
     });
     const result = probeResolvedQuota(
       "antigravity",
-      { ...context, accounts, stagger: slots },
+      { ...context, antigravityMcp, stagger: slots },
       () => busy,
     );
     if (mode === "success") await expect(result).resolves.toMatchObject({ ok: true });
     else await expect(result).rejects.toThrow("Quota probe failed");
     expect(sleep).toHaveBeenCalledExactlyOnceWith(250);
-    expect(assertCurrent).toHaveBeenCalledTimes(mode === "busy" || mode === "account" ? 1 : 2);
+    if (mode === "プロファイル切替") expect(antigravityMcp.generation).toBe(1);
+    expect(assertCurrent).toHaveBeenCalledTimes(
+      mode === "busy" || mode === "プロファイル切替" ? 1 : 2,
+    );
     expect(assertCurrent).toHaveBeenCalledBefore(sleep);
     expect(release).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledAfter(sleep);
@@ -606,15 +632,19 @@ it.each(["pools", "empty", "failure"])(
   },
 );
 
-it("Antigravity の usage 実行中にアカウントが切り替わったら ACP の起動枠を予約しない", async () => {
+it("Antigravity の usage 実行中にプロファイルが切り替わったら ACP の起動枠を予約しない", async () => {
   const { context, release } = fixture();
-  const accounts = new EngineAccountService(dir);
   const log = join(dir, "args");
-  vi.spyOn(accounts, "generation").mockImplementation(() => (existsSync(log) ? 1 : 0));
+  const antigravityMcp = {
+    probeDirectory: async () => undefined,
+    get generation() {
+      return existsSync(log) ? 1 : 0;
+    },
+  };
   const waitTurn = vi.spyOn(context.stagger, "waitTurn");
   env.USAGE_JSON = JSON.stringify({ command: { data: { groups: [] } } });
   await expect(
-    probeResolvedQuota("antigravity", { ...context, accounts }, () => false),
+    probeResolvedQuota("antigravity", { ...context, antigravityMcp }, () => false),
   ).resolves.toMatchObject({ ok: true, pools: [] });
   expect(waitTurn).toHaveBeenCalledOnce();
   expect(JSON.parse(readFileSync(log, "utf8"))[0]).toEqual(["usage", "--json"]);
