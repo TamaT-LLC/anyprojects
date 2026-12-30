@@ -1191,7 +1191,7 @@ export type OutboxEffect =
       readonly idempotencyClass: "idempotent";
       readonly payload: {
         readonly threadId: string;
-        readonly repoId: string;
+        readonly repoId: string | null;
         readonly force?: boolean;
         readonly preserveBranch?: boolean;
         readonly branchName?: string | null;

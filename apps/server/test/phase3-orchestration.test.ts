@@ -1479,7 +1479,11 @@ describe("Phase 3 Runtime: 4-Layer Read-Only Defense, Worker Finish Nudge & Inbo
     const selection = await server.sessionManager.adoptArenaWinner("choose", command);
     expect(selection.state.threads[winnerThreadId]?.finishSummary).toContain("Inside edit");
     expect(selection.state.threads[loser]?.status).toBe("archived");
-    expect(selection.outboxEffects).toEqual([]);
+    expect(selection.outboxEffects).toMatchObject([
+      { effectType: "REMOVE_WORKTREE", payload: { threadId: loser, repoId: null } },
+    ]);
+    await expect.poll(() => existsSync(join(dataDir, "workspaces", projectId, loser))).toBe(false);
+    expect(existsSync(join(dataDir, "workspaces", projectId, winnerThreadId))).toBe(true);
     expect((await server.sessionManager.adoptArenaWinner("choose", command)).duplicate).toBe(true);
   }, 20000);
 

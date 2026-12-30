@@ -21,6 +21,7 @@ import {
 } from "../evidence.js";
 import { isTurnActive } from "../turn-status.js";
 import { finalizeDecision } from "./apply-events.js";
+import { makeWorktreeRemovalEffect } from "./decide-projects.js";
 import { emitAdoptedRoutingOutcomes } from "./routing.js";
 import {
   countRunningWorkers,
@@ -540,23 +541,7 @@ export function decideArenaAdoption(
         },
       });
     }
-    const loserWt = state.worktrees[loserId];
-    const repoId = loserWt?.repoId ?? loserThread?.repoId;
-    if (repoId) {
-      outboxEffects.push({
-        id: ctx.nextId(),
-        projectId: command.projectId,
-        effectType: "REMOVE_WORKTREE",
-        idempotencyClass: "idempotent",
-        payload: {
-          threadId: loserId,
-          repoId,
-          force: true,
-          ...(loserWt?.branchName ? { branchName: loserWt.branchName } : {}),
-          ...(loserWt?.worktreePath ? { worktreePath: loserWt.worktreePath } : {}),
-        },
-      });
-    }
+    outboxEffects.push(makeWorktreeRemovalEffect(state, ctx, command.projectId, loserId, false));
   }
 
   emitAdoptedRoutingOutcomes(state, ctx, command.projectId, [command.winnerThreadId], events);
@@ -639,23 +624,7 @@ export function decideDiscardArena(
         },
       });
     }
-    const workerWt = state.worktrees[workerId];
-    const repoId = workerWt?.repoId ?? workerThread?.repoId;
-    if (repoId) {
-      outboxEffects.push({
-        id: ctx.nextId(),
-        projectId: command.projectId,
-        effectType: "REMOVE_WORKTREE",
-        idempotencyClass: "idempotent",
-        payload: {
-          threadId: workerId,
-          repoId,
-          force: true,
-          ...(workerWt?.branchName ? { branchName: workerWt.branchName } : {}),
-          ...(workerWt?.worktreePath ? { worktreePath: workerWt.worktreePath } : {}),
-        },
-      });
-    }
+    outboxEffects.push(makeWorktreeRemovalEffect(state, ctx, command.projectId, workerId, false));
   }
 
   return finalizeDecision(state, events, outboxEffects);

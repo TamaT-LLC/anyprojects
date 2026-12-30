@@ -1517,6 +1517,7 @@ export async function startAnyProjectsServer(
 
     if (!stopPromise) {
       logLifecycle(dataDir, epoch, finalDaemonLifecycle.getStatus(), "daemon_started", "startup");
+      if (!recoveryReport.safeMode.active) finalSessionManager.sweepArchivedWorkerWorkspaces();
       adapterUpdater?.start();
     }
     const simulateCrashForTest = (): Promise<void> => {

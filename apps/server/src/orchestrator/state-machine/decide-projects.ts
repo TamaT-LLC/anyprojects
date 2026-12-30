@@ -188,6 +188,37 @@ function buildCreateProjectEvent(
   };
 }
 
+/** Git の有無にかかわらず、セッションの終了と管理下の作業場所の削除を予約する。 */
+export function makeWorktreeRemovalEffect(
+  state: OrchestratorState,
+  ctx: DecisionContext,
+  projectId: string,
+  threadId: string,
+  preserveBranch: boolean,
+): OutboxEffect {
+  const thread = state.threads[threadId];
+  const wt = state.worktrees[threadId];
+  const repoId =
+    wt?.repoId ?? (thread?.requiresWorktree || thread?.latestCheckpointRef ? thread.repoId : null);
+  return {
+    id: ctx.nextId(),
+    projectId,
+    effectType: "REMOVE_WORKTREE",
+    idempotencyClass: "idempotent",
+    payload:
+      !repoId || state.repositories[repoId]?.kind === "folder" || thread?.role === "chat"
+        ? { threadId, repoId: null }
+        : {
+            threadId,
+            repoId,
+            force: true,
+            preserveBranch,
+            ...(!preserveBranch && wt?.branchName ? { branchName: wt.branchName } : {}),
+            ...(wt?.worktreePath ? { worktreePath: wt.worktreePath } : {}),
+          },
+  };
+}
+
 export function decideLibraryChange(
   state: OrchestratorState,
   command: ManageLibraryItemCommand,
@@ -245,10 +276,22 @@ export function decideLibraryChange(
   let name = arena?.title ?? subject?.title ?? project?.name ?? "";
   let status: LibraryState["status"] = "active";
   const events: DomainEvent[] = [];
+  const outboxEffects: OutboxEffect[] = [];
   if (action.kind === "delete") {
     if (current.library?.status !== "trashed")
       throw new OrchestratorError("INVALID_STATE", "Move this item to trash first.");
     status = "trashed";
+    const ids = subject
+      ? [subject.id]
+      : target.kind === "project"
+        ? getStateIndex(state).threadIdsByProject.get(projectId)
+        : undefined;
+    for (const id of ids ?? []) {
+      const thread = state.threads[id];
+      if (!thread || thread.role === "coordinator" || id.startsWith("triage:")) continue;
+      // 完全削除ではアーカイブ後に残した復旧用チェックポイントも回収する。
+      outboxEffects.push(makeWorktreeRemovalEffect(state, ctx, projectId, id, false));
+    }
   } else if (action.kind === "restore") {
     if (target.kind === "worker" && current.library?.status !== "trashed")
       throw new OrchestratorError("INVALID_STATE", "Worker is not in trash.");
@@ -360,7 +403,7 @@ export function decideLibraryChange(
       },
     },
   });
-  return finalizeDecision(state, events, []);
+  return finalizeDecision(state, events, outboxEffects);
 }
 
 function assertChatCanMove(state: OrchestratorState, chat: Thread): void {
@@ -1008,27 +1051,15 @@ export function decideArchiveWorkers(
       }
     }
 
-    // Queue idempotent worktree cleanup when a managed worktree exists.
-    // Preserve unmerged non-readOnly worker Git branches so work is never silently lost.
-    const wt = state.worktrees[worker.id];
-    const repoId = wt?.repoId ?? (worker.requiresWorktree ? worker.repoId : null);
-    if (repoId && (wt !== undefined || worker.requiresWorktree)) {
-      const preserveBranch = !adopted && worker.readOnly !== true;
-      outboxEffects.push({
-        id: ctx.nextId(),
-        projectId: command.projectId,
-        effectType: "REMOVE_WORKTREE",
-        idempotencyClass: "idempotent",
-        payload: {
-          threadId: worker.id,
-          repoId,
-          force: true,
-          preserveBranch,
-          ...(!preserveBranch && wt?.branchName ? { branchName: wt.branchName } : {}),
-          ...(wt?.worktreePath ? { worktreePath: wt.worktreePath } : {}),
-        },
-      });
-    }
+    outboxEffects.push(
+      makeWorktreeRemovalEffect(
+        state,
+        ctx,
+        command.projectId,
+        worker.id,
+        !adopted && worker.readOnly !== true,
+      ),
+    );
   }
 
   // Symmetrically strip archived worker IDs from remaining threads' conflict lists

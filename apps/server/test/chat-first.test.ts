@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -37,6 +39,7 @@ import {
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
+import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
 
 const dirs: string[] = [];
@@ -512,6 +515,32 @@ describe("チャットとプロジェクトの整理", () => {
     await expect(send(batch)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await expect(manage("ready", { kind: "trash" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
+  it("作業場所の削除は稼働中・パス逸脱・親や対象のシンボリックリンクを拒否する", async () => {
+    const { dir } = open();
+    const thread = { projectId: "p", role: "worker", id: "one" } as const;
+    const path = await ensureWorkspace(dir, thread);
+    const coordinator = await ensureWorkspace(dir, { ...thread, role: "coordinator" });
+    const idle = () => true;
+    await expect(removeManagedWorkspaces(dir, thread, () => false)).rejects.toThrow(/active/);
+    expect(existsSync(path)).toBe(true);
+    await expect(
+      removeManagedWorkspaces(dir, { ...thread, projectId: "../p" }, idle),
+    ).rejects.toThrow(/safe segment/);
+    await expect(
+      removeManagedWorkspaces(dir, { ...thread, id: "../workspace" }, idle),
+    ).rejects.toThrow(/safe segment/);
+    symlinkSync(coordinator, join(path, "..", "link"), "dir");
+    await expect(removeManagedWorkspaces(dir, { ...thread, id: "link" }, idle)).rejects.toThrow(
+      /symbolic link/,
+    );
+    mkdirSync(join(dir, "workspaces"));
+    symlinkSync(join(dir, "projects", "p"), join(dir, "workspaces", "p"), "dir");
+    await expect(
+      removeManagedWorkspaces(dir, { ...thread, id: "workspace" }, idle),
+    ).rejects.toThrow(/symbolic link/);
+    expect(existsSync(coordinator)).toBe(true);
+  });
+
   it("アーカイブ済み Worker の一括移動・復元・完全削除を再生できる", async () => {
     const { db, send } = open(undefined, () => 1000);
     await send(create);
@@ -557,7 +586,10 @@ describe("チャットとプロジェクトの整理", () => {
     expect(db.readSidebar(1000).libraryItems).toHaveLength(0);
     expect((await send({ ...batch, workerThreadIds: ["w", "w", "x"] })).events).toHaveLength(2);
     expect(db.readSidebar(1000).libraryItems).toHaveLength(2);
-    await manage("delete", 3);
+    const deleted = await manage("delete", 3);
+    expect(deleted.outboxEffects).toMatchObject([
+      { effectType: "REMOVE_WORKTREE", payload: { threadId: "w", repoId: null } },
+    ]);
     expect(db.readSidebar(1000).libraryItems).toMatchObject([{ name: "x" }]);
     await expect(manage("restore", 4)).rejects.toMatchObject({ code: "NOT_FOUND" });
     const replay = new EventSink(db)
@@ -574,6 +606,14 @@ describe("チャットとプロジェクトの整理", () => {
     expect(db.readOrchestratorState().threads.w?.library).toEqual(replay.threads.w?.library);
     expect(isCommandAllowedForRemoteScope(batch.type, "supervisor")).toBe(false);
     expect(isCommandAllowedForRemoteScope(batch.type, "full")).toBe(true);
+    // このテストは SessionManager を起動しないため、削除完了の記録だけを再現する。
+    const pending = db.listResumableIdempotentOutbox();
+    expect(pending.map((row) => JSON.parse(row.payloadJson).threadId).sort()).toEqual([
+      "w",
+      "w",
+      "x",
+    ]);
+    for (const row of pending) db.updateOutboxStatus(row.id, "done");
     await send(organize("a", null, { kind: "archive" }));
     await expect(send(batch)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await send(organize("a", null, { kind: "trash", chats: "trash" }, 1));

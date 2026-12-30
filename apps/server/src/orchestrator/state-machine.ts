@@ -310,6 +310,9 @@ function decideCommand(
   ) {
     return finishTriage(decideCommand, state, ctx, command.projectId, command.turnId, "", true);
   } else if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
+  // 完全削除が予約した Outbox の完了記録は、非表示になった後も受け付ける。
+  if (command.type === "RecordWorktreeRemoved")
+    return decideRecordWorktreeRemoved(state, command, ctx);
   if (command.type === "TrashArchivedWorkers" || command.type === "TrashPastArenas") {
     const project =
       typeof command.projectId === "string" && Object.hasOwn(state.projects, command.projectId)
@@ -442,8 +445,6 @@ function decideCommand(
       return decideExpirePendingPermissions(state, command, ctx);
     case "RecordWorktreeCreated":
       return decideRecordWorktreeCreated(state, command, ctx);
-    case "RecordWorktreeRemoved":
-      return decideRecordWorktreeRemoved(state, command, ctx);
     case "UpdateConflicts":
       return decideUpdateConflicts(state, command, ctx);
     case "RecordPullRequestCreated":

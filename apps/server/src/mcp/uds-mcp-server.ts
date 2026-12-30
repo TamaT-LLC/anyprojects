@@ -2668,7 +2668,8 @@ export class UdsMcpServer {
           const safeToAutoArchive =
             isWorkerThreadAdopted(state, grant.projectId, th) ||
             th.readOnly === true ||
-            (!state.worktrees[th.id] && !th.requiresWorktree);
+            // リポジトリ未割当の Worker は専用ディレクトリにしか成果が残らない。
+            (th.repoId != null && !state.worktrees[th.id] && !th.requiresWorktree);
           if (safeToAutoArchive) {
             addId(th.id);
           } else {
@@ -2692,7 +2693,7 @@ export class UdsMcpServer {
         preservedBranchThreadIds: [],
         message:
           skippedUnmergedThreadIds.length > 0
-            ? "No eligible adopted/read-only completed workers to archive; unmerged worktrees were skipped."
+            ? "No eligible completed Workers to archive. Unadopted workspaces and Workers with pending verification were skipped."
             : "No eligible workers to archive.",
       };
     }

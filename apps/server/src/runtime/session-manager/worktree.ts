@@ -1,7 +1,12 @@
 import type { OutboxRow } from "../../db/main-db.js";
+import {
+  archiveDiffSubject,
+  buildCheckpointRefName,
+  CHECKPOINT_REF_PREFIX,
+} from "../../git/checkpoint.js";
 import { WorktreeBranchDeleteError } from "../../git/worktree.js";
 import { resolveThreadTrustLevel } from "../../orchestrator/evidence.js";
-import { OrchestratorError } from "../../orchestrator/state-machine.js";
+import { OrchestratorError, type OrchestratorState } from "../../orchestrator/state-machine.js";
 import type { ExecutedCommandResult } from "../command-queue.js";
 import type {
   ClientCommandPayload,
@@ -12,6 +17,7 @@ import type {
   ThreadDiffScope,
   ThreadWorktreeInfo,
 } from "./contracts.js";
+import { isTrashExpired } from "./contracts.js";
 import { existsSync, join } from "./filesystem.js";
 import { clearPendingPermissionsForTurn } from "./permission-routing.js";
 import type { SessionRuntime } from "./runtime.js";
@@ -19,7 +25,7 @@ import { trackSessionDisposal, waitForSessionDisposal } from "./session-pool.js"
 import { recordStartup, startupReporter } from "./startup.js";
 import { resolveVerificationGateContext } from "./verification-gate.js";
 import { notifyLaunchFailure } from "./worker-launch.js";
-import { runReadOnlyGit } from "./workspace.js";
+import { removeManagedWorkspaces, runReadOnlyGit } from "./workspace.js";
 
 function conflictsEqual(
   left: readonly ThreadConflictInfo[],
@@ -52,7 +58,11 @@ export function resumePendingOutboxEffects(
     } catch {
       continue;
     }
-    if (typeof parsed["threadId"] !== "string" || typeof parsed["repoId"] !== "string") {
+    if (
+      !parsed ||
+      typeof parsed["threadId"] !== "string" ||
+      !(parsed["repoId"] === null || typeof parsed["repoId"] === "string")
+    ) {
       continue;
     }
     startWorktreeRemoval(runtime, {
@@ -78,12 +88,7 @@ export function resumePendingOutboxEffects(
   }
 }
 
-export async function getThreadDiff(
-  runtime: SessionRuntime,
-  threadId: string,
-  scope: ThreadDiffScope = "all",
-): Promise<ThreadDiffPayload> {
-  const state = runtime.commandQueue.getState();
+function diffBaselines(state: OrchestratorState, threadId: string) {
   const thread = state.threads[threadId];
   const turn = Object.values(state.turns)
     .filter((t) => t.threadId === threadId && t.startCheckpointRef)
@@ -96,6 +101,19 @@ export async function getThreadDiff(
   const review = Object.values(state.reviewVerdicts)
     .filter((v) => v.targetThreadId === threadId && v.projectId === thread?.projectId)
     .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))[0];
+  return { turn, review };
+}
+
+export async function getThreadDiff(
+  runtime: SessionRuntime,
+  threadId: string,
+  scope: ThreadDiffScope = "all",
+): Promise<ThreadDiffPayload> {
+  const pendingRemoval = runtime.pendingWorktreeRemovals.get(threadId);
+  if (pendingRemoval) await pendingRemoval;
+  const state = runtime.commandQueue.getState();
+  const thread = state.threads[threadId];
+  const { turn, review } = diffBaselines(state, threadId);
   const availableScopes: ThreadDiffScope[] = ["all"];
   if (turn) availableScopes.push("latest_turn");
   if (review) availableScopes.push("since_last_review");
@@ -124,11 +142,27 @@ export async function getThreadDiff(
       : { ...unavailable, scopeUnavailableReason: "baseline_missing" };
   }
 
+  // ref 整理後は安全用コミットの第2・第3親で直近ターンの差分を再現する。
+  let archive: string | undefined;
+  if (scope === "latest_turn" && thread.status === "archived" && turn?.startCheckpointRef) {
+    const refs = await runReadOnlyGit(repo.rootPath, [
+      "for-each-ref",
+      "--format=%(refname)%00%(subject)",
+      `${CHECKPOINT_REF_PREFIX}/${threadId}/archive-*`,
+    ]);
+    const subject = archiveDiffSubject(turn.startCheckpointRef, turn.endCheckpointRef);
+    archive = refs
+      ?.split("\n")
+      .find((line) => line.endsWith(`\0${subject}`))
+      ?.split("\0")[0];
+  }
   const baseCommit =
     scope === "since_last_review"
       ? review?.targetTreeHash
       : scope === "latest_turn"
-        ? turn?.startCheckpointRef
+        ? archive
+          ? `${archive}^2`
+          : turn?.startCheckpointRef
         : (worktree?.baseCommit ??
           (await runReadOnlyGit(repo.rootPath, [
             "rev-parse",
@@ -143,17 +177,45 @@ export async function getThreadDiff(
     (scope === "latest_turn" ? turn?.endCheckpointRef : null) ??
     thread.latestCheckpointRef ??
     (thread.role === "worker" ? runtime.mainDb.getLatestEndCheckpointRefForThread(threadId) : null);
-  const targetHeadRef = headRef ?? worktree?.branchName ?? "HEAD";
+  const targetHeadRef =
+    archive && turn?.endCheckpointRef && headRef !== thread.latestCheckpointRef
+      ? `${archive}^3`
+      : (headRef ?? worktree?.branchName ?? "HEAD");
 
+  // 履歴には整理済みの ref 名も残る。確認後に ref が消えても差分を読めるよう先端を固定する。
+  const resolveCheckpoint = (ref: string) =>
+    ref.startsWith(`${CHECKPOINT_REF_PREFIX}/`)
+      ? runReadOnlyGit(repo.rootPath, ["rev-parse", "--verify", `${ref}^{commit}`])
+      : ref;
+  const [resolvedBase, resolvedHead] = await Promise.all([
+    resolveCheckpoint(baseCommit),
+    resolveCheckpoint(targetHeadRef),
+  ]);
+  const fallback =
+    (!resolvedBase || !resolvedHead) && worktree?.branchName
+      ? await runReadOnlyGit(repo.rootPath, [
+          "rev-parse",
+          "--verify",
+          `refs/heads/${worktree.branchName}^{commit}`,
+        ])
+      : null;
+  const diffBase = resolvedBase ? baseCommit : fallback;
+  const diffHead = resolvedHead ?? fallback;
+  if (!diffBase || !diffHead) {
+    return scope === "all"
+      ? { ...empty, repoId: repo.id, baseCommit }
+      : { ...unavailable, scopeUnavailableReason: "baseline_missing" };
+  }
   const diff = await runtime.gitWorktree.extractDiff({
     repoPath: repo.rootPath,
     threadId,
     ...(worktree?.worktreePath && existsSync(worktree.worktreePath)
       ? { worktreePath: worktree.worktreePath, repoId: repo.id }
       : {}),
-    baseCommit,
-    headRef: targetHeadRef,
-    scope,
+    baseCommit: diffBase,
+    headRef: diffHead,
+    // ターン開始 ref がない場合は検証済みのブランチ先端を直接比較元にする。
+    scope: resolvedBase ? scope : "all",
   });
   runtime.diffBlobRegistry.registerFromDiff({
     threadId,
@@ -161,7 +223,12 @@ export async function getThreadDiff(
     repoPath: repo.rootPath,
     files: diff.files,
   });
-  return { ...diff, repoId: repo.id, ...meta };
+  return {
+    ...diff,
+    headRef: diff.headRef === resolvedHead ? targetHeadRef : diff.headRef,
+    repoId: repo.id,
+    ...meta,
+  };
 }
 
 export async function createPullRequest(
@@ -397,6 +464,53 @@ export function startWorktreeCreation(
   runtime.pendingWorktrees.set(threadId, promise);
 }
 
+function isThreadIdle(runtime: SessionRuntime, threadId: string): boolean {
+  return (
+    !runtime.activeTurns.has(threadId) &&
+    !runtime.sessions.has(threadId) &&
+    !runtime.disposingSessionByThread.has(threadId) &&
+    ![...runtime.deferredSessionDisposals.values()].some((handles) =>
+      handles.some((handle) => handle.threadId === threadId),
+    ) &&
+    !runtime.commandQueue.hasActiveTurnForThread(threadId) &&
+    !runtime.pendingWorktrees.has(threadId) &&
+    !runtime.verificationQueueByRepo.has(`workspace:${threadId}`)
+  );
+}
+
+// 起動時の回収、アーカイブ、完全削除が同じスレッドで重なる場合も順番に処理する。
+function queueRemoval(runtime: SessionRuntime, threadId: string, run: () => Promise<void>) {
+  const pending = runtime.pendingWorktreeRemovals;
+  const previous = pending.get(threadId);
+  const promise = (previous ? previous.then(run, run) : run()).finally(() => {
+    if (pending.get(threadId) === promise) pending.delete(threadId);
+  });
+  pending.set(threadId, promise);
+  return promise;
+}
+
+export async function sweepArchivedWorkerWorkspaces(runtime: SessionRuntime): Promise<void> {
+  for (const thread of Object.values(runtime.commandQueue.getState().threads)) {
+    if (runtime.shuttingDown) return;
+    if (
+      thread.role !== "worker" ||
+      thread.status !== "archived" ||
+      runtime.pendingWorktreeRemovals.has(thread.id)
+    )
+      continue;
+    await queueRemoval(runtime, thread.id, () =>
+      removeManagedWorkspaces(
+        runtime.dataDir,
+        thread,
+        () =>
+          !runtime.shuttingDown &&
+          runtime.commandQueue.getState().threads[thread.id]?.status === "archived" &&
+          isThreadIdle(runtime, thread.id),
+      ),
+    ).catch((error) => console.warn("Archived workspace cleanup failed", thread.id, error));
+  }
+}
+
 export function startWorktreeRemoval(
   runtime: SessionRuntime,
   effect: Extract<OutboxEffect, { effectType: "REMOVE_WORKTREE" }>,
@@ -405,8 +519,24 @@ export function startWorktreeRemoval(
   const projectId = effect.projectId;
   runtime.safeUpdateOutboxStatus(effect.id, "processing", null);
 
-  const promise = (async (): Promise<void> => {
+  void queueRemoval(runtime, threadId, async () => {
     try {
+      const current = runtime.commandQueue.getState();
+      const thread = current.threads[threadId];
+      const projectLibrary = current.projects[projectId]?.library;
+      const deleted =
+        (thread?.library && isTrashExpired(thread.library, runtime.now())) ||
+        (projectLibrary && isTrashExpired(projectLibrary, runtime.now()));
+      const cleanupWorkspace =
+        deleted || (thread?.role === "worker" && thread.status === "archived");
+      if (
+        !thread ||
+        thread.projectId !== projectId ||
+        thread.role === "coordinator" ||
+        (repoId === null ? !cleanupWorkspace : thread.role !== "worker")
+      ) {
+        throw new Error("Invalid worktree removal target");
+      }
       // Cancel any active turn first so ensureSession / completion cannot outlive removal
       const activeTurn = runtime.activeTurns.get(threadId);
       if (activeTurn) {
@@ -457,17 +587,28 @@ export function startWorktreeRemoval(
         }
       }
 
+      const isIdle = () => isThreadIdle(runtime, threadId);
+      if (cleanupWorkspace) {
+        await runtime.verificationQueueByRepo.get(`workspace:${threadId}`);
+        await removeManagedWorkspaces(runtime.dataDir, thread, isIdle);
+      }
+      if (repoId === null) {
+        runtime.safeUpdateOutboxStatus(effect.id, "done", null);
+        return;
+      }
       const state = runtime.commandQueue.getState();
       const repo = state.repositories[repoId];
       const worktree = runtime.mainDb.getThreadWorktree(threadId, repoId);
       const fallbackBranchName = effect.payload.branchName ?? null;
       const fallbackWorktreePath = effect.payload.worktreePath ?? null;
 
-      if (!worktree && !fallbackBranchName) {
+      const preserveBranch = effect.payload.preserveBranch === true;
+      const refsOnly = !worktree && !fallbackBranchName;
+      if (refsOnly && (preserveBranch || thread.repoId !== repoId)) {
         runtime.safeUpdateOutboxStatus(effect.id, "done", null);
         return;
       }
-      if (!repo || !existsSync(repo.rootPath)) {
+      if (!repo || repo.kind === "folder" || !existsSync(repo.rootPath)) {
         runtime.safeUpdateOutboxStatus(
           effect.id,
           "failed",
@@ -480,14 +621,17 @@ export function startWorktreeRemoval(
         fallbackWorktreePath ??
         join(repo.rootPath, ".anyprojects-removed-worktree");
       const candidateBranchName = worktree?.branchName ?? fallbackBranchName;
-      const preserveBranch = effect.payload.preserveBranch === true;
+      // Library 完全削除で復旧用 ref を破棄しても、未マージブランチの強制削除は認可しない。
+      const protectBranch = preserveBranch || deleted;
       try {
+        // 削除直後に停止しても、同じ Outbox の再開時に安全用の ref を特定できる。
+        const archiveTurnId = `archive-${effect.id}`;
         let checkpointSafe = !preserveBranch;
         if (preserveBranch && existsSync(targetWorktreePath)) {
           const cp = await runtime.gitCheckpoint.createCheckpointChecked({
             repoId: repo.id,
             threadId,
-            turnId: `archive-${runtime.now()}`,
+            turnId: archiveTurnId,
             worktreePath: targetWorktreePath,
             message: `anyprojects: pre-archive safety checkpoint for ${threadId}`,
           });
@@ -501,44 +645,65 @@ export function startWorktreeRemoval(
             return;
           }
         }
-        await runtime.gitWorktree.removeWorktree({
-          repoPath: repo.rootPath,
-          repoId: repo.id,
-          worktreePath: targetWorktreePath,
-          branchName: preserveBranch ? null : candidateBranchName,
-          cleanup: {
-            checkpointSafe,
-            root: runtime.worktreesRoot,
-            projectId,
-            isIdle: () =>
-              !runtime.activeTurns.has(threadId) &&
-              !runtime.sessions.has(threadId) &&
-              !runtime.disposingSessionByThread.has(threadId) &&
-              ![...runtime.deferredSessionDisposals.values()].some((handles) =>
-                handles.some((handle) => handle.threadId === threadId),
-              ) &&
-              runtime.commandQueue.getActiveTurnsForThread(threadId).length === 0,
-          },
-          pruneMergedBranchName: preserveBranch ? candidateBranchName : null,
-          force: force ?? true,
-        });
-        await runtime.gitCheckpoint
-          .cleanupThreadVerificationRefs({
+        if (!refsOnly) {
+          await runtime.gitWorktree.removeWorktree({
+            repoPath: repo.rootPath,
+            repoId: repo.id,
+            worktreePath: targetWorktreePath,
+            branchName: protectBranch ? null : candidateBranchName,
+            cleanup: {
+              checkpointSafe,
+              root: runtime.worktreesRoot,
+              projectId,
+              isIdle,
+            },
+            pruneMergedBranchName: protectBranch ? candidateBranchName : null,
+            force: force ?? true,
+          });
+        }
+        // 空の ap/* ブランチは剪定されても、未コミット編集の復旧には ref が必要。
+        const latest =
+          state.threads[threadId]?.latestCheckpointRef ??
+          (preserveBranch ? runtime.mainDb.getLatestEndCheckpointRefForThread(threadId) : null);
+        const { turn, review } = preserveBranch ? diffBaselines(state, threadId) : {};
+        try {
+          const safetyRef = preserveBranch ? buildCheckpointRefName(threadId, archiveTurnId) : null;
+          await runtime.gitCheckpoint.cleanupThreadVerificationRefs({
             repoPath: repo.rootPath,
             repoId: repo.id,
             threadId,
-          })
-          .catch(() => undefined);
-        if (worktree) {
-          await runtime.commandQueue.enqueue({
-            source: "runtime",
-            command: {
-              type: "RecordWorktreeRemoved",
-              projectId,
-              threadId,
-              repoId,
+            includeCheckpoints: true,
+            ...(safetyRef
+              ? {
+                  keepCheckpointRefs: [...(latest ? [latest] : []), safetyRef],
+                  archiveDiff: {
+                    safetyRef,
+                    startRef: turn?.startCheckpointRef ?? null,
+                    endRef: turn?.endCheckpointRef ?? null,
+                    reviewTree: review?.targetTreeHash,
+                  },
+                }
+              : {}),
+            maintenance: {
+              isIdle: () =>
+                !runtime.shuttingDown &&
+                runtime.activeTurns.size === 0 &&
+                runtime.commandQueue.getActiveTurnCount() === 0,
             },
           });
+        } finally {
+          // ref の整理に失敗しても、既に撤去した Worktree を DB に残さない。
+          if (worktree) {
+            await runtime.commandQueue.enqueue({
+              source: "runtime",
+              command: {
+                type: "RecordWorktreeRemoved",
+                projectId,
+                threadId,
+                repoId,
+              },
+            });
+          }
         }
         runtime.safeUpdateOutboxStatus(effect.id, "done", null);
       } catch (err) {
@@ -582,12 +747,8 @@ export function startWorktreeRemoval(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       runtime.safeUpdateOutboxStatus(effect.id, "failed", detail);
-    } finally {
-      runtime.pendingWorktreeRemovals.delete(threadId);
     }
-  })();
-
-  runtime.pendingWorktreeRemovals.set(threadId, promise);
+  });
 }
 
 export async function detectAndPublishConflicts(
