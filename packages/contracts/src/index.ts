@@ -1,5 +1,6 @@
 export * from "./antigravity-mcp.js";
 export * from "./attachments.js";
+export * from "./chat-handoff.js";
 export * from "./commands.js";
 export * from "./companion-e2ee.js";
 export * from "./daemon.js";

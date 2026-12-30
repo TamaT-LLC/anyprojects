@@ -126,6 +126,7 @@ export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
   return (
     entry.type === "StartChat" ||
     entry.type === "MoveChat" ||
+    entry.type === "HandoffChatToCoordinator" ||
     entry.type === "ManageLibraryItem" ||
     entry.type === "TrashPastArenas" ||
     entry.type === "TrashArchivedWorkers"
@@ -3953,6 +3954,18 @@ export function createWorkspaceStore(
     setState("selectedArenaId", arenaId);
   }
 
+  function selectCoordinator(projectId: string, threadId?: string | null) {
+    const id =
+      threadId ??
+      Object.values(state.threadSummaries).find(
+        (t) => t.projectId === projectId && t.role === "coordinator" && t.status !== "archived",
+      )?.id;
+    if (id) return selectProjectThread(projectId, id);
+    // 初回の一覧が未着なら、履歴よりもスナップショットの既定の Coordinator を優先する。
+    lastSelectedThreadByProject.delete(projectId);
+    selectProject(projectId);
+  }
+
   function selectProject(projectId: string): void {
     beginSelection();
     const remembered = lastSelectedThreadByProject.get(projectId) ?? null;
@@ -4150,6 +4163,7 @@ export function createWorkspaceStore(
     selectThread,
     selectArena,
     selectProject,
+    selectCoordinator,
     selectProjectThread,
     onSpaceFolderLocks,
     applyThreadSummaries,

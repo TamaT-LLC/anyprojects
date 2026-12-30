@@ -1,4 +1,4 @@
-import { CHAT_SCOPE, type DesktopHostsSnapshot } from "@anyprojects/contracts";
+import { CHAT_SCOPE, type DesktopHostsSnapshot, newConversation } from "@anyprojects/contracts";
 import { createRoot, onCleanup } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 import { chatDraftKey } from "../src/components/chat-move.js";
@@ -31,6 +31,65 @@ afterEach(() => {
   for (const runtime of runtimes.splice(0)) runtime.dispose();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("引き継ぎの失敗と選択変更を尊重し、成功後の購読で以前の Chat より Coordinator を優先する", () => {
+  desktop();
+  const { store, commands } = start();
+  const pending = (commandId: string) => {
+    store.trackPendingCommand({ commandId, type: "HandoffChatToCoordinator" });
+    commands.setHandingOffChat(true);
+    commands.pendingDraftSettlements.set(commandId, {
+      kind: "handoff",
+      projectId: "p",
+      sourceThreadId: "source",
+      followAtVersion: store.getSelectionVersion(),
+    });
+  };
+  store.selectProjectThread("p", "old");
+  store.selectThread("old");
+  store.newChat(CHAT_SCOPE);
+  pending("failed");
+  store.onCommandError({
+    t: "command.error",
+    commandId: "failed",
+    code: "THREAD_BUSY",
+    message: "busy",
+  });
+  expect(commands.handingOffChat()).toBe(false);
+  expect(store.state.lastError?.message).toBe("busy");
+  pending("away");
+  store.selectProject("elsewhere");
+  store.onCommandAck({ t: "command.ack", commandId: "away", ok: true, seq: 1 });
+  expect(store.state.projectId).toBe("elsewhere");
+  store.newChat(CHAT_SCOPE);
+  pending("ok");
+  store.onCommandAck({ t: "command.ack", commandId: "ok", ok: true, seq: 2 });
+  expect(store.state.projectId).toBe("p");
+  expect(store.state.lastError).toBeNull();
+  const thread = (id: string, role: "coordinator" | "chat") =>
+    newConversation({ id, role, title: id, preferredEngine: "codex", projectId: "p" }, 1);
+  store.onSnapshot({
+    t: "snapshot",
+    epoch: "e",
+    seq: 3,
+    state: {
+      projectId: "p",
+      projects: {},
+      repositories: {},
+      threads: {
+        old: thread("old", "chat"),
+        source: thread("source", "chat"),
+        lead: thread("lead", "coordinator"),
+      },
+      turns: {},
+      timeline: {},
+      items: {},
+      permissions: {},
+    },
+  });
+  expect(store.state.selectedThreadId).toBe("lead");
+  expect(commands.handingOffChat()).toBe(false);
 });
 
 class Socket {

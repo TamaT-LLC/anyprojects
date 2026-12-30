@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import {
+  CHAT_SCOPE,
   type ClientFrame,
   type DesktopNavigateRequest,
   newConversation,
@@ -75,7 +76,11 @@ const [drafts,setDrafts]=createSignal({});
         space=createSpaceController(store,ws,host,()=>ws.status()==="connected",()=>setDrawer(false),mobile);
         return [
           createComponent(WorkspaceHeader,{
-            space,panels:{left:()=>true,right:drawer},projectName:"Alpha",connected:true,
+            space,panels:{left:()=>true,right:drawer},get projectName(){return store.state.projects[store.state.projectId]?.name},connected:true,
+            canEdit:true,get thread(){return store.state.threads[store.state.selectedThreadId]},
+            get coordinator(){return Object.values(store.state.threads).find(t=>t.role==="coordinator")},
+            get projects(){return Object.values(store.state.projects)},canHandoffChat:true,
+            onHandoffChat:(dest)=>calls.push(["handoff",dest?.kind,dest?.projectId,dest?.name]),
             onFocusInSpace:()=>space.canReturn()?space.returnToSpace(()=>setDrawer(true)):space.enter(store.state.projectId,store.state.selectedThreadId),
             onExitSpace:space.close
           }),
@@ -232,6 +237,68 @@ function setup(runtime?: HostRuntime, mode: "2d" | "3d" | "mobile" = "2d", targe
   const approve = () => findOne(root, (n) => n.tag === "button" && getText(n) === "Approve");
   return { ...ui, resolve, by, agent, approve, decisions };
 }
+
+it("Chat の実行中と予約済みは無効にし、所属済みなら確認なしで引き継ぐ", () => {
+  const { send, by, calls } = setup();
+  const chat = newConversation(
+    { id: "chat", projectId: "A", role: "chat", title: "Design", preferredEngine: "codex" },
+    1,
+  );
+  const update = (status: string, queued: boolean) => {
+    const frame = snapshot("A");
+    send({
+      ...frame,
+      state: {
+        ...frame.state,
+        threads: {
+          a: { ...frame.state.threads.a, queuedPrompt: queued ? { id: "q" } : null },
+          chat: { ...chat, status },
+        },
+      },
+    });
+  };
+  update("running", false);
+  ui?.store.selectThread("chat");
+  expect(by("data-handoff-chat").props.disabled).toBe(true);
+  update("idle", true);
+  expect(by("data-handoff-chat").props.title).toContain("queued");
+  update("idle", false);
+  click(by("data-handoff-chat"));
+  expect(calls).toEqual([["handoff", undefined, undefined, undefined]]);
+});
+
+it("未所属の Chat は既存の行または新規作成の行から一度で送る", () => {
+  const { store, by, calls, root } = setup();
+  const chat = newConversation(
+    { id: "chat", projectId: CHAT_SCOPE, role: "chat", title: "Design", preferredEngine: "codex" },
+    1,
+  );
+  store.selectProject(CHAT_SCOPE);
+  store.onSnapshot({
+    t: "snapshot",
+    epoch: "e",
+    seq: 2,
+    state: {
+      projectId: CHAT_SCOPE,
+      projects: store.state.projects,
+      threads: { chat },
+      items: {},
+      turns: {},
+      timeline: {},
+      permissions: {},
+      repositories: {},
+    },
+  });
+  store.selectThread("chat");
+  click(by("data-handoff-chat"));
+  expect(calls).toEqual([]);
+  click(by("data-handoff-target-project", "B"));
+  expect(calls[0]).toEqual(["handoff", "project", "B", undefined]);
+  expect(collectNodes(root, (n) => !!n.props["data-handoff-menu"])).toHaveLength(0);
+  click(by("data-handoff-chat"));
+  click(by("data-handoff-new-project"));
+  expect(calls[1]).toEqual(["handoff", "new", expect.any(String), "Design"]);
+});
 
 async function desktop() {
   const noop = () => {};

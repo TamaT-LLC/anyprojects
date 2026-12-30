@@ -50,6 +50,12 @@ Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of 
 3. Drop `[data-chat-item="true"]` onto an existing project. Reload and verify selection and history. On a local server check that **Inbox → Chat files** shows the same folder.
 4. Bombadil exercises both flows with `exercisesUnfiledChat` and `exercisesAddChatToProject`. `chatsAreUniqueAndSeparateFromWorkers` detects duplicates and chats listed as Workers.
 
+## Handoff to Coordinator
+
+1. In a project Chat, press `button[data-handoff-chat="true"]`. Verify the prompt is sent without confirmation and `main[data-thread-id]` switches to the Coordinator.
+2. In an unfiled Chat, press the same button. Escape or an outside click closes `[data-handoff-menu="true"]`. Selecting `button[data-handoff-target-project]` moves the Chat, sends the prompt and navigates in one action.
+3. Even with no projects, `button[data-handoff-new-project="true"]` creates one from the Chat title and opens its Coordinator. An active user turn queues the prompt. A full queue leaves the Chat unfiled and shows an error.
+
 ## Archive and trash
 
 1. Open chat or project actions. Rename rejects whitespace alone and preserves Japanese names across reconnects.

@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
+import { chatHandoffPrompt } from "../../packages/contracts/src/chat-handoff.ts";
 import {
   CHAT_SCOPE,
   chatTitle,
@@ -3246,7 +3247,7 @@ export async function startHarnessServer(options = {}) {
       subscriptionsBySocket.set(client, frame.state.projectId);
       safeSend(client, frame);
     }
-    safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+    if (commandId) safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
   }
 
   function handleCommand(ws, commandId, payload) {
@@ -3277,6 +3278,7 @@ export async function startHarnessServer(options = {}) {
     if (
       state.daemonStatus.phase !== "running" &&
       (payload.type === "StartChat" ||
+        payload.type === "HandoffChatToCoordinator" ||
         payload.type === "SendPrompt" ||
         payload.type === "BtwRequested" ||
         payload.type === "StartArena")
@@ -3733,6 +3735,7 @@ export async function startHarnessServer(options = {}) {
         return;
       }
 
+      case "HandoffChatToCoordinator":
       case "MoveChat": {
         const thread = state.threads[payload.threadId];
         const target = payload.destination;
@@ -3741,6 +3744,44 @@ export async function startHarnessServer(options = {}) {
         if (payload.expectedRevision !== undefined && payload.expectedRevision !== thread.revision)
           return rejectRepository("Chat changed", "VERSION_CONFLICT");
         if (isBusy(thread)) return rejectRepository("Chat busy", "THREAD_BUSY");
+        let prompt;
+        if (payload.type === "HandoffChatToCoordinator") {
+          const projectId = target?.projectId ?? thread.projectId;
+          if (
+            projectId === CHAT_SCOPE ||
+            (thread.projectId !== CHAT_SCOPE &&
+              target &&
+              (target.kind !== "project" || projectId !== thread.projectId))
+          )
+            return rejectRepository("Invalid destination");
+          const coordinator = Object.values(state.threads).find(
+            (t) => t.projectId === projectId && t.role === "coordinator",
+          );
+          if (target?.kind !== "new") {
+            if (!coordinator || coordinator.status === "archived" || isHidden(coordinator))
+              return rejectRepository("Coordinator not found", "NOT_FOUND");
+            if (coordinator.queuedPrompt)
+              return rejectRepository("Already queued", "ALREADY_EXISTS");
+            if (coordinator.status === "awaiting_permission")
+              return rejectRepository("Waiting for approval", "THREAD_BUSY");
+          }
+          const text = chatHandoffPrompt(
+            thread,
+            state.timeline[thread.id].map((id) => state.items[id]),
+          );
+          if (!text) return rejectRepository("Send a message first.");
+          prompt = {
+            type: "SendPrompt",
+            projectId,
+            text,
+            threadId: target?.kind === "new" ? target.primaryThreadId : coordinator.id,
+            userMessageId: payload.userMessageId ?? nextId("msg-user"),
+            turnId: payload.turnId ?? nextId("turn"),
+          };
+          if (state.turns[prompt.turnId] || state.items[prompt.userMessageId])
+            return rejectRepository("Duplicate prompt", "ALREADY_EXISTS");
+          if (thread.projectId !== CHAT_SCOPE) return handleCommand(ws, commandId, prompt);
+        }
         if (
           thread.projectId !== CHAT_SCOPE &&
           Object.values(state.threads).some(
@@ -3802,6 +3843,10 @@ export async function startHarnessServer(options = {}) {
           updatedAt: now,
         };
         counters.chats_moved += 1;
+        if (prompt) {
+          refreshWorkspace(ws);
+          return handleCommand(ws, commandId, prompt);
+        }
         return refreshWorkspace(ws, commandId);
       }
       case "SetExecutionPlanHold": {

@@ -18,7 +18,7 @@ import {
   OrchestratorError,
 } from "../orchestrator/state-machine.js";
 import { GuideFailure } from "../review-guide/failure.js";
-import type { CommandQueue, ExecutedCommandResult } from "./command-queue.js";
+import type { ChatHandoff, CommandQueue, ExecutedCommandResult } from "./command-queue.js";
 
 export function selectAutonomousBatch(items: readonly CoordinatorInboxItem[]) {
   const trustedPending = items.filter((item) => item.trustLevel !== "untrusted");
@@ -271,6 +271,7 @@ export class InboxScheduler {
   async handleCoordinatorUserPrompt(
     commandId: string,
     payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
+    handoff?: ChatHandoff,
   ): Promise<ExecutedCommandResult> {
     const { projectId, threadId } = payload;
     if (payload.surfaceSubmission) {
@@ -306,7 +307,7 @@ export class InboxScheduler {
 
     // Case 1: Idle -> immediately merge all pending inbox items with the user message (no debounce)
     if (!activeTurn) {
-      return this.dispatchUserPromptWithPendingInbox(commandId, payload, null);
+      return this.dispatchUserPromptWithPendingInbox(commandId, payload, null, false, handoff);
     }
 
     // Case 2: Running system/autonomous turn -> cancel it, requeue its delivered inbox items,
@@ -349,6 +350,7 @@ export class InboxScheduler {
           throw new OrchestratorError("THREAD_BUSY", "予約を保持しました。再度送信してください");
         return this.commandQueue.enqueue({
           commandId,
+          ...(handoff ? { handoff } : {}),
           source: "external",
           command: {
             type: "SendPrompt",
@@ -373,6 +375,8 @@ export class InboxScheduler {
         commandId,
         payload,
         RESPOND_TO_USER_FIRST_DIRECTIVE,
+        false,
+        handoff,
       );
     }
 
@@ -388,7 +392,7 @@ export class InboxScheduler {
         `Coordinator thread ${threadId} is awaiting user interaction before accepting a new prompt`,
       );
     }
-    return this.dispatchUserPromptWithPendingInbox(commandId, payload, null);
+    return this.dispatchUserPromptWithPendingInbox(commandId, payload, null, false, handoff);
   }
 
   /**
@@ -428,6 +432,7 @@ export class InboxScheduler {
     payload: Extract<ClientCommandPayload, { type: "SendPrompt" }>,
     priorityDirective: string | null,
     autoConsume = false,
+    handoff?: ChatHandoff,
   ): Promise<ExecutedCommandResult> {
     const turnId = payload.turnId ?? this.nextId();
     if (priorityDirective) {
@@ -452,6 +457,7 @@ export class InboxScheduler {
 
     try {
       const sendResult = await this.commandQueue.enqueue({
+        ...(handoff ? { handoff } : {}),
         commandId,
         source: "external",
         command: {

@@ -3,6 +3,7 @@ import { assertSafeSegment, resolveProjectFolderOrRepository } from "../../git/w
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import { CommandQueueError, type ExecutedCommandResult } from "../../runtime/command-queue.js";
 import { hiddenThread, resolveActiveRemoteContext } from "./auth.js";
+import { getHandoffReceipt, handoffChat } from "./chat-handoff.js";
 import { updateClientSubscription } from "./client-index.js";
 import type { ClientSubscriptionState } from "./client-state.js";
 import type { GatewayState } from "./gateway-state.js";
@@ -57,6 +58,18 @@ export async function handleClientCommand(
   payload: ClientCommandPayload,
 ): Promise<void> {
   try {
+    if (payload.type === "HandoffChatToCoordinator") {
+      const receipt = getHandoffReceipt(gateway, commandId);
+      if (receipt) {
+        gateway.hooks.sendFrame(client.ws, {
+          t: "command.ack",
+          commandId,
+          ok: true,
+          seq: receipt.resultSeq,
+        });
+        return;
+      }
+    }
     gateway.commandAdmissionGuard?.call(gateway.owner, payload);
     // 旧クライアントの通常発話はメッセージ ID を省略できる。
     if (
@@ -66,6 +79,11 @@ export async function handleClientCommand(
     )
       payload = { ...payload, userMessageId: randomUUID() };
     validateClientCommandPayloadFields(payload);
+    if (payload.type === "HandoffChatToCoordinator") {
+      const seq = await handoffChat(gateway, commandId, payload);
+      gateway.hooks.sendFrame(client.ws, { t: "command.ack", commandId, ok: true, seq });
+      return;
+    }
     if (
       (payload.type === "ResolvePermission" || payload.type === "BatchResolvePermissions") &&
       payload.decision !== "approved" &&

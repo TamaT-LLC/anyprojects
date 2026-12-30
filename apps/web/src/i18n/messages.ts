@@ -2062,6 +2062,18 @@ export const en = {
   Monthly: "Monthly",
   Move: "Move",
   "Move below search": "Move below search",
+  "Hand off to Coordinator": "Hand off to Coordinator",
+  "Hand off": "Hand off",
+  "Handing off…": "Handing off…",
+  "Create project & hand off": "Create project & hand off",
+  "Connect to hand off this chat.": "Connect to hand off this chat.",
+  "Finish this chat and resolve pending requests before handing it off.":
+    "Finish this chat and resolve pending requests before handing it off.",
+  "Coordinator already has a queued message.": "Coordinator already has a queued message.",
+  "Coordinator is unavailable or waiting for approval.":
+    "Coordinator is unavailable or waiting for approval.",
+  "Send a message in this chat before handing it off to Coordinator.":
+    "Send a message in this chat before handing it off to Coordinator.",
   "Move chat": "Move chat",
   "Move chat to trash?": "Move chat to trash?",
   "Move chats out of this project. They’ll stay separate if you restore it.":
@@ -4839,6 +4851,18 @@ export const ja = {
   Monthly: "月単位",
   Move: "移動",
   "Move below search": "検索欄の下に移す",
+  "Hand off to Coordinator": "Coordinator に引き継ぐ",
+  "Hand off": "引き継ぐ",
+  "Handing off…": "引き継ぎ中…",
+  "Create project & hand off": "新規プロジェクトを作成して引き継ぐ",
+  "Connect to hand off this chat.": "接続すると、このチャットを引き継げます。",
+  "Finish this chat and resolve pending requests before handing it off.":
+    "チャットの実行と保留中のリクエストへの対応を終えてから引き継いでください。",
+  "Coordinator already has a queued message.": "Coordinator に送信予約があります。",
+  "Coordinator is unavailable or waiting for approval.":
+    "Coordinator は利用できないか、承認待ちです。",
+  "Send a message in this chat before handing it off to Coordinator.":
+    "Coordinator に引き継ぐ前に、このチャットでメッセージを送信してください。",
   "Move chat": "チャットを移動",
   "Move chat to trash?": "チャットをゴミ箱に移動しますか？",
   "Move chats out of this project. They’ll stay separate if you restore it.":

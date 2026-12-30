@@ -206,6 +206,8 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.endsWith("/three/build/three.core.js")) return "three-core";
+          if (isPureContractsModule(id)) return "contracts";
           if (id.endsWith("/i18n/messages.ts")) return "translations";
           if (id.endsWith("/src/components/ChatTimeline.tsx")) return "chat";
           return undefined;

@@ -1220,9 +1220,9 @@ export async function startAnyProjectsServer(
             sessionManager.createPullRequest(commandId, payload, decisionResolution),
           ),
         );
-        wsGateway.setCoordinatorPromptHandler((commandId, payload) =>
+        wsGateway.setCoordinatorPromptHandler((commandId, payload, handoff) =>
           commandQueue.withProjectOperation(payload.projectId, () =>
-            inboxScheduler.handleCoordinatorUserPrompt(commandId, payload),
+            inboxScheduler.handleCoordinatorUserPrompt(commandId, payload, handoff),
           ),
         );
         wsGateway.setStartArenaHandler((commandId, payload) =>

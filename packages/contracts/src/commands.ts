@@ -120,6 +120,17 @@ export interface ManageLibraryItemCommand {
   readonly expectedVersion: number;
 }
 
+export interface HandoffChatToCoordinatorCommand {
+  readonly type: "HandoffChatToCoordinator";
+  /** 引き継ぎ前の所属。未所属の場合のみプロジェクトを指定する。 */
+  readonly projectId: string;
+  readonly threadId: string;
+  readonly destination?: Exclude<ChatDestination, { readonly kind: "unfiled" }>;
+  readonly expectedRevision?: number;
+  readonly userMessageId?: string;
+  readonly turnId?: string;
+}
+
 export interface MoveChatCommand {
   readonly type: "MoveChat";
   /** 移動前の購読先。別端末で移動済みなら操作を拒否する。 */
@@ -1555,6 +1566,7 @@ export type Command =
   | EvictMediaArtifactsCommand;
 
 export type ClientCommandPayload =
+  | HandoffChatToCoordinatorCommand
   | BackgroundFeedback
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
       readonly projectId?: string | null;

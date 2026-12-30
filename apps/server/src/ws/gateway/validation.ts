@@ -3,6 +3,7 @@ import { CommandQueueError } from "../../runtime/command-queue.js";
 import {
   ALL_ENGINE_IDS,
   ALL_ROUTING_SLOTS,
+  CHAT_SCOPE,
   type ClientCommandPayload,
   type ClientFrame,
   isDiffRequest,
@@ -12,6 +13,7 @@ import {
   isMcpProfileName,
   isPermissionMode,
   isPrivilegedRequestFrame,
+  isReservedScope,
   isSurfaceId,
   isSurfaceSubmission,
   isSurfaceValues,
@@ -38,6 +40,30 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
     );
   }
   switch (payload.type) {
+    case "HandoffChatToCoordinator": {
+      const { projectId, threadId, destination, expectedRevision, turnId, userMessageId } = payload;
+      if (
+        !isNonEmptyString(projectId) ||
+        !isNonEmptyString(threadId) ||
+        (expectedRevision !== undefined &&
+          (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) ||
+        (turnId !== undefined && !isNonEmptyString(turnId)) ||
+        (userMessageId !== undefined && !isNonEmptyString(userMessageId)) ||
+        (projectId === CHAT_SCOPE
+          ? !(
+              destination?.kind === "project" ||
+              (destination?.kind === "new" &&
+                isNonEmptyString(destination.primaryThreadId) &&
+                isNonEmptyString(destination.name))
+            )
+          : destination !== undefined &&
+            (destination?.kind !== "project" || destination.projectId !== projectId)) ||
+        (destination &&
+          (!isNonEmptyString(destination.projectId) || isReservedScope(destination.projectId)))
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid chat handoff");
+      break;
+    }
     case "RecordBackgroundTurnFeedback":
       if (
         !isNonEmptyString(payload.projectId) ||

@@ -4,7 +4,9 @@ import {
   type ChatDestination,
   canDaemonAcceptNewTurns,
   type EngineId,
+  type HandoffChatToCoordinatorCommand,
   type HtmlArtifactSummary,
+  isChatHandoffMessage,
   isHidden,
   type MessageItem,
   newConversation,
@@ -488,6 +490,8 @@ function Workspace(props: {
       setStartingChat,
       movingChat,
       setMovingChat,
+      handingOffChat,
+      setHandingOffChat,
       creatingProject,
       setCreatingProject,
       startingComparison,
@@ -1410,6 +1414,47 @@ function Workspace(props: {
     store.newChat(projectId);
     setFocusThreadId(chatDraftKey(projectId));
   };
+  const canHandoffChat = createMemo(() => {
+    const source = selectedThread();
+    if (source?.role !== "chat" || !store.isCommandAllowed("HandoffChatToCoordinator"))
+      return false;
+    const coord = coordinatorThread();
+    if (
+      source.projectId !== CHAT_SCOPE &&
+      (!coord ||
+        coord.queuedPrompt ||
+        coord.status === "awaiting_permission" ||
+        coord.status === "archived")
+    )
+      return false;
+    return activeTimelineIds().some((id) => {
+      const item = store.state.items[id];
+      return isChatHandoffMessage(item, source.chatContextStart ?? 0) && item.status === "complete";
+    });
+  });
+  const handoffChat = (destination?: HandoffChatToCoordinatorCommand["destination"]) => {
+    const source = selectedThread();
+    if (!source || !canHandoffChat() || movingChat() || handingOffChat()) return;
+    const result = wsClient?.sendChatCommand({
+      type: "HandoffChatToCoordinator",
+      projectId: source.projectId,
+      threadId: source.id,
+      expectedRevision: source.revision,
+      ...(destination ? { destination } : {}),
+    });
+    if (!result?.sent) return;
+    setHandingOffChat(true);
+    pendingDraftSettlements.set(result.commandId, {
+      kind: "handoff",
+      projectId: destination?.projectId ?? source.projectId,
+      sourceThreadId: source.id,
+      coordinatorThreadId:
+        destination?.kind === "new"
+          ? destination.primaryThreadId
+          : (coordinatorThread()?.id ?? null),
+      followAtVersion: store.getSelectionVersion(),
+    });
+  };
   const moveChat = (source: MovableChat, destination: ChatDestination) => {
     if (movingChat()) return;
     const result = wsClient?.sendChatCommand({
@@ -1436,7 +1481,7 @@ function Workspace(props: {
     });
   };
   const requestMove = (source: MovableChat, target?: string) => {
-    if (movingChat() || !store.isCommandAllowed("MoveChat")) return;
+    if (movingChat() || handingOffChat() || !store.isCommandAllowed("MoveChat")) return;
     setMoveError(undefined);
     if (target !== undefined) {
       if (target !== source.projectId)
@@ -2717,7 +2762,7 @@ function Workspace(props: {
                 }
                 pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
               }}
-              movingChat={movingChat()}
+              movingChat={movingChat() || handingOffChat()}
               visible={panels.left()}
               onClose={panels.toggleLeft}
               onOpenPanel={openPanel}
@@ -2831,6 +2876,10 @@ function Workspace(props: {
                 onNewChat={handleNewChat}
                 canEdit={canControlThread()}
                 movingChat={movingChat()}
+                handingOffChat={handingOffChat()}
+                canHandoffChat={canHandoffChat()}
+                onHandoffChat={selectedThread()?.role === "chat" ? handoffChat : undefined}
+                projects={projectsList()}
                 onMoveChat={
                   selectedThread()?.role === "chat"
                     ? () => {
