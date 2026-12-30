@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { resolveCliPushRelayUrl } from "./remote/push-dispatcher.js";
 import { hydrateLoginShellPath } from "./runtime/login-shell-path.js";
 import { ServerAlreadyRunningError, startAnyProjectsServer } from "./server.js";
 
@@ -92,6 +93,7 @@ async function main(): Promise<void> {
       ...packagedVersion(),
       enableCaffeinate: true,
       enableTailscale: true,
+      pushRelayUrl: resolveCliPushRelayUrl(process.env),
       ...(args.host !== undefined ? { host: args.host } : {}),
       ...(args.port !== undefined
         ? { port: args.port }

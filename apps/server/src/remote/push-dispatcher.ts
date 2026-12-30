@@ -19,6 +19,25 @@ const DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_CONCURRENCY = 1;
 
+export const DEFAULT_OFFICIAL_PUSH_RELAY_URL =
+  "https://anyprojects-push-relay.take-tennis-8227.workers.dev";
+
+/** 公式中継の既定値は CLI 起動時だけ適用する。空文字列は明示的な無効化を表す。 */
+export function resolveCliPushRelayUrl(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const raw = env["ANYPROJECTS_PUSH_RELAY_URL"];
+  if (raw === undefined) {
+    return DEFAULT_OFFICIAL_PUSH_RELAY_URL;
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed === "" || lower === "off" || lower === "none" || lower === "false" || lower === "0") {
+    return "";
+  }
+  return trimmed;
+}
+
 export type PushFetchFn = (
   input: string | URL,
   init?: RequestInit,
