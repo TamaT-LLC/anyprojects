@@ -135,12 +135,28 @@
 .ap-root [hidden] {
   display: none;
 }
+/* 上端のセーフエリアは最初のバナー、バナーがなければ各ペインのヘッダーで確保する。 */
+.ap-top-bar {
+  --bar-padding: 0.375rem;
+  padding-block: var(--bar-padding);
+  padding-inline: max(16px, var(--safe-left)) max(16px, var(--safe-right));
+}
+.ap-top-bar[role="alert"] {
+  --bar-padding: 0.5rem;
+}
+.ap-top-bar:not(.ap-top-bar ~ .ap-top-bar) {
+  padding-top: calc(var(--bar-padding) + var(--safe-top));
+}
 .ap-workspace {
+  --workspace-safe-top: var(--safe-top);
   position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+.ap-top-bar ~ .ap-workspace {
+  --workspace-safe-top: 0px;
 }
 .ap-main,
 .ap-chat,
@@ -233,7 +249,8 @@
   gap: 8px;
   flex: none;
   min-height: 56px;
-  padding: max(8px, var(--safe-top)) max(14px, var(--safe-right)) 8px max(14px, var(--safe-left));
+  padding: max(8px, var(--workspace-safe-top, var(--safe-top))) max(14px, var(--safe-right)) 8px
+    max(14px, var(--safe-left));
   border-bottom: 1px solid var(--line);
 }
 .ap-pane-head {

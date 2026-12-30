@@ -21,6 +21,7 @@ import "./styles.css";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
+import { SystemStatusBar } from "./components/SystemStatusBar";
 import { ChatTimeline } from "./components/ChatTimeline";
 import { SubscriptionsPanel } from "./components/SubscriptionsPanel";
 import { setLocalePreference } from "./i18n/index";
@@ -33,6 +34,7 @@ const [draft, setDraft] = createSignal("");
 const [modelId, setModelId] = createSignal("gemini-carbon");
 const [effort, setEffort] = createSignal(null);
 const [permissionMode, setPermissionMode] = createSignal("auto_trusted");
+const [bars, setBars] = createSignal("none");
 
 const baseProject = {
   id: "proj-layout-01",
@@ -156,6 +158,19 @@ function FixtureApp() {
   });
   return (
     <div class="ap-root flex flex-col">
+      {bars() === "stacked" && <div role="alert" class="ap-top-bar">Alert</div>}
+      {bars() !== "none" && <dialog />}
+      <SystemStatusBar
+        isRemoteSupervisor={bars() !== "none"}
+        desktopUpdate={bars() === "stacked" ? {kind:"available",version:"1.0.0"} : null}
+        remoteDeviceName={null}
+        daemonStatus={null}
+        isConnected={true}
+        canCancelDrain={false}
+        canForceInterrupt={false}
+        onCancelDrain={noop}
+        onForceInterrupt={noop}
+      />
       <div class="ap-workspace">
         <aside id="ap-left" class="ap-sidebar" hidden={!leftOpen()}>
           <div class="ap-pane-head">
@@ -276,6 +291,7 @@ function FixtureApp() {
 }
 
 window.__composerFixture = {
+  setBars,
   setLocale(locale) {
     setLocalePreference(locale);
     document.documentElement.lang = locale;
@@ -668,6 +684,49 @@ function assertSingleRowDesktop(metrics: LayoutMetrics, label: string) {
     ).toBeLessThanOrEqual(metrics.controlsRight + 0.5);
   }
   expect(metrics.controlsHeight, `${label}: toolbar height`).toBeLessThanOrEqual(58);
+}
+
+async function assertMobileTopBars(chrome: ChromeCdpSession) {
+  await chrome.setViewport(390, 844, { mobile: true });
+  await chrome.evaluate(`
+    window.__composerFixture.setPanels({left:false, right:true, panel:"inspector"});
+    document.documentElement.style.setProperty("--safe-top", "52px");
+    document.documentElement.style.setProperty("--safe-left", "24px");
+    document.documentElement.style.setProperty("--safe-right", "28px");
+  `);
+  for (const [mode, padding] of [
+    ["none", []],
+    ["supervisor", [58]],
+    ["stacked", [60, 6, 6]],
+    ["none", []],
+  ] as const) {
+    const layout = await chrome.evaluate(`(() => {
+      window.__composerFixture.setBars("${mode}");
+      const bars = [...document.querySelectorAll(".ap-root > .ap-top-bar")];
+      const bottom = bars.at(-1)?.getBoundingClientRect().bottom ?? 0;
+      const workspace = document.querySelector(".ap-workspace");
+      const header = selector => {
+        const el = document.querySelector(selector);
+        return { gap: el.getBoundingClientRect().top - bottom, padding: getComputedStyle(el).paddingTop };
+      };
+      return {
+        bars: bars.map(bar => {
+          const style = getComputedStyle(bar);
+          return [style.paddingTop, style.paddingLeft, style.paddingRight];
+        }),
+        safeTop: getComputedStyle(workspace).getPropertyValue("--workspace-safe-top").trim(),
+        chat: header(".ap-header"),
+        inbox: header("#ap-right .ap-pane-head"),
+      };
+    })()`);
+    const header = { gap: 0, padding: mode === "none" ? "52px" : "8px" };
+    expect(layout, mode).toEqual({
+      bars: padding.map((top) => [`${top}px`, "24px", "28px"]),
+      safeTop: mode === "none" ? "52px" : "0px",
+      chat: header,
+      inbox: header,
+    });
+  }
 }
 
 describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
@@ -1233,6 +1292,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         await chrome.waitFor(
           () => 'document.querySelectorAll("[data-subscription-id]").length===3',
         );
+        await assertMobileTopBars(chrome);
       } finally {
         await chrome.close();
         await server.close();
