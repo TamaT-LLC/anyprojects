@@ -165,10 +165,53 @@ function setUpApproval(demo) {
   });
 }
 
+/** アプリ画面の見本。場面の切り替えは HTML だけで動き、ここでは押したボタンの結果を足す。 */
+function setUpWorkspace(demo) {
+  demo.addEventListener("click", ({ target }) => {
+    const decision = target.closest("[data-decide]")?.dataset.decide;
+    if (!decision) return;
+    const [topic] = decision.split(":");
+    for (const part of all(`[data-when^="${topic}:"]`, demo)) {
+      part.hidden = part.dataset.when !== decision;
+    }
+    find(`[data-when="${decision}"] button`, demo).focus({ preventScroll: true });
+  });
+  if (!still) replayRequest(demo);
+}
+
+/** 初めて画面に入ったときに一度だけ、依頼が送られて進行が 1 行にまとまるまでを見せる。 */
+function replayRequest(demo) {
+  const sample = find(".window", demo);
+  let away = false;
+  const observer = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (target !== sample) {
+        // 依頼の吹き出しが出る場所まで見えたら送る。画面が低くても、会話を空のまま残さない。
+        if (isIntersecting) setTimeout(send, 1000);
+      } else if (isIntersecting && away) {
+        demo.dataset.draft = "";
+      } else if (isIntersecting || away) {
+        // 最初から見えていたときと、見ないまま通り過ぎたときは、動きを付けない。
+        send();
+      } else {
+        away = true;
+      }
+    }
+  });
+  const send = () => {
+    observer.disconnect();
+    delete demo.dataset.draft;
+  };
+  demo.addEventListener("change", send);
+  observer.observe(sample);
+  observer.observe(find(".bubble", demo));
+}
+
 document.documentElement.dataset.os = detectPlatform();
 whenNear(find("#overview"), setUpOverview);
 whenNear(find("#layers"), setUpLayers);
 previewOnHover();
+setUpWorkspace(find("[data-demo=workspace]"));
 setUpMemory(find("[data-demo=memory]"));
 setUpToggle(find("[data-demo=routing]"), "[data-apply]", "data-applied");
 setUpToggle(find("[data-demo=arena]"), "[data-adopt]", "data-adopted");

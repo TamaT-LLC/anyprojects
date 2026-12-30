@@ -26,6 +26,17 @@
 <symbol id="i-no" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
 <symbol id="i-person" viewBox="0 0 40 40"><circle cx="20" cy="12" r="7"/><path d="M6 36c1-10 7-14 14-14s13 4 14 14"/></symbol>
 <symbol id="i-term" viewBox="0 0 52 36"><rect x="1" y="1" width="50" height="34" rx="5"/><path d="M9 11h16M9 18h26M9 25h12"/></symbol>
+<symbol id="i-blocks" viewBox="0 0 16 16"><path d="M2 5.5h4.5V14H2zM2 9.7h9V14H6.5M10 2h4v4h-4z"/></symbol>
+<symbol id="i-pen" viewBox="0 0 16 16"><path d="M8 3H3v10h10V8M6.5 9.5L7 7.4 12.4 2 14 3.6 8.6 9z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 13V3.5h4L7.5 5.5H14V13z"/></symbol>
+<symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2 9l2-5.5h8L14 9v4H2zM2 9h3.6l1 1.8h2.8l1-1.8H14"/></symbol>
+<symbol id="i-panel" viewBox="0 0 16 16"><path d="M2.5 3h11v10h-11zM10 3v10"/></symbol>
+<symbol id="i-tune" viewBox="0 0 16 16"><path d="M2 5h1.5M7.5 5H14M2 11h6.5M12.5 11H14"/><circle cx="5.5" cy="5" r="2"/><circle cx="10.5" cy="11" r="2"/></symbol>
+<symbol id="i-back" viewBox="0 0 16 16"><path d="M13 8H3m4.2-4.2L3 8l4.2 4.2"/></symbol>
+<symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2"/></symbol>
+<symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 16 16"><path d="M3.4 12.6a6 6 0 1 1 9.2 0M8 9.4l2.6-3.2"/></symbol>
+<symbol id="i-screen" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM8 11v2.5M5.5 13.5h5"/></symbol>
 </svg>
 <header>
 <div class="wrap bar">
@@ -34,6 +45,7 @@
 <button class="menu-button" type="button" popovertarget="menu" aria-label="メニュー"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg></button>
 <nav class="menu" id="menu" popover aria-label="メイン">
 <ul class="sections">
+<li><a href="#ui">シンプルなUI</a></li>
 <li><a href="#why">なぜ違うのか</a></li>
 <li><a href="#learning">自動学習</a></li>
 <li><a href="#harness">4層ハーネス</a></li>
@@ -141,6 +153,144 @@
 </ul>
 </section>
 
+<section class="simple wrap" id="ui">
+<div class="heading">
+<h2>裏側は<wbr>4社AIと<wbr>4層検証。<br>表側は、<wbr>驚くほど<wbr>シンプルな1画面。</h2>
+<p>分割ターミナルを何枚も並べて、生ログを見張る必要はありません。頼むときは <b>1つのチャット欄</b>。育ったルールの採用も、4層検証の確認も、最終承認も、迷わない最小限の <b>Lean UI</b> で完結します。</p>
+</div>
+<fieldset class="viewer workspace" data-demo="workspace" aria-label="AnyProjects のデスクトップ画面の見本。4つの場面を切り替えられます">
+<input type="radio" name="scene" id="scene-ask" value="ask" aria-label="① 1チャットで依頼" checked>
+<input type="radio" name="scene" id="scene-learn" value="learn" aria-label="② Context 学習提案">
+<input type="radio" name="scene" id="scene-verify" value="verify" aria-label="③ Verify 4層合格">
+<input type="radio" name="scene" id="scene-approve" value="approve" aria-label="④ 要対応で差分承認">
+<div class="tabs">
+<label class="tab" for="scene-ask">① 1チャットで<wbr>依頼</label>
+<label class="tab" for="scene-learn">② Context <wbr>学習提案</label>
+<label class="tab" for="scene-verify">③ Verify <wbr>4層合格</label>
+<label class="tab" for="scene-approve">④ 要対応で<wbr>差分承認</label>
+</div>
+<div class="captions">
+<p class="caption" data-scene="ask">頼むのは <b>Coordinator</b> に1行だけ。実装も監査も差し戻しも裏で進み、その進行は入力欄の上の<b>細いバー1行</b>にまとまります。</p>
+<p class="caption" data-scene="learn">パネルが開くのは、必要なときだけ。見つけた罠はルールの提案として届き、<b>採用</b>すると Shared Context に残って、全AIが守ります。</p>
+<p class="caption" data-scene="verify">並ぶのは結果だけ。別の会社のAIによる監査と4層の検証に<b>合格したかどうか</b>が、ログを読まなくてもひと目でわかります。</p>
+<p class="caption" data-scene="approve">「要対応」に数字が付くのは、あなたの番になったときだけ。差分を見て<b>承認</b>すれば依頼は完了し、進行のバーも消えます。</p>
+</div>
+<div class="window">
+<p class="titlebar" aria-hidden="true"><i></i><i></i><i></i>AnyProjects</p>
+<div class="side" aria-hidden="true">
+<p class="app"><img src="anyprojects.svg" alt="" width="22" height="22">AnyProjects</p>
+<p class="new"><svg aria-hidden="true"><use href="#i-pen"/></svg>新規チャット</p>
+<p class="group">プロジェクト</p>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>コーヒー豆ストア</p>
+<ul class="threads">
+<li class="here"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</li>
+<li class="group">Worker · 4</li>
+<li class="worker codex"><b>サーバーの判定</b>OpenAI Codex</li>
+<li class="worker claude"><b>カート画面</b>Claude Code</li>
+<li class="worker gemini"><b>商品ページ</b>Antigravity (Gemini)</li>
+<li class="worker grok"><b>注文の確認</b>xAI Grok Build</li>
+</ul>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>経費アプリ</p>
+<ul class="status"><li><svg aria-hidden="true"><use href="#i-gauge"/></svg>使用量</li><li><svg aria-hidden="true"><use href="#i-tune"/></svg>設定と状態</li><li class="online"><svg aria-hidden="true"><use href="#i-screen"/></svg>ローカル</li></ul>
+</div>
+<div class="chat">
+<div class="chat-head">
+<p><b class="clip">コーヒー豆ストア</b><span class="clip goal">カートの数量上限を全画面でそろえる</span></p>
+<label class="inbox" for="scene-approve"><svg aria-hidden="true"><use href="#i-inbox"/></svg><span>要対応</span><i data-scene="learn" data-when="rule:ask">1</i><i data-scene="verify approve" data-when="merge:ask">1</i></label>
+<label class="icon" for="scene-approve" data-scene="ask"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">パネルを開く</span></label>
+<label class="icon on" for="scene-ask" data-scene="learn verify approve"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">パネルを閉じる</span></label>
+</div>
+<div class="log">
+<p class="bubble">カートの数量上限を、全画面で5個にそろえて。</p>
+<div class="reply">
+<p class="author"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</p>
+<p>4つに分けて進めます。4社のAIが分担し、できた差分は別の会社のAIが監査します。判断が必要になったら<span class="keep">「要対応」に</span>出します。</p>
+<p data-scene="verify approve">監査で1件を差し戻し、直した差分が合格しました。4層の検証も通っています。</p>
+<p data-scene="approve" data-when="merge:merge" hidden>main にマージしました。</p>
+<p data-scene="approve" data-when="merge:pr" hidden>PR を作成しました。レビューが付いたらお知らせします。</p>
+</div>
+</div>
+<div class="dock">
+<div class="strip">
+<p data-scene="ask learn"><span class="badge" data-tone="accent"><span class="wide">進行中 · </span>実行中</span><span class="clip">カートの上限をそろえる<span class="wide"> · 次: 異社AIの監査</span></span></p>
+<p data-scene="verify approve" data-when="merge:ask"><span class="badge" data-tone="privileged"><span class="wide">あなた待ち · </span>判断待ち</span><span class="clip">カートの上限をそろえる<span class="wide"> · 次: 変更の採用</span></span></p>
+<p data-scene="verify approve" data-when="merge:pr" hidden><span class="badge"><span class="wide">待機中 · </span>PR 監視中</span><span class="clip">カートの上限をそろえる</span></p>
+</div>
+<div class="composer">
+<p class="draft">カートの数量上限を、全画面で5個にそろえて。</p>
+<p class="placeholder">質問や依頼を入力してください…</p>
+<p class="controls"><svg aria-hidden="true"><use href="#i-plus"/></svg><span class="model claude">Claude Code</span><span class="badge">標準 · プロジェクト</span><span class="send"><svg aria-hidden="true"><use href="#i-send"/></svg></span></p>
+</div>
+</div>
+</div>
+<div class="inspector" data-scene="learn verify approve">
+<div class="pane-head">
+<p><b data-scene="learn">設定と状態</b><b data-scene="verify">証拠</b><b data-scene="approve">要対応</b></p>
+<label class="icon" for="scene-approve" data-scene="learn"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="hint">要対応へ戻る</span></label>
+<label class="icon" for="scene-learn" data-scene="verify approve"><svg aria-hidden="true"><use href="#i-tune"/></svg><span class="hint">Context を開く</span></label>
+<label class="icon" for="scene-ask"><svg aria-hidden="true"><use href="#i-no"/></svg><span class="hint">パネルを閉じる</span></label>
+</div>
+<p class="pane-tabs" data-scene="learn"><span>Tasks</span><b>Context</b><span>一般</span></p>
+<p class="pane-tabs" data-scene="verify approve"><label for="scene-approve">要対応<i data-when="merge:ask">1</i></label><label for="scene-verify">証拠</label></p>
+<div class="pane" data-scene="learn">
+<p class="pane-title"><b>更新の提案</b><span data-when="rule:ask">未対応 1 件</span></p>
+<div class="ticket" data-tone="privileged" data-when="rule:ask">
+<p class="ticket-head"><span class="badge" data-tone="accent">決定事項</span><span class="badge" data-tone="privileged">保留中</span></p>
+<p><b>数量の上限はサーバー側で判定する</b></p>
+<p class="from">提案元：サーバーの判定（OpenAI Codex）</p>
+<p class="well">画面だけで止めると、別のタブから上限を超えて注文できた。</p>
+<div class="answers"><button type="button" data-decide="rule:accept">採用</button><button type="button" data-decide="rule:reject" data-tone="danger">却下</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="rule:accept" hidden><b>採用しました。</b>次のターンで、4社のAIすべてに届きます。<button type="button" data-decide="rule:ask">もう一度試す</button></p>
+<p data-when="rule:reject" hidden><b>却下しました。</b>Shared Context は変わりません。<button type="button" data-decide="rule:ask">もう一度試す</button></p>
+</div>
+<dl class="notes">
+<div><dt>目標</dt><dd>カートの数量上限を全画面でそろえる</dd></div>
+<div><dt>アーキテクチャ</dt><dd>在庫の計算は <code>inventory</code> だけが持つ</dd></div>
+<div class="fresh" data-when="rule:accept" hidden><dt>決定事項</dt><dd>数量の上限はサーバー側で判定する</dd></div>
+</dl>
+</div>
+<div class="pane" data-scene="verify">
+<p class="pane-title"><b>レビュー判定</b><span class="badge" data-tone="accent">独立レビュー</span></p>
+<ol class="rounds">
+<li><span>1回目</span><span class="badge" data-tone="danger">差し戻し</span><p>注文の確認だけ、上限が古いまま。</p></li>
+<li><span>2回目</span><span class="badge" data-tone="success">承認</span><p>3つの画面とサーバーで一致した。</p></li>
+</ol>
+<p class="pane-title"><b>形式検証</b><span class="badge" data-tone="success">検証済み（完全）</span></p>
+<ul class="proofs">
+<li><b>境界 <small>Depgraph</small></b><span class="passed">合格</span><p>逆向きの参照と循環がない</p></li>
+<li><b>TLA+</b><span class="passed">合格</span><p>同時に注文しても上限を超えない</p></li>
+<li><b>Lean 4</b><span class="passed">合格</span><p>判定に抜け道がないと証明済み</p></li>
+<li><b>UI マップ <small>Bombadil</small></b><span class="passed">合格</span><p>3つの画面を日英で操作できる</p></li>
+</ul>
+</div>
+<div class="pane" data-scene="approve">
+<p class="pane-title"><b>判断待ち</b><span data-when="merge:ask">未対応 1 件</span></p>
+<div class="ticket" data-when="merge:ask">
+<p class="ticket-head"><span class="badge">採用</span><span class="badge">リスク 低</span></p>
+<p><b>監査と検証に合格しました。この変更を採用しますか？</b></p>
+<div class="change">
+<p><code>src/cart.ts</code><ins>+3</ins><del>−1</del></p>
+<pre><del>- const max = 99;</del>
+<ins>+ const max = limitOf(id);</ins>
+<ins>+ if (count &gt; max) {</ins>
+<ins>+   return reject(max);</ins></pre>
+<p>ほか 3 ファイル<ins>+28</ins><del>−8</del></p>
+</div>
+<div class="answers"><button type="button" data-decide="merge:merge" data-tone="accent">承認して main にマージ</button><button type="button" data-decide="merge:pr">PR を作成</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="merge:merge" hidden><b>main にマージしました。</b>対応が必要な項目はありません。<button type="button" data-decide="merge:ask">もう一度試す</button></p>
+<p data-when="merge:pr" hidden><b>PR を作成しました。</b>対応が必要な項目はありません。<button type="button" data-decide="merge:ask">もう一度試す</button></p>
+</div>
+</div>
+</div>
+</div>
+<p class="sample">実際のアプリの画面をもとにした、操作できるサンプルです。内容は架空です。</p>
+</fieldset>
+</section>
+
 <section class="why wrap" id="why">
 <div class="heading">
 <h2>Worktree で AI を<wbr>並べるだけでは、<wbr><span class="keep">人間の「子守」が</span><wbr>終わらない理由。</h2>
@@ -158,6 +308,7 @@
 <h3>単独 AI エディタ / CLI</h3>
 <dl>
 <div><dt>進め方</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>1体ずつ対話して、終わるまで待つ。</dd></div>
+<div><dt>画面</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>ツールごとに画面が分かれ、全体の進み具合を見渡せない。</dd></div>
 <div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>学んだことはそのツールの中に留まり、ほかのAIには伝わらない。</dd></div>
 <div><dt>品質</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>自己チェックなので、思い込みのバグが素通り。</dd></div>
 <div><dt>安全と継続</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>レート制限に達すると、作業が止まる。</dd></div>
@@ -174,6 +325,7 @@
 <h3>第1世代：並列 Worktree <wbr>ランチャー型 GUI</h3>
 <dl>
 <div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>複数CLIの並列実行とスマホ通知までは可能。</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>6つのスレッドを往復してレビューを中継する子守役は、人間。</dd></div>
+<div><dt>画面</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>分割ターミナルや複数スレッドの画面を行き来して見張る複雑さが、人間に残る。</dd></div>
 <div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>毎回ゼロから忘れる。前のセッションの罠や設計ルールを学習しない。</dd></div>
 <div><dt>品質</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>単体テストだけ通した壊れたコード（境界違反・競合・UI崩れ）を止められない。</dd></div>
 <div><dt>安全と継続</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>スレッドどうしの競合も、人間が警戒し続ける。</dd></div>
@@ -193,6 +345,7 @@
 <h3>次世代：AnyProjects <small>自律チーム × 自動学習 × 4層検証</small></h3>
 <dl>
 <div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>窓口は <b>Coordinator 1人</b>。異社AIが必ずクロス監査し、合格まで自動で差し戻す（最大3回）。</span></dd></div>
+<div><dt>画面</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>迷わない<b>シンプルな Lean UI</b>。見るのは、1つのチャット窓口と「要対応」トレイだけ。</span></dd></div>
 <div><dt>記憶</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>使うほど賢くなる</b>。Shared Context に自動で蓄積し、実績から適材適所のAI配分を推薦。</span></dd></div>
 <div><dt>品質</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>4層検証ハーネス</b>で、単体テストの先まで機械と数学で品質を保証。</span></dd></div>
 <div><dt>安全と継続</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>非YOLOの安全境界</b>。安全な開発コマンドは自動で許可し、外部からの依頼は <code>untrusted</code> として隔離。利用枠に達したら別のAIへ引き継げる。</span></dd></div>

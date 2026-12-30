@@ -26,6 +26,17 @@
 <symbol id="i-no" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
 <symbol id="i-person" viewBox="0 0 40 40"><circle cx="20" cy="12" r="7"/><path d="M6 36c1-10 7-14 14-14s13 4 14 14"/></symbol>
 <symbol id="i-term" viewBox="0 0 52 36"><rect x="1" y="1" width="50" height="34" rx="5"/><path d="M9 11h16M9 18h26M9 25h12"/></symbol>
+<symbol id="i-blocks" viewBox="0 0 16 16"><path d="M2 5.5h4.5V14H2zM2 9.7h9V14H6.5M10 2h4v4h-4z"/></symbol>
+<symbol id="i-pen" viewBox="0 0 16 16"><path d="M8 3H3v10h10V8M6.5 9.5L7 7.4 12.4 2 14 3.6 8.6 9z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 13V3.5h4L7.5 5.5H14V13z"/></symbol>
+<symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2 9l2-5.5h8L14 9v4H2zM2 9h3.6l1 1.8h2.8l1-1.8H14"/></symbol>
+<symbol id="i-panel" viewBox="0 0 16 16"><path d="M2.5 3h11v10h-11zM10 3v10"/></symbol>
+<symbol id="i-tune" viewBox="0 0 16 16"><path d="M2 5h1.5M7.5 5H14M2 11h6.5M12.5 11H14"/><circle cx="5.5" cy="5" r="2"/><circle cx="10.5" cy="11" r="2"/></symbol>
+<symbol id="i-back" viewBox="0 0 16 16"><path d="M13 8H3m4.2-4.2L3 8l4.2 4.2"/></symbol>
+<symbol id="i-send" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2"/></symbol>
+<symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 16 16"><path d="M3.4 12.6a6 6 0 1 1 9.2 0M8 9.4l2.6-3.2"/></symbol>
+<symbol id="i-screen" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM8 11v2.5M5.5 13.5h5"/></symbol>
 </svg>
 <header>
 <div class="wrap bar">
@@ -34,6 +45,7 @@
 <button class="menu-button" type="button" popovertarget="menu" aria-label="Menu"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg></button>
 <nav class="menu" id="menu" popover aria-label="Main">
 <ul class="sections">
+<li><a href="#ui">Simple UI</a></li>
 <li><a href="#why">Why it’s different</a></li>
 <li><a href="#learning">Auto-learning</a></li>
 <li><a href="#harness">4-layer harness</a></li>
@@ -141,6 +153,144 @@
 </ul>
 </section>
 
+<section class="simple wrap" id="ui">
+<div class="heading">
+<h2>Four AI engines and four proof layers underneath. <br>One remarkably calm window on top.</h2>
+<p>No wall of split terminals, no raw logs to watch. You ask in <b>one chat box</b>. Accepting a rule the team learned, checking the four proof layers and giving final approval all happen in the same minimal <b>Lean UI</b>.</p>
+</div>
+<fieldset class="viewer workspace" data-demo="workspace" aria-label="A working sample of the AnyProjects desktop window with four scenes to switch between">
+<input type="radio" name="scene" id="scene-ask" value="ask" aria-label="① Ask in one chat" checked>
+<input type="radio" name="scene" id="scene-learn" value="learn" aria-label="② Context suggestion">
+<input type="radio" name="scene" id="scene-verify" value="verify" aria-label="③ Verify: 4 layers pass">
+<input type="radio" name="scene" id="scene-approve" value="approve" aria-label="④ Approve in Attention">
+<div class="tabs">
+<label class="tab" for="scene-ask">① Ask in one chat</label>
+<label class="tab" for="scene-learn">② Context suggestion</label>
+<label class="tab" for="scene-verify">③ Verify: 4 layers pass</label>
+<label class="tab" for="scene-approve">④ Approve in Attention</label>
+</div>
+<div class="captions">
+<p class="caption" data-scene="ask">You give the <b>Coordinator</b> one line. Building, auditing and sending work back all run in the background, summed up in <b>one slim bar</b> above the input.</p>
+<p class="caption" data-scene="learn">The panel opens only when you need it. Traps found along the way arrive as suggested rules. <b>Accept</b> one, and it stays in Shared Context for every agent.</p>
+<p class="caption" data-scene="verify">Only results show up here. One look tells you <b>whether it passed</b> the audit by another vendor’s agent and all four layers of checks, with no logs to read.</p>
+<p class="caption" data-scene="approve">Attention shows a number only when it’s your turn. Read the diff and <b>approve</b> it. The request is done, and the bar goes away.</p>
+</div>
+<div class="window">
+<p class="titlebar" aria-hidden="true"><i></i><i></i><i></i>AnyProjects</p>
+<div class="side" aria-hidden="true">
+<p class="app"><img src="../anyprojects.svg" alt="" width="22" height="22">AnyProjects</p>
+<p class="new"><svg aria-hidden="true"><use href="#i-pen"/></svg>New chat</p>
+<p class="group">Projects</p>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Coffee store</p>
+<ul class="threads">
+<li class="here"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</li>
+<li class="group">Workers · 4</li>
+<li class="worker codex"><b>Server check</b>OpenAI Codex</li>
+<li class="worker claude"><b>Cart screen</b>Claude Code</li>
+<li class="worker gemini"><b>Product page</b>Antigravity (Gemini)</li>
+<li class="worker grok"><b>Order review</b>xAI Grok Build</li>
+</ul>
+<p class="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Expense app</p>
+<ul class="status"><li><svg aria-hidden="true"><use href="#i-gauge"/></svg>Usage</li><li><svg aria-hidden="true"><use href="#i-tune"/></svg>Settings &amp; status</li><li class="online"><svg aria-hidden="true"><use href="#i-screen"/></svg>Local</li></ul>
+</div>
+<div class="chat">
+<div class="chat-head">
+<p><b class="clip">Coffee store</b><span class="clip goal">Use one cart quantity limit on every screen</span></p>
+<label class="inbox" for="scene-approve"><svg aria-hidden="true"><use href="#i-inbox"/></svg><span>Attention</span><i data-scene="learn" data-when="rule:ask">1</i><i data-scene="verify approve" data-when="merge:ask">1</i></label>
+<label class="icon" for="scene-approve" data-scene="ask"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">Open the panel</span></label>
+<label class="icon on" for="scene-ask" data-scene="learn verify approve"><svg aria-hidden="true"><use href="#i-panel"/></svg><span class="hint">Close the panel</span></label>
+</div>
+<div class="log">
+<p class="bubble">Set the cart limit to 5 on every screen.</p>
+<div class="reply">
+<p class="author"><svg aria-hidden="true"><use href="#i-blocks"/></svg>Coordinator</p>
+<p>I’ll split this into four. Agents from four vendors take one part each, and a different vendor’s agent audits every diff. If I need a decision, it will show up in Attention.</p>
+<p data-scene="verify approve">The audit sent one part back, and the fixed diff passed. All four proof layers are clear too.</p>
+<p data-scene="approve" data-when="merge:merge" hidden>Merged into main.</p>
+<p data-scene="approve" data-when="merge:pr" hidden>The PR is open. I’ll tell you when a review comes in.</p>
+</div>
+</div>
+<div class="dock">
+<div class="strip">
+<p data-scene="ask learn"><span class="badge" data-tone="accent"><span class="wide">In progress · </span>Running</span><span class="clip">Align the cart limit<span class="wide"> · Next: cross-vendor audit</span></span></p>
+<p data-scene="verify approve" data-when="merge:ask"><span class="badge" data-tone="privileged"><span class="wide">Needs you · </span>Waiting for a decision</span><span class="clip">Align the cart limit<span class="wide"> · Next: adopt</span></span></p>
+<p data-scene="verify approve" data-when="merge:pr" hidden><span class="badge"><span class="wide">Waiting · </span>Watching PR</span><span class="clip">Align the cart limit</span></p>
+</div>
+<div class="composer">
+<p class="draft">Set the cart limit to 5 on every screen.</p>
+<p class="placeholder">Ask a question or describe a task…</p>
+<p class="controls"><svg aria-hidden="true"><use href="#i-plus"/></svg><span class="model claude">Claude Code</span><span class="badge">Standard · Project</span><span class="send"><svg aria-hidden="true"><use href="#i-send"/></svg></span></p>
+</div>
+</div>
+</div>
+<div class="inspector" data-scene="learn verify approve">
+<div class="pane-head">
+<p><b data-scene="learn">Settings &amp; status</b><b data-scene="verify">Evidence</b><b data-scene="approve">Decisions</b></p>
+<label class="icon" for="scene-approve" data-scene="learn"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="hint">Back to Decisions</span></label>
+<label class="icon" for="scene-learn" data-scene="verify approve"><svg aria-hidden="true"><use href="#i-tune"/></svg><span class="hint">Open Context</span></label>
+<label class="icon" for="scene-ask"><svg aria-hidden="true"><use href="#i-no"/></svg><span class="hint">Close the panel</span></label>
+</div>
+<p class="pane-tabs" data-scene="learn"><span>Tasks</span><b>Context</b><span>General</span></p>
+<p class="pane-tabs" data-scene="verify approve"><label for="scene-approve">Decisions<i data-when="merge:ask">1</i></label><label for="scene-verify">Evidence</label></p>
+<div class="pane" data-scene="learn">
+<p class="pane-title"><b>Suggested updates</b><span data-when="rule:ask">1 pending</span></p>
+<div class="ticket" data-tone="privileged" data-when="rule:ask">
+<p class="ticket-head"><span class="badge" data-tone="accent">Decisions</span><span class="badge" data-tone="privileged">Pending</span></p>
+<p><b>The server decides the quantity limit</b></p>
+<p class="from">From: Server check (OpenAI Codex)</p>
+<p class="well">With the check only on screen, a second tab could still order past the limit.</p>
+<div class="answers"><button type="button" data-decide="rule:accept">Accept</button><button type="button" data-decide="rule:reject" data-tone="danger">Reject</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="rule:accept" hidden><b>Accepted.</b> It reaches all four vendors’ agents on their next turn. <button type="button" data-decide="rule:ask">Try again</button></p>
+<p data-when="rule:reject" hidden><b>Rejected.</b> Shared Context stays as it is. <button type="button" data-decide="rule:ask">Try again</button></p>
+</div>
+<dl class="notes">
+<div><dt>Goal</dt><dd>Use one cart quantity limit on every screen</dd></div>
+<div><dt>Architecture</dt><dd>Only <code>inventory</code> calculates stock</dd></div>
+<div class="fresh" data-when="rule:accept" hidden><dt>Decisions</dt><dd>The server decides the quantity limit</dd></div>
+</dl>
+</div>
+<div class="pane" data-scene="verify">
+<p class="pane-title"><b>Review verdict</b><span class="badge" data-tone="accent">Independent</span></p>
+<ol class="rounds">
+<li><span>Round 1</span><span class="badge" data-tone="danger">Request Changes</span><p>Order review still used the old limit.</p></li>
+<li><span>Round 2</span><span class="badge" data-tone="success">Approve</span><p>All three screens now match the server.</p></li>
+</ol>
+<p class="pane-title"><b>Formal verification</b><span class="badge" data-tone="success">Verified (Full)</span></p>
+<ul class="proofs">
+<li><b>Boundaries <small>Depgraph</small></b><span class="passed">Passed</span><p>No backward or circular references</p></li>
+<li><b>TLA+</b><span class="passed">Passed</span><p>No race condition breaks the limit</p></li>
+<li><b>Lean 4</b><span class="passed">Passed</span><p>Proven: no way around the check</p></li>
+<li><b>UI Map <small>Bombadil</small></b><span class="passed">Passed</span><p>All three screens work in JA and EN</p></li>
+</ul>
+</div>
+<div class="pane" data-scene="approve">
+<p class="pane-title"><b>Decision Queue</b><span data-when="merge:ask">1 pending</span></p>
+<div class="ticket" data-when="merge:ask">
+<p class="ticket-head"><span class="badge">Adopt</span><span class="badge">Low risk</span></p>
+<p><b>The audit and verification passed. Adopt this change?</b></p>
+<div class="change">
+<p><code>src/cart.ts</code><ins>+3</ins><del>−1</del></p>
+<pre><del>- const max = 99;</del>
+<ins>+ const max = limitOf(id);</ins>
+<ins>+ if (count &gt; max) {</ins>
+<ins>+   return reject(max);</ins></pre>
+<p>3 more files<ins>+28</ins><del>−8</del></p>
+</div>
+<div class="answers"><button type="button" data-decide="merge:merge" data-tone="accent">Approve and merge into main</button><button type="button" data-decide="merge:pr">Create PR</button></div>
+</div>
+<div class="outcome" aria-live="polite">
+<p data-when="merge:merge" hidden><b>Merged into main.</b> Nothing needs your attention. <button type="button" data-decide="merge:ask">Try again</button></p>
+<p data-when="merge:pr" hidden><b>PR created.</b> Nothing needs your attention. <button type="button" data-decide="merge:ask">Try again</button></p>
+</div>
+</div>
+</div>
+</div>
+<p class="sample">An interactive sample based on the real app’s screens. The content is made up.</p>
+</fieldset>
+</section>
+
 <section class="why wrap" id="why">
 <div class="heading">
 <h2>Why lining up agents in Worktrees still leaves you babysitting.</h2>
@@ -158,6 +308,7 @@
 <h3>Single AI editor / CLI</h3>
 <dl>
 <div><dt>How it runs</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You prompt one agent at a time and wait for it to finish.</dd></div>
+<div><dt>Screen</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Each tool has its own screen, so there’s no view of the whole.</dd></div>
 <div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>What it learns stays inside that tool and never reaches other agents.</dd></div>
 <div><dt>Quality</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>It checks its own work, so bugs born of wrong assumptions slip through.</dd></div>
 <div><dt>Safety and continuity</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Work stops when you hit a rate limit.</dd></div>
@@ -174,6 +325,7 @@
 <h3>First generation: parallel Worktree launcher GUIs</h3>
 <dl>
 <div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>Runs several CLIs in parallel and notifies your phone.</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You are the babysitter, hopping between 6 threads to relay reviews.</dd></div>
+<div><dt>Screen</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You’re left switching between split terminals and thread views to keep watch.</dd></div>
 <div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Starts from zero every time. Traps and design rules from the last session are lost.</dd></div>
 <div><dt>Quality</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Can’t stop broken code that only passed unit tests: boundary breaches, conflicts, broken UI.</dd></div>
 <div><dt>Safety and continuity</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Watching for conflicts between threads is still your job.</dd></div>
@@ -193,6 +345,7 @@
 <h3>Next generation: AnyProjects <small>Autonomous team × auto‑learning × 4‑layer verification</small></h3>
 <dl>
 <div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>You talk to <b>one Coordinator</b>. A different vendor’s agent always audits the work, and failures go back automatically until it passes (up to 3 times).</span></dd></div>
+<div><dt>Screen</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>A <b>simple Lean UI</b> you can’t get lost in. All you watch is one chat window and the Attention tray.</span></dd></div>
 <div><dt>Memory</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Gets smarter with use.</b> Shared Context builds up automatically, and past results recommend the right agent for each job.</span></dd></div>
 <div><dt>Quality</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span>The <b>4-layer harness</b> backs quality with machine checks and math, well past unit tests.</span></dd></div>
 <div><dt>Safety and continuity</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg><span><b>Safe without YOLO mode.</b> Safe dev commands run automatically, and outside requests are isolated as <code>untrusted</code>. Hit a usage limit and another agent can take over.</span></dd></div>

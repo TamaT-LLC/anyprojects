@@ -93,6 +93,34 @@ test("日本語版と英語版は同じ構成で、違うのは文言とリン�
   assert.deepEqual(outline("en/index.html"), outline("index.html"));
 });
 
+test("アプリ画面の見本は、アプリと同じ色を使う", () => {
+  const colors = (css) =>
+    [...css.matchAll(/(--[\w-]+):\s*(#[\da-f]+);/gi)].map(([, name, value]) => [name, value]);
+  const tokens = new Map(colors(readFileSync(resolve(root, "apps/web/src/tokens.css"), "utf8")));
+  const sample = colors(read("lp.css").match(/^\.window \{[^}]*\}/m)[0]);
+  assert.ok(sample.length > 0);
+  for (const [name, value] of sample) assert.equal(value, tokens.get(name), name);
+});
+
+test("見本の場面とボタンには、切り替えた先の表示がある", () => {
+  for (const page of landings) {
+    const elements = tags(read(page)).map(([, attributes]) => attributes);
+    const scenes = elements.filter(({ name }) => name === "scene").map(({ value }) => value);
+    const shown = elements.flatMap((element) => element["data-scene"]?.split(" ") ?? []);
+    assert.deepEqual(new Set(shown), new Set(scenes), page);
+
+    const results = elements.filter((element) => "data-when" in element);
+    const states = new Set(results.map((result) => result["data-when"]));
+    for (const { "data-decide": decision } of elements) {
+      if (decision) assert.ok(states.has(decision), `${page}: ${decision}`);
+    }
+    // 最初に見せるのは、まだ答えていない状態だけ。
+    for (const { "data-when": state, hidden } of results) {
+      assert.equal(hidden === undefined, /(?:^|:)ask$/.test(state), `${page}: ${state}`);
+    }
+  }
+});
+
 test("トップページの版の表記は、リリースする版と一致する", () => {
   const { version } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
   for (const page of landings) {
