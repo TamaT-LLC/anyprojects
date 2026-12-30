@@ -92,6 +92,7 @@ import { spaceMainProps } from "./components/space/space-view.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
 import { Tour } from "./components/Tour.js";
+import type { RequestDialog } from "./components/WorkRequestStrip.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import {
   getDesktopHostsBridge,
@@ -526,6 +527,7 @@ function Workspace(props: {
     if (result.sent) replies.read(input.threadId, true);
     return result;
   };
+  const [requestDialog, setRequestDialog] = createSignal<RequestDialog>();
   const [reviewProposals, setReviewProposals] = createSignal(false);
   const [verificationRequestId, setVerificationRequestId] = createSignal(0);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
@@ -2886,6 +2888,10 @@ function Workspace(props: {
                     : undefined
                 }
                 coordinator={coordinatorThread()}
+                closedRequestCount={
+                  activity().requests.all.filter((r) => r.derivedStatus === "closed").length
+                }
+                onOpenCompletedRequests={() => setRequestDialog("closed")}
                 arenaTitle={selectedArena()?.title}
                 tab={rightTab()}
                 attention={activity().attention}
@@ -3034,6 +3040,10 @@ function Workspace(props: {
                         })
                       }
                       requestActions={{
+                        get dialog() {
+                          return requestDialog();
+                        },
+                        setDialog: setRequestDialog,
                         get canManage() {
                           return isWorkspaceCurrent() && store.isCommandAllowed("CloseWorkRequest");
                         },

@@ -369,9 +369,15 @@ async function buildPhase9UiHarness() {
     import { WorkRequestStrip } from ${JSON.stringify(resolve(webRoot, "src/components/WorkRequestStrip.tsx"))};
     export function mountStrip(request, setHold) {
       const root = createElement("div");
+      const [dialog, setDialog] = createSignal();
       const dispose = render(() => createComponent(PlanControlContext.Provider, {
         value: { canManage: true, setHold },
-        get children() { return createComponent(WorkRequestStrip, {requests: [request], actions: { canManage: true, prs: {} }}); }
+        get children() {
+          return createComponent(WorkRequestStrip, {
+            requests: [request],
+            actions: { canManage: true, prs: {}, get dialog() { return dialog() }, setDialog }
+          });
+        }
       }), root);
       return {root,dispose};
     }

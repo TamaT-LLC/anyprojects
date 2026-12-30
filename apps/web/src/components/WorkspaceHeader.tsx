@@ -181,6 +181,8 @@ export function WorkspaceHeader(props: {
   onOpenGoal: () => void;
   thread: Thread | undefined;
   coordinator: Thread | undefined;
+  closedRequestCount: number;
+  onOpenCompletedRequests: () => void;
   arenaTitle: string | undefined;
   tab: RightPaneTab;
   attention: number;
@@ -294,6 +296,15 @@ export function WorkspaceHeader(props: {
         panel(tr("Task Board"), "tasks"),
         panel(tr("Subscriptions"), "subs"),
       );
+    const coordinator = props.coordinator;
+    if (props.projectName && coordinator && props.closedRequestCount > 0)
+      items.push({
+        label: tr("Completed requests ({p0})", { p0: props.closedRequestCount }),
+        run: () => {
+          props.onSelectThread(coordinator.id);
+          props.onOpenCompletedRequests();
+        },
+      });
     items.push(panel(tr("Project Settings"), "settings"), panel(tr("Remote Access"), "remote"));
     if (!inSpace() && props.onComposerAction && !props.arenaTitle && props.thread) {
       if (!chat())

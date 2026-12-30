@@ -22,7 +22,11 @@ import {
 import { Icon } from "./Icon.js";
 import { Badge, Button, Card, Dialog } from "./ui/index.js";
 
+export type RequestDialog = "all" | "closed" | undefined;
+
 export interface RequestActions {
+  dialog: RequestDialog;
+  setDialog: (dialog: RequestDialog) => void;
   canManage: boolean;
   prs: Readonly<Record<string, readonly PullRequestInfo[]>>;
   onLocate: (messageId: string) => void;
@@ -155,17 +159,19 @@ interface StripProps {
 }
 
 export function WorkRequestStrip(props: StripProps) {
-  const [dialog, setDialog] = createSignal<"all" | "closed">();
+  const dialog = () => props.actions.dialog;
+  const { setDialog } = props.actions;
   const [mobile, setMobile] = createSignal(false);
   const [narrow, setNarrow] = createSignal(false);
-  let strip!: HTMLElement;
-  onMount(() => {
+  function observeStrip(strip: HTMLElement) {
     const observer = new ResizeObserver(() => {
       const workspace = strip.closest(".ap-main");
       setNarrow((workspace ?? strip).clientWidth < 600);
     });
     observer.observe(strip);
     onCleanup(() => observer.disconnect());
+  }
+  onMount(() => {
     const media = window.matchMedia("(width < 640px)");
     const sync = () => setMobile(media.matches);
     sync();
@@ -173,21 +179,17 @@ export function WorkRequestStrip(props: StripProps) {
     onCleanup(() => media.removeEventListener("change", sync));
   });
   const closed = createMemo(() => props.requests.filter((r) => r.derivedStatus === "closed"));
-  const recent = createMemo(() =>
-    props.requests.filter((r) => r.derivedStatus !== "closed" || r.closedSinceLastUserPrompt),
-  );
+  const open = createMemo(() => props.requests.filter((r) => r.derivedStatus !== "closed"));
   const summary = createMemo(() => {
     const parts = [tr("Requests")];
     for (const state of ["waiting_on_user", "running", "waiting"] as const) {
-      const count = recent().filter((r) => r.derivedStatus === state).length;
+      const count = open().filter((r) => r.derivedStatus === state).length;
       if (count) parts.push(`${tr(statusLabel[state])} ${count}`);
     }
-    const done = closed().filter((r) => r.closedSinceLastUserPrompt).length;
-    if (done) parts.push(`✓ ${done}`);
-    if (parts.length === 1) parts.push(tr("Completed ({p0})", { p0: closed().length }));
     return parts.join(" · ");
   });
   const dismiss = () => setDialog(undefined);
+  onCleanup(dismiss);
   function row(r: WorkRequestView, expanded: boolean) {
     const compact = () => !expanded && narrow();
     const done = () => r.derivedStatus === "closed";
@@ -372,46 +374,60 @@ export function WorkRequestStrip(props: StripProps) {
     );
   }
   return (
-    <section ref={strip} data-request-strip aria-label={tr("Requests")} class="mb-1 min-w-0">
-      <Show
-        when={mobile()}
-        fallback={
-          <Card tone="inset" padding="sm">
-            <div class="flex min-w-0 items-center justify-between text-xs">
-              <Button size="sm" variant="ghost" data-request-all onClick={() => setDialog("all")}>
-                {tr("Requests")} ·{" "}
-                {recent().length > 3
-                  ? tr("{p0} more", { p0: recent().length - 3 })
-                  : tr("Show all")}
-              </Button>
-              <Show when={closed().length}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  data-request-closed
-                  onClick={() => setDialog("closed")}
-                >
-                  {tr("Completed ({p0})", { p0: closed().length })}
-                </Button>
-              </Show>
-            </div>
-            <For each={recent().slice(0, 3)}>{(r) => row(r, false)}</For>
-          </Card>
-        }
-      >
-        <Button
-          class="min-h-11 w-full min-w-0 text-xs"
-          data-request-summary
-          onClick={() => setDialog("all")}
+    <>
+      <Show when={open().length > 0}>
+        <section
+          ref={observeStrip}
+          data-request-strip
+          aria-label={tr("Requests")}
+          class="mb-1 min-w-0"
         >
-          <span class="block min-w-0 truncate">{summary()}</span>
-        </Button>
+          <Show
+            when={mobile()}
+            fallback={
+              <Card tone="inset" padding="sm">
+                <div class="flex min-w-0 items-center justify-between text-xs">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-request-all
+                    onClick={() => setDialog("all")}
+                  >
+                    {tr("Requests")} ·{" "}
+                    {open().length > 3
+                      ? tr("{p0} more", { p0: open().length - 3 })
+                      : tr("Show all")}
+                  </Button>
+                  <Show when={closed().length}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-request-closed
+                      onClick={() => setDialog("closed")}
+                    >
+                      {tr("Completed ({p0})", { p0: closed().length })}
+                    </Button>
+                  </Show>
+                </div>
+                <For each={open().slice(0, 3)}>{(r) => row(r, false)}</For>
+              </Card>
+            }
+          >
+            <Button
+              class="min-h-11 w-full min-w-0 text-xs"
+              data-request-summary
+              onClick={() => setDialog("all")}
+            >
+              <span class="block min-w-0 truncate">{summary()}</span>
+            </Button>
+          </Show>
+        </section>
       </Show>
       <Show when={props.target}>
         {(r) => (
           <Button
             size="sm"
-            class="mt-1 max-w-full"
+            class="mb-1 max-w-full"
             data-request-target
             title={tr("Clear reply target")}
             onClick={() => props.onReply()}
@@ -443,6 +459,6 @@ export function WorkRequestStrip(props: StripProps) {
           </footer>
         </Dialog>
       </Show>
-    </section>
+    </>
   );
 }

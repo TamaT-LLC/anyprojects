@@ -120,6 +120,11 @@ function FixtureApp() {
  const [resumed,setResumed]=createSignal(false);
  window.resumeWorker=setResumed;
  const [requests,setRequests]=createSignal([]);
+ const [requestDialog,setRequestDialog]=createSignal();
+ const [otherRole,setOtherRole]=createSignal();
+ window.enterThread=setOtherRole;
+ window.currentRole=()=>thread().role;
+ window.onlyClosed=()=>setRequests(rs=>rs.filter(r=>r.derivedStatus==="closed"));
  const watchBlockers = ["pr_watch:s7:run7","pr_watch:s8:run8"];
  window.setWatchBlockers = blockers=>setRequests(rs=>rs.map(r=>r.id==="r0"?{...r,closeBlockers:blockers}:r));
  const [surface,setSurface]=createSignal();
@@ -145,6 +150,7 @@ function FixtureApp() {
   });
   const thread = () => ({
     ...baseThread,
+    ...(otherRole()?{id:"other",role:otherRole(),title:"Other thread"}:{}),
     preferredModel: modelId(),
     preferredEffort: effort(),
   });
@@ -157,7 +163,11 @@ function FixtureApp() {
           </div>
         </aside>
         <main class="ap-main">
-<WorkspaceHeader panels={{left:leftOpen,right:rightOpen,close:()=>setRightOpen(false)}} space={{open:()=>false,canReturn:()=>false}} projectName={baseProject.name} thread={thread()} connected={true} onOpenPanel={select} onComposerAction={a=>action(a)} attention={1} blockingAttention={priority()}/>
+<WorkspaceHeader coordinator={baseThread}
+  onSelectThread={id=>{if(id===baseThread.id)setOtherRole(undefined)}}
+  closedRequestCount={requests().filter(r=>r.derivedStatus==="closed").length}
+  onOpenCompletedRequests={()=>setRequestDialog("closed")}
+  panels={{left:leftOpen,right:rightOpen,close:()=>setRightOpen(false)}} space={{open:()=>false,canReturn:()=>false}} projectName={baseProject.name} thread={thread()} connected={true} onOpenPanel={select} onComposerAction={a=>action(a)} attention={1} blockingAttention={priority()}/>
  <ChatTimeline registerAction={fn=>action=fn}
             activity={{...projectActivity({
               projectId: baseProject.id,
@@ -189,9 +199,9 @@ function FixtureApp() {
             onResolvePermission={noop}
             onApproveAndEnableAutoWorktree={noop}
             thread={thread()}
-            threads={{ [baseThread.id]: thread() }}
+            threads={{ [baseThread.id]: baseThread, [thread().id]: thread() }}
             activeTurn={activeTurn}
-            requestActions={{canManage:true,prs:{},onClose:(_,id)=>toggle(id,true),onReopen:(_,id)=>toggle(id,false),onLocate:id=>setSurface({threadId:baseThread.id,id})}}
+            requestActions={{get dialog(){return requestDialog()},setDialog:setRequestDialog,canManage:true,prs:{},onClose:(_,id)=>toggle(id,true),onReopen:(_,id)=>toggle(id,false),onLocate:id=>setSurface({threadId:baseThread.id,id})}}
             surfaceTarget={surface()} onSurfaceLocationEnd={()=>setSurface(undefined)}
             hasMoreHistory={!history() && requests().length>0}
             onLoadOlderHistory={()=>{queueMicrotask(()=>setHistory(true));return true}}
@@ -745,6 +755,8 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             `[ {ctrlKey:true,metaKey:true},{shiftKey:true,metaKey:true},{altKey:true,ctrlKey:true},/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{ctrlKey:true}:{metaKey:true}].every(mods=>window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",cancelable:true,...mods}))&&!document.querySelector("dialog[open]"))`,
           ),
         ).toBe(true);
+        const paletteShortcut =
+          'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",...(/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{metaKey:true}:{ctrlKey:true})}))';
         for (const [label, tab] of [
           ["Shared Context", "context"],
           ["Task Board", "tasks"],
@@ -753,7 +765,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         ]) {
           const open =
             tab === "context" || tab === "tasks"
-              ? 'window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",...(/Mac|iPhone|iPad|iPod/.test(navigator.platform)?{metaKey:true}:{ctrlKey:true})}))'
+              ? paletteShortcut
               : 'document.querySelector("[data-open-command-palette]").click()';
           expect(
             await chrome.evaluate(
@@ -1012,6 +1024,9 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
             '[...document.querySelectorAll("[data-request-id]")].map(el=>el.dataset.requestId)',
           );
         expect(await rows()).toEqual(["r2", "r1", "r0"]);
+        expect(
+          await chrome.evaluate('document.querySelector("[data-request-all]").textContent'),
+        ).toContain("すべて表示");
         const blocked =
           "まだ閉じられません。確認が必要な項目：稼働中の Worker · その他の未完了項目";
         expect(
@@ -1074,16 +1089,18 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           ),
         ).toEqual(["r2", false]);
         await click("[data-request-id=r2] [data-request-toggle]");
-        expect(await rows()).toEqual(["r1", "r0", "r2"]);
+        expect(await rows()).toEqual(["r1", "r0"]);
         expect(
-          await chrome.evaluate('document.querySelector("[data-request-id=r2]").innerText'),
-        ).toContain("✓");
+          await chrome.evaluate('document.querySelector("[data-request-closed]").textContent'),
+        ).toBe("完了済み (3)");
         await chrome.evaluate("window.resumeWorker(true)");
         const progress = () =>
           chrome.evaluate('document.querySelector(".ap-work")?.textContent ?? ""');
         expect(await progress()).toContain("Resumed worker");
         await snap("requests-resumed");
-        await click("[data-request-id=r2] [data-request-toggle]");
+        await click("[data-request-closed]");
+        expect(await rows()).toEqual(["r1", "r0", "r2", "r3", "r4"]);
+        await click("[data-request-dialog] [data-request-id=r2] [data-request-toggle]");
         expect(await rows()).toEqual(["r2", "r1", "r0"]);
         expect(await progress()).not.toContain("Resumed worker");
         await chrome.evaluate("window.resumeWorker(false)");
@@ -1115,6 +1132,9 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         expect(await overflow("[data-request-strip]")).toBe(0);
         expect(await overflow("html")).toBe(0);
         expect(await overflow("[data-message-id=origin]")).toBe(0);
+        expect(
+          await chrome.evaluate('document.querySelector("[data-request-summary]").textContent'),
+        ).toBe("依頼 · あなた待ち 1 · 進行中 1 · 待機中 1");
         await snap("requests-mobile");
         await click("[data-request-summary]");
         await chrome.waitFor(() => '!!document.querySelector("dialog[open][data-sheet=true]")');
@@ -1127,8 +1147,80 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
         expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
           true,
         );
+        await click("[data-request-target]");
+        const expectNoStrip = async () => {
+          expect(
+            await chrome.evaluate(
+              'document.querySelectorAll("[data-request-strip], [data-request-summary], [data-request-all], [data-request-closed]").length',
+            ),
+          ).toBe(0);
+        };
+        const openHistory = async (label: string) => {
+          await chrome.evaluate(paletteShortcut);
+          await chrome.evaluate(
+            `Array.from(document.querySelectorAll("dialog[open] button")).find(b=>b.textContent===${JSON.stringify(label)}).click()`,
+          );
+          await chrome.waitFor(() => '!!document.querySelector("[data-request-dialog][open]")');
+          expect(await chrome.evaluate("window.currentRole()")).toBe("coordinator");
+          expect(await rows()).toEqual(["r3", "r4"]);
+        };
+        await chrome.evaluate("window.onlyClosed()");
+        await expectNoStrip();
+        await snap("requests-empty-mobile");
+        await chrome.evaluate('window.enterThread("worker")');
+        await openHistory("完了済みの依頼 (2)");
+        await click("[data-request-dialog] [data-request-id=r3] [data-request-reply]");
+        await expectNoStrip();
+        expect(
+          await chrome.evaluate('document.querySelector("[data-request-target]").textContent'),
+        ).toContain("返信先: Request 3");
+        expect(await overflow("html")).toBe(0);
+        await snap("requests-target-mobile");
+        await click("[data-request-target]");
         await chrome.setViewport(1280, 800);
-        await chrome.evaluate("window.showSubs()");
+        await chrome.waitFor(() => "window.innerWidth===1280");
+        await expectNoStrip();
+        expect(await chrome.evaluate('!!document.querySelector("[data-request-target]")')).toBe(
+          false,
+        );
+        await snap("requests-empty-desktop");
+        await chrome.evaluate('window.__composerFixture.setLocale("en")');
+        for (const [role, id] of [
+          ["chat", "origin"],
+          ["worker", "msg-1"],
+        ]) {
+          await chrome.evaluate(`window.enterThread("${role}")`);
+          await openHistory("Completed requests (2)");
+          await click(`[data-request-dialog] [data-request-id=r3] [data-request-jump="${id}"]`);
+          await chrome.waitFor(() => `document.activeElement.dataset.messageId==="${id}"`);
+        }
+        await openHistory("Completed requests (2)");
+        await chrome.evaluate(
+          'Promise.all(document.querySelector("[data-request-dialog]").getAnimations().map(a=>a.finished)).then(()=>true)',
+        );
+        await snap("requests-completed");
+        await click("[data-request-dialog] [data-request-id=r3] [data-request-toggle]");
+        expect(await rows()).toEqual(["r3"]);
+        await click("[data-request-closed]");
+        await click("[data-request-dialog] [data-request-id=r4] [data-request-toggle]");
+        expect(await rows()).toEqual(["r3", "r4"]);
+        await chrome.evaluate(paletteShortcut);
+        expect(
+          await chrome.evaluate('document.querySelector("dialog[open]").innerText'),
+        ).not.toContain("Completed requests");
+        await chrome.evaluate(
+          'document.querySelector("dialog[open]").dispatchEvent(new Event("cancel"))',
+        );
+        await chrome.evaluate("window.showRequests()");
+        await click("[data-request-closed]");
+        await click("[data-request-dialog] [data-request-id=r3] [data-request-toggle]");
+        expect(await rows()).toEqual(["r2", "r3", "r1"]);
+        expect(
+          await chrome.evaluate('document.querySelector("[data-request-all]").textContent'),
+        ).toContain("1 more");
+        await chrome.evaluate(
+          "window.showRequests();window.__composerFixture.setLocale('ja');window.showSubs()",
+        );
         await snap("requests-subscriptions");
         await click("[data-prune-stopped-watches]");
         expect(await chrome.evaluate("window.removed")).toEqual([
