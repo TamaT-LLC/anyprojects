@@ -25,6 +25,7 @@ import {
   type EngineAuthState,
   type EngineAuthStatus,
   type EngineId,
+  isEngineAccountId,
   isEngineAccountLabel,
 } from "@anyprojects/contracts";
 import { ensurePrivateDir } from "../security/private-dir.js";
@@ -45,7 +46,6 @@ const customizations: Record<EngineId, readonly string[]> = {
   grok: [],
   antigravity: [],
 };
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 function validRegistry(value: unknown): value is Registry {
   if (
@@ -61,8 +61,7 @@ function validRegistry(value: unknown): value is Registry {
   const ids = new Set(["default"]);
   for (const account of value.accounts) {
     if (
-      typeof account?.id !== "string" ||
-      !uuid.test(account.id) ||
+      !isEngineAccountId(account?.id) ||
       ids.has(account.id) ||
       !isEngineAccountLabel(account.label)
     )
@@ -116,7 +115,10 @@ export class EngineAccountService {
   private readonly registry: Partial<Record<EngineId, Registry>>;
   private readonly revisions = new Map<EngineId, number>();
   private readonly states = new Map<string, EngineAuthState>();
-  constructor(private readonly dataDir: string) {
+  constructor(
+    private readonly dataDir: string,
+    private readonly retireInactive?: (engine: EngineId, id: string) => Promise<void>,
+  ) {
     this.file = join(dataDir, "engine-accounts.json");
     this.registry = readRegistry(this.file);
     for (const engine of ALL_ENGINE_IDS) {
@@ -131,8 +133,18 @@ export class EngineAccountService {
     return this.registry[engine]?.activeAccountId ?? "default";
   }
 
-  remember(engine: EngineId, state: EngineAuthState) {
-    this.states.set(`${engine}:${this.activeId(engine)}`, state);
+  hasAccount(engine: EngineId, id: string): boolean {
+    return (
+      id === "default" || !!this.registry[engine]?.accounts.some((account) => account.id === id)
+    );
+  }
+
+  effectiveId(engine: EngineId, pinnedId?: string | null): string {
+    return pinnedId && this.hasAccount(engine, pinnedId) ? pinnedId : this.activeId(engine);
+  }
+
+  remember(engine: EngineId, state: EngineAuthState, id = this.activeId(engine)) {
+    this.states.set(`${engine}:${id}`, state);
   }
   lastState(engine: EngineId, id = this.activeId(engine)) {
     return this.states.get(`${engine}:${id}`);
@@ -165,7 +177,7 @@ export class EngineAccountService {
         return;
       for (const name of readdirSync(parent)) {
         const parts = name.split(".");
-        if (parts.length !== 2 || !parts.every((part) => uuid.test(part))) continue;
+        if (parts.length !== 2 || !parts.every(isEngineAccountId)) continue;
         try {
           rmSync(this.directory(engine, name), { recursive: true, force: true });
         } catch {
@@ -179,16 +191,14 @@ export class EngineAccountService {
 
   async prepare(engine: EngineId, id = this.activeId(engine)) {
     if (id === "default") return;
-    if (!this.registry[engine]?.accounts.some((a) => a.id === id))
-      throw new Error("Unknown account");
+    if (!this.hasAccount(engine, id)) throw new Error("Unknown account");
     await ensurePrivateDir(this.directory(engine, id, "prepare"));
     this.directory(engine, id);
   }
 
   resolveProfile(engine: EngineId, env: NodeJS.ProcessEnv, accountId = this.activeId(engine)) {
     if (accountId === "default") return { ...engineProfile(engine, env), env, accountId };
-    if (!this.registry[engine]?.accounts.some((a) => a.id === accountId))
-      throw new Error("Unknown account");
+    if (!this.hasAccount(engine, accountId)) throw new Error("Unknown account");
     const path = this.directory(engine, accountId, "restore");
     const key =
       engine === "claude" ? "CLAUDE_CONFIG_DIR" : engine === "codex" ? "CODEX_HOME" : "GROK_HOME";
@@ -307,6 +317,7 @@ export class EngineAccountService {
       if (kind === "create_account")
         this.linkCustomizations(engine, env, this.directory(engine, id));
       if (switched) await beforeSwitch();
+      else if (kind === "delete_account") await this.retireInactive?.(engine, id);
       if (activeAccountId !== "default" && switched) this.directory(engine, activeAccountId);
       if (kind === "delete_account") {
         await beforeDelete?.(id);

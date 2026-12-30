@@ -8,6 +8,7 @@ import type {
 import type {
   CircuitBreakerState,
   CoordinatorViolationKind,
+  EngineAccountOverridesPatch,
   EngineLimitKind,
   InboxItemKind,
   MaxRepairAttempts,
@@ -923,6 +924,7 @@ export interface DismissFailoverCommand {
 }
 
 export interface UpdateProjectSettingsCommand {
+  readonly engineAccountOverrides?: EngineAccountOverridesPatch;
   readonly type: "UpdateProjectSettings";
   readonly permissionMode?: PermissionMode;
   readonly projectId: string;
@@ -1773,22 +1775,7 @@ export type ClientCommandPayload =
       readonly projectId: string;
       readonly suggestionId: string;
     }
-  | {
-      readonly type: "UpdateProjectSettings";
-      readonly permissionMode?: PermissionMode;
-      readonly projectId: string;
-      readonly autoFailoverEnabled?: boolean;
-      readonly worktreeSetupScript?: string | null;
-      readonly worktreeCopyPaths?: readonly string[];
-      readonly maxConcurrentWorkers?: number;
-      readonly maxAutonomousTurns?: number;
-      readonly routingPreset?: RoutingPreset;
-      readonly requireIndependentReview?: boolean;
-      readonly slotProfileOverrides?: Readonly<Partial<Record<RoutingSlot, string | null>>>;
-      readonly slotRouteOverrides?: SlotRouteOverridesPatch;
-      readonly autoRepairEnabled?: boolean;
-      readonly maxRepairAttempts?: MaxRepairAttempts;
-    }
+  | UpdateProjectSettingsCommand
   | {
       readonly type: "BatchResolvePermissions";
       readonly projectId: string;

@@ -7,6 +7,8 @@ import {
   type EngineAccountsState,
   type EngineAuthStatus,
   type EngineId,
+  isEngineAccountOverridesPatch,
+  mergeEngineAccountOverrides,
   normalizeWorktreeCopyPaths,
   type ServerFrame,
   type Thread,
@@ -321,10 +323,10 @@ export function createDemoWorkspace() {
         ...(engine === "codex"
           ? [
               {
-                id: "demo",
+                id: "00000000-0000-4000-8000-000000000001",
                 label: "Demo",
                 isDefault: false,
-                profilePath: "engine-accounts/codex/demo",
+                profilePath: "engine-accounts/codex/00000000-0000-4000-8000-000000000001",
               },
             ]
           : []),
@@ -600,17 +602,27 @@ export function createDemoWorkspace() {
             return;
           } else if (
             p.type === "UpdateProjectSettings" &&
-            p.worktreeCopyPaths !== undefined &&
+            (p.worktreeCopyPaths !== undefined || p.engineAccountOverrides !== undefined) &&
             scope === projectId
           ) {
             const project = state.projects[projectId];
-            const paths = normalizeWorktreeCopyPaths(p.worktreeCopyPaths);
-            if (!project || p.projectId !== projectId || !paths) return reject();
+            if (!project || p.projectId !== projectId) return reject();
+            const paths = normalizeWorktreeCopyPaths(
+              p.worktreeCopyPaths ?? project.worktreeCopyPaths ?? [],
+            );
+            const patch = p.engineAccountOverrides ?? {};
+            if (!paths || !isEngineAccountOverridesPatch(patch)) return reject();
+            const { engineAccountOverrides: current, ...base } = project;
+            const engineAccountOverrides = mergeEngineAccountOverrides(current, patch);
             state = {
               ...state,
               projects: {
                 ...state.projects,
-                [projectId]: { ...project, worktreeCopyPaths: paths },
+                [projectId]: {
+                  ...base,
+                  worktreeCopyPaths: paths,
+                  ...(engineAccountOverrides ? { engineAccountOverrides } : {}),
+                },
               },
             };
           } else if (p.type === "ClearQueuedThreadPrompt") {

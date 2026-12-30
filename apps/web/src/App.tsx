@@ -456,7 +456,7 @@ function Workspace(props: {
       handleDraftChange,
     },
     models: {
-      modelHistory,
+      modelHistory: hostModels,
       commandCatalog,
       setRecentModels,
       chatOptions,
@@ -763,6 +763,21 @@ function Workspace(props: {
   const coordinatorThread = createMemo(() =>
     projectThreads().find((thread) => thread.role === "coordinator"),
   );
+
+  // スレッドを指定しない設定画面でも、固定先のモデル一覧を要求する。
+  const modelHistory: typeof hostModels = {
+    get recent() {
+      return hostModels.recent;
+    },
+    get connected() {
+      return hostModels.connected;
+    },
+    load: (engine, threadId, forceRefresh) => {
+      const project = activeProject();
+      const scope = project?.engineAccountOverrides?.[engine] ? coordinatorThread()?.id : undefined;
+      return hostModels.load(engine, threadId ?? scope, forceRefresh);
+    },
+  };
 
   const [surfaceId, setSurfaceId] = createSignal<string>();
   createEffect(
@@ -2219,38 +2234,14 @@ function Workspace(props: {
     if (input.targetProjectId !== undefined && input.targetProjectId !== projectId) {
       return;
     }
-    const res = wsClient?.updateProjectSettings({
-      ...(input.maxAutonomousTurns !== undefined
-        ? { maxAutonomousTurns: input.maxAutonomousTurns }
-        : {}),
-      ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
-      projectId,
-      ...(input.autoFailoverEnabled !== undefined
-        ? { autoFailoverEnabled: input.autoFailoverEnabled }
-        : {}),
-      ...(input.worktreeCopyPaths !== undefined
-        ? { worktreeCopyPaths: input.worktreeCopyPaths }
-        : {}),
-      ...(input.worktreeSetupScript !== undefined
-        ? { worktreeSetupScript: input.worktreeSetupScript }
-        : {}),
-      ...(input.routingPreset !== undefined ? { routingPreset: input.routingPreset } : {}),
-      ...(input.requireIndependentReview !== undefined
-        ? { requireIndependentReview: input.requireIndependentReview }
-        : {}),
-      ...(input.slotProfileOverrides !== undefined
-        ? { slotProfileOverrides: input.slotProfileOverrides }
-        : {}),
-      ...(input.slotRouteOverrides !== undefined
-        ? { slotRouteOverrides: input.slotRouteOverrides }
-        : {}),
-      ...(input.autoRepairEnabled !== undefined
-        ? { autoRepairEnabled: input.autoRepairEnabled }
-        : {}),
-      ...(input.maxRepairAttempts !== undefined
-        ? { maxRepairAttempts: input.maxRepairAttempts }
-        : {}),
-    });
+    if (!wsClient) return;
+    const { targetProjectId: _target, ...settings } = input;
+    const commandId = ulid();
+    store.trackPendingCommand({ commandId, type: "UpdateProjectSettings" });
+    const res = wsClient.sendCommand(
+      { ...settings, type: "UpdateProjectSettings", projectId },
+      commandId,
+    );
     if (res?.sent && input.worktreeSetupScript !== undefined) {
       const currentDraft = setupScriptDraftsByProject()[projectId];
       if (currentDraft !== undefined) {
@@ -3299,6 +3290,7 @@ function Workspace(props: {
               antigravityMcp={wsClient.antigravityMcp}
               modelHistory={modelHistory}
               engineAuth={store.state.engineUsage?.auth}
+              engineAccounts={store.state.engineUsage?.accounts}
               activity={activity()}
               onSelectArena={handleSelectArena}
               onAcceptFailover={handleAcceptFailover}

@@ -235,7 +235,50 @@ export function resolveEffectivePermissionMode(
     : resolveProjectPermissionMode(project);
 }
 
+export const MULTI_ACCOUNT_ENGINES = [
+  "claude",
+  "codex",
+  "grok",
+] as const satisfies readonly EngineId[];
+export type EngineAccountOverrides = Readonly<Partial<Record<EngineId, string>>>;
+export type EngineAccountOverridesPatch = Readonly<Partial<Record<EngineId, string | null>>>;
+
+export function isEngineAccountId(id: unknown): id is string {
+  return typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
+}
+
+export function isEngineAccountOverridesPatch(
+  value: unknown,
+): value is EngineAccountOverridesPatch {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+    Object.entries(value).every(
+      ([key, id]) =>
+        MULTI_ACCOUNT_ENGINES.some((engine) => engine === key) &&
+        (id === null || id === "default" || isEngineAccountId(id)),
+    )
+  );
+}
+
+export function mergeEngineAccountOverrides(
+  current: EngineAccountOverrides | undefined,
+  patch: EngineAccountOverridesPatch,
+): EngineAccountOverrides | undefined {
+  const merged = { ...current };
+  for (const engine of MULTI_ACCOUNT_ENGINES) {
+    const id = patch[engine];
+    if (id === null) delete merged[engine];
+    else if (id !== undefined) merged[engine] = id;
+  }
+  return Object.keys(merged).length ? merged : undefined;
+}
+
 export interface Project {
+  /** 未指定はホストに追従し、"default" は CLI の既定プロファイルに固定する。 */
+  readonly engineAccountOverrides?: EngineAccountOverrides;
   readonly permissionMode?: PermissionMode;
   readonly library?: LibraryState;
   readonly id: string;

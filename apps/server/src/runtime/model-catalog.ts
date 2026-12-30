@@ -415,10 +415,14 @@ export function createModelCatalog(
     engine: EngineId,
     binary?: BinaryLease,
     forceRefresh = false,
+    accountId = options?.accounts?.activeId(engine),
   ): Promise<ModelCatalog> {
     const profile =
-      options?.accounts?.resolveProfile(engine, options.binaryResolver?.env ?? process.env) ??
-      engineProfile(engine, process.env);
+      options?.accounts?.resolveProfile(
+        engine,
+        options.binaryResolver?.env ?? process.env,
+        accountId,
+      ) ?? engineProfile(engine, process.env);
     const envOverrides = options?.accounts
       ? { ...binary?.envOverrides, ...profile.overrides }
       : binary?.envOverrides;
@@ -427,10 +431,16 @@ export function createModelCatalog(
         claude: { models: [], defaultModel },
       }));
     const now = Date.now();
-    const cached = cache.get(engine);
-    const key = JSON.stringify([binary?.generationKey, options?.accounts?.generation(engine)]);
+    // 固定先がホストと違う場合、ホスト共通の経路判定キャッシュを読み書きしない。
+    const host = accountId === options?.accounts?.activeId(engine);
+    const cached = host ? cache.get(engine) : undefined;
+    const key = JSON.stringify([
+      binary?.generationKey,
+      options?.accounts?.generation(engine),
+      accountId,
+    ]);
     const requestKey = JSON.stringify([engine, key]);
-    generation.set(engine, key);
+    if (host) generation.set(engine, key);
     const active = inflight.get(requestKey);
     if (active) return active;
     if (!forceRefresh && cached && cached.key === key && cached.expires > now)
@@ -442,7 +452,7 @@ export function createModelCatalog(
     // Codex のローカル一覧だけで作った候補は、CLI で確認できるまで表示にだけ使う。
     let complete = true;
     const settle = (expires: number, result?: ModelCatalog) => {
-      if (generation.get(engine) !== key) return;
+      if (!host || generation.get(engine) !== key) return;
       if (result) cache.set(engine, { key, expires, result });
       else cache.delete(engine);
     };
@@ -519,12 +529,17 @@ export function createModelCatalog(
     inflight.set(requestKey, pending);
     return pending;
   }
-  const loadCatalog = (engine: EngineId, binary?: BinaryLease, forceRefresh?: boolean) => {
+  const loadCatalog = (
+    engine: EngineId,
+    binary?: BinaryLease,
+    forceRefresh?: boolean,
+    accountId?: string,
+  ) => {
     if (!options?.binaryResolver || binary || engine === "claude")
-      return lookup(engine, binary, forceRefresh);
+      return lookup(engine, binary, forceRefresh, accountId);
     return options.binaryResolver.resolveForSession(engine).then(async (lease) => {
       try {
-        return await lookup(engine, lease, forceRefresh);
+        return await lookup(engine, lease, forceRefresh, accountId);
       } finally {
         lease.release();
       }

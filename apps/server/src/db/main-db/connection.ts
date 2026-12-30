@@ -108,7 +108,12 @@ export function openDatabase(dbPath: string): DbHandles {
     ) === 106 &&
     writer.prepare(REVIEW_COLUMNS_SQL).get() !== undefined &&
     writer
-      .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='worktree_copy_paths'")
+      .prepare("SELECT 1 FROM pragma_table_info('engine_sessions') WHERE name='account_id'")
+      .get() !== undefined &&
+    writer
+      .prepare(
+        "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name IN ('worktree_copy_paths', 'engine_account_overrides_json') HAVING COUNT(*)=2",
+      )
       .get() !== undefined &&
     writer
       .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
@@ -151,6 +156,7 @@ export function openDatabase(dbPath: string): DbHandles {
         ["require_independent_review", "INTEGER NOT NULL DEFAULT 1"],
         ["slot_profile_overrides_json", "TEXT"],
         ["slot_route_overrides_json", "TEXT"],
+        ["engine_account_overrides_json", "TEXT"],
         ["auto_repair_enabled", "INTEGER NOT NULL DEFAULT 0"],
         [
           "max_repair_attempts",
@@ -217,7 +223,15 @@ export function openDatabase(dbPath: string): DbHandles {
         ["attention_json", "TEXT"],
         ["ordinal", "INTEGER"],
       ]);
-      ensureColumns(writer, "engine_sessions", [["model", "TEXT"]]);
+      const sessionColumns = ensureColumns(writer, "engine_sessions", [
+        ["model", "TEXT"],
+        ["account_id", "TEXT NOT NULL DEFAULT 'default'"],
+      ]);
+      // 旧行はホストの追加アカウントで作成された可能性があり、既定として再開できない。
+      if (sessionColumns.has("account_id"))
+        writer.exec(
+          "UPDATE engine_sessions SET status='superseded' WHERE status='active' AND engine <> 'antigravity'",
+        );
       ensureColumns(writer, "engine_circuits", [
         [
           "limit_kind",
@@ -323,7 +337,7 @@ export function openDatabase(dbPath: string): DbHandles {
     try {
       writer.transaction(() => {
         const columns =
-          "id, thread_id, engine, model, acp_session_id, generation, synced_through_seq, contract_version_injected, context_version_injected, cli_version, status, created_at";
+          "id, thread_id, engine, model, account_id, acp_session_id, generation, synced_through_seq, contract_version_injected, context_version_injected, cli_version, status, created_at";
         writer.exec(`CREATE TEMP TABLE session_copy AS SELECT ${columns} FROM engine_sessions;
             DROP TABLE engine_sessions;
             ${ENGINE_SESSIONS_SQL}

@@ -19,7 +19,7 @@ import {
   syncTurnBudgetTimer,
 } from "./permission-routing.js";
 import type { SessionRuntime } from "./runtime.js";
-import { ensureSession } from "./session-launch.js";
+import { ensureSession, recycleChangedAccount, sessionAccountId } from "./session-launch.js";
 import {
   currentProfile,
   discardTurnSession,
@@ -127,6 +127,7 @@ export function startTurnExecution(
       }
     }
     if (turnCtx.sessionHandle) turnCtx.sessionHandle.lastActiveAt = runtime.now();
+    recycleChangedAccount(runtime, threadId);
     refreshIdleSessions(runtime);
   });
 }
@@ -908,6 +909,7 @@ async function runTurn(
         session.engine,
         "turn_completed",
         runtime.profileGenerations.get(session.client),
+        sessionAccountId(session),
       );
     }
 

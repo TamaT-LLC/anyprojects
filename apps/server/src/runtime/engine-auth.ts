@@ -252,6 +252,7 @@ export class EngineAuthTracker {
     engine: EngineId,
     evidence: "turn_completed" | "session_new" | "rpc_auth_required",
     generation = this.accounts?.generation(engine),
+    accountId = this.accounts?.activeId(engine),
   ) {
     if (
       this.accounts &&
@@ -259,7 +260,16 @@ export class EngineAuthTracker {
       generation !== this.accounts.generation(engine)
     )
       return;
+    if (this.accounts && accountId && accountId !== this.accounts.activeId(engine)) {
+      if (!this.accounts.hasAccount(engine, accountId)) return;
+      const state = this.accounts.lastState(engine, accountId) ?? "unknown";
+      const next = transition(engine, { ...this.entries[engine], state }, evidence);
+      this.accounts.remember(engine, next.state, accountId);
+      if (state !== next.state) queueMicrotask(this.notify);
+      return;
+    }
     const next = transition(engine, this.entries[engine], evidence);
+    this.accounts?.remember(engine, next.state, accountId);
     if (next === this.entries[engine]) return;
     this.entries[engine] = next;
     queueMicrotask(this.notify);

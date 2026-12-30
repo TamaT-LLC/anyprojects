@@ -1,4 +1,8 @@
-import { normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
+import {
+  isEngineAccountOverridesPatch,
+  mergeEngineAccountOverrides,
+  normalizeWorktreeCopyPaths,
+} from "@anyprojects/contracts";
 import { mapPermissionPhase5Fields } from "../phase5-rows.js";
 import {
   ALL_ROUTING_SLOTS,
@@ -80,6 +84,7 @@ export interface RawProjectRow extends LibraryRow {
   require_independent_review?: number | null;
   slot_profile_overrides_json?: string | null;
   slot_route_overrides_json?: string | null;
+  engine_account_overrides_json?: string | null;
   auto_repair_enabled?: number | null;
   permission_mode?: string;
   max_repair_attempts?: number | null;
@@ -282,6 +287,7 @@ export interface RawEngineSessionRow {
   thread_id: string;
   engine: EngineId;
   model?: string | null;
+  account_id: string;
   acp_session_id: string | null;
   generation: number;
   synced_through_seq: number;
@@ -470,6 +476,18 @@ function parseStoredSlotRouteOverrides(
   }
 }
 
+function storedAccounts(raw: string | null | undefined) {
+  if (!raw) return undefined;
+  try {
+    const patch: unknown = JSON.parse(raw);
+    return isEngineAccountOverridesPatch(patch)
+      ? mergeEngineAccountOverrides(undefined, patch)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function storedCopyPaths(raw: string): readonly string[] {
   try {
     return normalizeWorktreeCopyPaths(JSON.parse(raw)) ?? [];
@@ -481,6 +499,7 @@ function storedCopyPaths(raw: string): readonly string[] {
 export function mapProject(row: RawProjectRow): Project {
   const slotProfileOverrides = parseSlotProfileOverrides(row.slot_profile_overrides_json);
   const slotRouteOverrides = parseStoredSlotRouteOverrides(row.slot_route_overrides_json);
+  const engineAccountOverrides = storedAccounts(row.engine_account_overrides_json);
   return {
     ...libraryFields(row),
     id: row.id,
@@ -499,6 +518,7 @@ export function mapProject(row: RawProjectRow): Project {
         : true,
     ...(slotProfileOverrides !== undefined ? { slotProfileOverrides } : {}),
     ...(slotRouteOverrides !== undefined ? { slotRouteOverrides } : {}),
+    ...(engineAccountOverrides ? { engineAccountOverrides } : {}),
     autoRepairEnabled:
       row.auto_repair_enabled !== undefined && row.auto_repair_enabled !== null
         ? row.auto_repair_enabled !== 0
@@ -760,12 +780,15 @@ export function mapOutbox(row: RawOutboxRow): OutboxRow {
   };
 }
 
-export function mapEngineSession(row: RawEngineSessionRow): EngineSessionRow {
+export function mapEngineSession(
+  row: RawEngineSessionRow,
+): EngineSessionRow & { readonly accountId: string } {
   return {
     id: row.id,
     threadId: row.thread_id,
     engine: row.engine,
     model: row.model ?? null,
+    accountId: row.account_id,
     acpSessionId: row.acp_session_id,
     generation: row.generation,
     syncedThroughSeq: row.synced_through_seq,

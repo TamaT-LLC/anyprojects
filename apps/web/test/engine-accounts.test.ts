@@ -17,6 +17,7 @@ const fixture = `
 import "/src/styles.css";
 import {createSignal} from "solid-js";
 import {render} from "solid-js/web";
+import {ProjectEngineAccounts} from "/src/components/SettingsPanels.tsx";
 import {EngineUsagePopover} from "/src/components/EngineUsagePopover.tsx";
 import {setLocalePreference} from "/src/i18n/index.ts";
 setLocalePreference("ja");
@@ -60,12 +61,48 @@ window.confirm=()=>false;
 click('[data-engine-account-delete=codex]');
 window.confirm=()=>true;
 click('[data-engine-account-delete=codex]');
+const settings = document.createElement("div");
+document.body.append(settings);
+const [pin,setPin]=createSignal("work");
+const [accounts,setAccounts]=createSignal();
+const [editable,setEditable]=createSignal(true);
+const changes=[];
+render(()=><ProjectEngineAccounts project={{id:"p",engineAccountOverrides:{codex:pin()}}}
+  engineAccounts={accounts()} canEditProjectSettings={editable()} onUpdateProjectSettings={input=>{
+    changes.push(input);
+    setPin(input.engineAccountOverrides.codex ?? "");
+  }}/>,settings);
+const rows=settings.querySelectorAll("section[data-project-engine-accounts=true] select[data-project-engine-account]");
+if(Array.from(rows,el=>el.dataset.projectEngineAccount).join()!=="claude,codex,grok")throw Error("providers");
+const select=rows[1];
+const chosen=()=>select.selectedOptions[0]?.textContent;
+const choose=value=>{
+  select.value=value;
+  select.dispatchEvent(new Event("change",{bubbles:true}));
+};
+if(select.value!=="work"||chosen()!=="固定中のアカウント")throw Error("loading "+chosen());
+setAccounts(usage.accounts);
+if(select.value!=="work"||chosen()!=="W".repeat(48))throw Error("loaded "+chosen());
+if(!select.options[0].textContent.includes("W".repeat(48))||select.options.length!==3)throw Error("host");
+choose("default");
+if(select.value!=="default"||chosen()!=="既定")throw Error("default "+chosen());
+choose("work");
+setAccounts({codex:{activeAccountId:"default",accounts:[usage.accounts.codex.accounts[0]]}});
+if(select.value!=="work"||!chosen()?.includes("未登録")||!select.getAttribute("aria-describedby"))throw Error("deleted "+chosen());
+choose("");
+if(select.value!==""||!chosen()?.includes("（既定）")||select.options.length!==2)throw Error("clear "+chosen());
+setEditable(false);
+if(!select.disabled)throw Error("disabled");
+choose("default");
+if(changes.length!==3||changes.some(input=>input.targetProjectId!=="p")||
+  JSON.stringify(changes.map(input=>input.engineAccountOverrides))!==JSON.stringify([{codex:"default"},{codex:"work"},{codex:null}]))throw Error("patch");
+if(settings.scrollWidth>settings.clientWidth)throw Error("settings overflow");
 parent.document.body.dataset.result=encodeURIComponent(JSON.stringify(calls));
 }catch(e){parent.document.body.dataset.failure=String(e)}
 `;
 
 it.skipIf(!existsSync(chrome))(
-  "390px で1クリック切替、追加、名前変更、削除の確認と取消ができる",
+  "390px でホストの切替・追加・改名・削除とプロジェクトの固定・読込・削除後の解除ができる",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ap-accounts-dom-"));
     try {
