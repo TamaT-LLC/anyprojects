@@ -287,16 +287,18 @@ it("未解決・未ログイン・Claude の session/new をプローブ経由�
   });
 });
 
-it.each(["success", "busy", "stale"])(
+it.each(["success", "busy", "stale", "account"])(
   "Antigravity の CLI 即失敗後、ACP 専用の起動枠を待ってから再検証する (%s)",
   async (mode) => {
     const { context, release, assertCurrent } = fixture();
     env.FAIL = "1";
     env.MODE = "success";
+    const accounts = new EngineAccountService(dir);
     let busy = false;
     const sleep = vi.fn(async () => {
       await Promise.resolve();
       busy = mode === "busy";
+      if (mode === "account") vi.spyOn(accounts, "generation").mockReturnValue(1);
       if (mode === "stale")
         assertCurrent.mockImplementationOnce(() => {
           throw new Error("generation changed");
@@ -308,11 +310,15 @@ it.each(["success", "busy", "stale"])(
       now: () => 0,
       sleep,
     });
-    const result = probeResolvedQuota("antigravity", { ...context, stagger: slots }, () => busy);
+    const result = probeResolvedQuota(
+      "antigravity",
+      { ...context, accounts, stagger: slots },
+      () => busy,
+    );
     if (mode === "success") await expect(result).resolves.toMatchObject({ ok: true });
     else await expect(result).rejects.toThrow("Quota probe failed");
     expect(sleep).toHaveBeenCalledExactlyOnceWith(250);
-    expect(assertCurrent).toHaveBeenCalledTimes(mode === "busy" ? 1 : 2);
+    expect(assertCurrent).toHaveBeenCalledTimes(mode === "busy" || mode === "account" ? 1 : 2);
     expect(assertCurrent).toHaveBeenCalledBefore(sleep);
     expect(release).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledAfter(sleep);
@@ -599,6 +605,21 @@ it.each(["pools", "empty", "failure"])(
     expect(release).toHaveBeenCalledOnce();
   },
 );
+
+it("Antigravity の usage 実行中にアカウントが切り替わったら ACP の起動枠を予約しない", async () => {
+  const { context, release } = fixture();
+  const accounts = new EngineAccountService(dir);
+  const log = join(dir, "args");
+  vi.spyOn(accounts, "generation").mockImplementation(() => (existsSync(log) ? 1 : 0));
+  const waitTurn = vi.spyOn(context.stagger, "waitTurn");
+  env.USAGE_JSON = JSON.stringify({ command: { data: { groups: [] } } });
+  await expect(
+    probeResolvedQuota("antigravity", { ...context, accounts }, () => false),
+  ).resolves.toMatchObject({ ok: true, pools: [] });
+  expect(waitTurn).toHaveBeenCalledOnce();
+  expect(JSON.parse(readFileSync(log, "utf8"))[0]).toEqual(["usage", "--json"]);
+  expect(release).toHaveBeenCalledOnce();
+});
 
 it("実行中の Grok でも usage を起動する", async () => {
   const { context } = fixture();

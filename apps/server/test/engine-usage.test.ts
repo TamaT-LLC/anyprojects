@@ -141,41 +141,134 @@ describe("EngineUsageService & MainDb consumption aggregation", () => {
     db.close();
   });
 
-  it.each(["tier_only", "unavailable"] as const)(
-    "同じアカウントで利用枠が空のときは前回のメーターと取得元・取得時刻を保持する (%s)",
-    async (source) => {
-      const db = new MainDb(":memory:");
-      let nowMs = 1_800_000_000_000;
-      const planLabel = source === "tier_only" ? "Google AI Ultra" : null;
-      const service = new EngineUsageService({
-        mainDb: db,
-        probeQuota: async (engine) => ({
-          engine,
-          ok: true,
-          quotaSource: source,
-          planLabel,
-          pools: [],
-          fetchedAt: nowMs,
-        }),
-        now: () => nowMs,
-      });
-      service.recordLiveQuotaPools("antigravity", geminiPools, "cli_usage");
-      const first = service.getSnapshot().engines.antigravity;
-      nowMs += 20_000;
-      const second = await service.refresh({ engine: "antigravity" });
-      expect(second.engines.antigravity).toMatchObject({
-        pools: geminiPools,
-        quotaSource: "cli_usage",
-        quotaFetchedAt: first.quotaFetchedAt,
-        planLabel,
-      });
+  it("clears stale quota pools when a subsequent probe succeeds with empty pools", async () => {
+    const db = new MainDb(":memory:");
+    let nowMs = 1_800_000_000_000;
+    let returnPools = true;
 
-      service.changeAccount("antigravity");
-      const switched = await service.refresh({ engine: "antigravity" });
-      expect(switched.engines.antigravity).toMatchObject({ pools: [], quotaSource: source });
-      db.close();
+    const service = new EngineUsageService({
+      mainDb: db,
+      probeQuota: async (engine) => ({
+        engine,
+        ok: true,
+        quotaSource: returnPools ? "cli_usage" : "unavailable",
+        planLabel: null,
+        pools: returnPools
+          ? [
+              {
+                poolId: "plan",
+                label: "Plan usage",
+                description: null,
+                state: "available",
+                modelHint: null,
+                meters: [
+                  {
+                    meterId: "monthly",
+                    label: "Monthly limit",
+                    usedPercent: 95,
+                    used: null,
+                    limit: null,
+                    remaining: null,
+                    unit: null,
+                    window: "P1M",
+                    resetsAt: nowMs + 86_400_000,
+                    status: "warning",
+                  },
+                ],
+              },
+            ]
+          : [],
+        fetchedAt: nowMs,
+      }),
+      now: () => nowMs,
+    });
+
+    const first = await service.refresh({ engine: "grok", force: true });
+    expect(first.engines.grok.pools).toHaveLength(1);
+
+    returnPools = false;
+    nowMs += 20_000;
+    const second = await service.refresh({ engine: "grok", force: true });
+    expect(second.engines.grok.pools).toHaveLength(0);
+    expect(second.engines.grok.quotaSource).toBe("unavailable");
+
+    db.close();
+  });
+
+  it.each([
+    {
+      name: "取得から15分ちょうどは保持する",
+      elapsed: 15 * 60_000,
+      resetAfter: 16 * 60_000,
+      keep: true,
     },
-  );
+    {
+      name: "取得から15分を超えたら破棄する",
+      elapsed: 15 * 60_000 + 1,
+      resetAfter: null,
+      keep: false,
+    },
+    {
+      name: "一つでもリセット時刻に達したら破棄する",
+      elapsed: 60_000,
+      resetAfter: 60_000,
+      keep: false,
+    },
+    { name: "リセット時刻を過ぎたら破棄する", elapsed: 60_001, resetAfter: 60_000, keep: false },
+  ])("tier_only の場合は前回のメーターを $name", async ({ elapsed, resetAfter, keep }) => {
+    const db = new MainDb(":memory:");
+    const fetchedAt = 1_800_000_000_000;
+    let nowMs = fetchedAt;
+    const pool = geminiPools[0];
+    const pools = [
+      {
+        ...pool,
+        meters: [
+          ...pool.meters,
+          {
+            ...pool.meters[0],
+            meterId: "gemini-weekly",
+            label: "Weekly limit",
+            window: "P7D",
+            resetsAt: resetAfter === null ? null : fetchedAt + resetAfter,
+          },
+        ],
+      },
+    ];
+    const service = new EngineUsageService({
+      mainDb: db,
+      probeQuota: async (engine) => ({
+        engine,
+        ok: true,
+        quotaSource: "tier_only",
+        planLabel: "Google AI Ultra",
+        pools: [],
+        fetchedAt: nowMs,
+      }),
+      now: () => nowMs,
+    });
+    service.recordLiveQuotaPools("antigravity", pools, "cli_usage");
+
+    // プランだけの再取得では、元のメーターの保持期限を延長しない。
+    nowMs += 20_000;
+    const first = await service.refresh({ engine: "antigravity" });
+    expect(first.engines.antigravity).toMatchObject({
+      pools,
+      quotaSource: "cli_usage",
+      quotaFetchedAt: fetchedAt,
+      planLabel: "Google AI Ultra",
+    });
+
+    nowMs = fetchedAt + elapsed;
+    const next = await service.refresh({ engine: "antigravity" });
+    expect(next.engines.antigravity).toMatchObject({
+      pools: keep ? pools : [],
+      quotaSource: keep ? "cli_usage" : "tier_only",
+      quotaFetchedAt: keep ? fetchedAt : nowMs,
+      planLabel: "Google AI Ultra",
+    });
+    db.close();
+  });
 
   it("merges turn counts and token counts under the reported model instead of splitting into Default", () => {
     const db = new MainDb(":memory:");
@@ -321,15 +414,16 @@ it("切替時に使用量を破棄して再取得し、古いプローブの完�
       },
     });
     const entry = () => service.getSnapshot().engines.antigravity;
+    service.recordLiveQuotaPools("antigravity", geminiPools, "cli_usage");
     service.recordPlanLabel("antigravity", "original");
     const first = service.refresh({ engine: "antigravity" });
     await Promise.resolve();
     service.changeAntigravityProfile();
-    expect(entry().planLabel).toBeNull();
+    expect(entry()).toMatchObject({ planLabel: null, pools: [], quotaSource: "unavailable" });
     await vi.waitFor(() => expect(entry().planLabel).toBe("new"));
     finish();
     await first;
-    expect(entry().planLabel).toBe("new");
+    expect(entry()).toMatchObject({ planLabel: "new", pools: [], quotaSource: "tier_only" });
   } finally {
     db.close();
   }

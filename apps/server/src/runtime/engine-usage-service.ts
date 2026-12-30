@@ -17,6 +17,7 @@ import type { MainDb } from "../db/main-db.js";
 
 const DEFAULT_REFRESH_COOLDOWN_MS = 15_000;
 const DEFAULT_CONSUMPTION_CACHE_MS = 5_000;
+const TIER_ONLY_POOL_MAX_AGE_MS = 15 * 60_000;
 
 export interface EngineUsageServiceOptions {
   readonly mainDb: MainDb;
@@ -234,7 +235,15 @@ export class EngineUsageService {
       const ts = probed.fetchedAt || this.now();
       if (probed.ok) {
         const nextPlanLabel = probed.planLabel ?? prev.planLabel;
-        const keepPools = probed.pools.length === 0 && prev.pools.length > 0;
+        const keepPools =
+          probed.quotaSource === "tier_only" &&
+          probed.pools.length === 0 &&
+          prev.pools.length > 0 &&
+          prev.quotaFetchedAt !== null &&
+          ts - prev.quotaFetchedAt <= TIER_ONLY_POOL_MAX_AGE_MS &&
+          prev.pools.every((pool) =>
+            pool.meters.every((meter) => meter.resetsAt === null || meter.resetsAt > ts),
+          );
         const emptySource = nextPlanLabel !== null ? "tier_only" : "unavailable";
         this.entries.set(engine, {
           ...prev,

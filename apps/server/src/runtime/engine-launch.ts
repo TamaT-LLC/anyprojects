@@ -173,7 +173,7 @@ export async function probeResolvedQuota(
         },
         cli: { engine, command: acp.command, args: lease.commandArgs ?? [], env },
         assertCurrent: lease.assertCurrent,
-        shouldAbortFallback: isBusy,
+        shouldAbortFallback: () => isBusy() || revision !== context.accounts?.generation(engine),
         spawnStagger: stagger,
       });
       if (result.ok) return result;
