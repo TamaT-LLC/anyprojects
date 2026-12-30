@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1400,7 +1401,7 @@ it("画像を検証し、非対応なら読み取り専用コピーを渡す", a
 
 describe("Chat から Coordinator への引き継ぎ", () => {
   const handoff = { ...move, type: "HandoffChatToCoordinator", turnId: "takeover" } as const;
-  function setup(scope: "local" | RemoteScope = "local", fallback = false) {
+  function setup(scope: "local" | RemoteScope = "local", fallback = false, dataDir?: string) {
     const ctx = open();
     const { db, dir, queue } = ctx;
     const scheduler = new InboxScheduler({ mainDb: db, commandQueue: queue });
@@ -1410,7 +1411,7 @@ describe("Chat から Coordinator への引き継ぎ", () => {
       port: 0,
       mainDb: db,
       commandQueue: queue,
-      dataDir: dir,
+      dataDir: dataDir ?? dir,
       remoteAuthenticator: { authenticate: () => null, isDeviceActive: () => true },
       ...(fallback ? {} : { coordinatorPrompt: handler }),
     });
@@ -1498,6 +1499,53 @@ describe("Chat から Coordinator への引き継ぎ", () => {
       expect(text).toContain("User: 最新の依頼");
       for (const value of [dir, "旧プロジェクトの発話", ".private", "link", "内容は渡さない"])
         expect(text).not.toContain(value);
+    } finally {
+      await close();
+    }
+  });
+
+  it("管理ディレクトリの別名と実体を伏せ、発話内のリポジトリパスを残す", async () => {
+    const root = mkdtempSync(join(tmpdir(), "anyp-handoff-"));
+    dirs.push(root);
+    const alias = join(root, "alias");
+    const data = join(root, "data");
+    mkdirSync(data);
+    symlinkSync(data, alias, "junction");
+    const { db, send, cancel, request, close } = setup("full", false, `${alias}/`);
+    try {
+      await send(create);
+      const repo = "/Users/example/project/src/index.ts";
+      await send({
+        ...begin,
+        text: `確認依頼\n${repo} [index.ts](file://${repo})\n${alias} ${alias}/chats ${realpathSync(data)}/projects`,
+      });
+      await cancel(CHAT_SCOPE);
+      expect(await request(handoff)).toMatchObject({ t: "command.ack" });
+      const text = db.listMessagesForThread("main")[0]?.text;
+      expect(text).toContain(`${repo} [index.ts](file://${repo})`);
+      expect(text).toContain("[data] [data]/chats [data]/projects");
+    } finally {
+      await close();
+    }
+  });
+
+  it("受付時と作業フォルダ確認中に別コマンドが使った ID を拒否する", async () => {
+    const { send, cancel, request, handler, queue, close } = setup();
+    try {
+      await send(create, "used");
+      await send(begin);
+      await cancel(CHAT_SCOPE);
+      const conflict = {
+        t: "command.error",
+        code: "ALREADY_EXISTS",
+        message: "Command ID already used",
+      };
+      expect(await request(handoff, "used")).toMatchObject(conflict);
+      const pending = request(handoff, "race");
+      await send({ ...create, projectId: "b", primaryThreadId: "other" }, "race");
+      expect(await pending).toMatchObject(conflict);
+      expect(handler).not.toHaveBeenCalled();
+      expect(queue.getState().threads.chat?.projectId).toBe(CHAT_SCOPE);
     } finally {
       await close();
     }

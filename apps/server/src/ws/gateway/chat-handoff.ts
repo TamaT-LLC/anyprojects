@@ -1,5 +1,5 @@
-import { lstat, opendir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, opendir, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   CHAT_SCOPE,
   chatHandoffPrompt,
@@ -16,6 +16,22 @@ import type { ChatHandoff } from "../../runtime/command-queue.js";
 import { hiddenThread } from "./auth.js";
 import type { GatewayState } from "./gateway-state.js";
 import { randomUUID } from "./platform.js";
+
+export function getHandoffReceipt(gateway: GatewayState, commandId: string) {
+  const receipt = gateway.mainDb.getCommandReceipt(commandId);
+  if (receipt && receipt.commandType !== "SendPrompt")
+    throw new OrchestratorError("ALREADY_EXISTS", "Command ID already used");
+  return receipt;
+}
+
+async function dataDirPaths(dataDir: string | undefined) {
+  if (!dataDir) return [];
+  const configured = dataDir.replace(/[\\/]+$/u, "") || dataDir;
+  const absolute = resolve(dataDir);
+  const canonical = await realpath(dataDir).catch(() => absolute);
+  // /var と /private/var のように一方が他方の末尾に一致する場合は長い方から伏せる。
+  return [...new Set([configured, absolute, canonical])].sort((a, b) => b.length - a.length);
+}
 
 async function workspaceFiles(root: string | undefined, id: string) {
   if (!root) return [];
@@ -96,8 +112,11 @@ export async function handoffChat(
   payload: HandoffChatToCoordinatorCommand,
 ) {
   const { chat, projectId, threadId } = preflight(gateway, payload);
-  const files = await workspaceFiles(gateway.dataDir, chat.id);
-  const receipt = gateway.mainDb.getCommandReceipt(commandId);
+  const [files, paths] = await Promise.all([
+    workspaceFiles(gateway.dataDir, chat.id),
+    dataDirPaths(gateway.dataDir),
+  ]);
+  const receipt = getHandoffReceipt(gateway, commandId);
   if (receipt) return receipt.resultSeq;
   const validate = () => {
     const latest = preflight(gateway, payload);
@@ -111,10 +130,8 @@ export async function handoffChat(
       "INVALID_STATE",
       "Send a message in this chat before handing it off to Coordinator.",
     );
-  const text = (gateway.dataDir ? prompt.replaceAll(gateway.dataDir, "[data]") : prompt).replace(
-    /\/Users\/[^\s]+/gu,
-    "[local path]",
-  );
+  let text = prompt;
+  for (const path of paths) text = text.replaceAll(path, "[data]");
   const send = {
     type: "SendPrompt" as const,
     projectId,

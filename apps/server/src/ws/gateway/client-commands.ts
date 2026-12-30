@@ -3,7 +3,7 @@ import { assertSafeSegment, resolveProjectFolderOrRepository } from "../../git/w
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import { CommandQueueError, type ExecutedCommandResult } from "../../runtime/command-queue.js";
 import { hiddenThread, resolveActiveRemoteContext } from "./auth.js";
-import { handoffChat } from "./chat-handoff.js";
+import { getHandoffReceipt, handoffChat } from "./chat-handoff.js";
 import { updateClientSubscription } from "./client-index.js";
 import type { ClientSubscriptionState } from "./client-state.js";
 import type { GatewayState } from "./gateway-state.js";
@@ -59,7 +59,7 @@ export async function handleClientCommand(
 ): Promise<void> {
   try {
     if (payload.type === "HandoffChatToCoordinator") {
-      const receipt = gateway.mainDb.getCommandReceipt(commandId);
+      const receipt = getHandoffReceipt(gateway, commandId);
       if (receipt) {
         gateway.hooks.sendFrame(client.ws, {
           t: "command.ack",
