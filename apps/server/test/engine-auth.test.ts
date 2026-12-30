@@ -28,6 +28,7 @@ import { WebSocket } from "ws";
 import { EventSink } from "../src/db/event-sink.js";
 import { MainDb } from "../src/db/main-db.js";
 import { applyEventToState } from "../src/orchestrator/state-machine.js";
+import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { EngineAccountService } from "../src/runtime/engine-accounts.js";
 import { EngineAuthTracker, probeEngineAuth } from "../src/runtime/engine-auth.js";
@@ -67,7 +68,7 @@ if (e.TERM_LOG) {
 }
 if (args[0] === "usage") {
   if(e.FAIL) {console.error(e.TEST_PRIVATE); process.exit(2);}
-  console.log('{"usedPercent":17}'); process.exit(0);
+  console.log(e.USAGE_JSON || '{"usedPercent":17}'); process.exit(0);
 }
 if (e.MODE === "timeout") setInterval(() => {},1000);
 else if (args[0] === "acp" || args[0] === "agent" || e.MODE === "quota") {
@@ -287,16 +288,40 @@ it("未解決・未ログイン・Claude の session/new をプローブ経由�
   });
 });
 
-it.each(["success", "busy", "stale"])(
+async function switchToManagedProfile(service: AntigravityMcpProfileService) {
+  const config = join(dir, ".gemini", "config");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "mcp_config.json"), JSON.stringify({ mcpServers: {} }));
+  await service.request({ mode: "managed_profile", inheritedServerNames: [] });
+}
+
+it("Antigravity の起動待ちにプロファイルが切り替わったら usage を起動しない", async () => {
+  const { context, release } = fixture();
+  const antigravityMcp = new AntigravityMcpProfileService(dir, dir);
+  vi.spyOn(context.stagger, "waitTurn").mockImplementationOnce(async () => {
+    await switchToManagedProfile(antigravityMcp);
+    return 0;
+  });
+  await expect(
+    probeResolvedQuota("antigravity", { ...context, antigravityMcp }, () => false),
+  ).rejects.toThrow("Quota probe failed");
+  expect(antigravityMcp.generation).toBe(1);
+  expect(existsSync(join(dir, "args"))).toBe(false);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each(["success", "busy", "stale", "プロファイル切替"])(
   "Antigravity の CLI 即失敗後、ACP 専用の起動枠を待ってから再検証する (%s)",
   async (mode) => {
     const { context, release, assertCurrent } = fixture();
     env.FAIL = "1";
     env.MODE = "success";
+    const antigravityMcp = new AntigravityMcpProfileService(dir, dir);
     let busy = false;
     const sleep = vi.fn(async () => {
       await Promise.resolve();
       busy = mode === "busy";
+      if (mode === "プロファイル切替") await switchToManagedProfile(antigravityMcp);
       if (mode === "stale")
         assertCurrent.mockImplementationOnce(() => {
           throw new Error("generation changed");
@@ -308,11 +333,18 @@ it.each(["success", "busy", "stale"])(
       now: () => 0,
       sleep,
     });
-    const result = probeResolvedQuota("antigravity", { ...context, stagger: slots }, () => busy);
+    const result = probeResolvedQuota(
+      "antigravity",
+      { ...context, antigravityMcp, stagger: slots },
+      () => busy,
+    );
     if (mode === "success") await expect(result).resolves.toMatchObject({ ok: true });
     else await expect(result).rejects.toThrow("Quota probe failed");
     expect(sleep).toHaveBeenCalledExactlyOnceWith(250);
-    expect(assertCurrent).toHaveBeenCalledTimes(mode === "busy" ? 1 : 2);
+    if (mode === "プロファイル切替") expect(antigravityMcp.generation).toBe(1);
+    expect(assertCurrent).toHaveBeenCalledTimes(
+      mode === "busy" || mode === "プロファイル切替" ? 1 : 2,
+    );
     expect(assertCurrent).toHaveBeenCalledBefore(sleep);
     expect(release).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledAfter(sleep);
@@ -578,10 +610,81 @@ it("管理プロファイルで Antigravity ログインと認証確認の保存
   ]);
 });
 
-it("管理モードの使用量確認では既定プロファイルの agy usage を起動しない", async () => {
+it.each(["pools", "empty", "failure"])(
+  "実行中の Antigravity は usage の結果にかかわらず ACP を起動しない (%s)",
+  async (mode) => {
+    const { context, release } = fixture();
+    const group = { name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: 0.75 }] };
+    env.USAGE_JSON = JSON.stringify({
+      command: { data: { groups: mode === "pools" ? [group] : [] } },
+    });
+    if (mode === "failure") env.FAIL = "1";
+    const result = probeResolvedQuota("antigravity", context, () => true);
+    if (mode === "failure") await expect(result).rejects.toThrow("Quota probe failed");
+    else if (mode === "empty") await expect(result).resolves.toMatchObject({ ok: true, pools: [] });
+    else
+      await expect(result).resolves.toMatchObject({
+        quotaSource: "cli_usage",
+        pools: [{ label: "Gemini Models", meters: [{ usedPercent: 25 }] }],
+      });
+    expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))[0]).toEqual(["usage", "--json"]);
+    expect(release).toHaveBeenCalledOnce();
+  },
+);
+
+it("Antigravity の usage 実行中にプロファイルが切り替わったら ACP の起動枠を予約しない", async () => {
+  const { context, release } = fixture();
+  const log = join(dir, "args");
+  const antigravityMcp = {
+    probeDirectory: async () => undefined,
+    get generation() {
+      return existsSync(log) ? 1 : 0;
+    },
+  };
+  const waitTurn = vi.spyOn(context.stagger, "waitTurn");
+  env.USAGE_JSON = JSON.stringify({ command: { data: { groups: [] } } });
+  await expect(
+    probeResolvedQuota("antigravity", { ...context, antigravityMcp }, () => false),
+  ).resolves.toMatchObject({ ok: true, pools: [] });
+  expect(waitTurn).toHaveBeenCalledOnce();
+  expect(JSON.parse(readFileSync(log, "utf8"))[0]).toEqual(["usage", "--json"]);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it("実行中の Grok でも usage を起動する", async () => {
+  const { context } = fixture();
+  await expect(probeResolvedQuota("grok", context, () => true)).resolves.toMatchObject({
+    ok: true,
+    quotaSource: "cli_usage",
+  });
+  expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))[0]).toEqual(["usage", "--json"]);
+});
+
+it("起動待ちにアカウントが切り替わった場合は実行中の Grok でも usage を起動しない", async () => {
+  const { context, release } = fixture();
+  const accounts = new EngineAccountService(dir);
+  vi.spyOn(accounts, "generation").mockReturnValueOnce(0).mockReturnValue(1);
+  await expect(probeResolvedQuota("grok", { ...context, accounts }, () => true)).rejects.toThrow(
+    "Quota probe failed",
+  );
+  expect(existsSync(join(dir, "args"))).toBe(false);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each(["claude", "codex"] as const)("実行中の %s では新規 ACP を起動しない", async (engine) => {
+  const { context, release } = fixture();
+  await expect(probeResolvedQuota(engine, context, () => true)).rejects.toThrow(
+    "Quota probe failed",
+  );
+  expect(existsSync(join(dir, "args"))).toBe(false);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it("管理モードでも agy usage を先に試し、待機中の ACP フォールバックだけにプロファイルを渡す", async () => {
   const { context } = fixture();
   const profile = join(dir, "managed profile");
   env.MODE = "success";
+  env.USAGE_JSON = JSON.stringify({ command: { data: { groups: [] } } });
   await expect(
     probeResolvedQuota(
       "antigravity",
@@ -589,13 +692,20 @@ it("管理モードの使用量確認では既定プロファイルの agy usage
       () => false,
     ),
   ).resolves.toMatchObject({ ok: true, quotaSource: "unavailable" });
-  expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))[0]).toEqual([
-    "acp",
-    "--stdio",
-    "--process-per-session",
-    "--gemini-dir",
-    profile,
-    "--include-default-customizations=false",
+  const commands = readFileSync(join(dir, "args"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line)[0]);
+  expect(commands).toEqual([
+    ["usage", "--json"],
+    [
+      "acp",
+      "--stdio",
+      "--process-per-session",
+      "--gemini-dir",
+      profile,
+      "--include-default-customizations=false",
+    ],
   ]);
 });
 

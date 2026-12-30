@@ -101,6 +101,30 @@ describe("ACP quota & usage parsing", () => {
     expect(label).toBe("Google AI Ultra");
   });
 
+  it("管理プロファイルでも --gemini-dir を渡さずに agy usage --json を実行する", async () => {
+    const engine = "antigravity";
+    const command = process.execPath;
+    const usage = `
+      if (process.argv.slice(1).join(" ") !== "usage --json") process.exit(1);
+      const groups = [{name:"Gemini Models", buckets:[{window:"weekly", remaining_fraction:0.6}]}];
+      console.log(JSON.stringify({command:{data:{groups}}}));
+    `;
+    const result = await probeEngineQuota(engine, {
+      spec: {
+        engine,
+        command,
+        args: ["-e", "process.exit(1)", "--", "acp", "--gemini-dir", "managed"],
+      },
+      cli: { engine, command, args: ["-e", usage, "--"] },
+      shouldAbortFallback: () => true,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      quotaSource: "cli_usage",
+      pools: [{ label: "Gemini Models", meters: [{ window: "P7D", usedPercent: 40 }] }],
+    });
+  });
+
   it("parses agy usage --json output into model group pools with remaining_fraction converted to usedPercent", () => {
     const parsed = parseAgyUsageJson(
       JSON.stringify({

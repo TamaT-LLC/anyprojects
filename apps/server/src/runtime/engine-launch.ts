@@ -6,6 +6,7 @@ import {
   type EngineSpawnOptions,
   type EngineSpawnSpec,
   type EngineSpawnStagger,
+  isCliQuotaEngine,
   probeEngineQuota,
 } from "@anyprojects/acp-adapters";
 import type { EngineId } from "@anyprojects/contracts";
@@ -114,7 +115,7 @@ export interface ProbeContext {
   readonly antigravityMcp?: Pick<
     import("./antigravity-mcp-profile.js").AntigravityMcpProfileService,
     "probeDirectory"
-  >;
+  > & { readonly generation?: number };
   readonly resolver: EngineBinaryResolver;
   readonly stagger: EngineSpawnStagger;
   readonly cwd: string;
@@ -146,6 +147,11 @@ export async function probeResolvedQuota(
   const { resolver, cwd, stagger } = context;
   try {
     const revision = context.accounts?.generation(engine);
+    const antigravityRevision =
+      engine === "antigravity" ? context.antigravityMcp?.generation : undefined;
+    const profileChanged = () =>
+      revision !== context.accounts?.generation(engine) ||
+      (engine === "antigravity" && antigravityRevision !== context.antigravityMcp?.generation);
     const profileEnv = probeEnv(engine, context);
     if (await missingCodexProfile(engine, profileEnv)) throw new Error();
     const lease = await resolver.resolveForSession(engine, { cwd });
@@ -158,7 +164,8 @@ export async function probeResolvedQuota(
         await probeOptions(engine, context),
       );
       await stagger.waitTurn(engine);
-      if (revision !== context.accounts?.generation(engine) || isBusy()) throw new Error();
+      if (profileChanged()) throw new Error();
+      if (!isCliQuotaEngine(engine) && isBusy()) throw new Error();
       const result = await probeEngineQuota(engine, {
         cwd,
         spec: {
@@ -171,7 +178,7 @@ export async function probeResolvedQuota(
         },
         cli: { engine, command: acp.command, args: lease.commandArgs ?? [], env },
         assertCurrent: lease.assertCurrent,
-        shouldAbortFallback: isBusy,
+        shouldAbortFallback: () => isBusy() || profileChanged(),
         spawnStagger: stagger,
       });
       if (result.ok) return result;
