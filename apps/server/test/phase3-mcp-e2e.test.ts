@@ -57,6 +57,7 @@ import { createInterface } from "node:readline";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let activePromptId = null;
+let touchTarget;
 let reviewSession;
 let hasBridge = false;
 const approvals = [];
@@ -70,6 +71,10 @@ rl.on("line", (line) => {
       return;
     }
     const result = msg.result.outcome;
+    if (touchTarget && result.optionId === "allow_once") {
+      writeFileSync(touchTarget, "Chat");
+      touchTarget = undefined;
+    }
     writeFileSync("outcome-" + msg.id + ".txt", result.optionId ?? result.outcome);
     return;
   }
@@ -113,11 +118,22 @@ rl.on("line", (line) => {
     if (text.includes("REQUEST_FOLDER_WRITE")) {
       activePromptId = msg.id;
       writeFileSync("ready.txt", "ready");
+      if (text.includes("FINISH_AFTER_WRITE")) {
+        const finish = setInterval(() => {
+          if (!existsSync("finish.txt")) return;
+          clearInterval(finish);
+          send({jsonrpc:"2.0",id:msg.id,result:{stopReason:"end_turn"}});
+          activePromptId = null;
+        }, 20);
+      }
       let id = 904;
       const interval = setInterval(() => {
         const path = "request-" + id + ".txt";
         if (!existsSync(path)) return;
         const {kind, rawInput, cancelPrevious} = JSON.parse(readFileSync(path, "utf8"));
+        if (text.includes("FINISH_AFTER_WRITE")) {
+          touchTarget = rawInput.command.match(/^touch "([^"]+)"$/)?.[1];
+        }
         if (cancelPrevious) {
           send({jsonrpc:"2.0",method:"$/cancel_request",params:{requestId:904}});
         }
@@ -784,10 +800,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     }
   });
 
-  async function setupFolderPermission(
-    mode: "standard" | "auto_trusted" = "auto_trusted",
-    twice = false,
-  ) {
+  async function setupFolderProject(mode: "standard" | "auto_trusted") {
     const { server, dir, coordBridge } = await setupProject();
     const { commandQueue: queue, sessionManager } = server;
     const projectId = "proj-mcp";
@@ -828,30 +841,48 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       });
       return () => writeFileSync(join(rootPath, "release.txt"), "ok");
     };
-    // Chat 起動後に共有設定を切り替え、ターン途中の権限要求を再現する。
-    const workspace = join(dir, "data", "chats", threadId, "workspace");
-    await queue.enqueueClientCommand("chat", {
-      type: "StartChat",
-      projectId,
-      threadId,
-      userMessageId: randomUUID(),
-      text: twice ? "REQUEST_FOLDER_WRITE TWO_REQUESTS" : "REQUEST_FOLDER_WRITE",
-    });
-    await vi.waitFor(() => expect(existsSync(join(workspace, "ready.txt"))).toBe(true), {
-      timeout: 8000,
-    });
+    const workspaceFor = (id: string) => join(dir, "data", "chats", id, "workspace");
+    const workspace = workspaceFor(threadId);
+    const waitForReady = (chatId = threadId) =>
+      vi.waitFor(() => expect(existsSync(join(workspaceFor(chatId), "ready.txt"))).toBe(true), {
+        timeout: 8000,
+      });
+    const startWaitingWorker = async (id: string, repoId: string) => {
+      await queue.enqueueClientCommand("worker", {
+        type: "CreateThread",
+        projectId,
+        threadId: id,
+        repoId,
+        title: "Worker",
+        createWorktree: true,
+      });
+      await queue.enqueueClientCommand("start", {
+        type: "SendPrompt",
+        projectId,
+        threadId: id,
+        userMessageId: randomUUID(),
+        text: "STAY_RUNNING",
+      });
+      const turn = sessionManager["activeTurns"].get(id);
+      if (!turn) throw new Error("待機中のターンがありません");
+      expect(queue.getState().turns[turn.turnId]?.status).toBe("requested");
+      expect(locks.snapshot().get(rootPath)?.waitingThreadIds).toEqual([id]);
+      return turn;
+    };
     const request = ({
+      chatId = threadId,
       id = 904,
       kind = "execute",
       command = `touch "${rootPath}/edit.md"`,
       cancelPrevious = false,
     }: {
+      chatId?: string;
       id?: number;
       kind?: "execute" | "read" | "search";
       command?: string;
       cancelPrevious?: boolean;
     } = {}) => {
-      const path = join(workspace, `request-${id}.txt`);
+      const path = join(workspaceFor(chatId), `request-${id}.txt`);
       const rawInput = kind === "execute" ? { command } : { file_path: join(rootPath, "edit.md") };
       writeFileSync(`${path}.tmp`, JSON.stringify({ kind, rawInput, cancelPrevious }));
       renameSync(`${path}.tmp`, path);
@@ -881,6 +912,8 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
         decision: "approved",
       });
     return {
+      workspace,
+      mainDb: server.mainDb,
       queue,
       sessionManager,
       projectId,
@@ -891,6 +924,8 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       approve,
       share,
       startWriter,
+      startWaitingWorker,
+      waitForReady,
       request,
       outcome,
       cancellationCode: () => readFileSync(join(workspace, "error-904.txt"), "utf8"),
@@ -900,6 +935,111 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       locks,
     };
   }
+
+  async function setupFolderPermission(
+    mode: "standard" | "auto_trusted" = "auto_trusted",
+    twice = false,
+  ) {
+    const ctx = await setupFolderProject(mode);
+    // Chat 起動後に共有設定を切り替え、ターン途中の権限要求を再現する。
+    await ctx.queue.enqueueClientCommand("chat", {
+      type: "StartChat",
+      projectId: ctx.projectId,
+      threadId: ctx.threadId,
+      userMessageId: randomUUID(),
+      text: twice ? "REQUEST_FOLDER_WRITE TWO_REQUESTS" : "REQUEST_FOLDER_WRITE",
+    });
+    await ctx.waitForReady();
+    return ctx;
+  }
+
+  it.each([
+    ["claude", "auto_trusted"],
+    ["codex", "standard"],
+    ["antigravity", "auto_trusted"],
+    ["grok", "standard"],
+  ] as const)(
+    "共有済みフォルダで Worker が動作中でも Project Chat は会話を完了し、書き込みだけ待つ (%s, %s)",
+    async (engine, mode) => {
+      const ctx = await setupFolderProject(mode);
+      const { queue, projectId, threadId, repoId, rootPath, workspace, locks } = ctx;
+      await queue.enqueueClientCommand("primary", {
+        type: "SetPrimaryRepository",
+        projectId,
+        repoId,
+      });
+      await ctx.share(true);
+      const release = await ctx.startWriter();
+      const lock = () => locks.snapshot().get(rootPath);
+      const worker = lock()?.holderThreadId;
+      if (!worker) throw new Error("Worker がロックを取得していません");
+      await queue.enqueueClientCommand("chat", {
+        type: "StartChat",
+        engine,
+        projectId,
+        threadId,
+        turnId: "conversation",
+        userMessageId: randomUUID(),
+        text: "SHOW_FOLDER_CWD",
+      });
+      expect(queue.getState().threads[threadId]).toMatchObject({ role: "chat", repoId: null });
+      await vi.waitFor(
+        () => expect(queue.getState().turns.conversation?.status).toBe("completed"),
+        {
+          timeout: 5000,
+        },
+      );
+      expect(Object.values(queue.getState().messages)).toContainEqual(
+        expect.objectContaining({ threadId, role: "assistant", text: realpathSync(workspace) }),
+      );
+      expect(lock()).toMatchObject({ holderThreadId: worker, waitingThreadIds: [] });
+      expect(queue.getActiveTurnForThread(worker)).toBeDefined();
+
+      await queue.enqueueClientCommand("write", {
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: "write",
+        userMessageId: randomUUID(),
+        text: "REQUEST_FOLDER_WRITE FINISH_AFTER_WRITE",
+      });
+      await ctx.waitForReady();
+      ctx.request();
+      if (mode === "standard") await ctx.approve((await ctx.pending()).id);
+      await vi.waitFor(() => expect(lock()?.waitingThreadIds).toEqual([threadId]));
+      expect(lock()?.holderThreadId).toBe(worker);
+      expect(ctx.outcome()).toBeNull();
+      expect(existsSync(join(rootPath, "edit.md"))).toBe(false);
+      release();
+      await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"), { timeout: 5000 });
+      expect(readFileSync(join(rootPath, "edit.md"), "utf8")).toBe("Chat");
+      expect(lock()?.holderThreadId).toBe(threadId);
+      writeFileSync(join(workspace, "finish.txt"), "ok");
+      await vi.waitFor(() => {
+        expect(queue.getState().turns.write?.status).toBe("completed");
+        expect(lock()).toBeUndefined();
+      });
+    },
+  );
+
+  it("フォルダロック待ちの dispatch 前キャンセルを Outbox に記録する", async () => {
+    const { queue, projectId, repoId, locks, rootPath, startWaitingWorker, mainDb } =
+      await setupFolderProject("standard");
+    const threadId = "waiting-worker";
+    expect(locks.tryAcquire("holder", rootPath)).toBe(true);
+    try {
+      const turn = await startWaitingWorker(threadId, repoId);
+      await queue.enqueueClientCommand("cancel", { type: "CancelTurn", projectId, threadId });
+      await turn.completionPromise;
+      expect(
+        mainDb.reader
+          .prepare("SELECT status, last_error FROM outbox WHERE id = ?")
+          .get(turn.outboxId),
+      ).toEqual({ status: "abandoned", last_error: "turn_cancelled_before_dispatch" });
+    } finally {
+      locks.release("holder");
+    }
+  });
 
   it.each(["ResolvePermission", "BatchResolvePermissions", "ResolveDecision"] as const)(
     "%s は Worker の書き込み中にも承認を確定し、ACP への許可だけを直列化する",
@@ -948,12 +1088,13 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
       projectId,
       threadId: "owner",
       userMessageId: randomUUID(),
-      text: "STAY_RUNNING",
+      text: "REQUEST_FOLDER_WRITE",
     });
-    await vi.waitFor(
-      () => expect(queue.getActiveTurnForThread("owner")?.status).toBe("streaming"),
-      { timeout: 5000 },
-    );
+    await ctx.waitForReady("owner");
+    ctx.request({ chatId: "owner" });
+    await vi.waitFor(() => expect(locks.snapshot().get(rootPath)?.holderThreadId).toBe("owner"), {
+      timeout: 5000,
+    });
     await ctx.share(false);
     const free = await ctx.attach("extra");
     ctx.request({ command: `cp "${free}/x" "${rootPath}/y"` });
@@ -1260,7 +1401,7 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     ctx.locks.release("other-writer");
   });
 
-  it("起動待ちの Chat は、先行ターンが追加で承認を受けるフォルダを占有しない", async () => {
+  it("起動待ちの Worker は、先行ターンが追加で承認を受けるフォルダを占有しない", async () => {
     const ctx = await setupFolderPermission("standard", true);
     const { queue, projectId, threadId, rootPath, locks } = ctx;
     const extra = await ctx.attach("extra");
@@ -1269,20 +1410,12 @@ describe("Phase 3 Built-in UDS (0600) MCP Server & bridge-cli E2E", () => {
     await vi.waitFor(() => expect(ctx.outcome()).toBe("allow_once"));
     await ctx.share(true);
     await ctx.share(true, "extra");
-    await queue.enqueueClientCommand("start", {
-      type: "StartChat",
-      projectId,
-      threadId: "starting",
-      turnId: "start-turn",
-      userMessageId: randomUUID(),
-      text: "STAY_RUNNING",
-    });
-    expect(queue.getActiveTurnForThread("starting")?.status).toBe("requested");
+    const { turnId } = await ctx.startWaitingWorker("starting", "extra");
     ctx.request({ id: 905, command: `touch "${extra}/edit.md"` });
     await ctx.approve((await ctx.pending()).id);
     await vi.waitFor(() => expect(ctx.outcome(905)).toBe("allow_once"));
     await queue.enqueueClientCommand("cancel", { type: "CancelTurn", projectId, threadId });
-    await vi.waitFor(() => expect(locks.ownsAll("start-turn", [rootPath, extra])).toBe(true));
+    await vi.waitFor(() => expect(locks.ownsAll(turnId, [rootPath, extra])).toBe(true));
   });
 
   it.each([true, false])(

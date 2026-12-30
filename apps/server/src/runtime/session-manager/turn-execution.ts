@@ -72,14 +72,17 @@ export function startTurnExecution(
     completionPromise: null,
   };
 
-  // CancelTurn は ACP の停止より先に確定する。前の書き込み処理が終了するまで次のプロセスを開始しない。
+  // Worker は前の書き込み処理が終了してから起動する。専用領域で動く Chat は
+  // 共有フォルダを対象にしたツールの許可時にだけロックを取得する。
   const state = runtime.commandQueue.getState();
   const thread = state.threads[threadId];
-  const roots = thread
-    ? writableFolders(thread, runtime.commandQueue.getRepositoriesForProject(thread.projectId)).map(
-        (folder) => folder.rootPath,
-      )
-    : [];
+  const roots =
+    thread && thread.role !== "chat"
+      ? writableFolders(
+          thread,
+          runtime.commandQueue.getRepositoriesForProject(thread.projectId),
+        ).map((folder) => folder.rootPath)
+      : [];
   runtime.activeTurns.set(threadId, turnCtx);
   const current = runtime.sessions.get(threadId);
   if (current) {
@@ -144,6 +147,17 @@ async function runTurn(
   let coordinatorWorktreePath: string | null = null;
   let existingUntracked: readonly string[] = [];
 
+  const abandonBeforeDispatch = () => {
+    const thread = runtime.commandQueue.getState().threads[threadId];
+    const reason =
+      !thread || thread.status === "archived"
+        ? "thread_archived_before_dispatch"
+        : runtime.shuttingDown
+          ? "shutdown_before_dispatch"
+          : "turn_cancelled_before_dispatch";
+    runtime.safeUpdateOutboxStatus(outboxId, "abandoned", reason);
+  };
+
   const requeueDeferredInbox = async (): Promise<boolean> => {
     // TurnInterrupted は CommandQueue の配送索引を破棄する。中断後だけ状態本体を参照する。
     const delivered = turnCtx.cancelled
@@ -179,7 +193,9 @@ async function runTurn(
     const state = runtime.commandQueue.getState();
     const thread = state.threads[threadId];
     if (!thread) {
-      throw new Error(`Thread ${threadId} not found`);
+      runtime.safeDeleteJournalByTurn(turnId);
+      abandonBeforeDispatch();
+      return;
     }
     dispatchedEngine = thread.preferredEngine;
     if (thread.status === "archived" || turnCtx.cancelled || runtime.shuttingDown) {
@@ -209,7 +225,7 @@ async function runTurn(
         }
       }
       runtime.safeDeleteJournalByTurn(turnId);
-      runtime.safeUpdateOutboxStatus(outboxId, "abandoned", "thread_archived_before_dispatch");
+      abandonBeforeDispatch();
       return;
     }
 
@@ -453,7 +469,7 @@ async function runTurn(
       runtime.commandQueue.getState().turns[turnId]?.status !== "requested" ||
       runtime.commandQueue.getState().threads[threadId]?.status === "archived"
     ) {
-      runtime.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+      abandonBeforeDispatch();
       return;
     }
 
@@ -525,7 +541,7 @@ async function runTurn(
             },
           });
         }
-        runtime.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+        abandonBeforeDispatch();
         return;
       }
 
@@ -542,7 +558,7 @@ async function runTurn(
     }
 
     if (turnCtx.cancelled || runtime.shuttingDown) {
-      runtime.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+      abandonBeforeDispatch();
       return;
     }
 
@@ -585,7 +601,7 @@ async function runTurn(
     }
 
     if (turnCtx.cancelled || runtime.shuttingDown) {
-      runtime.safeUpdateOutboxStatus(outboxId, "abandoned", "cancelled_before_dispatch");
+      abandonBeforeDispatch();
       return;
     }
     // Transition Turn: requested -> dispatched
@@ -1024,7 +1040,10 @@ async function runTurn(
       runtime.commandQueue.getState().threads[threadId]?.status === "archived"
     ) {
       runtime.safeDeleteJournalByTurn(turnId);
-      runtime.safeUpdateOutboxStatus(outboxId, "done", null);
+      // セッション初期化中のキャンセルは ensureSession から例外で戻ることがある。
+      if (runtime.commandQueue.getState().turns[turnId]?.engineSessionId === null)
+        abandonBeforeDispatch();
+      else runtime.safeUpdateOutboxStatus(outboxId, "done", null);
       return;
     }
 
