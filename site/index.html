@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AnyProjects · 育ち・証明するローカル AI 開発チーム</title>
-<meta name="description" content="手元で契約中の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。Coordinator が並列実装を進め、4層検証ハーネスと異社AIクロス監査で確かめたコードを届けます。無料・MIT オープンソース。">
+<meta name="description" content="手元で契約中の Claude Code・Codex・Gemini・Grok を束ねるローカル開発基盤。Coordinator が並列実装を進め、既定の異社AIクロス監査と、リポジトリの検証ハーネス（最大4層）で確かめたコードを届けます。無料・MIT オープンソース。">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#090d14">
 <meta property="og:type" content="website">
@@ -67,7 +67,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">追加API従量課金 ¥0</span></p>
 <h1>ただAIを並べる<wbr>時代から、<br><span>育ち・証明する<wbr>開発チームへ。</span></h1>
 <p class="lead">手元で契約中の <b>Claude Code・Codex・Gemini・Grok</b> をそのまま束ねるローカル開発基盤。</p>
-<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、<b>4層検証ハーネス</b>と<b><span class="keep">異社AI</span>クロス監査</b>で確かめたコードを届けます。</p>
+<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、既定の<b><span class="keep">異社AI</span>クロス監査</b>と、リポジトリの<span class="keep"><b>検証ハーネス（最大4層）</b>で</span>確かめたコードを届けます。</p>
 <div class="cta">
 <a class="button primary" href="#download"><span>無料ダウンロード (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button" href="https://github.com/TamaT-LLC/anyprojects">GitHub で見る (MIT)</a>
@@ -136,8 +136,8 @@
 <ol class="steps"><li>依頼</li><li>並列実装</li><li>異社AI監査</li><li>自動差し戻し</li><li>合流</li></ol>
 </div>
 <div class="caption learn">
-<p>作業中に見つかった罠は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで差分だけが全AIに届きます。</p>
-<ol class="steps"><li>罠を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ差分同期</li></ol>
+<p>見つかった罠は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで<span class="keep">全AIへ</span>自動同期。発見事項<span class="keep">（Discoveries）は</span>必要なときだけ参照します。</p>
+<ol class="steps"><li>罠を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ自動同期</li></ol>
 </div>
 <div class="caption prove">
 <p>合流した差分は、リポジトリに導入した検証層（最大4層）を順に通ります。不具合があれば赤で止めて直し、すべて通ると緑になって戻ります。</p>
@@ -171,7 +171,7 @@
 </div>
 <div class="captions">
 <p class="caption" data-scene="ask">頼むのは <b>Coordinator</b> に1行だけ。実装も監査も差し戻しも裏で進み、その進行は入力欄の上の<b>細いバー1行</b>にまとまります。</p>
-<p class="caption" data-scene="learn">パネルが開くのは、必要なときだけ。見つけた罠はルールの提案として届き、<b>採用</b>すると Shared Context に残り、全AIの前提になります。</p>
+<p class="caption" data-scene="learn">パネルが開くのは、必要なときだけ。提案を<b>採用</b>すると次のターンで<span class="keep">全AIへ</span>自動同期され、<span class="keep">Discoveries は</span>必要なときだけ参照します。</p>
 <p class="caption" data-scene="verify">並ぶのは結果だけ。別の会社のAIによる監査と4層の検証に<b>合格したかどうか</b>が、ログを読まなくてもひと目でわかります。</p>
 <p class="caption" data-scene="approve">「要対応」に数字が付くのは、あなたの番になったときだけ。差分を見て<b>承認</b>すれば依頼は完了し、進行のバーも消えます。</p>
 </div>
@@ -242,7 +242,7 @@
 <div class="answers"><button type="button" data-decide="rule:accept">採用</button><button type="button" data-decide="rule:reject" data-tone="danger">却下</button></div>
 </div>
 <div class="outcome" aria-live="polite">
-<p data-when="rule:accept" hidden><b>採用しました。</b>次のターンで、4社のAIすべてに届きます。<button type="button" data-decide="rule:ask">もう一度試す</button></p>
+<p data-when="rule:accept" hidden><b>採用しました。</b>次のターンで<span class="keep">全AIへ</span>自動同期します。<button type="button" data-decide="rule:ask">もう一度試す</button></p>
 <p data-when="rule:reject" hidden><b>却下しました。</b>Shared Context は変わりません。<button type="button" data-decide="rule:ask">もう一度試す</button></p>
 </div>
 <dl class="notes">
@@ -361,7 +361,7 @@
 <div class="pair">
 <section class="card">
 <h3>記憶が育つ<small>Shared Context の自動キュレーション</small></h3>
-<p>プロジェクトの前提を、4階層の記憶で持ち続けます。Goal・Architecture・Decisions の変更は次のターンで全AIに差分同期。増えていく Discoveries は必要なときだけ読み出し、コンテキスト枠を圧迫しません。見つかった罠や設計判断は提案として届き、採用すれば同じミスの繰り返しを防げます。</p>
+<p>プロジェクトの前提を、4階層で記憶します。Goal・Architecture・Decisions の更新は次のターンで<span class="keep">全AIへ</span>自動同期（スナップショット／差分）。増えていく <span class="keep">Discoveries は</span>必要なときだけ参照し、コンテキスト枠を圧迫しません。見つかった罠や設計判断は提案として届き、採用すれば同じミスの繰り返しを防げます。</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">操作できるサンプル</p>
 <ul class="tiers">
@@ -388,7 +388,7 @@
 </div>
 </div>
 <div class="sync">
-<p aria-live="polite"><span data-say="wait">採用した変更は、次のターンで届きます。</span><span data-say="accept" hidden>採用しました。次のターンで全AIに差分を同期します。</span><span data-say="reject" hidden>却下しました。Shared Context は変わりません。</span></p>
+<p aria-live="polite"><span data-say="wait">採用した変更は、次のターンで自動同期します。</span><span data-say="accept" hidden>採用しました。次のターンで<span class="keep">全AIへ</span>自動同期します。</span><span data-say="reject" hidden>却下しました。Shared Context は変わりません。</span></p>
 <ul><li class="peer claude">Claude Code</li><li class="peer codex">Codex</li><li class="peer gemini">Gemini</li><li class="peer grok">Grok</li></ul>
 </div>
 </div>

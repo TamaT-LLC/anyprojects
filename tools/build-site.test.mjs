@@ -35,17 +35,19 @@ test("コミット済みのバンドルは site/src と three から作り直し
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
 });
 
-test("描画の予約は、描画の途中で頼まれても 1 つに保つ", async () => {
+/** 予約の番号が first から始まる環境で、描画の予約が常に 1 つまでであることを確かめる。 */
+async function keepsOneFrame(first) {
   const code = await bundleScene("site/src/stage.js");
   const { createLoop } = await import(`data:text/javascript,${encodeURIComponent(code)}`);
   const queue = new Map();
-  let id = 0;
   globalThis.requestAnimationFrame = (callback) => {
-    id += 1;
+    let id = first;
+    while (queue.has(id)) id += 1;
     queue.set(id, callback);
     return id;
   };
-  globalThis.cancelAnimationFrame = (key) => queue.delete(key);
+  // ブラウザは番号を数に直して受け取るため、null は 0 とみなされる。
+  globalThis.cancelAnimationFrame = (id) => queue.delete(Number(id));
   /** 予約された分だけを、同じ時刻でまとめて呼ぶ。 */
   const paint = (now = performance.now()) => {
     const callbacks = [...queue.values()];
@@ -93,10 +95,24 @@ test("描画の予約は、描画の途中で頼まれても 1 つに保つ", as
   loop.request();
   loop.halt();
   assert.equal(queue.size, 0);
+  // 予約がないときに止めても、ほかの場所の予約は取り消さない。
+  globalThis.requestAnimationFrame(() => {});
+  loop.halt();
+  assert.equal(queue.size, 1);
+  queue.clear();
+
+  // 止めたあとも、頼めばまた予約する。描けない状態なら予約しない。
+  loop.request();
+  assert.equal(queue.size, 1);
+  loop.halt();
   ready = false;
   loop.request();
   assert.equal(queue.size, 0);
-});
+}
+
+test("描画の予約は、描画の途中で頼まれても 1 つに保つ", () => keepsOneFrame(1));
+
+test("描画の予約は、番号が 0 の環境でも 1 つに保つ", () => keepsOneFrame(0));
 
 test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
   for (const page of landings) {

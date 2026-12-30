@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AnyProjects · A local AI dev team that learns and proves its work</title>
-<meta name="description" content="Run the Claude Code, Codex, Gemini and Grok plans you already have as one team. The Coordinator directs parallel work and delivers code checked by a 4-layer verification harness and a cross-vendor audit. Free and open source (MIT).">
+<meta name="description" content="Run the Claude Code, Codex, Gemini and Grok plans you already have as one team. The Coordinator directs parallel work and delivers code checked by a default cross-vendor audit and your repository’s verification harness (up to four layers). Free and open source (MIT).">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" content="#090d14">
 <meta property="og:type" content="website">
@@ -67,7 +67,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE&nbsp;· <span class="keep">$0 EXTRA API MARKUP</span></p>
 <h1>Beyond parallel agent tabs.<br><span>A team that learns and proves its work.</span></h1>
 <p class="lead">One local control plane for the <b>Claude Code, Codex, Gemini and Grok</b> plans you already pay for.</p>
-<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, then delivers code checked by the <b>4‑layer verification harness</b> and a <b>cross‑vendor audit</b>.</p>
+<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, then delivers code checked by a default <b>cross‑vendor audit</b> and your repository’s <b>verification harness (up to four layers)</b>.</p>
 <div class="cta">
 <a class="button primary" href="#download"><span>Download free (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button" href="https://github.com/TamaT-LLC/anyprojects">View on GitHub (MIT)</a>
@@ -136,8 +136,8 @@
 <ol class="steps"><li>Request</li><li>Parallel build</li><li>Cross-vendor audit</li><li>Auto send-back</li><li>Merge</li></ol>
 </div>
 <div class="caption learn">
-<p>Traps found during the work arrive as suggested rules. Accept one and it stays in <b>Shared Context</b>. On the next turn, every agent receives just the diff.</p>
-<ol class="steps"><li>Trap found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Diff synced to every agent</li></ol>
+<p>Newly found traps arrive as suggested rules. Accepted ones stay in <b>Shared Context</b> and auto‑sync to every agent on its next turn. Discoveries are read only when needed.</p>
+<ol class="steps"><li>Trap found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Auto-synced to every agent</li></ol>
 </div>
 <div class="caption prove">
 <p>A merged diff passes through the verification layers set up in your repository, up to four. Defects are stopped in red and repaired. Once it clears every layer, it comes back green.</p>
@@ -171,7 +171,7 @@
 </div>
 <div class="captions">
 <p class="caption" data-scene="ask">You give the <b>Coordinator</b> one line. Building, auditing and sending work back all run in the background, summed up in <b>one slim bar</b> above the input.</p>
-<p class="caption" data-scene="learn">The panel opens only when you need it. Traps found along the way arrive as suggested rules. <b>Accept</b> one, and it stays in Shared Context for every agent.</p>
+<p class="caption" data-scene="learn">The panel opens only when you need it. <b>Accept</b> a suggested rule, and it auto‑syncs to every agent on its next turn. Discoveries are read on demand.</p>
 <p class="caption" data-scene="verify">Only results show up here. One look tells you <b>whether it passed</b> the audit by another vendor’s agent and all four layers of checks, with no logs to read.</p>
 <p class="caption" data-scene="approve">Attention shows a number only when it’s your turn. Read the diff and <b>approve</b> it. The request is done, and the bar goes away.</p>
 </div>
@@ -242,7 +242,7 @@
 <div class="answers"><button type="button" data-decide="rule:accept">Accept</button><button type="button" data-decide="rule:reject" data-tone="danger">Reject</button></div>
 </div>
 <div class="outcome" aria-live="polite">
-<p data-when="rule:accept" hidden><b>Accepted.</b> It reaches all four vendors’ agents on their next turn. <button type="button" data-decide="rule:ask">Try again</button></p>
+<p data-when="rule:accept" hidden><b>Accepted.</b> It auto‑syncs to every agent on its next turn. <button type="button" data-decide="rule:ask">Try again</button></p>
 <p data-when="rule:reject" hidden><b>Rejected.</b> Shared Context stays as it is. <button type="button" data-decide="rule:ask">Try again</button></p>
 </div>
 <dl class="notes">
@@ -361,7 +361,7 @@
 <div class="pair">
 <section class="card">
 <h3>Memory that grows<small>Automatic Shared Context curation</small></h3>
-<p>Four tiers of memory keep your project’s ground rules. Changes to Goal, Architecture and Decisions sync to every agent on its next turn. The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Traps and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
+<p>Four tiers of memory keep your project’s ground rules. Updates to Goal, Architecture and Decisions auto‑sync to every agent on its next turn (snapshot or delta). The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Traps and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">Interactive sample</p>
 <ul class="tiers">
@@ -388,7 +388,7 @@
 </div>
 </div>
 <div class="sync">
-<p aria-live="polite"><span data-say="wait">Accepted changes arrive on the next turn.</span><span data-say="accept" hidden>Accepted. Every agent gets the change on its next turn.</span><span data-say="reject" hidden>Rejected. Shared Context stays as it is.</span></p>
+<p aria-live="polite"><span data-say="wait">Accepted changes auto‑sync on each agent’s next turn.</span><span data-say="accept" hidden>Accepted. It auto‑syncs to every agent on its next turn.</span><span data-say="reject" hidden>Rejected. Shared Context stays as it is.</span></p>
 <ul><li class="peer claude">Claude Code</li><li class="peer codex">Codex</li><li class="peer gemini">Gemini</li><li class="peer grok">Grok</li></ul>
 </div>
 </div>

@@ -30,15 +30,16 @@ export function follow(state, goal, stiffness, dt) {
  * @param {(dt: number) => boolean} draw
  */
 export function createLoop(ready, draw) {
-  let frame = 0;
+  // 予約の番号は 0 のこともあるため、予約がないことは null で表す。
+  let frame = null;
   let last = 0;
 
   function reserve() {
-    if (!frame && ready()) frame = requestAnimationFrame(tick);
+    if (frame === null && ready()) frame = requestAnimationFrame(tick);
   }
 
   function tick(now) {
-    frame = 0;
+    frame = null;
     // フレームの時刻は request を呼んだ時刻より前になることがある。
     const dt = clamp((now - last) / 1000, 0, 0.05);
     last = now;
@@ -47,12 +48,14 @@ export function createLoop(ready, draw) {
 
   return {
     request() {
-      if (!frame) last = performance.now();
+      if (frame === null) last = performance.now();
       reserve();
     },
     halt() {
-      cancelAnimationFrame(frame);
-      frame = 0;
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
     },
   };
 }
