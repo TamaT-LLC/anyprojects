@@ -74,7 +74,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE<span class="joint">&nbsp;· </span><span class="keep">$0 EXTRA API MARKUP</span></p>
 <h1>Beyond parallel agent tabs.<br><span>A team that learns and proves its work.</span></h1>
 <p class="lead">One local control plane for the <b>Claude Code, Codex, Gemini and Grok</b> plans you already pay for.</p>
-<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s traps and which agent suits which job, then delivers code checked by a default <b>cross‑vendor audit</b> and your repository’s <b>verification harness (up to four layers)</b>.</p>
+<p>You talk to <b>one Coordinator</b>. It <b>learns</b> your project’s rules and which agent suits which job, then delivers code checked by a default <b>cross‑vendor audit</b> and your repository’s <b>verification harness (up to four layers)</b>.</p>
 <div class="cta">
 <a class="button primary large" href="#download"><span>Download free (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button large" href="https://github.com/TamaT-LLC/anyprojects">View on GitHub (MIT)</a>
@@ -142,10 +142,10 @@
 </svg>
 <div class="label" data-label="request"><b>Request</b></div>
 <div class="label" data-label="coordinator" data-state="idle"><b>Coordinator</b><small data-is="idle">Your one contact</small><small data-is="pass">Passing diff delivered</small></div>
-<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">Building</small><small data-is="audit">Auditing Grok’s diff</small><small data-is="block">Sent back by Codex</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
-<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">Building</small><small data-is="audit">Auditing Claude’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
-<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">Building</small><small data-is="audit">Auditing Codex’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
-<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">Building</small><small data-is="audit">Auditing Gemini’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Trap found</small><small data-is="synced">Learning synced</small></div>
+<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">Building</small><small data-is="audit">Auditing Grok’s diff</small><small data-is="block">Sent back by Codex</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Insight found</small><small data-is="synced">Learning synced</small></div>
+<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">Building</small><small data-is="audit">Auditing Claude’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Insight found</small><small data-is="synced">Learning synced</small></div>
+<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">Building</small><small data-is="audit">Auditing Codex’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Insight found</small><small data-is="synced">Learning synced</small></div>
+<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">Building</small><small data-is="audit">Auditing Gemini’s diff</small><small data-is="fix">Fixing</small><small data-is="pass">Passed</small><small data-is="found">Insight found</small><small data-is="synced">Learning synced</small></div>
 <div class="label layer" data-label="depgraph" data-state="pass"><b>Depgraph</b><small data-is="block">Boundary breach blocked</small><small data-is="pass">Cleared</small></div>
 <div class="label layer" data-label="tla" data-state="pass"><b>TLA+</b><small data-is="block">Deadlock blocked</small><small data-is="pass">Cleared</small></div>
 <div class="label layer" data-label="lean" data-state="block"><b>Lean 4</b><small data-is="block">Proof gap blocked</small><small data-is="pass">Cleared</small></div>
@@ -164,8 +164,8 @@
 <ol class="steps"><li>Request</li><li>Parallel build</li><li>Cross-vendor audit</li><li>Auto send-back</li><li>Merge</li></ol>
 </div>
 <div class="caption learn">
-<p>Newly found traps arrive as suggested rules. Accepted ones stay in <b>Shared Context</b> and auto‑sync to every agent on its next turn. Discoveries are read only when needed.</p>
-<ol class="steps"><li>Trap found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Auto-synced to every agent</li></ol>
+<p>New insights and caveats arrive as suggested rules. Accepted ones stay in <b>Shared Context</b> and auto‑sync to every agent on its next turn. Discoveries are read only when needed.</p>
+<ol class="steps"><li>Insight found</li><li>Proposal accepted</li><li>Knowledge stored</li><li>Auto-synced to every agent</li></ol>
 </div>
 <div class="caption prove">
 <p>A merged diff passes through the verification layers set up in your repository, up to four. Defects are stopped in red and repaired. Once it clears every layer, it comes back green.</p>
@@ -354,7 +354,7 @@
 <dl>
 <div><dt>How it runs</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>Runs several CLIs in parallel and notifies your phone.</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You are the babysitter, hopping between 6 threads to relay reviews.</dd></div>
 <div><dt>Screen</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>You’re left switching between split terminals and thread views to keep watch.</dd></div>
-<div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Starts from zero every time. Traps and design rules from the last session are lost.</dd></div>
+<div><dt>Memory</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Starts from zero every time. Lessons and design rules from the last session are lost.</dd></div>
 <div><dt>Quality</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Can’t stop broken code that only passed unit tests: boundary breaches, conflicts, broken UI.</dd></div>
 <div><dt>Safety and continuity</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>Watching for conflicts between threads is still your job.</dd></div>
 </dl>
@@ -389,7 +389,7 @@
 <div class="pair">
 <section class="card">
 <h3>Memory that grows<small>Automatic Shared Context curation</small></h3>
-<p>Four tiers of memory keep your project’s ground rules. Updates to Goal, Architecture and Decisions auto‑sync to every agent on its next turn (snapshot or delta). The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Traps and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
+<p>Four tiers of memory keep your project’s ground rules. Updates to Goal, Architecture and Decisions auto‑sync to every agent on its next turn (snapshot or delta). The growing list of Discoveries is read only when needed, so it doesn’t crowd the context window. Caveats and design decisions arrive as proposals, and accepting them helps prevent repeat mistakes.</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">Interactive sample</p>
 <ul class="tiers">
@@ -617,7 +617,7 @@
 </details>
 <details>
 <summary>How is this different from other multi-agent GUIs, such as Worktree launchers?</summary>
-<p>Lining up agents is the same. What happens next is different. By default, the Coordinator has another vendor’s agent audit the work and handles the send-backs. It keeps the traps it finds in Shared Context, and checks well past unit tests with the verification layers in your repository (up to 4). What’s left for you is deciding the plan and adopting the result.</p>
+<p>Lining up agents is the same. What happens next is different. By default, the Coordinator has another vendor’s agent audit the work and handles the send-backs. It keeps lessons and design rules in Shared Context, and checks well past unit tests with the verification layers in your repository (up to 4). What’s left for you is deciding the plan and adopting the result.</p>
 </details>
 <details>
 <summary>Are my source code or credentials sent to an external server?</summary>

@@ -74,7 +74,7 @@
 <p class="kicker">LOCAL MULTI-AGENT CONTROL PLANE<span class="joint">&nbsp;· </span><span class="keep">追加API従量課金 ¥0</span></p>
 <h1>ただAIを並べる<wbr>時代から、<br><span>育ち・証明する<wbr>開発チームへ。</span></h1>
 <p class="lead">手元で契約中の <b>Claude Code・Codex・Gemini・Grok</b> をそのまま束ねるローカル開発基盤。</p>
-<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクトの罠と適材適所を<b>自動学習</b>し、既定の<b><span class="keep">異社AI</span>クロス監査</b>と、リポジトリの<span class="keep"><b>検証ハーネス（最大4層）</b>で</span>確かめたコードを届けます。</p>
+<p>あなたが話す窓口は <b>Coordinator 1人</b>だけ。使うほどプロジェクト固有のルールと適材適所を<b>自動学習</b>し、既定の<b><span class="keep">異社AI</span>クロス監査</b>と、リポジトリの<span class="keep"><b>検証ハーネス（最大4層）</b>で</span>確かめたコードを届けます。</p>
 <div class="cta">
 <a class="button primary large" href="#download"><span>無料ダウンロード (v0.6.1)</span><small><span data-for="macos">macOS</span> / <span data-for="windows">Windows</span> / <span data-for="linux">Linux</span></small></a>
 <a class="button large" href="https://github.com/TamaT-LLC/anyprojects">GitHub で見る (MIT)</a>
@@ -142,10 +142,10 @@
 </svg>
 <div class="label" data-label="request"><b>依頼</b></div>
 <div class="label" data-label="coordinator" data-state="idle"><b>Coordinator</b><small data-is="idle">あなたの窓口</small><small data-is="pass">合格した差分が到着</small></div>
-<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">実装中</small><small data-is="audit">Grok の差分を監査</small><small data-is="block">Codex が差し戻し</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">実装中</small><small data-is="audit">Claude の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">実装中</small><small data-is="audit">Codex の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">実装中</small><small data-is="audit">Gemini の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">罠を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">実装中</small><small data-is="audit">Grok の差分を監査</small><small data-is="block">Codex が差し戻し</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">実装中</small><small data-is="audit">Claude の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">実装中</small><small data-is="audit">Codex の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">実装中</small><small data-is="audit">Gemini の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
 <div class="label layer" data-label="depgraph" data-state="pass"><b>Depgraph</b><small data-is="block">境界違反を遮断</small><small data-is="pass">通過</small></div>
 <div class="label layer" data-label="tla" data-state="pass"><b>TLA+</b><small data-is="block">デッドロックを遮断</small><small data-is="pass">通過</small></div>
 <div class="label layer" data-label="lean" data-state="block"><b>Lean 4</b><small data-is="block">証明の穴を遮断</small><small data-is="pass">通過</small></div>
@@ -164,8 +164,8 @@
 <ol class="steps"><li>依頼</li><li>並列実装</li><li>異社AI監査</li><li>自動差し戻し</li><li>合流</li></ol>
 </div>
 <div class="caption learn">
-<p>見つかった罠は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで<span class="keep">全AIへ</span>自動同期。発見事項<span class="keep">（Discoveries）は</span>必要なときだけ参照します。</p>
-<ol class="steps"><li>罠を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ自動同期</li></ol>
+<p>実装中に得た知見や注意点は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで<span class="keep">全AIへ</span>自動同期。発見事項<span class="keep">（Discoveries）は</span>必要なときだけ参照します。</p>
+<ol class="steps"><li>注意点を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ自動同期</li></ol>
 </div>
 <div class="caption prove">
 <p>合流した差分は、リポジトリに導入した検証層（最大4層）を順に通ります。不具合があれば赤で止めて直し、すべて通ると緑になって戻ります。</p>
@@ -354,7 +354,7 @@
 <dl>
 <div><dt>進め方</dt><dd><svg class="mark" aria-hidden="true"><use href="#i-yes"/></svg>複数CLIの並列実行とスマホ通知までは可能。</dd><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>6つのスレッドを往復してレビューを中継する子守役は、人間。</dd></div>
 <div><dt>画面</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>分割ターミナルや複数スレッドの画面を行き来して見張る複雑さが、人間に残る。</dd></div>
-<div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>毎回ゼロから忘れる。前のセッションの罠や設計ルールを学習しない。</dd></div>
+<div><dt>記憶</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>毎回ゼロからやり直し。前のセッションの知見や設計ルールを引き継げない。</dd></div>
 <div><dt>品質</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>単体テストだけ通した壊れたコード（境界違反・競合・UI崩れ）を止められない。</dd></div>
 <div><dt>安全と継続</dt><dd><svg class="mark no" aria-hidden="true"><use href="#i-no"/></svg>スレッドどうしの競合も、人間が警戒し続ける。</dd></div>
 </dl>
@@ -389,7 +389,7 @@
 <div class="pair">
 <section class="card">
 <h3>記憶が育つ<small>Shared Context の自動キュレーション</small></h3>
-<p>プロジェクトの前提を、4階層で記憶します。Goal・Architecture・Decisions の更新は次のターンで<span class="keep">全AIへ</span>自動同期（スナップショット／差分）。増えていく <span class="keep">Discoveries は</span>必要なときだけ参照し、コンテキスト枠を圧迫しません。見つかった罠や設計判断は提案として届き、採用すれば同じミスの繰り返しを防げます。</p>
+<p>プロジェクトの前提を、4階層で記憶します。Goal・Architecture・Decisions の更新は次のターンで<span class="keep">全AIへ</span>自動同期（スナップショット／差分）。増えていく <span class="keep">Discoveries は</span>必要なときだけ参照し、コンテキスト枠を圧迫しません。作業中に見つけた注意点や設計判断は提案として届き、採用すれば同じミスの繰り返しを防げます。</p>
 <div class="demo memory" data-demo="memory">
 <p class="sample">操作できるサンプル</p>
 <ul class="tiers">
@@ -617,7 +617,7 @@
 </details>
 <details>
 <summary>他のマルチエージェントGUI（Worktree ランチャー等）と何が違いますか？</summary>
-<p>AIを並べるところまでは同じで、違うのはその後です。Coordinator が既定で別の会社のAIに監査を任せて差し戻しまで進め、見つかった罠を Shared Context に残し、リポジトリの検証層（最大4層）で単体テストの先まで確かめます。あなたに残るのは、計画を決めることと、最後に採用することです。</p>
+<p>AIを並べるところまでは同じで、違うのはその後です。Coordinator が既定で別の会社のAIに監査を任せて差し戻しまで進め、得た知見や設計ルールを Shared Context に残し、リポジトリの検証層（最大4層）で単体テストの先まで確かめます。あなたに残るのは、計画を決めることと、最後に採用することです。</p>
 </details>
 <details>
 <summary>ソースコードや認証情報は外部サーバーに送信されませんか？</summary>
