@@ -32,7 +32,6 @@
 }
 body {
   margin: 0;
-  background: radial-gradient(ellipse 48rem 34rem at 68% 22rem, #14294a, transparent) no-repeat;
   overflow-wrap: anywhere;
   /* 小さい仮名と「ー」を行の先頭に置かない。 */
   line-break: strict;
@@ -75,18 +74,40 @@ h4 {
   text-wrap: balance;
 }
 h1 {
-  margin-block: 0.45em 0.6em;
-  font-size: clamp(2.15rem, 9.2vw, 3.6rem);
-  font-weight: 750;
-  line-height: 1.2;
-  letter-spacing: -0.045em;
-  /* 1 行目は過ぎた時代、2 行目は今。色ではなく明るさで差をつける。 */
-  color: #8496af;
+  --big: 1.94em;
+  --measure: 9em;
+  margin-block: 0.6em;
+  font-size: clamp(1.1rem, 6.3vw, 2.9rem);
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.03em;
+  color: #dfe8f5;
 }
+/* 1 行目は過ぎた時代、2 行目は今。文字の大きさで差をつける。 */
 h1 span {
   display: block;
-  color: var(--strong);
+  width: fit-content;
+  max-width: var(--measure);
+  margin-top: 0.12em;
+  background: linear-gradient(100deg, #fff 12%, #dff3ff 48%, #8fd8ff 92%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-size: var(--big);
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.045em;
   text-wrap: balance;
+}
+/* 2 行目は文字色が透明なので、選択したときに黒くならないようにする。 */
+:is(h1, h1 span)::selection {
+  background: #3f8cff80;
+  color: #fff;
+}
+h1:lang(en) {
+  --big: 1.62em;
+  --measure: 11em;
+  font-size: clamp(1.1rem, 6vw, 2.6rem);
 }
 h2 {
   font-size: clamp(1.62rem, 6.4vw, 2.6rem);
@@ -108,7 +129,7 @@ h3 small {
   word-break: keep-all;
   font-feature-settings: "palt";
 }
-:lang(en) :is(h1, h2) {
+:lang(en) h2 {
   letter-spacing: -0.033em;
 }
 .keep {
@@ -317,35 +338,109 @@ header {
   height: 1.25rem;
 }
 
-/* ヒーロー */
+/* ヒーロー。立体図の canvas をこの節の全面に敷き、文字と操作をその上に置く。 */
 .hero {
-  padding-block: 1.6rem 4.5rem;
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  padding: 1.5rem max(1.25rem, 50% - 39rem) 3rem;
+  background:
+    radial-gradient(ellipse 90% 24rem at 50% 58%, #1b4379b3, transparent 75%),
+    radial-gradient(ellipse 60% 18rem at 90% 40%, #4a45a34d, transparent 75%),
+    linear-gradient(#0b1322, #080c15 60%, var(--night));
+}
+.hero-copy {
+  position: relative;
+  z-index: 1;
+}
+/* 文字の背後だけを暗くし、立体図が重なっても読めるようにする。 */
+.hero-copy::before {
+  content: "";
+  position: absolute;
+  inset: -1.5rem -1.25rem -2rem;
+  z-index: -1;
+  background: linear-gradient(#080d18cc, #080d18e0 calc(100% - 5rem), transparent);
+  pointer-events: none;
+}
+.hero-copy > p {
+  font-size: 0.95rem;
+  line-height: 1.72;
 }
 .kicker {
-  color: #79cfff;
-  font: 600 0.74rem / 1.6 var(--mono);
-  letter-spacing: 0.08em;
+  position: relative;
+  width: fit-content;
+  padding: 0.28rem 0.85rem 0.28rem 1.75rem;
+  border: 1px solid #7fcfff47;
+  border-radius: 1.1rem;
+  background: linear-gradient(#1a2c4899, #0c162799);
+  box-shadow:
+    inset 0 1px #d9f0ff1f,
+    0 0 1.6rem #38bdf81f;
+  color: #a9e0ff;
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.hero-copy > .kicker {
+  font-size: clamp(0.62rem, 2.72vw, 0.72rem);
+  line-height: 1.6;
+}
+.kicker::before {
+  content: "";
+  position: absolute;
+  left: 0.8rem;
+  top: 0.64rem;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pass);
+  box-shadow: 0 0 0.6rem var(--pass);
 }
 .lead {
-  margin-bottom: 0.65em;
+  margin-bottom: 0.6em;
   color: #dbe5f3;
-  font-size: 1.08rem;
 }
 .cta {
   display: flex;
-  flex-wrap: wrap;
   gap: 0.6rem;
-  margin-top: 1.7rem;
+  margin-top: 1.4rem;
 }
-.cta .button {
-  flex: 1 1 auto;
-  min-height: 3.5rem;
-  padding-inline: 0.75rem;
+.button.large {
+  flex: 1 1 0;
+  min-height: 3.4rem;
+  padding-inline: 0.4rem;
+  border-color: #a9ccff52;
+  border-radius: 12px;
+  background: linear-gradient(#22324dd9, #111b2dd9);
+  font-size: 0.86rem;
+  box-shadow:
+    inset 0 1px #ffffff1f,
+    0 0.6rem 1.6rem #0006;
+}
+.button.large:hover {
+  border-color: #b9dcffa6;
+  background: linear-gradient(#2c4062cc, #18253ccc);
+}
+.button.large.primary {
+  flex-grow: 1.8;
+  border-color: #d8f3ff;
+  background: linear-gradient(#d4f2ff, #8ed8ff 60%, #6fc9fb);
+  box-shadow:
+    inset 0 1px white,
+    0 0 0 1px #38bdf833,
+    0 0.5rem 2.2rem #38bdf85c;
+}
+.button.large.primary:hover {
+  background: linear-gradient(white, #b5e6ff 60%, #93d9ff);
+  box-shadow:
+    inset 0 1px white,
+    0 0 0 1px #38bdf866,
+    0 0.5rem 2.8rem #38bdf88c;
 }
 .cta small {
   font-size: 0.76rem;
   line-height: 1.3;
-  color: #27506a;
+  color: #0f3247;
 }
 [data-os="macos"] .cta [data-for="macos"],
 [data-os="windows"] .cta [data-for="windows"],
@@ -356,10 +451,13 @@ header {
   text-underline-offset: 0.2em;
 }
 .points {
-  display: grid;
-  gap: 0.2rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 1.4rem;
+  position: relative;
+  z-index: 1;
   margin-top: 1.8rem;
-  font-size: 0.88rem;
+  font-size: 0.84rem;
 }
 .points li {
   display: flex;
@@ -382,14 +480,9 @@ header {
   opacity: 0;
   pointer-events: none;
 }
-/* 依頼のラベルが、すぐ上のボタンの説明に見えないように離す。 */
-.overview {
-  margin-top: 0.8rem;
-}
 .stage {
   position: relative;
   container-type: size;
-  height: min(118vw, 34rem);
   margin-inline: -1.25rem;
   overflow: hidden;
   -webkit-user-select: none;
@@ -402,10 +495,12 @@ header {
   width: 100%;
   height: 100%;
 }
+/* 静止画を見せているあいだは操作を受けない。 */
 .stage canvas {
   opacity: 0;
   cursor: grab;
   touch-action: pan-y pinch-zoom;
+  pointer-events: none;
 }
 .stage canvas:active {
   cursor: grabbing;
@@ -417,53 +512,148 @@ header {
     linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
   mask-composite: intersect;
 }
+.frame .still {
+  overflow: visible;
+  mask-image: none;
+  stroke-width: 1.1;
+}
 .stage[data-live] canvas {
   opacity: 1;
+  pointer-events: auto;
 }
 .stage[data-live] .still {
   opacity: 0;
 }
-/* 3D と同じ画角の枠。静止画のときは、この枠に対する割合でラベルを置く。 */
-.frame {
-  position: absolute;
-  inset: 0;
-  width: min(100cqw, 90cqh);
-  height: min(100cqh, 111.12cqw);
-  margin: auto;
+/* ヒーローでは canvas を節の全面に広げ、主役とラベルは .frame の中に収める。 */
+.overview,
+.overview .stage {
+  position: static;
 }
-.stage[data-live] .frame {
-  width: auto;
-  height: auto;
-  margin: 0;
+.overview .stage {
+  container-type: normal;
+  overflow: visible;
+}
+.overview .stage canvas {
+  mask-image: linear-gradient(#000 calc(100% - 9rem), transparent);
+}
+/* 静止画のときは、図と同じ縮尺（--u が図の 1 目盛り）でラベルを置く。 */
+.frame {
+  position: relative;
+  z-index: 1;
+  container-type: size;
+  height: min(116vw, 36rem);
+  pointer-events: none;
 }
 .label {
+  --mute: #b8c6da;
+  --tone: var(--tint, var(--ice));
+  --u: min(100cqw / 790, 100cqh / 660);
   position: absolute;
+  left: calc(50% + var(--x, 0) * var(--u));
+  top: calc(50% + var(--y, 0) * var(--u));
   z-index: 1;
+  padding: 0.28rem 0.7rem 0.3rem 1.3rem;
+  border: 1px solid color-mix(in srgb, var(--tone) 42%, transparent);
+  border-radius: 9px;
+  background: linear-gradient(#17243cdb, #0a1120e0);
+  box-shadow:
+    inset 0 1px #ffffff24,
+    0 0.4rem 1.1rem #0009,
+    0 0 1.1rem color-mix(in srgb, var(--tone) 16%, transparent);
   color: var(--mute);
-  font-size: 0.74rem;
-  line-height: 1.35;
-  text-align: center;
-  text-shadow:
-    0 0 6px var(--night),
-    0 0 2px var(--night);
+  font-size: 0.7rem;
+  line-height: 1.38;
   white-space: nowrap;
-  pointer-events: none;
-  translate: -50% 0;
+  opacity: var(--shown, 1);
+  translate: var(--side, -50%) var(--rise, 0);
+}
+/* 状態を示す光。 */
+.label::before {
+  content: "";
+  position: absolute;
+  left: 0.55rem;
+  top: 0.68rem;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 0.5rem var(--tone);
+}
+.label[data-state="block"] {
+  --tone: var(--alarm);
+}
+.label[data-state="pass"] {
+  --tone: var(--pass);
+}
+/* 静止画でのラベルの位置。図の中心から測る。 */
+[data-label="request"] {
+  --x: -16;
+  --y: -324;
+  --side: -100%;
+}
+[data-label="gemini"] {
+  --x: -245;
+  --y: -136;
+  --rise: -100%;
+}
+[data-label="grok"],
+[data-label="coordinator"] {
+  --x: 168;
+  --y: -150;
+  --rise: -100%;
+}
+/* 右上の 2 つは縦に積む。 */
+[data-label="coordinator"] {
+  margin-top: -3.1rem;
+}
+[data-label="codex"] {
+  --x: -203;
+  --y: 88;
+}
+[data-label="claude"] {
+  --x: 268;
+  --y: 60;
+}
+[data-label="memory"] {
+  --x: -100;
+  --y: 244;
+  --side: -100%;
+  --rise: -50%;
+}
+.layer {
+  --side: 0;
+  --rise: -50%;
+}
+[data-label="depgraph"] {
+  --x: 230;
+  --y: -12;
+}
+[data-label="tla"] {
+  --x: 196;
+  --y: 65;
+}
+[data-label="lean"] {
+  --x: 163;
+  --y: 141;
+}
+[data-label="bombadil"] {
+  --x: 132;
+  --y: 217;
 }
 .stage[data-live] .label {
-  left: 0;
-  top: 0;
+  inset: 0 auto auto 0;
+  margin: 0;
   translate: none;
 }
 .label[data-away] {
-  opacity: 0;
+  --shown: 0;
 }
 .label b,
 .label small {
   display: block;
 }
 .label b {
-  font-size: 0.8rem;
+  font-size: 0.76rem;
 }
 .alias {
   color: var(--mute);
@@ -498,76 +688,48 @@ header {
 .label[data-state="synced"] [data-is="synced"] {
   display: block;
 }
-.label[data-label="request"] {
-  left: 55%;
-  top: 1%;
-}
-.label[data-label="coordinator"] {
-  left: 74%;
-  top: 14%;
-}
-.label[data-label="claude"] {
-  left: 81%;
-  top: 64%;
-}
-.label[data-label="codex"] {
-  left: 34%;
-  top: 70%;
-}
-.label[data-label="gemini"] {
-  left: 20%;
-  top: 34%;
-}
-.label[data-label="grok"] {
-  left: 64%;
-  top: 31%;
-}
-.label[data-label="depgraph"] {
-  left: 82%;
-  top: 62%;
-}
-.label[data-label="tla"] {
-  left: 78%;
-  top: 70%;
-}
-.label[data-label="lean"] {
-  left: 75%;
-  top: 78%;
-}
-.label[data-label="bombadil"] {
-  left: 72%;
-  top: 86%;
-}
-.label[data-label="memory"] {
-  left: 25%;
-  top: 88%;
-}
 /* 狭い画面では長い製品名を 2 行に分け、隣の名前と重ならないようにする。 */
 @container (width < 480px) {
   .alias {
     display: block;
   }
-  .label[data-label="gemini"] {
-    top: 30%;
+  .label {
+    padding: 0.2rem 0.5rem 0.22rem 1.05rem;
+    font-size: 0.64rem;
   }
-  .label[data-label="depgraph"] {
-    top: 60%;
+  .label b {
+    font-size: 0.7rem;
   }
-  .label[data-label="tla"] {
-    top: 69%;
-  }
-  .label[data-label="bombadil"] {
-    top: 87%;
+  .label::before {
+    left: 0.4rem;
+    top: 0.56rem;
   }
 }
-@container (width < 380px) {
-  .label,
-  .label b {
-    font-size: 0.68rem;
+/* 静止画の幅に対して名前が大きくなるため、外側の名前は枠の端にそろえる。 */
+@container (width < 600px) {
+  [data-label="request"] {
+    --y: -350;
+  }
+  :is([data-label="gemini"], [data-label="memory"]) {
+    left: 0.4rem;
+    --side: 0;
+  }
+  :is([data-label="claude"], [data-label="depgraph"], [data-label="lean"]) {
+    right: 0.4rem;
+    left: auto;
+    --side: 0;
+  }
+  [data-label="tla"] {
+    --x: -196;
+    --side: -100%;
+  }
+  [data-label="bombadil"] {
+    --x: -132;
+    --side: -100%;
   }
 }
 #mode-team:checked ~ .stage .layer,
-#mode-learn:checked ~ .stage :is(.layer, [data-label="request"]),
+#mode-learn:checked ~ .stage :is(.layer, [data-label="request"], [data-label="coordinator"]),
 #mode-prove:checked
   ~ .stage
   :is([data-label="memory"], [data-label="request"], [data-label="coordinator"]),
@@ -576,34 +738,16 @@ header {
   :is([data-label="claude"], [data-label="codex"], [data-label="gemini"], [data-label="grok"]):not(
     [data-state="fix"]
   ) {
-  opacity: 0;
+  --shown: 0;
+}
+/* 静止画の学習モードでは、チームモードの状態を文字にも色にも出さない。 */
+#mode-learn:checked ~ .stage:not([data-live]) .label {
+  --tone: var(--tint, var(--ice));
 }
 #mode-learn:checked ~ .stage:not([data-live]) .label small[data-is] {
   display: none;
 }
 
-/* 静止画 */
-.still .claude {
-  stroke: var(--claude);
-  color: var(--claude);
-}
-.still .codex {
-  stroke: var(--codex);
-  color: var(--codex);
-}
-.still .gemini {
-  stroke: var(--gemini);
-  color: var(--gemini);
-}
-.still .grok {
-  stroke: var(--grok);
-  color: var(--grok);
-}
-.s-request,
-.s-roots {
-  stroke: var(--memory);
-  opacity: 0.45;
-}
 .s-sky {
   fill: #38bdf873;
   stroke: var(--sky);
@@ -616,65 +760,205 @@ header {
   fill: #eaf6ff;
   stroke: #eaf6ff;
 }
-.s-ring {
-  stroke: #7d9cc4;
+/* 静止画。検証モードでは上の塊を持ち上げ、板の間隔を広げた分解図にする。 */
+.s-floor {
+  stroke: url("#s-fade");
+}
+/* 目盛り。輪の線を太くし、間を空けて刻む。 */
+.s-tick,
+.s-notch {
+  stroke-width: 7;
+  stroke-linecap: butt;
+  stroke-dasharray: 0.5 1.5;
+}
+.s-pool {
+  stroke: #8fdcff80;
+}
+.s-reticle {
+  stroke: #7fcfff33;
+}
+/* 光のにじみを塗る円には、輪郭を描かない。 */
+:is(.s-pool, .s-reticle) > :first-child,
+.s-mark > circle {
+  stroke: none;
+}
+.s-arc {
+  stroke: #7fcfff59;
+  stroke-width: 3;
+  stroke-dasharray: 17 8;
+}
+.s-deck {
+  stroke: #7fb8ff33;
+}
+.s-side {
+  fill: #0a1424;
+  stroke: #6f9bd080;
+}
+.s-top {
+  fill: #1c2c48;
+  stroke: #a9ccffa6;
+}
+.s-notch {
+  stroke: #9fdcffb3;
+  stroke-width: 11;
+  stroke-dasharray: 1 5 1 5 1 5 1 29;
+}
+.s-roots {
+  stroke: var(--memory);
   opacity: 0.4;
 }
-.s-audit {
-  stroke: var(--alarm);
-  stroke-width: 4;
+.s-a {
+  fill: #123f63;
 }
-.s-plates path {
-  fill: #8fdcff1f;
+.s-b {
+  fill: #2b86b8;
+}
+.s-crystal > path {
+  stroke: #c9f1ff;
+  stroke-width: 0.7;
+}
+.s-plates {
   stroke: var(--memory);
 }
-.s-plates .s-patch {
-  fill: #ff5a6e80;
+.s-plates > g > :first-child {
+  fill: #123a5a66;
+}
+.s-art {
+  opacity: 0.55;
+}
+.s-patch {
+  fill: #ff5a6eb3;
   stroke: var(--block);
 }
-.s-crystal path {
-  fill: #2a7db0a6;
-  stroke: var(--memory);
+.s-request {
+  stroke: #dff4ff;
+  stroke-width: 3;
+  opacity: 0.6;
 }
-.node rect {
-  fill: #0b1422;
-  stroke: currentColor;
-  stroke-width: 2;
+.s-rim {
+  stroke: url("#s-metal");
+  stroke-width: 11;
 }
-.node .ghost {
-  stroke: currentColor;
-  opacity: 0.45;
+.s-shine {
+  stroke: #a9dcff;
+  stroke-width: 4;
+  stroke-linecap: butt;
+  stroke-dasharray: 1.4 4;
+  opacity: 0.6;
 }
-.node .ink {
-  stroke: #5b7090;
+.s-mark .s-sky {
+  fill: #0c3a63;
+  stroke: #9fe4ff;
+}
+.s-mark .s-indigo {
+  fill: #22256b;
+  stroke: #c2c8ff;
+}
+.s-mark .s-sky .s-face {
+  fill: url("#s-ice");
+}
+.s-mark .s-indigo .s-face {
+  fill: url("#s-violet");
+}
+.s-heart {
+  fill: #f4fbff;
+  stroke: #fff;
+}
+.s-rays path {
+  fill: var(--tint);
+  stroke: none;
+  opacity: 0.1;
+}
+.s-arcs path {
+  stroke: var(--tint);
   stroke-width: 3.4;
 }
-.node .code {
+.s-node {
+  color: var(--tint);
+}
+.s-body {
+  fill: #0a1220;
+  stroke: #8fb0d8;
+}
+.s-case {
+  fill: #101b2e;
+  stroke: #a9ccff;
+}
+.s-screen {
+  fill: #080f1c;
   stroke: currentColor;
-  stroke-width: 3.4;
 }
-#mode-team:checked ~ .stage :is(.s-plates, .s-crystal, .s-roots) {
-  opacity: 0.4;
+.s-lamp {
+  stroke: currentColor;
+  stroke-width: 4.5;
 }
-#mode-team:not(:checked) ~ .stage .s-audit,
+.s-ink {
+  stroke: #6d86aa;
+  stroke-width: 3.6;
+}
+.s-code {
+  stroke: currentColor;
+  stroke-width: 3.6;
+}
+.s-sheet {
+  fill: #0c1a2ecc;
+  stroke: currentColor;
+}
+.s-add {
+  stroke: var(--pass);
+  stroke-width: 3;
+}
+.s-del {
+  stroke: var(--block);
+  stroke-width: 3;
+}
 #mode-team:checked ~ .stage .s-patch {
   opacity: 0;
 }
-#mode-team:checked ~ .stage .s-node.claude {
-  color: var(--alarm);
+#mode-team:checked ~ .stage .s-node.claude,
+#mode-team:checked ~ .stage .s-arcs .claude {
+  --tint: var(--alarm);
 }
-#mode-learn:checked ~ .stage :is(.s-plates, .s-mark) {
-  opacity: 0.25;
+#mode-learn:checked ~ .stage :is(.s-mark, .s-rays, .s-arcs) {
+  opacity: 0.35;
+}
+/* 検証モードでは軌道を持ち上げるため、そこへ届かない光の筋は隠す。 */
+#mode-learn:checked ~ .stage .s-plates,
+#mode-prove:checked ~ .stage .s-roots {
+  opacity: 0;
 }
 #mode-learn:checked ~ .stage .s-roots {
   opacity: 1;
 }
-#mode-prove:checked ~ .stage :is(.s-node, .s-rays, .s-roots, .s-ring, .s-crystal) {
-  opacity: 0.25;
+#mode-learn:checked ~ .stage .s-crystal {
+  transform: translate(395px, 610px) scale(1.5) translate(-395px, -610px);
+}
+#mode-prove:checked ~ .stage :is(.s-crown, .s-crystal) {
+  opacity: 0.4;
+}
+#mode-prove:checked ~ .stage .s-crown {
+  transform: translateY(-120px);
+}
+#mode-prove:checked ~ .stage .s-plates {
+  transform: translate(395px, 470px) scale(1.45) translate(-395px, -490px);
+}
+#mode-prove:checked ~ .stage .s-plates > :nth-child(1) {
+  transform: translateY(24px);
+}
+#mode-prove:checked ~ .stage .s-plates > :is(:nth-child(2), .s-patch) {
+  transform: translateY(8px);
+}
+#mode-prove:checked ~ .stage .s-plates > :nth-child(3) {
+  transform: translateY(-8px);
+}
+#mode-prove:checked ~ .stage .s-plates > :nth-child(4) {
+  transform: translateY(-24px);
 }
 #mode-prove:checked ~ .stage .s-stop {
-  fill: #ff5a6e66;
   stroke: var(--alarm);
+}
+#mode-prove:checked ~ .stage .s-stop > :first-child {
+  fill: #ff5a6e59;
 }
 
 /* 切り替えボタン */
@@ -696,7 +980,7 @@ header {
   position: relative;
   align-content: center;
   padding: 0.65rem 0.2rem;
-  background: #0c1423;
+  background: var(--face, #0c1423);
   color: var(--mute);
   font-size: clamp(0.7rem, 3.4vw, 0.84rem);
   font-weight: 600;
@@ -708,7 +992,7 @@ header {
   word-break: keep-all;
 }
 .tab:hover {
-  background: var(--raised);
+  background: var(--hover, var(--raised));
   color: var(--strong);
 }
 /* 自動で次へ進むまでの残り時間 */
@@ -806,13 +1090,13 @@ header {
 }
 .pause {
   position: absolute;
-  right: 0;
-  bottom: -0.35rem;
+  right: 0.9rem;
+  bottom: 0.75rem;
   min-height: 2rem;
   padding: 0 0.75rem;
   border: 1px solid #a9ccff33;
   border-radius: 99px;
-  background: none;
+  background: #0f1a2d;
   color: var(--mute);
   font: inherit;
   font-size: 0.76rem;
@@ -827,6 +1111,47 @@ header {
 /* 静止画に戻ったときは、止めるものがない。 */
 .stage:not([data-live]) ~ .captions .pause {
   display: none;
+}
+
+/* ヒーローの操作盤。切り替えと説明を 1 枚のガラスにまとめる。 */
+.overview > input {
+  inset: auto;
+}
+.overview :is(.tabs, .captions) {
+  z-index: 1;
+  border: 1px solid #a9ccff38;
+  box-shadow: inset 0 1px #ffffff1a;
+}
+.overview .tabs {
+  --face: transparent;
+  --hover: #a9ccff12;
+  --mute: #adbbd0;
+  gap: 0;
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: linear-gradient(#17253fe6, #0f1a2de6);
+}
+.overview .tab {
+  padding-block: 0.7rem 0.75rem;
+  box-shadow: -1px 0 #a9ccff24;
+}
+.overview .tab::after {
+  height: 2px;
+  background: linear-gradient(90deg, var(--sky), #dff4ff);
+  box-shadow: 0 0 0.7rem var(--sky);
+}
+#mode-team:checked ~ .tabs [for="mode-team"],
+#mode-learn:checked ~ .tabs [for="mode-learn"],
+#mode-prove:checked ~ .tabs [for="mode-prove"] {
+  background: linear-gradient(#38bdf80f, #38bdf82e);
+}
+.overview .captions {
+  margin-top: 0;
+  padding: 0.85rem 1rem 1rem;
+  border-radius: 0 0 14px 14px;
+  background: linear-gradient(#0d172ae6, #0a1120e6);
+  font-size: 0.88rem;
+  line-height: 1.7;
 }
 
 /* 各セクションの枠と見出し */
@@ -2307,6 +2632,15 @@ footer {
     font-size: 0.8rem;
   }
 }
+/* 見出しの上の札は 2 行に分け、間の点を省いて、枠を文字の幅に合わせる。 */
+@media (width < 520px) {
+  .kicker .joint {
+    display: none;
+  }
+  .kicker .keep {
+    display: block;
+  }
+}
 /* 狭い画面では実アプリと同じく、パネルを会話に重ねて 1 枚ずつ見せる。 */
 @media (width < 700px) {
   #scene-ask:not(:checked) ~ .window .chat {
@@ -2318,6 +2652,9 @@ footer {
   .button.compact {
     display: none;
   }
+  .cta {
+    flex-direction: column;
+  }
   .pane {
     padding: 0.6rem;
   }
@@ -2328,12 +2665,13 @@ footer {
 @media (width >= 700px) {
   .cta {
     gap: 0.75rem;
+    max-width: 33rem;
   }
-  .cta .button {
+  .button.large {
     flex: none;
     padding-inline: 1.5rem;
+    font-size: 0.95rem;
   }
-  .stage,
   .layers .stage {
     height: 34rem;
   }
@@ -2384,52 +2722,81 @@ footer {
 }
 @media (width >= 1000px) {
   h1 {
-    font-size: clamp(2.2rem, 3.9vw, 3.2rem);
+    font-size: clamp(1.7rem, min(2.85vw, 4.7svh), 3rem);
+  }
+  h1:lang(en) {
+    font-size: clamp(1.6rem, min(2.55vw, 4.3svh), 2.7rem);
   }
   h2 {
     font-size: clamp(2rem, 3vw, 2.6rem);
   }
+  /* 最初の画面に、見出しと立体図と操作盤が収まる高さにする。 */
   .hero {
+    --dock: 7rem;
     display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
-    grid-template-rows: auto 1fr;
+    grid-template-rows: auto 1fr auto;
     align-items: start;
-    padding-block: 1rem 4rem;
+    min-height: min(100svh - 4.1rem, 66rem);
+    padding-block: 0 1.5rem;
+    background:
+      radial-gradient(ellipse 46% 52% at 72% 42%, #1c4a86b3, transparent 78%),
+      radial-gradient(ellipse 26% 34% at 94% 16%, #4a45a359, transparent 75%),
+      radial-gradient(ellipse 34% 20% at 70% 86%, #0e7fb552, transparent 75%),
+      linear-gradient(#0b1322, #080c15 60%, var(--night));
   }
+  /* 文字の右側の空きでは、下にある立体図を操作できるようにする。 */
   .hero-copy {
-    grid-area: 1 / 1 / 2 / 8;
-    position: relative;
-    z-index: 2;
-    padding-top: clamp(1.5rem, 9svh, 6rem);
+    padding-top: clamp(1.8rem, (100svh - 46rem) * 0.3, 8rem);
     pointer-events: none;
   }
-  .hero-copy > * {
-    max-width: min(32rem, 46vw);
+  .hero-copy::before {
+    inset: -8rem auto -9rem -16rem;
+    width: calc(16rem + min(46rem, 55vw));
+    background: radial-gradient(closest-side, #070b14d9 45%, #070b1499 72%, transparent);
   }
-  /* 立体図の左上は空いているため、見出しは列の幅を超えて 2 行に収める。 */
+  .hero-copy > p {
+    font-size: 1rem;
+  }
+  .hero-copy > .lead {
+    font-size: 1.06rem;
+  }
+  :is(.hero-copy > *, .points) {
+    max-width: min(33rem, 42vw);
+  }
   .hero-copy > :is(h1, .kicker) {
     width: max-content;
     max-width: none;
   }
-  /* 英語は 1 行が長いので、3 行に収まる大きさにする。 */
-  .hero-copy > h1:lang(en) {
-    max-width: 14em;
-    font-size: clamp(2.1rem, 3.5vw, 3.1rem);
-  }
-  .hero-copy a {
+  .hero-copy > * {
     pointer-events: auto;
   }
-  .overview {
-    grid-area: 1 / 7 / 3 / 13;
-    margin-top: 0;
-  }
   .points {
-    grid-area: 2 / 1 / 3 / 7;
-    margin-top: 1.4rem;
+    grid-row: 2;
+    margin-block: 0.9rem 1.1rem;
   }
-  .stage {
-    height: clamp(31rem, 69svh, 47rem);
-    margin-inline: 0;
+  .overview {
+    display: grid;
+    grid-row: 3;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    width: 100%;
+  }
+  .frame {
+    position: absolute;
+    inset: 0.6rem max(0.6rem, 50% - 51rem) calc(var(--dock) + 1.9rem) max(43%, 50% - 1rem);
+    height: auto;
+  }
+  .overview > * {
+    grid-area: 1 / 1;
+  }
+  .overview .tabs {
+    border-right: 0;
+    border-bottom: 1px solid #a9ccff38;
+    border-radius: 14px 0 0 14px;
+  }
+  .overview .captions {
+    grid-column: 2;
+    padding: 0.8rem 1.3rem 0.9rem;
+    border-radius: 0 14px 14px 0;
   }
   .heading {
     margin-bottom: 3.2rem;
@@ -2497,6 +2864,7 @@ footer {
     position: absolute;
     inset: 0 0 0 27rem;
     height: auto;
+    margin-inline: 0;
   }
   .layers :is(.tabs, .captions) {
     width: 24rem;
@@ -2563,8 +2931,17 @@ footer {
   .still {
     transition: opacity 0.5s;
   }
+  /* 消えるときは速く、出るときは少し待ち、入れ替わるラベルを重ねて見せない。 */
   .label {
-    transition: opacity 0.35s;
+    transition: opacity calc(0.1s + 0.2s * var(--shown, 1)) calc(0.1s * var(--shown, 1));
+  }
+  .overview .tab {
+    transition: color 0.2s;
+  }
+  .still :is(.s-crown, .s-roots, .s-crystal, .s-plates, .s-plates > *) {
+    transition:
+      transform 0.6s cubic-bezier(0.2, 0.7, 0.2, 1),
+      opacity 0.3s;
   }
   .caption {
     transition: opacity 0.3s;

@@ -1,87 +1,55 @@
 // ヒーローの立体図。1 本の依頼が Coordinator で 4 色に分かれ、4 層の検証を通って戻る流れを、
-// 上の頂点（Coordinator）、水平の輪（4 つの Worktree）、下の頂点（Shared Context）で組み立てる。
+// 上の核（Coordinator）、水平の軌道（4 つの Worktree）、床の結晶（Shared Context）で組み立てる。
 import {
-  EdgesGeometry,
   ExtrudeGeometry,
   Group,
   InstancedMesh,
-  LineSegments,
   Matrix4,
   Mesh,
-  PlaneGeometry,
   Quaternion,
   Shape,
   Vector3,
 } from "three";
-import {
-  COLORS,
-  crystal,
-  faceted,
-  glass,
-  glow,
-  outline,
-  plate,
-  ray,
-  sheet,
-  terminal,
-} from "./gl.js";
+import { createBlades, HEIGHT } from "./blade.js";
+import { createBand, createDeck, createFloor, createReticle } from "./dial.js";
+import { COLORS, crystal, faceted, glow, plate, ray, sheet, time } from "./gl.js";
 import { createPlateArt } from "./plate-art.js";
-import { clamp, createStage } from "./stage.js";
+import { createPrism, HEART } from "./prism.js";
+import { clamp, createStage, trail } from "./stage.js";
+import { createStream } from "./stream.js";
 
-const RADIUS = 2.2;
-const CORE = new Vector3(0, 2.2, 0);
-const BASE = new Vector3(0, -3.15, 0);
-const CENTER = new Vector3(0, 0, 0);
+const RADIUS = 3;
+const PRISM = 2.06;
+const CORE = new Vector3(0, PRISM + HEART, 0);
+const BASE = new Vector3(0, -2.95, 0);
+const ORIGIN = new Vector3();
+const GATE = new Vector3(0, -0.2, 0);
+const STAND = 0.6;
+const PERCH = STAND + HEIGHT / 2;
+const ARCH = [0.62, 0.3];
 const ENGINES = ["claude", "codex", "gemini", "grok"];
 // open は検証モードで板の間隔を広げたときの高さと倍率。
 const LAYERS = [
-  { name: "depgraph", y: -0.92, half: 0.98, open: { y: -0.5, scale: 1.14 } },
-  { name: "tla", y: -1.34, half: 0.82, open: { y: -1.12, scale: 1.12 } },
-  { name: "lean", y: -1.76, half: 0.66, open: { y: -1.74, scale: 1.12 } },
-  { name: "bombadil", y: -2.18, half: 0.5, open: { y: -2.36, scale: 1.14 } },
+  { name: "depgraph", y: -0.74, half: 1.22, open: { y: -0.5, scale: 1.02 } },
+  { name: "tla", y: -1.14, half: 1.05, open: { y: -1.14, scale: 1.0 } },
+  { name: "lean", y: -1.54, half: 0.88, open: { y: -1.78, scale: 0.98 } },
+  { name: "bombadil", y: -1.94, half: 0.71, open: { y: -2.42, scale: 0.98 } },
 ];
-const TERMINAL = [1.16, 0.78];
 
-// 製品ロゴ（anyprojects.svg）の 3 つの形。座標は 128 x 128 の元図のまま。
-const MARK = [
-  {
-    tint: COLORS.sky,
-    points: [
-      [17, 98],
-      [53, 30],
-      [56, 24, 63, 24],
-      [75, 24],
-      [36, 98],
-    ],
-  },
-  {
-    tint: COLORS.indigo,
-    points: [
-      [78, 32],
-      [113, 98],
-      [93, 98],
-      [68, 51],
-    ],
-  },
-  {
-    tint: COLORS.light,
-    points: [
-      [64, 66],
-      [76, 88],
-      [52, 88],
-    ],
-  },
-];
+/** 検証モードで、軌道と核を持ち上げて板を見せる高さ。 */
+const LIFT = 1.45;
+/** これより枠が狭いと、図に対してラベルが大きくなる。 */
+const NARROW = 560;
 
 const VIEWS = {
-  team: { yaw: 0.42, pitch: 0.27, x: 0, y: 0.2, width: 6.3, height: 7 },
-  learn: { yaw: -0.4, pitch: 0.13, x: -0.2, y: -1.34, width: 6.3, height: 5 },
-  prove: { yaw: 0.785, pitch: 0.4, x: 0, y: -1.02, width: 5, height: 4.6 },
+  team: { yaw: 0.6, pitch: 0.28, x: 0, y: 0.1, width: 7.9, height: 6.6 },
+  learn: { yaw: -0.785, pitch: 0.17, x: 0, y: -1.1, width: 7.1, height: 5.3 },
+  prove: { yaw: 0.785, pitch: 0.42, x: 0, y: -0.98, width: 6, height: 5 },
 };
 const DIMS = {
-  team: { mark: 1, node: 1, plate: 0.5, memory: 0.7, spread: 0, grow: 0 },
-  learn: { mark: 0.7, node: 0.9, plate: 0.05, memory: 1, spread: 0, grow: 1 },
-  prove: { mark: 0.7, node: 0.32, plate: 1, memory: 0.4, spread: 1, grow: 0 },
+  team: { mark: 1, node: 1, plate: 0.8, memory: 0.85, spread: 0, grow: 0 },
+  learn: { mark: 0.7, node: 0.9, plate: 0.1, memory: 1, spread: 0, grow: 1 },
+  prove: { mark: 0.3, node: 0.5, plate: 1, memory: 0.5, spread: 1, grow: 0 },
 };
 
 const span = (t, from, to) => clamp((t - from) / (to - from));
@@ -89,6 +57,8 @@ const ease = (x) => x * x * (3 - 2 * x);
 const within = (t, from, to, soft = 0.25) =>
   ease(span(t, from, from + soft)) * (1 - ease(span(t, to, to + soft)));
 const flash = (t, at, length = 0.5) => (t < at ? 0 : Math.exp(-(t - at) / length));
+/** at から length 秒のあいだだけ 0 から 1 へ進む。 */
+const once = (t, at, length) => (t < at + length ? span(t, at, at + length) : 0);
 
 /** 光の粒を流す。signals は [開始, 終了, 色, 逆向き] の一覧。 */
 function send(mesh, t, signals) {
@@ -103,62 +73,6 @@ function send(mesh, t, signals) {
   }
 }
 
-function createMark() {
-  const group = new Group();
-  const scale = 1.62 / 96;
-  const parts = MARK.map(({ tint, points }, i) => {
-    const shape = new Shape();
-    const at = (x, y) => [(x - 64) * scale, (61 - y) * scale];
-    shape.moveTo(...at(...points[0]));
-    for (const p of points.slice(1)) {
-      if (p.length === 4) shape.quadraticCurveTo(...at(p[0], p[1]), ...at(p[2], p[3]));
-      else shape.lineTo(...at(...p));
-    }
-    const depth = i === 2 ? 0.16 : 0.3;
-    const geometry = new ExtrudeGeometry(shape, {
-      depth,
-      bevelThickness: 0.035,
-      bevelSize: 0.03,
-      bevelSegments: 2,
-      curveSegments: 5,
-    }).translate(0, 0, -depth / 2);
-    const mesh = new Mesh(
-      geometry,
-      glass(tint, i === 2 ? { body: 0.8, glow: 0.5 } : { body: 0.62, glow: 0.06 }),
-    );
-    mesh.renderOrder = i === 2 ? 3 : 2;
-    group.add(mesh, new LineSegments(new EdgesGeometry(geometry, 28), outline(tint, 0.42)));
-    return mesh;
-  });
-  const halo = glow(COLORS.light, 2.6);
-  halo.position.set(0, -20 * scale, 0);
-  group.add(halo);
-  return { group, parts, halo };
-}
-
-function createNodes() {
-  const geometry = new PlaneGeometry(...TERMINAL);
-  return ENGINES.map((name, i) => {
-    const angle = (i * Math.PI) / 2;
-    const tint = COLORS[name];
-    const group = new Group();
-    group.position.set(Math.cos(angle) * RADIUS, 0, Math.sin(angle) * RADIUS);
-    // 奥に 2 枚重ね、同じ履歴から分かれた Worktree の束に見せる。
-    const sheets = [2, 1, 0].map((depth) => {
-      const mesh = new Mesh(geometry, terminal(tint, i + 1, TERMINAL));
-      mesh.position.set(depth * 0.07, depth * 0.075, -depth * 0.12);
-      mesh.renderOrder = 6 - depth;
-      mesh.material.uniforms.uGhost.value = depth === 0 ? 0 : 1;
-      group.add(mesh);
-      return mesh;
-    });
-    const halo = glow(tint, 2.3);
-    halo.position.z = -0.3;
-    group.add(halo);
-    return { name, angle, tint, group, sheets, halo, at: group.position };
-  });
-}
-
 function createPlates() {
   const art = createPlateArt();
   return LAYERS.map(({ name, y, half, open }, i) => {
@@ -171,7 +85,7 @@ function createPlates() {
     shape.quadraticCurveTo(-h, h, -h, h - radius).lineTo(-h, -h + radius);
     shape.quadraticCurveTo(-h, -h, -h + radius, -h);
     const geometry = new ExtrudeGeometry(shape, {
-      depth: 0.035,
+      depth: 0.06,
       bevelEnabled: false,
       curveSegments: 6,
     }).rotateX(-Math.PI / 2);
@@ -223,6 +137,10 @@ function createCrystals() {
   ];
   const mesh = new InstancedMesh(faceted(faces), crystal(COLORS.memory), shards.length);
   mesh.frustumCulled = false;
+  const mirror = new InstancedMesh(mesh.geometry, crystal(COLORS.memory, true), shards.length);
+  mirror.frustumCulled = false;
+  mirror.instanceMatrix = mesh.instanceMatrix;
+  mirror.scale.y = -1;
   const matrix = new Matrix4();
   const turn = new Quaternion();
   const up = new Vector3(0, 1, 0);
@@ -234,7 +152,7 @@ function createCrystals() {
     turn.setFromUnitVectors(up, lean);
     const s = Math.max(amount, 0.0001);
     size.set(girth * Math.min(1, s * 1.6), length * s, girth * Math.min(1, s * 1.6));
-    mesh.setMatrixAt(index, matrix.compose(CENTER, turn, size));
+    mesh.setMatrixAt(index, matrix.compose(ORIGIN, turn, size));
     mesh.instanceMatrix.needsUpdate = true;
   };
   for (const i of shards.keys()) grow(i, 1);
@@ -243,74 +161,152 @@ function createCrystals() {
   const halo = glow(COLORS.memory, 3.4);
   halo.position.y = 0.35;
   halo.renderOrder = -1;
-  group.add(halo, mesh);
-  return { group, mesh, halo, grow, initial: 9, total: shards.length };
+  // 根元を受ける台座。
+  const seat = createBand({
+    inner: 0.3,
+    outer: 0.52,
+    height: 0.2,
+    cut: 0.05,
+    tints: { value: ENGINES.map(() => COLORS.memory) },
+    count: 60,
+    segments: 12,
+    spin: 0.5,
+  });
+  seat.position.y = 0.1;
+  group.add(halo, seat, mirror, mesh);
+  return { group, mesh, mirror, halo, seat, grow, initial: 9, total: shards.length };
 }
 
-/** 上下の頂点と輪を結ぶ 8 枚の面。輪の側ほど各エンジンの色になる。 */
+/** 核から 4 つの Worktree へ広がる光の面。外側ほど各エンジンの色になる。 */
 function createShell(nodes) {
-  const facets = (apex, tone) => {
-    const positions = [];
-    const colors = [];
-    for (const [i, node] of nodes.entries()) {
-      const next = nodes[(i + 1) % nodes.length];
-      for (const [at, color, power] of [
-        [apex, tone, 0.34],
-        [node.at, node.tint, 1],
-        [next.at, next.tint, 1],
-      ]) {
-        positions.push(...at);
-        colors.push(color.x * power, color.y * power, color.z * power);
-      }
+  const positions = [];
+  const colors = [];
+  for (const [i, node] of nodes.entries()) {
+    const next = nodes[(i + 1) % nodes.length];
+    for (const [at, color, power] of [
+      [CORE, COLORS.light, 0.34],
+      [node.perch, node.tint, 1],
+      [next.perch, next.tint, 1],
+    ]) {
+      positions.push(...at);
+      colors.push(color.x * power, color.y * power, color.z * power);
     }
-    return sheet(positions, colors);
-  };
-  return { upper: facets(CORE, COLORS.light), lower: facets(BASE, COLORS.memory) };
+  }
+  return sheet(positions, colors);
 }
 
-export function createHero(host, { still = false, onPhase, onProgress, onEnd } = {}) {
+/** 軌道の輪に載せた 4 つの Worktree。perch は光を受け渡す上端の位置。 */
+function createNodes() {
+  return createBlades(ENGINES).map((blade, i) => {
+    const angle = (i * Math.PI) / 2;
+    const at = blade.group.position.set(Math.cos(angle) * RADIUS, STAND, Math.sin(angle) * RADIUS);
+    return { ...blade, angle, at, perch: new Vector3(at.x, PERCH, at.z) };
+  });
+}
+
+export function createHero(host, { still = false, onPhase, onProgress, onEnd, onFail } = {}) {
   let mode = "team";
   let clock = 0;
   let round = 0;
   let phase = -1;
   const dims = { ...DIMS.team };
 
-  const stage = createStage(host, { still, update });
+  const stage = createStage(host, {
+    still,
+    update,
+    onFail: rewind,
+    lowest: 0.06,
+    bloom: true,
+    tracker: host.closest(".hero"),
+  });
   if (!stage) return null;
   const { scene, goal } = stage;
 
-  const mark = createMark();
-  mark.group.position.set(0, CORE.y + 0.34, 0);
+  // 各 Worktree の状態の色。輪と床にも同じ色が映る。
+  const tints = { value: ENGINES.map((name) => COLORS[name].clone()) };
+  const floor = createFloor(RADIUS, tints);
+  floor.position.y = BASE.y;
+  floor.renderOrder = -4;
+  const deck = createDeck(RADIUS);
+  deck.renderOrder = -2;
+  const reticle = createReticle(3.1);
+  reticle.position.copy(CORE);
+  reticle.renderOrder = -3;
+  const orbit = createBand({
+    inner: RADIUS - 0.17,
+    outer: RADIUS + 0.17,
+    height: 0.14,
+    cut: 0.035,
+    tints,
+    count: 240,
+    segments: 48,
+    spin: 0.6,
+  });
+  const gimbals = [
+    {
+      inner: 1.5,
+      outer: 1.62,
+      height: 0.1,
+      cut: 0.025,
+      tints,
+      count: 120,
+      segments: 12,
+      spin: -0.9,
+    },
+    { inner: 1.84, outer: 1.9, height: 0.07, cut: 0.018, tints, count: 90, segments: 6, spin: 0.7 },
+  ].map(createBand);
+  for (const gimbal of gimbals) gimbal.position.copy(CORE);
+
+  const prism = createPrism();
+  prism.group.position.y = PRISM;
   const nodes = createNodes();
   const plates = createPlates();
   const crystals = createCrystals();
   const shell = createShell(nodes);
+  const stream = createStream(
+    {
+      core: CORE.y,
+      radius: RADIUS,
+      perch: PERCH,
+      arch: ARCH,
+      gate: GATE.y,
+      floor: BASE.y + 0.5,
+    },
+    tints,
+  );
   const request = ray({
-    from: new Vector3(0, 5.4, 0),
+    from: new Vector3(0, 8.6, 0),
     to: CORE,
     color: COLORS.light,
     base: 0.3,
     fade: [0.55, 0.01],
   });
-  const uppers = nodes.map(({ at, tint }) =>
-    ray({ from: CORE, to: at, color: tint, base: 0.62, width: 0.11 }),
+  const uppers = nodes.map(({ perch, tint }) =>
+    ray({ from: CORE, to: perch, color: tint, base: 0.5, width: 0.08, spread: 2.4 }),
   );
-  const lowers = nodes.map(({ at }) =>
-    ray({ from: at, to: BASE, color: COLORS.memory, base: 0.24 }),
-  );
+  const feet = nodes.map(({ at }) => new Vector3(at.x, 0, at.z));
+  const lowers = feet.map((from) => ray({ from, to: BASE, color: COLORS.memory, base: 0.24 }));
   const spokes = nodes.map(({ at, tint }) =>
-    ray({ from: at, to: CENTER, color: tint, base: 0.1, fade: [0.1, 0.1] }),
+    ray({
+      from: new Vector3(at.x, 0.1, at.z),
+      to: GATE,
+      color: tint,
+      base: 0.1,
+      fade: [0.1, 0.1],
+    }),
   );
   const arcs = nodes.map(({ angle, tint }) =>
     ray({
-      arc: [angle, angle + Math.PI / 2, RADIUS, 0],
+      arc: [angle, angle + Math.PI / 2, RADIUS, PERCH],
+      arch: ARCH,
       color: tint,
       base: 0.42,
       width: 0.17,
       fade: [0.1, 0.1],
     }),
   );
-  const shaft = ray({ from: BASE, to: CORE, color: COLORS.memory, base: 0.12, fade: [0.04, 0.04] });
+  const peak = CORE.clone();
+  const shaft = ray({ from: BASE, to: peak, color: COLORS.memory, base: 0.12, fade: [0.04, 0.04] });
   const patch = new Group();
   const gem = new Mesh(
     faceted(
@@ -332,65 +328,96 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
   const spark = glow(COLORS.light, 1.3);
   patch.add(gem, spark);
 
-  scene.add(
-    shell.upper,
-    shell.lower,
+  // 核から軌道までは 1 つの塊として上下に動かす。
+  const crown = new Group();
+  crown.add(
+    reticle,
+    deck,
+    orbit,
+    ...gimbals,
+    shell,
     request,
-    shaft,
-    ...lowers,
     ...spokes,
     ...arcs,
     ...uppers,
+    ...nodes.map(({ group }) => group),
+    prism.group,
+  );
+  scene.add(
+    floor,
+    shaft,
+    ...lowers,
     crystals.group,
     ...plates.map(({ mesh }) => mesh),
-    ...nodes.map(({ group }) => group),
-    mark.group,
+    crown,
     patch,
+    stream,
   );
 
-  const labels = {
-    request: stage.pin("request", "right", new Vector3(0, 3.62, 0), 0.16),
-    coordinator: stage.pin("coordinator", "right", new Vector3(0, CORE.y + 0.5, 0), 0.98),
-    memory: stage.pin("memory", "left", new Vector3(0, BASE.y + 0.3, 0), -0.85),
-  };
+  const labels = {};
   for (const { name, at } of nodes) labels[name] = stage.pin(name, "below", at.clone());
-  for (const { name, at, half, open } of plates) {
-    labels[name] = stage.pin(name, "right", at, half * open.scale + 0.2);
-  }
+  for (const { name, at } of plates) labels[name] = stage.pin(name, "right", at);
+  labels.memory = stage.pin("memory", "left", new Vector3(0, BASE.y + 0.35, 0), -0.95);
+  labels.coordinator = stage.pin("coordinator", "right", new Vector3(0, PRISM + 0.5, 0), 1.1);
+  labels.request = stage.pin("request", "left", new Vector3(0, PRISM + 1.2, 0), -0.14);
 
   let relabel = false;
   function tag(name, state) {
-    const { dataset } = labels[name].element;
+    const label = labels[name];
+    const { dataset } = label.element;
     if (dataset.state === state) return;
+    label.drawn ??= dataset.state;
     dataset.state = state;
     relabel = true;
   }
 
-  /**
-   * 奥のノードは名前を画面の上に、手前のノードは下に置き、隣の画面と重ならないようにする。
-   * 検証モードでは下に層の名前が並ぶため、すべて上に置く。
-   */
-  function sideLabels() {
-    for (const { name, angle } of nodes) {
+  /** 静止画に戻ったとき、ラベルを静止画に描いてある状態に戻す。復帰したら、いまの段階を伝え直す。 */
+  function rewind() {
+    for (const [name, { drawn }] of Object.entries(labels)) if (drawn) tag(name, drawn);
+    phase = -1;
+    onFail?.();
+  }
+
+  /** モードごとに見せるラベルと、その向きを決める。 */
+  function arrangeLabels() {
+    const proving = mode === "prove";
+    const narrow = stage.box.width < NARROW;
+    labels.memory.shown = !proving;
+    labels.coordinator.shown = mode === "team";
+    labels.request.shown = mode === "team";
+    for (const { name, angle, at } of nodes) {
       const label = labels[name];
+      label.shown = !proving || label.element.dataset.state === "fix";
+      // 奥の Worktree は名前を上に、手前は下に置く。検証モードでは下に層の名前が並ぶため、すべて上に置く。
       const depth = Math.sin(angle + stage.yaw);
-      if (mode === "prove") label.side = "above";
+      if (proving) label.side = "above";
       else if (Math.abs(depth) > 0.12) label.side = depth > 0 ? "below" : "above";
-      label.at.y = label.side === "below" ? -TERMINAL[1] / 2 - 0.08 : TERMINAL[1] / 2 + 0.2;
+      const below = label.side === "below";
+      const gap = below ? -0.16 : narrow ? 0.55 : 0.14;
+      label.at.y = crown.position.y + at.y + (below ? -HEIGHT : HEIGHT) / 2 + gap;
+      // 上に置く名前は外側へ寄せ、核に重ねない。
+      label.reach = below ? 0 : Math.cos(angle + stage.yaw) * 0.42;
+    }
+    for (const [i, { name, half, open }] of plates.entries()) {
+      const label = labels[name];
+      // 狭い画面では左右へ交互に振り分け、上下の間隔を空ける。
+      const left = narrow && i % 2 === 1;
+      label.shown = proving;
+      label.side = left ? "left" : "right";
+      label.reach = (half * open.scale + 0.2) * (left ? -1 : 1);
     }
   }
 
   function paintNode(index, { work = 0, pass = 0, block = 0, lit = 0 }) {
-    const { sheets, halo, tint } = nodes[index];
-    for (const { material } of sheets) {
-      material.uniforms.uWork.value = work;
-      material.uniforms.uPass.value = pass;
-      material.uniforms.uBlock.value = block;
-      material.uniforms.uLit.value = lit;
-    }
-    halo.material.uniforms.uColor.value =
-      block > 0.5 ? COLORS.block : pass > 0.5 ? COLORS.pass : tint;
-    halo.material.uniforms.uPower.value = 0.26 + lit * 0.4 + block * 0.35 + pass * 0.12;
+    const { uniforms, halo, tint } = nodes[index];
+    uniforms.uWork.value = work;
+    uniforms.uPass.value = pass;
+    uniforms.uBlock.value = block;
+    uniforms.uLit.value = lit;
+    const tone = block > 0.5 ? COLORS.block : pass > 0.5 ? COLORS.pass : tint;
+    halo.material.uniforms.uColor.value = tone;
+    halo.material.uniforms.uPower.value = 0.2 + lit * 0.34 + block * 0.3 + pass * 0.1;
+    tints.value[index].copy(tone).multiplyScalar(0.7 + lit * 0.45 + block * 0.5 + pass * 0.15);
   }
 
   function movePatch(y, color, power) {
@@ -405,14 +432,21 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
   // パッチは板に着く時刻を等間隔に決め、その間を直線で落ちる。板の間隔が変わっても時刻はずれない。
   const FALL = 0.5;
   const arrival = (start, layer) => start + 0.6 + FALL * layer;
+  const gate = () => GATE.y + crown.position.y;
   const fallHeight = (t, start) => {
     const steps = (t - start - 0.6) / FALL;
     const last = plates.length - 1;
-    if (steps <= 0) return plates[0].at.y * ease(span(t, start, start + 0.6));
+    if (steps <= 0) return gate() + (plates[0].at.y - gate()) * ease(span(t, start, start + 0.6));
     const i = Math.min(Math.floor(steps), last);
     const below = i < last ? plates[i + 1].at.y : plates[last].at.y * 2 - plates[last - 1].at.y;
     return plates[i].at.y + (below - plates[i].at.y) * Math.min(steps - i, 1);
   };
+
+  /** パッチが触れた板に、波紋と走査の光を走らせる。 */
+  function touch(uniforms, t, at) {
+    uniforms.uWave.value = once(t, at, 1);
+    uniforms.uScan.value = once(t, at, 0.6);
+  }
 
   const stories = {
     team: {
@@ -471,10 +505,9 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
         for (const spoke of spokes) send(spoke, t, [[9.45, 10.05, COLORS.pass]]);
         const landed = arrival(9.95, 3) + 0.25;
         for (const [i, { uniforms }] of plates.entries()) {
-          uniforms.uPass.value = Math.max(
-            flash(t, arrival(9.95, i), 1.4),
-            0.35 * ease(span(t, arrival(9.95, i), arrival(9.95, i) + 0.2)),
-          );
+          const at = arrival(9.95, i);
+          uniforms.uPass.value = Math.max(flash(t, at, 1.4), 0.35 * ease(span(t, at, at + 0.2)));
+          touch(uniforms, t, at);
         }
         movePatch(fallHeight(t, 9.95), COLORS.pass, within(t, 9.95, landed, 0.15));
         send(shaft, t, [[landed, landed + 0.75, COLORS.pass]]);
@@ -482,6 +515,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
           core: flash(t, 0.95) + flash(t, landed + 0.65, 0.9),
           proven: t > landed + 0.6,
           memory: 0.2,
+          wave: once(t, landed, 1.8),
         };
       },
     },
@@ -490,7 +524,8 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
       still: 5.1,
       phases: [0, 1.3, 2.7, 4.2],
       play(t) {
-        const finder = round % nodes.length;
+        // 手前に見える Worktree から順に発見する。
+        const finder = (round + 1) % nodes.length;
         for (const [i, { tint }] of nodes.entries()) {
           const found = i === finder ? within(t, 0.3, 1.9) : 0;
           const synced = flash(t, 5.15, 1.6);
@@ -509,6 +544,8 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
           core: flash(t, 5.45, 0.9),
           memory: 0.25 + flash(t, 2.45, 0.7) + flash(t, 3.3, 1.2),
           shard: span(t, 2.75, 3.9),
+          wave: once(t, 4.2, 2),
+          waveColor: COLORS.memory,
         };
       },
     },
@@ -524,14 +561,14 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
         const again = 5.2;
         const landed = arrival(again, 3) + 0.3;
         for (const [i, { uniforms, name }] of plates.entries()) {
+          const at = arrival(again, i);
           const first = i < stop ? flash(t, arrival(start, i), 0.6) : 0;
-          const settled = ease(span(t, arrival(again, i), arrival(again, i) + 0.25));
+          const settled = ease(span(t, at, at + 0.25));
           const blocked = i === stop ? within(t, hit - 0.05, 3.5, 0.12) : 0;
-          uniforms.uPass.value = Math.max(
-            first,
-            settled * (0.72 + 0.28 * flash(t, arrival(again, i), 0.7)),
-          );
+          uniforms.uPass.value = Math.max(first, settled * (0.72 + 0.28 * flash(t, at, 0.7)));
           uniforms.uBlock.value = blocked;
+          if (t >= again) touch(uniforms, t, at);
+          else if (i <= stop) touch(uniforms, t, arrival(start, i));
           tag(name, blocked > 0.5 ? "block" : settled > 0.5 ? "pass" : "idle");
         }
         let height = fallHeight(t, start);
@@ -540,7 +577,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
         if (t > hit && t < again) {
           const above = plates[stop].at.y + 0.15;
           color = t < 4.4 ? COLORS.block : COLORS.light;
-          height = above + (0 - above) * ease(span(t, 2.7, 3.6));
+          height = above + (gate() - above) * ease(span(t, 2.7, 3.6));
           height += Math.sin((t - hit) * 34) * 0.05 * flash(t, hit, 0.18);
         } else if (t >= again) {
           height = fallHeight(t, again);
@@ -568,16 +605,21 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
           tag(ENGINES[i], fixing > 0.5 ? "fix" : "idle");
         }
         send(shaft, t, [[landed, landed + 0.9, COLORS.pass]]);
-        return { core: flash(t, landed + 0.8, 1.2), proven: t > landed + 0.75, memory: 0.15 };
+        return {
+          core: flash(t, landed + 0.8, 1.2),
+          proven: t > landed + 0.75,
+          memory: 0.15,
+          wave: once(t, landed, 1.8),
+        };
       },
     },
   };
 
   const lamps = {
-    mark: [...mark.group.children, request, ...uppers],
-    node: [...arcs, ...nodes.flatMap(({ group }) => group.children)],
+    mark: [...prism.group.children, ...gimbals, reticle, request, ...uppers],
+    node: [...arcs, orbit, deck, ...nodes.flatMap(({ group }) => group.children)],
     plate: plates.map(({ mesh }) => mesh),
-    memory: [crystals.mesh, crystals.halo, ...lowers],
+    memory: [crystals.mesh, crystals.mirror, crystals.halo, crystals.seat, ...lowers],
   };
 
   /** モードごとの明るさと板の間隔へ近づける。 */
@@ -594,17 +636,20 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
     for (const { material } of spokes)
       material.uniforms.uDim.value = Math.max(dims.node, dims.plate);
     for (const { material } of lowers) material.uniforms.uBase.value = 0.14 + 0.3 * dims.memory;
-    shell.upper.material.uniforms.uPower.value = 0.085 * dims.mark;
-    shell.lower.material.uniforms.uPower.value = 0.06 * Math.max(dims.memory, dims.plate * 0.7);
+    shell.material.uniforms.uPower.value = 0.06 * dims.mark * dims.node;
     for (const { at, y, open, mesh } of plates) {
       at.y = y + (open.y - y) * dims.spread;
       mesh.position.y = at.y;
       mesh.scale.x = 1 + (open.scale - 1) * dims.spread;
       mesh.scale.z = mesh.scale.x;
     }
-    // 広げた板の一番下に、結晶の先端が刺さらない位置まで下げる。
-    crystals.group.position.y = BASE.y - 0.5 * dims.spread;
-    crystals.group.scale.setScalar(1 + 0.5 * dims.grow);
+    const lift = LIFT * dims.spread;
+    crown.position.y = lift;
+    peak.y = CORE.y + lift;
+    for (const foot of feet) foot.y = lift;
+    stream.material.uniforms.uLift.value = lift;
+    // 広げた板の一番下に、結晶の先端が刺さらないようにする。
+    crystals.group.scale.setScalar(1.12 + 0.42 * dims.grow - 0.42 * dims.spread);
     return rest;
   }
 
@@ -612,6 +657,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
     const story = stories[mode];
     if (playing) {
       clock += dt;
+      time.value += dt;
       if (clock >= story.length) {
         clock -= story.length;
         round += 1;
@@ -627,10 +673,19 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
     for (const { uniforms } of plates) {
       uniforms.uPass.value = 0;
       uniforms.uBlock.value = 0;
+      uniforms.uWave.value = 0;
+      uniforms.uScan.value = 0;
       uniforms.uLit.value = 0.22 * dims.spread;
     }
     patch.visible = false;
-    const { core, proven = false, memory, shard } = story.play(t);
+    const {
+      core,
+      proven = false,
+      memory,
+      shard,
+      wave = 0,
+      waveColor = COLORS.pass,
+    } = story.play(t);
 
     // 学習で伸びた結晶は次の周回にも残し、最後まで伸びたら初めの数へ戻す。
     const spare = crystals.total - crystals.initial;
@@ -639,17 +694,36 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
       crystals.grow(crystals.initial + i, i < grown ? 1 : i === grown && shard ? ease(shard) : 0);
     }
     crystals.mesh.material.uniforms.uGlow.value = memory;
-    crystals.halo.material.uniforms.uPower.value = 0.34 + memory * 0.75;
+    crystals.mirror.material.uniforms.uGlow.value = memory;
+    crystals.halo.material.uniforms.uPower.value = 0.3 + memory * 0.6;
+    floor.material.uniforms.uMemory.value = memory * dims.memory;
+    floor.material.uniforms.uCore.value = core;
+    floor.material.uniforms.uWave.value = wave && 0.4 + 8.6 * wave;
+    floor.material.uniforms.uWaveColor.value = waveColor;
+    deck.material.uniforms.uCore.value = core;
+    reticle.material.uniforms.uCore.value = core;
 
     const tone = proven ? COLORS.pass : COLORS.light;
-    mark.parts[2].material.uniforms.uTint.value = tone;
-    mark.parts[2].material.uniforms.uGlow.value = 0.5 + core * 0.8;
-    mark.halo.material.uniforms.uColor.value = tone;
-    mark.halo.material.uniforms.uPower.value = 0.42 + core * 0.7;
-    // ロゴと画面は、回しても読める向きを保つ。
-    mark.group.rotation.y = stage.yaw * 0.78;
-    for (const { group } of nodes) group.rotation.y = stage.yaw * 0.94;
-    sideLabels();
+    prism.heart.material.uniforms.uTint.value = tone;
+    prism.heart.material.uniforms.uGlow.value = 0.5 + core * 0.8;
+    for (const { material } of prism.legs) {
+      material.uniforms.uLight.value = tone;
+      material.uniforms.uGlow.value = 0.4 + core * 0.6;
+    }
+    prism.halo.material.uniforms.uColor.value = tone;
+    prism.halo.material.uniforms.uPower.value = 0.32 + core * 0.6;
+    // ロゴと画面は、回しても読める向きを保つ。少しだけ斜めに向け、厚みを見せる。
+    prism.group.rotation.y = trail(stage.yaw, 0.24) - 0.3;
+    for (const { group, angle, float } of nodes) {
+      const side = Math.cos(angle + stage.yaw);
+      group.rotation.y = trail(stage.yaw, 0.065) - side * 0.3;
+      float(side < 0 ? -1 : 1, time.value);
+    }
+    // 低い位置から見る学習モードでは輪を水平に近づけ、核の前で交差させない。
+    const tilt = 1 - 0.75 * dims.grow;
+    gimbals[0].rotation.set(0.1 * tilt, time.value * 0.09, -0.1 * tilt);
+    gimbals[1].rotation.set(-0.22 * tilt, -time.value * 0.07, 0.24 * tilt);
+    arrangeLabels();
     gem.rotation.y += dt * 1.6;
 
     tag("coordinator", proven ? "pass" : "idle");
@@ -658,7 +732,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
       phase = reached;
       onPhase?.(mode, phase);
     }
-    if (playing) onProgress?.(clock / story.length);
+    if (!still) onProgress?.(clock / story.length);
     if (relabel) {
       relabel = false;
       stage.measureLabels();

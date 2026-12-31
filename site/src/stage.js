@@ -1,11 +1,15 @@
 // 描画ループ、カメラ、ポインター操作、HTML ラベルの位置合わせ。
 // 画面外、背面のタブ、一時停止中は requestAnimationFrame を予約しない。
 import { PerspectiveCamera, Raycaster, Scene, Vector2, Vector3, WebGLRenderer } from "three";
+import { createBloom } from "./bloom.js";
 import { focus } from "./gl.js";
 
 const FIELD_OF_VIEW = 26;
 const HALF_TAN = Math.tan((FIELD_OF_VIEW * Math.PI) / 360);
 const LABEL_MARGIN = 6;
+const LABEL_GAP = 5;
+// 高解像度の大きな画面でも、1 枚に描く画素をこの数までに抑える。
+const MAX_PIXELS = 3.6e6;
 
 export const clamp = (value, min = 0, max = 1) => Math.min(max, Math.max(min, value));
 
@@ -21,6 +25,12 @@ export function follow(state, goal, stiffness, dt) {
   state.value = value;
   return Math.abs(goal - value) + Math.abs(state.speed) * 0.2;
 }
+
+/**
+ * 視点の回転に少し遅れて付いていく向き。厚みを見せながら、読める向きを保つものに使う。
+ * 遅れは lag までで、1 周ごとに 0 へ戻る。何周回しても、同じ視点からは同じ向きに見える。
+ */
+export const trail = (yaw, lag) => yaw - Math.sin(yaw) * lag;
 
 /**
  * 次のフレームで draw を呼び、true が返る間は続ける。
@@ -60,6 +70,51 @@ export function createLoop(ready, draw) {
   };
 }
 
+/**
+ * 描画の間隔を見て、縦横の画素を何倍に減らすかを返す。間に合っているあいだは 1 のまま変えない。
+ * 減らしても速くならないときは、省電力で描画の回数が抑えられているなど画素のほかに原因があるため、
+ * 1 つ前の大きさに戻して以後は変えない。
+ */
+export function createPacer({ slow = 25, step = 0.75, least = 0.4 } = {}) {
+  // 開いたままにしても増えないよう、決まった数の間隔だけを上書きしながら使う。
+  const gaps = new Float64Array(64);
+  let count = 0;
+  let share = 1;
+  let settled = false;
+  let before = 0;
+  let last = 0;
+  let from = 0;
+  /** following は、前の描画から休まずに続いているとき true。 */
+  return (now, following = true) => {
+    const gap = now - last;
+    last = now;
+    if (settled) return share;
+    // 描くものがなく止まっていた時間は、描画の遅さに数えない。
+    if (following) {
+      gaps[count % gaps.length] = gap;
+      count += 1;
+    }
+    if (count < 8 || now - from < 800) return share;
+    // 読み込みの途中や、描画を止めていたあいだの長い間隔に左右されないよう、中央の値で比べる。
+    const recent = gaps.subarray(0, count).sort();
+    const pace = recent[recent.length >> 1];
+    count = 0;
+    from = now;
+    if (before > 0 && pace > before * 0.85) {
+      share /= step;
+      settled = true;
+    } else if (share * step < least) {
+      settled = true;
+    } else if (pace > slow) {
+      before = pace;
+      share *= step;
+    } else {
+      before = 0;
+    }
+    return share;
+  };
+}
+
 function createRenderer(canvas) {
   const attributes = {
     alpha: true,
@@ -74,19 +129,28 @@ function createRenderer(canvas) {
 
 /**
  * host の中に canvas を置く。WebGL を使えないときは null を返し、host の静止画をそのまま残す。
+ * host に .frame があれば、注視範囲をその枠に収め、枠の外にも同じ空間の続きを描く。
  *
  * @param {HTMLElement} host
  * @param {object} options
  * @param {boolean} options.still 動きを減らす設定。視点は補間せず、操作のたびに 1 枚だけ描く
  * @param {(dt: number, playing: boolean) => boolean} options.update 動きが残っていれば true を返す
  * @param {(ratio: Vector2 | null, clicked: boolean) => void} [options.onPoint]
+ * @param {() => void} [options.onFail] 途中で WebGL を使えなくなり、静止画に戻したときに呼ぶ
+ * @param {number} [options.lowest] 見下ろす角度の下限
+ * @param {boolean} [options.bloom] 明るい部分の光をにじませる
+ * @param {HTMLElement} [options.tracker] マウスの位置に視点を合わせる範囲
  */
-export function createStage(host, { still, update, onPoint }) {
+export function createStage(
+  host,
+  { still, update, onPoint, onFail, lowest = -0.25, bloom = false, tracker },
+) {
   const canvas = document.createElement("canvas");
   const renderer = createRenderer(canvas);
   if (!renderer) return null;
   canvas.setAttribute("aria-hidden", "true");
   host.append(canvas);
+  const haze = bloom && createBloom(renderer);
 
   const scene = new Scene();
   const camera = new PerspectiveCamera(FIELD_OF_VIEW, 1, 0.5, 60);
@@ -103,10 +167,16 @@ export function createStage(host, { still, update, onPoint }) {
   const hover = { x: spring(), y: spring(), goalX: 0, goalY: 0 };
   const labels = [];
   const size = { width: 0, height: 0 };
+  const frame = host.querySelector(".frame");
+  const box = { left: 0, top: 0, width: 0, height: 0 };
   const eye = new Vector3();
   const point = new Vector3();
   const right = new Vector3();
 
+  const pace = createPacer();
+  let share = 1;
+  let density = 1;
+  let moving = false;
   let near = false;
   let playing = !still;
   let failed = false;
@@ -141,7 +211,7 @@ export function createStage(host, { still, update, onPoint }) {
       rest = Math.max(rest, Math.abs(drag.speed));
     }
     const yaw = view.yaw.value + drag.yaw + hover.x.value * 0.16;
-    const pitch = clamp(view.pitch.value + drag.pitch + hover.y.value * 0.08, -0.25, 1.25);
+    const pitch = clamp(view.pitch.value + drag.pitch + hover.y.value * 0.08, lowest, 1.25);
     // 注視範囲の幅と高さが両方とも収まる距離まで下がる。
     const distance = Math.max(
       view.height.value / 2 / HALF_TAN,
@@ -157,20 +227,58 @@ export function createStage(host, { still, update, onPoint }) {
     return { rest, yaw };
   }
 
-  function placeLabels() {
+  /**
+   * ラベルは枠の中だけに置き、枠の外にある見出しや操作に重ねない。
+   * 先に置いたラベルと重なるときは、近いほうの上か下へ押し出す。
+   */
+  function placeLabels(dt) {
+    const taken = [];
+    let rest = 0;
     for (const label of labels) {
+      const { element, width, height, side, shift, placed } = label;
+      label.placed = false;
+      if (!label.shown) continue;
       point.copy(label.at).addScaledVector(right, label.reach).project(camera);
-      label.element.toggleAttribute("data-away", Math.abs(point.y) > 1 || Math.abs(point.x) > 1);
-      const x = (point.x * 0.5 + 0.5) * size.width;
-      const y = (-point.y * 0.5 + 0.5) * size.height;
-      const shift =
-        label.side === "left" ? -label.width : label.side === "right" ? 0 : -label.width / 2;
-      const drop =
-        label.side === "above" ? -label.height : label.side === "below" ? 0 : -label.height / 2;
-      const left = clamp(x + shift, LABEL_MARGIN, size.width - label.width - LABEL_MARGIN);
-      const top = clamp(y + drop, LABEL_MARGIN, size.height - label.height - LABEL_MARGIN);
-      label.element.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`;
+      const x = (point.x * 0.5 + 0.5) * size.width - box.left;
+      const y = (-point.y * 0.5 + 0.5) * size.height - box.top;
+      const across = side === "left" ? -width : side === "right" ? 0 : -width / 2;
+      const down = side === "above" ? -height : side === "below" ? 0 : -height / 2;
+      const left = clamp(x + across, LABEL_MARGIN, box.width - width - LABEL_MARGIN);
+      const natural = clamp(y + down, LABEL_MARGIN, box.height - height - LABEL_MARGIN);
+      const blocker = (top) =>
+        taken.find(
+          (other) =>
+            left < other.left + other.width + LABEL_GAP &&
+            left + width + LABEL_GAP > other.left &&
+            top < other.top + other.height + LABEL_GAP &&
+            top + height + LABEL_GAP > other.top,
+        );
+      let free = natural;
+      let other = blocker(free);
+      const upward = other && free + height / 2 < other.top + other.height / 2;
+      while (other) {
+        // 端数の誤差で同じ相手に当たり続けないよう、わずかに離す。
+        free = upward
+          ? other.top - height - LABEL_GAP - 0.01
+          : other.top + other.height + LABEL_GAP + 0.01;
+        other = blocker(free);
+      }
+      const away =
+        x < 0 || y < 0 || x > box.width || y > box.height || free < 0 || free + height > box.height;
+      element.toggleAttribute("data-away", away);
+      if (away) continue;
+      label.placed = true;
+      if (!still && placed) rest = Math.max(rest, follow(shift, free - natural, 14, dt) * 0.02);
+      // 見え始めるときと、なめらかに動かすと重なるときは、空いた場所へすぐ置く。
+      if (still || !placed || blocker(natural + shift.value)) {
+        shift.value = free - natural;
+        shift.speed = 0;
+      }
+      const top = natural + shift.value;
+      taken.push({ left, top, width, height });
+      element.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`;
     }
+    return rest;
   }
 
   function measureLabels() {
@@ -188,13 +296,20 @@ export function createStage(host, { still, update, onPoint }) {
     yaw: 0,
     request,
     measureLabels,
-    /** 3D の位置に HTML のラベルを追従させる。reach は画面の右方向へ離す距離、side は文字を伸ばす向き。 */
+    box,
+    /**
+     * 3D の位置に HTML のラベルを追従させる。reach は画面の右方向へ離す距離、side は文字を伸ばす向き。
+     * 重なったときは、先に登録したものの位置を優先する。
+     */
     pin(name, side, at, reach = 0) {
       const label = {
         element: host.querySelector(`[data-label="${name}"]`),
         at,
         reach,
         side,
+        shift: spring(),
+        shown: true,
+        placed: false,
         width: 0,
         height: 0,
       };
@@ -214,26 +329,41 @@ export function createStage(host, { still, update, onPoint }) {
 
   /** 1 フレームを描く。動きが残っていれば true を返す。 */
   function draw(dt) {
+    const eased = pace(performance.now(), moving);
+    // 画素の密度が変わったことを知らせない環境もあるため、描くたびにも比べる。
+    if (eased !== share || window.devicePixelRatio !== density) {
+      share = eased;
+      resize();
+    }
     const { rest, yaw } = moveCamera(dt);
     stage.yaw = yaw;
     const busy = update(dt, playing);
     renderer.render(scene, camera);
     // シェーダーを用意できなかったときは、描画の中で fail が呼ばれている。
+    if (haze && !failed) haze.render(scene, camera);
     if (failed) return false;
-    placeLabels();
-    host.dataset.live = "true";
-    return playing || drag.active || busy || rest > 0.002;
+    if (!host.dataset.live) {
+      // 静止画ではラベルの文字を省くことがあるため、表示を切り替えてから大きさを測る。
+      host.dataset.live = "true";
+      measureLabels();
+    }
+    const settling = placeLabels(dt);
+    // 押しているだけでは描き続けない。動かしたときの描画は pointermove が頼む。
+    moving = playing || busy || Math.max(rest, settling) > 0.002;
+    return moving;
   }
 
-  /** 静止画に戻す。ラベルも CSS で決めた位置に戻す。 */
+  /** 静止画に戻す。ラベルも CSS で決めた位置に戻し、初めから 3D を使えないときと同じ表示にする。 */
   function fail() {
     failed = true;
     halt();
     delete host.dataset.live;
-    for (const { element } of labels) {
-      element.removeAttribute("data-away");
-      element.style.transform = "";
+    for (const label of labels) {
+      label.placed = false;
+      label.element.removeAttribute("data-away");
+      label.element.style.transform = "";
     }
+    onFail?.();
   }
 
   renderer.debug.onShaderError = fail;
@@ -243,27 +373,56 @@ export function createStage(host, { still, update, onPoint }) {
   });
   canvas.addEventListener("webglcontextrestored", () => {
     failed = false;
+    if (haze) haze.prepare();
     request();
   });
 
-  new ResizeObserver(([entry]) => {
-    size.width = entry.contentRect.width;
-    size.height = entry.contentRect.height;
-    if (size.width === 0 || size.height === 0) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  function resize() {
+    density = window.devicePixelRatio;
+    const crowd = Math.sqrt(MAX_PIXELS / (size.width * size.height));
+    renderer.setPixelRatio(Math.min(density, 2, crowd) * share);
     renderer.setSize(size.width, size.height, false);
-    camera.aspect = size.width / size.height;
-    camera.updateProjectionMatrix();
+    if (haze) haze.resize();
+  }
+
+  function refit() {
+    const area = canvas.getBoundingClientRect();
+    const inner = frame?.getBoundingClientRect() ?? area;
+    size.width = area.width;
+    size.height = area.height;
+    if (size.width === 0 || size.height === 0) return;
+    resize();
+    box.left = inner.left - area.left;
+    box.top = inner.top - area.top;
+    box.width = inner.width;
+    box.height = inner.height;
+    // 枠の中の見え方を変えずに、描く範囲だけを canvas の端まで広げる。
+    camera.setViewOffset(box.width, box.height, -box.left, -box.top, size.width, size.height);
     measureLabels();
     // 大きさを変えると描画内容が消えるため、停止中でも描き直す。
     request();
-  }).observe(host);
+  }
+  const resizing = new ResizeObserver(refit);
+  resizing.observe(canvas);
+  if (frame) resizing.observe(frame);
 
-  new IntersectionObserver(([entry]) => {
-    near = entry.isIntersecting;
+  /** 別のディスプレイへ移すと、大きさはそのままで画素の密度だけが変わることがある。 */
+  function watchDensity() {
+    const query = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    const change = () => {
+      watchDensity();
+      refit();
+    };
+    query.addEventListener("change", change, { once: true });
+  }
+  watchDensity();
+
+  new IntersectionObserver((entries) => {
+    // 素早く動くと、出入りがまとめて届く。最後の状態に合わせる。
+    near = entries.at(-1).isIntersecting;
     if (near) request();
     else halt();
-  }).observe(host);
+  }).observe(canvas);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) halt();
     else request();
@@ -271,10 +430,10 @@ export function createStage(host, { still, update, onPoint }) {
 
   const ratio = new Vector2();
   const locate = (event) => {
-    const box = canvas.getBoundingClientRect();
+    const rect = canvas.getBoundingClientRect();
     return ratio.set(
-      ((event.clientX - box.left) / box.width) * 2 - 1,
-      1 - ((event.clientY - box.top) / box.height) * 2,
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      1 - ((event.clientY - rect.top) / rect.height) * 2,
     );
   };
   const origin = { x: 0, y: 0, travelled: 0 };
@@ -286,7 +445,6 @@ export function createStage(host, { still, update, onPoint }) {
     origin.y = event.clientY;
     origin.travelled = 0;
     canvas.setPointerCapture(event.pointerId);
-    request();
   });
   canvas.addEventListener("pointermove", (event) => {
     if (drag.active) {
@@ -298,31 +456,35 @@ export function createStage(host, { still, update, onPoint }) {
       drag.yaw -= dx * 0.007;
       drag.pitch = clamp(drag.pitch + dy * 0.004, -0.5, 0.6);
       drag.speed = still ? 0 : clamp(-dx * 0.25, -4, 4);
+      if (dx !== 0 || dy !== 0) request();
       return;
     }
-    if (event.pointerType !== "mouse") return;
-    const at = locate(event);
-    if (!still) {
-      hover.goalX = -at.x;
-      hover.goalY = -at.y;
-      request();
-    }
-    onPoint?.(at, false);
+    if (event.pointerType === "mouse") onPoint?.(locate(event), false);
   });
   const release = (event) => {
     if (!drag.active) return;
     drag.active = false;
     if (event.type === "pointerup" && origin.travelled < 6) onPoint?.(locate(event), true);
-    request();
+    // 離した勢いで回り続ける。
+    if (drag.speed !== 0) request();
   };
   canvas.addEventListener("pointerup", release);
   canvas.addEventListener("pointercancel", release);
-  canvas.addEventListener("pointerleave", () => {
-    hover.goalX = 0;
-    hover.goalY = 0;
-    onPoint?.(null, false);
+  canvas.addEventListener("pointerleave", () => onPoint?.(null, false));
+
+  const lean = (x, y) => {
+    if (still) return;
+    hover.goalX = -clamp(x, -1, 1);
+    hover.goalY = -clamp(y, -1, 1);
     request();
+  };
+  const field = tracker ?? canvas;
+  field.addEventListener("pointermove", (event) => {
+    if (drag.active || event.pointerType !== "mouse") return;
+    const at = locate(event);
+    lean(at.x, at.y);
   });
+  field.addEventListener("pointerleave", () => lean(0, 0));
 
   return stage;
 }
