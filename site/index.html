@@ -142,10 +142,10 @@
 </svg>
 <div class="label" data-label="request"><b>依頼</b></div>
 <div class="label" data-label="coordinator" data-state="idle"><b>Coordinator</b><small data-is="idle">あなたの窓口</small><small data-is="pass">合格した差分が到着</small></div>
-<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">実装中</small><small data-is="audit">Grok の差分を監査</small><small data-is="block">Codex が差し戻し</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">知見を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">実装中</small><small data-is="audit">Claude の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">知見を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">実装中</small><small data-is="audit">Codex の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">知見を発見</small><small data-is="synced">学習を同期</small></div>
-<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">実装中</small><small data-is="audit">Gemini の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">知見を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label claude" data-label="claude" data-state="block"><b>Claude Code</b><small data-is="work">実装中</small><small data-is="audit">Grok の差分を監査</small><small data-is="block">Codex が差し戻し</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label codex" data-label="codex" data-state="audit"><b>OpenAI Codex</b><small data-is="work">実装中</small><small data-is="audit">Claude の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label gemini" data-label="gemini" data-state="audit"><b>Google Antigravity <span class="alias">(Gemini)</span></b><small data-is="work">実装中</small><small data-is="audit">Codex の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
+<div class="label grok" data-label="grok" data-state="audit"><b>xAI Grok Build</b><small data-is="work">実装中</small><small data-is="audit">Gemini の差分を監査</small><small data-is="fix">修正中</small><small data-is="pass">合格</small><small data-is="found">注意点を発見</small><small data-is="synced">学習を同期</small></div>
 <div class="label layer" data-label="depgraph" data-state="pass"><b>Depgraph</b><small data-is="block">境界違反を遮断</small><small data-is="pass">通過</small></div>
 <div class="label layer" data-label="tla" data-state="pass"><b>TLA+</b><small data-is="block">デッドロックを遮断</small><small data-is="pass">通過</small></div>
 <div class="label layer" data-label="lean" data-state="block"><b>Lean 4</b><small data-is="block">証明の穴を遮断</small><small data-is="pass">通過</small></div>
@@ -165,7 +165,7 @@
 </div>
 <div class="caption learn">
 <p>実装中に得た知見や注意点は、ルールの提案として届きます。採用すると <b>Shared Context</b> に残り、次のターンで<span class="keep">全AIへ</span>自動同期。発見事項<span class="keep">（Discoveries）は</span>必要なときだけ参照します。</p>
-<ol class="steps"><li>知見を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ自動同期</li></ol>
+<ol class="steps"><li>注意点を発見</li><li>提案を採用</li><li>知識を蓄積</li><li>全AIへ自動同期</li></ol>
 </div>
 <div class="caption prove">
 <p>合流した差分は、リポジトリに導入した検証層（最大4層）を順に通ります。不具合があれば赤で止めて直し、すべて通ると緑になって戻ります。</p>
