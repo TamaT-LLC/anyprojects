@@ -327,22 +327,40 @@ test("リンクとページ内の参照は、サブパスで公開しても解�
   }
 });
 
-test("ダウンロード欄のモバイル版から両ストア、導入ガイド、APK に移動できる", () => {
+test("モバイル版の各言語のバッジから両ストアへ、その下のリンクから導入ガイドへ移動できる", () => {
   for (const page of landings) {
     const download = read(page).match(/<section [^>]*id="download"[^>]*>[^]*?<div class="faq">/);
     const mobile = download?.[0].match(/<section data-for="mobile">[^]*?<\/section>/);
     assert.ok(mobile, page);
-    const links = tags(mobile[0])
-      .filter(([name]) => name === "a")
-      .map(([, { href }]) => href.replaceAll("&amp;", "&"));
+    const elements = tags(mobile[0]);
+    const links = elements.filter(([name]) => name === "a");
     const ja = page === "index.html";
     assert.deepEqual(
-      links,
+      links.map(([, { href }]) => href.replaceAll("&amp;", "&")),
       [
         ja ? "https://apps.apple.com/jp/app/id6850744093" : "https://apps.apple.com/app/id6850744093",
         `https://play.google.com/store/apps/details?id=com.tamat.anyprojects.mobile${ja ? "&hl=ja" : ""}`,
         "./support/",
-        "https://github.com/TamaT-LLC/anyprojects/releases/latest",
+      ],
+      page,
+    );
+    const base = ja ? "./badges" : "../badges";
+    const lang = ja ? "ja" : "en";
+    assert.deepEqual(
+      elements.filter(([name]) => name === "img").map(([, attributes]) => attributes),
+      [
+        {
+          src: `${base}/app-store-${lang}.svg`,
+          alt: ja ? "App Store からダウンロード" : "Download on the App Store",
+          width: ja ? "109" : "120",
+          height: "40",
+        },
+        {
+          src: `${base}/google-play-${lang}.svg`,
+          alt: ja ? "Google Play で手に入れよう" : "Get it on Google Play",
+          width: "135",
+          height: "40",
+        },
       ],
       page,
     );
@@ -360,14 +378,20 @@ test("ストア審査用ページへ、ヘッダーとフッターの両方か�
 });
 
 test("日本語版と英語版は同じ構成で、違うのは文言とリンク先だけ", () => {
-  const localized = /^(?:lang|hreflang|href|src|content|aria-label)$/;
+  const localized = /^(?:lang|hreflang|href|src|alt|content|aria-label)$/;
   const outline = (page) =>
     tags(read(page))
       // 改行位置の調整は言語ごとに違ってよい。
       .filter(([name, attributes]) => name !== "wbr" && attributes.class !== "keep")
       .map(([name, attributes]) => [
         name,
-        Object.entries(attributes).filter(([key]) => !localized.test(key)),
+        Object.entries(attributes).filter(([key]) => {
+          // App Store 公式バッジの幅は言語ごとに異なる。寸法は上のテストで確認する。
+          if (name === "img" && key === "width" && attributes.src?.includes("/badges/app-store-")) {
+            return false;
+          }
+          return !localized.test(key);
+        }),
       ]);
   assert.deepEqual(outline("en/index.html"), outline("index.html"));
 });
