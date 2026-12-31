@@ -7,9 +7,17 @@ const htmlTags = words(
 const svgTags = words(
   "svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop marker clipPath mask pattern title desc",
 );
-const common = words("class title lang dir aria-label aria-hidden");
+const common = words("class title lang dir role");
+const ariaReferences = words(
+  "aria-activedescendant aria-controls aria-describedby aria-details aria-errormessage aria-flowto aria-labelledby aria-owns",
+);
 const svgAttributes = words(
-  "viewBox preserveAspectRatio x y dx dy x1 x2 y1 y2 cx cy r rx ry fx fy d points width height transform opacity fill-opacity fill-rule stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity text-anchor dominant-baseline font-size font-weight font-family letter-spacing gradientUnits gradientTransform offset stop-color stop-opacity markerWidth markerHeight markerUnits refX refY orient clipPathUnits maskUnits patternUnits patternTransform",
+  `viewBox preserveAspectRatio x y dx dy x1 x2 y1 y2 cx cy r rx ry fx fy d points width height transform pathLength
+  opacity color fill-opacity fill-rule clip-rule stroke-width stroke-linecap stroke-linejoin stroke-miterlimit
+  stroke-dasharray stroke-dashoffset stroke-opacity vector-effect paint-order shape-rendering
+  text-anchor dominant-baseline alignment-baseline baseline-shift font-size font-weight font-family font-style
+  letter-spacing text-rendering textLength lengthAdjust gradientUnits gradientTransform spreadMethod offset stop-color stop-opacity
+  markerWidth markerHeight markerUnits refX refY orient clipPathUnits maskUnits maskContentUnits patternUnits patternContentUnits patternTransform`,
 );
 const paints = words("fill stroke marker-start marker-mid marker-end clip-path mask");
 const identifier = /^[a-zA-Z0-9_-]+$/;
@@ -56,6 +64,7 @@ function stylesheet(value: string, prefix: string) {
 
 function copyAttributes(source: Element, target: Element, prefix: string) {
   const tag = source.localName;
+  const tableCell = tag === "th" || tag === "td";
   for (const { name, value } of source.attributes) {
     if (name === "style") {
       const css = safeCss(value);
@@ -66,11 +75,18 @@ function copyAttributes(source: Element, target: Element, prefix: string) {
       (tag === "label" && name === "for")
     ) {
       if (identifier.test(value)) target.setAttribute(name, prefix + value);
-    } else if (common.has(name)) {
+    } else if (ariaReferences.has(name) || (tableCell && name === "headers")) {
+      // 見出しや読み上げラベルの参照先も、カード内の ID と同じ接頭辞にそろえる。
+      const ids = value.trim().split(/\s+/);
+      if (ids.every((id) => identifier.test(id)))
+        target.setAttribute(name, ids.map((id) => prefix + id).join(" "));
+    } else if (common.has(name) || /^(?:aria|data)-[\w.-]+$/.test(name)) {
       target.setAttribute(name, value);
     } else if (source.namespaceURI === svgNS) {
-      const ref = /^url\(\s*#([\w-]+)\s*\)$/i.exec(value);
-      if (paints.has(name) && ref) target.setAttribute(name, `url(#${prefix}${ref[1]})`);
+      const ref = /^url\(\s*(["']?)#([\w-]+)\1\s*\)$/i.exec(value.trim());
+      if (tag === "svg" && name === "xmlns" && value === svgNS)
+        target.setAttributeNS("http://www.w3.org/2000/xmlns/", name, value);
+      else if (paints.has(name) && ref) target.setAttribute(name, `url(#${prefix}${ref[2]})`);
       else if ((paints.has(name) || svgAttributes.has(name)) && safeCss(value) === value)
         target.setAttribute(name, value);
     } else if (
@@ -78,7 +94,8 @@ function copyAttributes(source: Element, target: Element, prefix: string) {
       (tag === "details" && name === "open") ||
       ((tag === "meter" || tag === "progress") &&
         ["max", "min", "value", "low", "high", "optimum"].includes(name)) ||
-      ((tag === "th" || tag === "td") && ["colspan", "rowspan"].includes(name))
+      (tag === "th" && name === "scope") ||
+      (tableCell && ["colspan", "rowspan"].includes(name))
     )
       target.setAttribute(name, value);
   }

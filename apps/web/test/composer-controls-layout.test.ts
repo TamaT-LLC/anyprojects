@@ -747,10 +747,64 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     <meta name="viewport" content="width=device-width"><title>Steps</title>
     <style>:root {font-size:16px} #one:checked ~ label {font-weight:700}</style></head>
     <body><input type="checkbox" id="one"><label for="one">Step</label>
-    <svg><title>Label</title><text>Ready</text></svg></body></html>`;
+    <section role="region" lang="en" dir="ltr" data-step="1" aria-labelledby="heading">
+      <h2 id="heading">Request flow</h2>
+      <svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc"
+           viewBox="0 0 320 80" width="100%" preserveAspectRatio="xMidYMid meet">
+        <title id="title">Request</title><desc id="desc">From client to server</desc>
+        <defs>
+          <linearGradient id="blue"><stop offset="0" stop-color="navy"/><stop offset="1" stop-color="teal"/></linearGradient>
+          <marker id="arrow" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto">
+            <path d="M0 0 L10 5 L0 10 Z" fill="currentColor"/>
+          </marker>
+          <clipPath id="bounds"><rect width="320" height="80" rx="8" clip-rule="nonzero"/></clipPath>
+        </defs>
+        <g clip-path="url('#bounds')" fill="currentColor">
+          <rect width="320" height="80" fill="url(#blue)"/>
+          <line x1="100" y1="40" x2="220" y2="40" stroke="currentColor" stroke-width="2"
+                stroke-dasharray="6 3" stroke-dashoffset="1" stroke-miterlimit="4"
+                vector-effect="non-scaling-stroke" marker-end="url(#arrow)"/>
+          <text x="16" y="40" dominant-baseline="middle" paint-order="stroke fill">Client</text>
+          <text x="240" y="40" alignment-baseline="middle" letter-spacing="1">Server</text>
+        </g>
+      </svg>
+      <details open><summary>Steps</summary>
+        <table><thead><tr><th scope="col" id="from">From</th><th scope="col" id="to">To</th></tr></thead>
+        <tbody><tr><td headers="from">Client</td><td headers="to">Server</td></tr>
+        <tr><td headers="from to" colspan="2">HTTPS</td></tr></tbody></table>
+      </details>
+    </section></body></html>`;
   expect(
-    await evaluate(`window.sanitizeDiagram(${JSON.stringify(supported)},false).lossless`),
-  ).toBe(true);
+    await evaluate(`(()=>{
+    const {body,lossless}=window.sanitizeDiagram(${JSON.stringify(supported)},false);
+    const el=selector=>body.querySelector(selector);
+    const attr=(selector,name)=>el(selector).getAttribute(name);
+    const ref=selector=>"url(#"+el(selector).id+")";
+    return {
+      lossless, role:attr("section","role"), step:el("section").dataset.step,
+      scope:attr("th","scope"), xmlns:attr("svg","xmlns"), open:el("details").open,
+      heading:attr("section","aria-labelledby")===el("h2").id,
+      labels:attr("svg","aria-labelledby")===el("svg title").id+" "+el("desc").id,
+      headers:attr("td[colspan]","headers")===el("th").id+" "+el("th:last-child").id,
+      arrow:el("marker").id!=="arrow" && attr("line","marker-end")===ref("marker"),
+      clip:attr("g","clip-path")===ref("clipPath"),
+      gradient:attr("g rect","fill")===ref("linearGradient")
+    };
+  })()`),
+  ).toEqual({
+    lossless: true,
+    role: "region",
+    step: "1",
+    scope: "col",
+    xmlns: "http://www.w3.org/2000/svg",
+    open: true,
+    heading: true,
+    labels: true,
+    headers: true,
+    arrow: true,
+    clip: true,
+    gradient: true,
+  });
   const unsupported = [
     "<canvas></canvas>",
     "<video></video>",
@@ -758,6 +812,10 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     "<form></form>",
     '<img src="https://example.invalid/">',
     "<svg><foreignObject/></svg>",
+    '<svg xmlns="https://example.invalid/"></svg>',
+    '<svg><line marker-end="url(https://example.invalid/#arrow)"/></svg>',
+    '<svg><path vector-effect="url(https://example.invalid/)"/></svg>',
+    '<section role="region" data-step="1" onclick="bad()"></section>',
     '<input type="file">',
     '<p style="background:url(x)">X</p>',
     "<style>:scope {display:none}</style>",
@@ -819,6 +877,7 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
       'document.querySelector(".ap-html-card .ap-selection").getBoundingClientRect().bottom',
     ),
   ).toBe(844);
+  await chrome.call("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47 } });
   await snap("learn-selection");
   expect(
     await evaluate(`(()=>{
@@ -826,11 +885,14 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     const body=window.diagram.querySelector(".ap-diagram-body");
     body.style.minHeight="200vh";
     card.scrollTop=500;
-    const metrics=[card.scrollTop,card.querySelector("header").getBoundingClientRect().top];
+    const header=card.querySelector("header");
+    const metrics=[card.scrollTop,header.getBoundingClientRect().top,
+      getComputedStyle(card).paddingTop,getComputedStyle(header).paddingTop];
     card.scrollTop=0;body.style.minHeight="";
     return metrics;
   })()`),
-  ).toEqual([500, 0]);
+  ).toEqual([500, 0, "0px", "47px"]);
+  await chrome.call("Emulation.setSafeAreaInsetsOverride", { insets: {} });
   await click(".ap-html-card [data-ask-selection]");
   expect(await evaluate('!!document.querySelector(".ap-html-card[aria-modal=true]")')).toBe(false);
   expect(await evaluate("document.activeElement.tagName")).toBe("TEXTAREA");
@@ -876,6 +938,7 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
   await evaluate(`window.anyprojectsDesktop={rendererSandboxed:true,htmlFrameGuarded:true};
     window.showExample({html:${JSON.stringify(supported)}})`);
   await chrome.waitFor(() => '!!document.querySelector("[data-html-diagram]")?.shadowRoot');
+  await snap("diagram-svg-table");
   expect(await evaluate('!!document.querySelector("[data-html-omitted],[data-html-start]")')).toBe(
     false,
   );
