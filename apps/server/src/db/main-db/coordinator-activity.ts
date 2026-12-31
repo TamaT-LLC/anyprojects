@@ -66,83 +66,109 @@ export function readAutonomousStateMapWithCoords(
   const turnsByProject: Record<string, number> = {};
   const pausedByProject: Record<string, boolean> = {};
 
-  let eventRows: Array<{ project_id: string; event_type: string; payload_json: string }>;
+  type MigrationEntry = { readonly seq: number; readonly threadId: string };
+  type LoopEventEntry = {
+    readonly seq: number;
+    readonly paused: boolean;
+    readonly consecutiveTurns: number | null;
+  };
+
+  // Fetch sparse control events (MainChatMigrated, AutonomousLoopPaused/Resumed) first via
+  // idx_event_log_type_project_seq so we can scan TurnRequested in reverse (ORDER BY seq DESC)
+  // per project and stop as soon as the latest reset boundary is reached.
+  const migrationsByProject = new Map<string, MigrationEntry[]>();
+  const migrationRows = (
+    projectId !== undefined
+      ? db
+          .prepareRead(
+            `SELECT seq, project_id, payload_json FROM event_log
+             WHERE event_type = 'MainChatMigrated' AND project_id = ?
+             ORDER BY seq DESC`,
+          )
+          .all(projectId)
+      : db
+          .prepareRead(
+            `SELECT seq, project_id, payload_json FROM event_log
+             WHERE event_type = 'MainChatMigrated'
+             ORDER BY seq DESC`,
+          )
+          .all()
+  ) as Array<{ seq: number; project_id: string; payload_json: string }>;
+  for (const row of migrationRows) {
+    const threadId = parseJsonRecord(row.payload_json)?.["threadId"];
+    if (typeof threadId !== "string") continue;
+    let list = migrationsByProject.get(row.project_id);
+    if (!list) {
+      list = [];
+      migrationsByProject.set(row.project_id, list);
+    }
+    list.push({ seq: row.seq, threadId });
+  }
+  if (projectId === undefined && migrationsByProject.size > 0) {
+    for (const list of migrationsByProject.values()) {
+      if (list.length > 1) list.sort((a, b) => b.seq - a.seq);
+    }
+  }
+
+  const loopEventsByProject = new Map<string, LoopEventEntry[]>();
+  const loopRows = (
+    projectId !== undefined
+      ? db
+          .prepareRead(
+            `SELECT seq, project_id, event_type, payload_json FROM (
+               SELECT seq, project_id, event_type, payload_json FROM event_log
+               WHERE event_type = 'AutonomousLoopPaused' AND project_id = ?
+               UNION ALL
+               SELECT seq, project_id, event_type, payload_json FROM event_log
+               WHERE event_type = 'AutonomousLoopResumed' AND project_id = ?
+             )
+             ORDER BY seq DESC`,
+          )
+          .all(projectId, projectId)
+      : db
+          .prepareRead(
+            `SELECT seq, project_id, event_type, payload_json FROM (
+               SELECT seq, project_id, event_type, payload_json FROM event_log
+               WHERE event_type = 'AutonomousLoopPaused'
+               UNION ALL
+               SELECT seq, project_id, event_type, payload_json FROM event_log
+               WHERE event_type = 'AutonomousLoopResumed'
+             )
+             ORDER BY seq DESC`,
+          )
+          .all()
+  ) as Array<{ seq: number; project_id: string; event_type: string; payload_json: string }>;
+  for (const row of loopRows) {
+    const parsed = parseJsonRecord(row.payload_json);
+    if (!parsed) continue;
+    const entry: LoopEventEntry = {
+      seq: row.seq,
+      paused: row.event_type === "AutonomousLoopPaused",
+      consecutiveTurns:
+        typeof parsed["consecutiveTurns"] === "number" ? parsed["consecutiveTurns"] : null,
+    };
+    let list = loopEventsByProject.get(row.project_id);
+    if (!list) {
+      list = [];
+      loopEventsByProject.set(row.project_id, list);
+    }
+    list.push(entry);
+  }
+
+  const targetProjects = new Set<string>();
   if (projectId !== undefined) {
-    eventRows = (
-      coordThreads.size > 0
-        ? db
-            .prepareRead(
-              `SELECT project_id, event_type, payload_json FROM (
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'TurnRequested' AND project_id = ?
-                 UNION ALL
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'AutonomousLoopPaused' AND project_id = ?
-                 UNION ALL
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'AutonomousLoopResumed' AND project_id = ?
-                 UNION ALL
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'MainChatMigrated' AND project_id = ?
-               )
-               ORDER BY seq ASC`,
-            )
-            .all(projectId, projectId, projectId, projectId)
-        : db
-            .prepareRead(
-              `SELECT project_id, event_type, payload_json FROM (
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'AutonomousLoopPaused' AND project_id = ?
-                 UNION ALL
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'AutonomousLoopResumed' AND project_id = ?
-                 UNION ALL
-                 SELECT seq, project_id, event_type, payload_json FROM event_log
-                 WHERE event_type = 'MainChatMigrated' AND project_id = ?
-               )
-               ORDER BY seq ASC`,
-            )
-            .all(projectId, projectId, projectId)
-    ) as Array<{ project_id: string; event_type: string; payload_json: string }>;
-  } else if (coordThreads.size > 0) {
-    eventRows = db
-      .prepareRead(
-        `SELECT project_id, event_type, payload_json FROM (
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'TurnRequested'
-           UNION ALL
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'AutonomousLoopPaused'
-           UNION ALL
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'AutonomousLoopResumed'
-           UNION ALL
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'MainChatMigrated'
-         )
-         ORDER BY seq ASC`,
-      )
-      .all() as Array<{
-      project_id: string;
-      event_type: string;
-      payload_json: string;
-    }>;
+    targetProjects.add(projectId);
   } else {
-    eventRows = db
-      .prepareRead(
-        `SELECT project_id, event_type, payload_json FROM (
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'AutonomousLoopPaused'
-           UNION ALL
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'AutonomousLoopResumed'
-           UNION ALL
-           SELECT seq, project_id, event_type, payload_json FROM event_log
-           WHERE event_type = 'MainChatMigrated'
-         )
-         ORDER BY seq ASC`,
-      )
-      .all() as Array<{ project_id: string; event_type: string; payload_json: string }>;
+    if (coordProjects) {
+      for (const pid of coordProjects) targetProjects.add(pid);
+    } else if (coordThreads.size > 0) {
+      const rows = db
+        .prepareRead(`SELECT DISTINCT project_id FROM threads WHERE role = 'coordinator'`)
+        .all() as Array<{ project_id: string }>;
+      for (const row of rows) targetProjects.add(row.project_id);
+    }
+    for (const pid of migrationsByProject.keys()) targetProjects.add(pid);
+    for (const pid of loopEventsByProject.keys()) targetProjects.add(pid);
   }
 
   let singleCoordFastId: string | null = null;
@@ -154,99 +180,137 @@ export function readAutonomousStateMapWithCoords(
     }
   }
 
-  // 旧メインも移行イベントに到達するまで管理役だった。移行前の自律回数を保持し、
-  // その後の Chat への発話で Coordinator の回数をリセットしない。
-  let activeCoordThreads: ReadonlySet<string> = coordThreads;
-  let activeCoordProjects: ReadonlySet<string> | undefined = coordProjects;
-  let migratedProjects: Set<string> | null = null;
-  let migratedThreadIdsByIndex: Map<number, string> | null = null;
-  for (let i = 0; i < eventRows.length; i += 1) {
-    const row = eventRows[i] as { project_id: string; event_type: string; payload_json: string };
-    if (row.event_type !== "MainChatMigrated") continue;
-    const threadId = parseJsonRecord(row.payload_json)?.["threadId"];
-    if (typeof threadId === "string") {
-      if (activeCoordThreads === coordThreads) {
-        activeCoordThreads = new Set(coordThreads);
+  const hasAnyCoordOrMigration = coordThreads.size > 0 || migrationsByProject.size > 0;
+  const turnStmt = hasAnyCoordOrMigration
+    ? db.prepareRead(
+        `SELECT seq, payload_json FROM event_log
+         WHERE event_type = 'TurnRequested' AND project_id = ?
+         ORDER BY seq DESC`,
+      )
+    : null;
+
+  for (const pid of targetProjects) {
+    const migrations = migrationsByProject.get(pid);
+    const loopEvents = loopEventsByProject.get(pid);
+    const canScanTurns =
+      turnStmt !== null &&
+      (coordThreads.size > 0 || (migrations !== undefined && migrations.length > 0)) &&
+      (projectId !== undefined ||
+        coordProjects === undefined ||
+        coordProjects.has(pid) ||
+        (migrations !== undefined && migrations.length > 0));
+
+    let pausedDecided = false;
+    let paused = false;
+    let turnsDecided = false;
+    let sawTurnsEvent = false;
+    let accruedTurns = 0;
+    let loopIdx = 0;
+
+    const applyLoopEvent = (ev: LoopEventEntry): void => {
+      if (!pausedDecided) {
+        paused = ev.paused;
+        pausedDecided = true;
       }
-      (activeCoordThreads as Set<string>).add(threadId);
-      if (!migratedProjects) {
-        migratedProjects = new Set();
+      if (!turnsDecided && ev.consecutiveTurns !== null) {
+        turnsByProject[pid] = ev.consecutiveTurns + accruedTurns;
+        turnsDecided = true;
+        sawTurnsEvent = true;
       }
-      migratedProjects.add(row.project_id);
-      if (!migratedThreadIdsByIndex) {
-        migratedThreadIdsByIndex = new Map();
-      }
-      migratedThreadIdsByIndex.set(i, threadId);
-      if (activeCoordProjects && !activeCoordProjects.has(row.project_id)) {
-        if (activeCoordProjects === coordProjects) {
-          activeCoordProjects = new Set(coordProjects);
+    };
+
+    if (canScanTurns) {
+      // 旧メインは移行イベント (seq = M) より前では管理役だった。降順走査で seq < M に入った時点で
+      // activeCoordThreads に戻すことで、正順リプレイと完全に同一の帰属判定を保つ。
+      let activeCoordThreads: ReadonlySet<string> = coordThreads;
+      let migIdx = 0;
+      const baseFastId = singleCoordFastId ?? singleCoordByProject?.get(pid) ?? null;
+      const triageThreadId = `triage:${pid}`;
+      const iter = turnStmt.iterate(pid) as IterableIterator<{
+        seq: number;
+        payload_json: string;
+      }>;
+
+      for (const row of iter) {
+        if (loopEvents) {
+          while (loopIdx < loopEvents.length) {
+            const ev = loopEvents[loopIdx] as LoopEventEntry;
+            if (ev.seq <= row.seq) break;
+            loopIdx += 1;
+            applyLoopEvent(ev);
+          }
+          if (pausedDecided && turnsDecided) {
+            break;
+          }
         }
-        (activeCoordProjects as Set<string>).add(row.project_id);
+
+        if (migrations) {
+          while (migIdx < migrations.length) {
+            const mig = migrations[migIdx] as MigrationEntry;
+            if (mig.seq <= row.seq) break;
+            migIdx += 1;
+            if (activeCoordThreads === coordThreads) {
+              activeCoordThreads = new Set(coordThreads);
+            }
+            (activeCoordThreads as Set<string>).add(mig.threadId);
+          }
+        }
+
+        const fastId = migIdx === 0 ? baseFastId : null;
+        if (
+          fastId !== null &&
+          !row.payload_json.includes(fastId) &&
+          !row.payload_json.includes("triage:")
+        ) {
+          continue;
+        }
+        const parsed = parseJsonRecord(row.payload_json);
+        if (!parsed) {
+          continue;
+        }
+        const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
+        if (
+          turn?.threadId &&
+          (activeCoordThreads.has(turn.threadId) || turn.threadId === triageThreadId)
+        ) {
+          if (turn.triggerKind === "user") {
+            if (!pausedDecided) {
+              paused = false;
+              pausedDecided = true;
+            }
+            if (!turnsDecided) {
+              turnsByProject[pid] = accruedTurns;
+              turnsDecided = true;
+              sawTurnsEvent = true;
+            }
+            break;
+          }
+          if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
+            if (!pausedDecided) {
+              paused = false;
+              pausedDecided = true;
+            }
+            if (!turnsDecided) {
+              accruedTurns += 1;
+              sawTurnsEvent = true;
+            }
+          }
+        }
       }
     }
-  }
-  for (let i = 0; i < eventRows.length; i += 1) {
-    const row = eventRows[i] as { project_id: string; event_type: string; payload_json: string };
-    if (row.event_type === "MainChatMigrated") {
-      const threadId = migratedThreadIdsByIndex?.get(i);
-      if (threadId !== undefined && activeCoordThreads !== coordThreads) {
-        (activeCoordThreads as Set<string>).delete(threadId);
+
+    if (loopEvents) {
+      while (loopIdx < loopEvents.length && (!pausedDecided || !turnsDecided)) {
+        applyLoopEvent(loopEvents[loopIdx] as LoopEventEntry);
+        loopIdx += 1;
       }
-    } else if (row.event_type === "TurnRequested") {
-      if (activeCoordProjects && !activeCoordProjects.has(row.project_id)) {
-        continue;
-      }
-      const fastId = migratedProjects?.has(row.project_id)
-        ? null
-        : (singleCoordFastId ?? singleCoordByProject?.get(row.project_id) ?? null);
-      if (
-        fastId !== null &&
-        !row.payload_json.includes(fastId) &&
-        !row.payload_json.includes("triage:")
-      ) {
-        continue;
-      }
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
-      const turn = parsed["turn"] as { threadId?: string; triggerKind?: string } | undefined;
-      if (
-        turn?.threadId &&
-        (activeCoordThreads.has(turn.threadId) || turn.threadId === `triage:${row.project_id}`)
-      ) {
-        // 移行前の停止後に新しい発話・自律実行が始まった場合、古い停止を復元しない。
-        if (
-          turn.triggerKind === "user" ||
-          turn.triggerKind === "inbox" ||
-          turn.triggerKind === "subscription"
-        ) {
-          pausedByProject[row.project_id] = false;
-        }
-        if (turn.triggerKind === "user") {
-          turnsByProject[row.project_id] = 0;
-        } else if (turn.triggerKind === "inbox" || turn.triggerKind === "subscription") {
-          turnsByProject[row.project_id] = (turnsByProject[row.project_id] ?? 0) + 1;
-        }
-      }
-    } else if (row.event_type === "AutonomousLoopPaused") {
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
-      pausedByProject[row.project_id] = true;
-      if (typeof parsed["consecutiveTurns"] === "number") {
-        turnsByProject[row.project_id] = parsed["consecutiveTurns"];
-      }
-    } else if (row.event_type === "AutonomousLoopResumed") {
-      const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
-        continue;
-      }
-      pausedByProject[row.project_id] = false;
-      if (typeof parsed["consecutiveTurns"] === "number") {
-        turnsByProject[row.project_id] = parsed["consecutiveTurns"];
-      }
+    }
+
+    if (pausedDecided) {
+      pausedByProject[pid] = paused;
+    }
+    if (!turnsDecided && sawTurnsEvent) {
+      turnsByProject[pid] = accruedTurns;
     }
   }
 

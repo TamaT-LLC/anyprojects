@@ -63,11 +63,7 @@ import {
 import { readAllSharedContexts } from "./shared-context.js";
 import { readSubscriptionDedupeKeyMap } from "./subscriptions.js";
 import { readWorkRequestLedger } from "./tasks-and-inbox.js";
-import {
-  selectPreferredWorktrees,
-  VISIBLE_THREAD_JOIN,
-  VISIBLE_THREAD_WHERE,
-} from "./thread-sql.js";
+import { selectPreferredWorktrees } from "./thread-sql.js";
 
 export function readOrchestratorStateImpl(
   db: DbReader,
@@ -93,10 +89,18 @@ export function readOrchestratorStateImpl(
   const coordThreadIds = new Set<string>();
   const coordProjectIds = new Set<string>();
   const singleCoordByProject = new Map<string, string | null>();
+  const visibleNonArchivedThreadIds: string[] = [];
   for (const row of db.prepareRead(`SELECT * FROM threads`).all() as RawThreadRow[]) {
     const t = mapThread(row);
     threads[t.id] = t;
     nextOrdinalByThread[t.id] = 0;
+    const projectVisible =
+      row.project_id === null ||
+      (projects[row.project_id] !== undefined &&
+        (projects[row.project_id]?.library?.status ?? "active") === "active");
+    if (row.status !== "archived" && row.library_status === "active" && projectVisible) {
+      visibleNonArchivedThreadIds.push(t.id);
+    }
     if (t.role === "coordinator") {
       coordThreadIds.add(t.id);
       coordProjectIds.add(t.projectId);
@@ -139,35 +143,40 @@ export function readOrchestratorStateImpl(
 
   // Omit durable messages/toolCalls of archived or hidden/trashed threads (and hidden projects)
   // from in-memory OrchestratorState while keeping SQLite authoritative for snapshots & history.
-  // Always include streaming messages / running tool calls so startup recovery never misses them.
+  // Split streaming/running lookups from visible non-archived thread lookups so SQLite uses
+  // partial status indexes and (thread_id, ordinal) indexes instead of full-table OR scans.
+  const visibleThreadIdsJson =
+    visibleNonArchivedThreadIds.length > 0 ? JSON.stringify(visibleNonArchivedThreadIds) : null;
   const messages: Record<string, MessageItem> = {};
   for (const row of db
-    .prepareRead(
-      `SELECT m.*
-       FROM messages m
-       INNER JOIN threads th ON th.id = m.thread_id
-       ${VISIBLE_THREAD_JOIN}
-       WHERE m.status = 'streaming'
-          OR (th.status <> 'archived' AND ${VISIBLE_THREAD_WHERE})`,
-    )
+    .prepareRead(`SELECT * FROM messages WHERE status = 'streaming'`)
     .all() as RawMessageRow[]) {
     const m = mapMessage(row);
     messages[m.id] = m;
   }
+  if (visibleThreadIdsJson !== null) {
+    for (const row of db
+      .prepareRead(`SELECT * FROM messages WHERE thread_id IN (SELECT value FROM json_each(?))`)
+      .all(visibleThreadIdsJson) as RawMessageRow[]) {
+      const m = mapMessage(row);
+      messages[m.id] = m;
+    }
+  }
 
   const toolCalls: Record<string, ToolCallItem> = {};
   for (const row of db
-    .prepareRead(
-      `SELECT tc.*
-       FROM tool_calls tc
-       INNER JOIN threads th ON th.id = tc.thread_id
-       ${VISIBLE_THREAD_JOIN}
-       WHERE tc.status = 'running'
-          OR (th.status <> 'archived' AND ${VISIBLE_THREAD_WHERE})`,
-    )
+    .prepareRead(`SELECT * FROM tool_calls WHERE status = 'running'`)
     .all() as RawToolCallRow[]) {
     const tc = mapToolCall(row);
     toolCalls[tc.id] = tc;
+  }
+  if (visibleThreadIdsJson !== null) {
+    for (const row of db
+      .prepareRead(`SELECT * FROM tool_calls WHERE thread_id IN (SELECT value FROM json_each(?))`)
+      .all(visibleThreadIdsJson) as RawToolCallRow[]) {
+      const tc = mapToolCall(row);
+      toolCalls[tc.id] = tc;
+    }
   }
 
   const permissions: Record<string, Permission> = {};
@@ -262,130 +271,219 @@ export function readOrchestratorStateImpl(
   }
 
   const pendingHandoverByThread: Record<string, PendingFailoverHandover> = {};
-  const hasFailoverEvents =
-    db
-      .prepareRead(
-        `SELECT 1 FROM event_log
-         WHERE event_type IN ('FailoverSuggested', 'FailoverResolved')
-         LIMIT 1`,
-      )
-      .get() !== undefined;
+  const failoverEventRows = db
+    .prepareRead(
+      `SELECT seq, project_id, event_type, payload_json
+       FROM event_log
+       WHERE event_type IN ('FailoverSuggested', 'FailoverResolved')
+       ORDER BY seq ASC`,
+    )
+    .all() as Array<{ seq: number; project_id: string; event_type: string; payload_json: string }>;
 
-  if (hasFailoverEvents) {
-    const activeTurnsByThread = new Map<string, Set<string>>();
-    const activeTurnTrustByThread = new Map<string, TrustLevel>();
-    const handoverHistoryRows = db
-      .prepareRead(
-        `SELECT event_type, payload_json
-         FROM event_log
-         WHERE event_type IN (
-           'TurnRequested',
-           'TurnCompleted',
-           'TurnInterrupted',
-           'TurnFailed',
-           'ThreadEngineSwitched',
-           'ThreadStatusChanged',
-           'FailoverSuggested',
-           'FailoverResolved'
-         )
-         ORDER BY seq ASC`,
-      )
-      .all() as Array<{ event_type: string; payload_json: string }>;
-    for (const row of handoverHistoryRows) {
+  if (failoverEventRows.length > 0) {
+    // Only threads whose latest failover event is an accepted handover with a suggestedEngine
+    // can possibly remain in pendingHandoverByThread. Avoid scanning the entire Turn/Thread
+    // history across all projects when no candidate handovers exist or prior to acceptedSeq.
+    interface HandoverCandidate {
+      readonly seq: number;
+      readonly projectId: string;
+      readonly isAuto: boolean;
+      readonly suggestion: FailoverSuggestion;
+    }
+    const candidatesByThread = new Map<string, HandoverCandidate>();
+    for (const row of failoverEventRows) {
       const parsed = parseJsonRecord(row.payload_json);
-      if (!parsed) {
+      const sug = parsed?.["suggestion"] as FailoverSuggestion | undefined;
+      if (!sug || typeof sug.threadId !== "string" || typeof sug.id !== "string") {
         continue;
       }
-      switch (row.event_type) {
-        case "TurnRequested": {
-          const turnObj = parsed["turn"] as
-            | { id?: unknown; threadId?: unknown; trustLevel?: unknown }
-            | undefined;
-          if (typeof turnObj?.threadId === "string" && typeof turnObj?.id === "string") {
-            let set = activeTurnsByThread.get(turnObj.threadId);
-            if (!set) {
-              set = new Set<string>();
-              activeTurnsByThread.set(turnObj.threadId, set);
-            }
-            set.add(turnObj.id);
-            const tl: TrustLevel = turnObj.trustLevel === "untrusted" ? "untrusted" : "trusted";
-            activeTurnTrustByThread.set(turnObj.threadId, tl);
-            delete pendingHandoverByThread[turnObj.threadId];
-          }
-          break;
+      if (sug.status === "accepted" && sug.suggestedEngine !== null) {
+        candidatesByThread.set(sug.threadId, {
+          seq: row.seq,
+          projectId: row.project_id,
+          isAuto: row.event_type === "FailoverSuggested",
+          suggestion: sug,
+        });
+      } else if (
+        sug.status === "dismissed" &&
+        candidatesByThread.get(sug.threadId)?.suggestion.id === sug.id
+      ) {
+        candidatesByThread.delete(sug.threadId);
+      }
+    }
+
+    if (candidatesByThread.size > 0) {
+      const minSeqByProject = new Map<string, number>();
+      const candidateThreadsByProject = new Map<string, Set<string>>();
+      const registerProjectCandidate = (pid: string, tid: string, seq: number): void => {
+        const prevMin = minSeqByProject.get(pid);
+        if (prevMin === undefined || seq < prevMin) {
+          minSeqByProject.set(pid, seq);
         }
-        case "TurnCompleted":
-        case "TurnInterrupted":
-        case "TurnFailed": {
-          const tid = parsed["threadId"];
-          const turnId = parsed["turnId"];
-          if (typeof tid === "string" && typeof turnId === "string") {
-            const set = activeTurnsByThread.get(tid);
-            set?.delete(turnId);
-            if (!set || set.size === 0) {
-              activeTurnTrustByThread.delete(tid);
+        let set = candidateThreadsByProject.get(pid);
+        if (!set) {
+          set = new Set<string>();
+          candidateThreadsByProject.set(pid, set);
+        }
+        set.add(tid);
+      };
+      for (const [tid, cand] of candidatesByThread) {
+        registerProjectCandidate(cand.projectId, tid, cand.seq);
+        const currentProjectId = threads[tid]?.projectId;
+        if (currentProjectId && currentProjectId !== cand.projectId) {
+          registerProjectCandidate(currentProjectId, tid, cand.seq);
+        }
+      }
+
+      const clearedThreads = new Set<string>();
+      const clearStmt = db.prepareRead(
+        `SELECT seq, event_type, payload_json
+         FROM event_log
+         WHERE project_id = ? AND seq > ?
+           AND event_type IN (
+             'TurnRequested',
+             'TurnInterrupted',
+             'ThreadEngineSwitched',
+             'ThreadStatusChanged'
+           )
+         ORDER BY seq ASC`,
+      );
+      for (const [pid, minSeq] of minSeqByProject) {
+        const projectCandidates = candidateThreadsByProject.get(pid);
+        if (!projectCandidates || projectCandidates.size === 0) continue;
+        const singleTid =
+          projectCandidates.size === 1 ? Array.from(projectCandidates)[0] : undefined;
+        const fastSingleTid = singleTid && canFastSubstringMatchJson(singleTid) ? singleTid : null;
+        const rows = clearStmt.all(pid, minSeq) as Array<{
+          seq: number;
+          event_type: string;
+          payload_json: string;
+        }>;
+        for (const row of rows) {
+          if (fastSingleTid !== null && !row.payload_json.includes(fastSingleTid)) {
+            continue;
+          }
+          const parsed = parseJsonRecord(row.payload_json);
+          if (!parsed) continue;
+          let tid: string | undefined;
+          let clears = false;
+          if (row.event_type === "TurnRequested") {
+            const turnObj = parsed["turn"] as { id?: unknown; threadId?: unknown } | undefined;
+            if (typeof turnObj?.threadId === "string" && typeof turnObj?.id === "string") {
+              tid = turnObj.threadId;
+              clears = true;
             }
+          } else if (row.event_type === "TurnInterrupted") {
+            const rawTid = parsed["threadId"];
+            const rawTurnId = parsed["turnId"];
             if (
-              row.event_type === "TurnInterrupted" &&
+              typeof rawTid === "string" &&
+              typeof rawTurnId === "string" &&
               (parsed["clearPendingHandover"] === true || parsed["reason"] === "cancelled_by_user")
             ) {
-              delete pendingHandoverByThread[tid];
+              tid = rawTid;
+              clears = true;
+            }
+          } else if (row.event_type === "ThreadEngineSwitched") {
+            const rawTid = parsed["threadId"];
+            const engine = parsed["engine"];
+            if (typeof rawTid === "string" && typeof engine === "string") {
+              const cand = candidatesByThread.get(rawTid);
+              if (cand && row.seq > cand.seq && cand.suggestion.suggestedEngine !== engine) {
+                tid = rawTid;
+                clears = true;
+              }
+            }
+          } else if (row.event_type === "ThreadStatusChanged") {
+            const rawTid = parsed["threadId"];
+            if (typeof rawTid === "string" && parsed["status"] === "archived") {
+              tid = rawTid;
+              clears = true;
             }
           }
-          break;
-        }
-        case "ThreadEngineSwitched": {
-          const tid = parsed["threadId"];
-          const engine = parsed["engine"];
-          if (
-            typeof tid === "string" &&
-            typeof engine === "string" &&
-            pendingHandoverByThread[tid] &&
-            pendingHandoverByThread[tid].targetEngine !== engine
-          ) {
-            delete pendingHandoverByThread[tid];
+          if (clears && tid) {
+            const cand = candidatesByThread.get(tid);
+            if (cand && row.seq > cand.seq) {
+              clearedThreads.add(tid);
+              projectCandidates.delete(tid);
+              if (projectCandidates.size === 0) break;
+            }
           }
-          break;
         }
-        case "ThreadStatusChanged": {
-          const tid = parsed["threadId"];
-          const status = parsed["status"];
-          if (typeof tid === "string" && status === "archived") {
-            delete pendingHandoverByThread[tid];
-          }
-          break;
+      }
+
+      // Only resolve legacy missing suggestion.trustLevel from pre-failover active turns if needed.
+      const legacyTrustNeeded = new Map<string, HandoverCandidate>();
+      for (const [tid, cand] of candidatesByThread) {
+        if (clearedThreads.has(tid)) continue;
+        const tl = cand.suggestion.trustLevel;
+        if (tl !== "trusted" && tl !== "untrusted") {
+          legacyTrustNeeded.set(tid, cand);
         }
-        case "FailoverSuggested":
-        case "FailoverResolved": {
-          const sug = parsed["suggestion"] as FailoverSuggestion | undefined;
-          if (!sug || typeof sug.threadId !== "string" || typeof sug.id !== "string") {
-            break;
+      }
+
+      const activeTurnTrustByThread = new Map<string, TrustLevel>();
+      if (legacyTrustNeeded.size > 0) {
+        const legacyStmt = db.prepareRead(
+          `SELECT event_type, payload_json
+           FROM event_log
+           WHERE project_id = ? AND seq < ?
+             AND event_type IN ('TurnRequested', 'TurnCompleted', 'TurnInterrupted', 'TurnFailed')
+           ORDER BY seq ASC`,
+        );
+        for (const [tid, cand] of legacyTrustNeeded) {
+          const fastTid = canFastSubstringMatchJson(tid) ? tid : null;
+          const activeTurns = new Set<string>();
+          let currentTrust: TrustLevel | undefined;
+          const rows = legacyStmt.all(cand.projectId, cand.seq) as Array<{
+            event_type: string;
+            payload_json: string;
+          }>;
+          for (const row of rows) {
+            if (fastTid !== null && !row.payload_json.includes(fastTid)) continue;
+            const parsed = parseJsonRecord(row.payload_json);
+            if (!parsed) continue;
+            if (row.event_type === "TurnRequested") {
+              const turnObj = parsed["turn"] as
+                | { id?: unknown; threadId?: unknown; trustLevel?: unknown }
+                | undefined;
+              if (turnObj?.threadId === tid && typeof turnObj.id === "string") {
+                activeTurns.add(turnObj.id);
+                currentTrust = turnObj.trustLevel === "untrusted" ? "untrusted" : "trusted";
+              }
+            } else if (parsed["threadId"] === tid && typeof parsed["turnId"] === "string") {
+              activeTurns.delete(parsed["turnId"]);
+              if (activeTurns.size === 0) {
+                currentTrust = undefined;
+              }
+            }
           }
-          if (sug.status === "accepted" && sug.suggestedEngine !== null) {
-            const resolvedTrustLevel: TrustLevel =
-              sug.trustLevel === "untrusted"
+          if (currentTrust !== undefined) {
+            activeTurnTrustByThread.set(tid, currentTrust);
+          }
+        }
+      }
+
+      for (const [tid, cand] of candidatesByThread) {
+        if (clearedThreads.has(tid)) continue;
+        const sug = cand.suggestion;
+        if (sug.suggestedEngine === null) continue;
+        const resolvedTrustLevel: TrustLevel =
+          sug.trustLevel === "untrusted"
+            ? "untrusted"
+            : sug.trustLevel === "trusted"
+              ? "trusted"
+              : activeTurnTrustByThread.get(tid) === "untrusted"
                 ? "untrusted"
-                : sug.trustLevel === "trusted"
-                  ? "trusted"
-                  : activeTurnTrustByThread.get(sug.threadId) === "untrusted"
-                    ? "untrusted"
-                    : "trusted";
-            pendingHandoverByThread[sug.threadId] = {
-              suggestionId: sug.id,
-              failedEngine: sug.failedEngine,
-              targetEngine: sug.suggestedEngine,
-              reason: sug.reason,
-              isAuto: row.event_type === "FailoverSuggested",
-              trustLevel: resolvedTrustLevel,
-            };
-          } else if (
-            sug.status === "dismissed" &&
-            pendingHandoverByThread[sug.threadId]?.suggestionId === sug.id
-          ) {
-            delete pendingHandoverByThread[sug.threadId];
-          }
-          break;
-        }
+                : "trusted";
+        pendingHandoverByThread[tid] = {
+          suggestionId: sug.id,
+          failedEngine: sug.failedEngine,
+          targetEngine: sug.suggestedEngine,
+          reason: sug.reason,
+          isAuto: cand.isAuto,
+          trustLevel: resolvedTrustLevel,
+        };
       }
     }
   }

@@ -925,6 +925,8 @@ CREATE INDEX IF NOT EXISTS idx_threads_retention_arena ON threads(arena_group_id
 CREATE INDEX IF NOT EXISTS idx_threads_archive_age ON threads(updated_at) WHERE status='archived';
 CREATE INDEX IF NOT EXISTS idx_threads_trash_age ON threads(library_changed_at) WHERE library_status='trashed';
 CREATE INDEX IF NOT EXISTS idx_tool_calls_retention ON tool_calls(thread_id) WHERE output_blob_sha256 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_blobs_created_sha ON blobs(created_at, sha256);
+CREATE INDEX IF NOT EXISTS idx_command_receipts_created ON command_receipts(created_at);
 `;
 
 export const MAIN_DB_INDEXES_SQL = `

@@ -19,7 +19,7 @@ import type { ChatTimelineProps } from "./chat-timeline/timeline-props.js";
 import { createTimelineScroll } from "./chat-timeline/timeline-scroll.js";
 import { ENGINE_META } from "./EngineBadge.js";
 import { Icon } from "./Icon.js";
-import { TourButton } from "./Tour.js";
+import { TourButton } from "./TourButton.js";
 import { Badge, Button, Dialog, FieldLabel, Input, Notice, Select } from "./ui/index.js";
 
 export { BackgroundTrigger, SilentTurnGroup } from "./chat-timeline/TimelineTurnItems.js";

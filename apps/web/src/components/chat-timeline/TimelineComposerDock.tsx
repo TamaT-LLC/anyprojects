@@ -46,7 +46,7 @@ import {
   selectedReplyMarkdown,
   selectionText,
 } from "../selection.js";
-import { TourButton } from "../Tour.js";
+import { TourButton } from "../TourButton.js";
 import { Badge, Button, Dialog, Notice } from "../ui/index.js";
 import { WorkRequestStrip } from "../WorkRequestStrip.js";
 import { createComposerCommands } from "./composer.js";

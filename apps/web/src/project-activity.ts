@@ -38,6 +38,86 @@ interface ActivityInput {
 
 export type ProjectActivity = ReturnType<typeof projectActivity>;
 
+/**
+ * Extract only the thread summary entries for `projectId` that can affect `projectActivity`
+ * (`interruptedByRestart` on active workers or pending interactive surfaces).
+ * Pairing this with `areActivityThreadSummariesEqual` prevents unrelated summary updates
+ * (e.g. `updatedAt`, `latestReplyAt`, or other projects' threads) from recomputing the
+ * entire project activity tree.
+ */
+export function pickActivityThreadSummaries(
+  summaries: Readonly<Record<string, ProjectThreadSummary>>,
+  projectId: string,
+): Record<string, ProjectThreadSummary> {
+  const out: Record<string, ProjectThreadSummary> = {};
+  for (const id in summaries) {
+    const summary = summaries[id];
+    if (!summary) continue;
+    if (projectId !== GLOBAL_SCOPE && summary.projectId !== projectId) continue;
+    const pendingInteractiveCount = summary.pendingInteractiveCount ?? 0;
+    const hasSurface =
+      summary.status !== "archived" &&
+      (!summary.library || summary.library.status === "active") &&
+      pendingInteractiveCount > 0;
+    const isRestartInterrupted = summary.role === "worker" && Boolean(summary.interruptedByRestart);
+    if (hasSurface || isRestartInterrupted) {
+      // Snapshot plain fields so memo equality compares previous vs next values
+      // rather than two references to the same live SolidJS Store proxy.
+      out[id] = {
+        ...summary,
+        ...(summary.library ? { library: { ...summary.library } } : {}),
+        ...(summary.pendingInteractive
+          ? { pendingInteractive: summary.pendingInteractive.map((item) => ({ ...item })) }
+          : {}),
+      };
+    }
+  }
+  return out;
+}
+
+export function areActivityThreadSummariesEqual(
+  a: Readonly<Record<string, ProjectThreadSummary>>,
+  b: Readonly<Record<string, ProjectThreadSummary>>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i] as string;
+    const sa = a[key];
+    const sb = b[key];
+    if (!sa || !sb) return false;
+    if (
+      sa.projectId !== sb.projectId ||
+      sa.status !== sb.status ||
+      sa.role !== sb.role ||
+      sa.title !== sb.title ||
+      (sa.library?.status ?? "active") !== (sb.library?.status ?? "active") ||
+      Boolean(sa.interruptedByRestart) !== Boolean(sb.interruptedByRestart) ||
+      (sa.pendingInteractiveCount ?? 0) !== (sb.pendingInteractiveCount ?? 0)
+    ) {
+      return false;
+    }
+    const surfA = sa.pendingInteractive;
+    const surfB = sb.pendingInteractive;
+    if (surfA !== surfB) {
+      if (!surfA || !surfB || surfA.length !== surfB.length) return false;
+      for (let j = 0; j < surfA.length; j += 1) {
+        if (
+          surfA[j]?.id !== surfB[j]?.id ||
+          surfA[j]?.revision !== surfB[j]?.revision ||
+          surfA[j]?.submittedRevision !== surfB[j]?.submittedRevision ||
+          surfA[j]?.title !== surfB[j]?.title
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // The selected project can change before its snapshot replaces the old one.
 export function contextForProject(
   context: SharedContextState,

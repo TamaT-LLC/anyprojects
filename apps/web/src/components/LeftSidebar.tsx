@@ -79,7 +79,7 @@ import {
   isUntrustedSubscription,
   SubscriptionSourceBadge,
 } from "./subscription-meta.js";
-import { TourButton } from "./Tour.js";
+import { TourButton } from "./TourButton.js";
 
 const LibraryDialog = lazy(() =>
   import("./LibraryDialog.js").then((m) => ({ default: m.LibraryDialog })),
