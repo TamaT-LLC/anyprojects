@@ -377,6 +377,12 @@ test("ストア審査用ページへ、ヘッダーとフッターの両方か�
   }
 });
 
+test("サイトの HTML では「罠」や「trap」を使わない", () => {
+  for (const page of readdirSync(resolve(root, "site"), { recursive: true })) {
+    if (page.endsWith(".html")) assert.doesNotMatch(read(page), /罠|\btraps?\b/i, page);
+  }
+});
+
 test("日本語版と英語版は同じ構成で、違うのは文言とリンク先だけ", () => {
   const localized = /^(?:lang|hreflang|href|src|alt|content|aria-label)$/;
   const outline = (page) =>
