@@ -1,4 +1,4 @@
-// 明るい部分の光のにじみ。画面の 1/4 の大きさで描いた図を縮めながらぼかし、元の図に足す。
+// 明るい部分の光のにじみ。1 回の描画結果を 1/4 へ縮小しながらぼかし、元の図と合成する。
 import {
   HalfFloatType,
   Mesh,
@@ -11,6 +11,7 @@ import {
 } from "three";
 
 const SCALES = [4, 8, 16, 32, 64];
+const MSAA_SAMPLES = 4;
 /** HalfFloatType の描画先に描き込むための拡張。どちらかがあればよい。 */
 const WIDE = ["EXT_color_buffer_half_float", "EXT_color_buffer_float"];
 
@@ -37,11 +38,23 @@ ${fragmentShader}`,
   });
 
 export function createBloom(renderer) {
+  let sceneTarget = null;
   let targets = [];
   const camera = new OrthographicCamera();
   const screen = new Mesh(new PlaneGeometry(2, 2));
   screen.frustumCulled = false;
+  screen.matrixAutoUpdate = false;
 
+  // フル解像度の描画結果を 4x4 ボックス平均（バイリニア 4 タップ）で 1/4 解像度へ落とす。
+  const downsample = pass(
+    `
+void main() {
+  vec3 c = (near(-1.0, -1.0) + near(1.0, -1.0) + near(-1.0, 1.0) + near(1.0, 1.0)) * 0.25;
+  gl_FragColor = vec4(max(c, 0.0), 0.0);
+}`,
+    {},
+    { transparent: false },
+  );
   // 縮めるときに暗い部分を除く。にじませるのは光っているものだけにし、文字の背景を白ませない。
   const shrink = pass(
     `
@@ -65,6 +78,20 @@ void main() {
 }`,
     { uPower: { value: 1 } },
   );
+  // 元の図と最上段のにじみを 1 パスで画面へ書き出す（透過背景と乗算済みアルファを保つ）。
+  const composite = pass(
+    `
+uniform sampler2D uScene;
+uniform float uPower;
+void main() {
+  vec4 base = texture2D(uScene, vUv);
+  vec3 c = (near(-1.0, 0.0) + near(1.0, 0.0) + near(0.0, -1.0) + near(0.0, 1.0)) * 0.125
+    + (near(-0.5, -0.5) + near(0.5, -0.5) + near(-0.5, 0.5) + near(0.5, 0.5)) * 0.125;
+  gl_FragColor = vec4(clamp(base.rgb, 0.0, 1.0) + c * uPower, clamp(base.a, 0.0, 1.0));
+}`,
+    { uScene: { value: null }, uPower: { value: 0.36 } },
+    { transparent: false },
+  );
 
   function draw(material, from, to) {
     material.uniforms.uMap.value = from.texture;
@@ -76,16 +103,27 @@ void main() {
 
   function resize() {
     const { width, height } = renderer.domElement;
+    if (sceneTarget) sceneTarget.setSize(Math.max(1, width), Math.max(1, height));
     for (const [i, target] of targets.entries()) {
-      target.setSize(Math.ceil(width / SCALES[i]), Math.ceil(height / SCALES[i]));
+      target.setSize(
+        Math.max(1, Math.ceil(width / SCALES[i])),
+        Math.max(1, Math.ceil(height / SCALES[i])),
+      );
     }
   }
 
-  /** type の描画先に、GPU が実際に描き込めるかを確かめる。 */
-  function writable(type) {
+  /** type（および指定サンプル数の MSAA）の描画先に、GPU が実際に描き込めるかを確かめる。 */
+  function writable(type, samples = 0) {
     if (type === HalfFloatType && !WIDE.some((name) => renderer.extensions.has(name))) return false;
     const gl = renderer.getContext();
-    const target = new WebGLRenderTarget(1, 1, { type });
+    if (
+      samples > 0 &&
+      typeof gl.getParameter === "function" &&
+      gl.getParameter(gl.MAX_SAMPLES) < 2
+    ) {
+      return false;
+    }
+    const target = new WebGLRenderTarget(1, 1, { type, samples, stencilBuffer: false });
     renderer.setRenderTarget(target);
     const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     renderer.setRenderTarget(null);
@@ -93,15 +131,48 @@ void main() {
     return complete;
   }
 
+  function disposeTargets() {
+    sceneTarget?.dispose();
+    sceneTarget = null;
+    for (const target of targets) target.dispose();
+    targets = [];
+  }
+
   /**
-   * 描画先を用意する。1 より明るい光を残せる形式を優先し、描き込めなければ 8 ビットの形式にする。
-   * どちらも使えなければ描画先を持たず、にじみを付けない。
+   * 描画先を用意する。MSAA 付きオフスクリーン 1 パス描画を優先し（1 より明るい光を残せる形式を優先）、
+   * MSAA オフスクリーン非対応環境では 2 パスへフォールバックする。どちらも使えなければにじみを付けない。
    */
   function prepare() {
-    const type = [HalfFloatType, UnsignedByteType].find(writable);
-    targets = type
-      ? SCALES.map((_, i) => new WebGLRenderTarget(1, 1, { type, depthBuffer: i === 0 }))
-      : [];
+    disposeTargets();
+    const singleType = [HalfFloatType, UnsignedByteType].find((t) => writable(t, MSAA_SAMPLES));
+    if (singleType) {
+      sceneTarget = new WebGLRenderTarget(1, 1, {
+        type: singleType,
+        samples: MSAA_SAMPLES,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      targets = SCALES.map(
+        () =>
+          new WebGLRenderTarget(1, 1, {
+            type: singleType,
+            depthBuffer: false,
+            stencilBuffer: false,
+          }),
+      );
+    } else {
+      const type = [HalfFloatType, UnsignedByteType].find((t) => writable(t, 0));
+      targets = type
+        ? SCALES.map(
+            (_, i) =>
+              new WebGLRenderTarget(1, 1, {
+                type,
+                depthBuffer: i === 0,
+                stencilBuffer: false,
+              }),
+          )
+        : [];
+    }
     resize();
   }
   prepare();
@@ -109,11 +180,29 @@ void main() {
   return {
     prepare,
     resize,
-    /** 直前に描いた画面の上に、にじみだけを足す。 */
-    render(scene, view) {
-      if (targets.length === 0) return;
-      renderer.setRenderTarget(targets[0]);
-      renderer.render(scene, view);
+    /**
+     * シーンとにじみを描く。にじみ用の描画先がなければ false を返し、呼び出し側の通常描画に任せる。
+     * @param {import("three").Scene} scene
+     * @param {import("three").Camera} view
+     * @param {() => boolean} [ok] 描画続行可能か（シェーダーエラー時は false）
+     */
+    render(scene, view, ok) {
+      if (targets.length === 0) return false;
+      if (sceneTarget) {
+        renderer.setRenderTarget(sceneTarget);
+        renderer.render(scene, view);
+        if (ok && !ok()) {
+          renderer.setRenderTarget(null);
+          return true;
+        }
+        draw(downsample, sceneTarget, targets[0]);
+      } else {
+        renderer.setRenderTarget(null);
+        renderer.render(scene, view);
+        if (ok && !ok()) return true;
+        renderer.setRenderTarget(targets[0]);
+        renderer.render(scene, view);
+      }
       for (let i = 1; i < targets.length; i += 1) {
         shrink.uniforms.uFloor.value = i === 1 ? 0.42 : 0;
         draw(shrink, targets[i - 1], targets[i]);
@@ -123,9 +212,16 @@ void main() {
         spread.uniforms.uPower.value = 1.05;
         draw(spread, targets[i], targets[i - 1]);
       }
-      spread.uniforms.uPower.value = 0.36;
-      draw(spread, targets[1], null);
+      if (sceneTarget) {
+        composite.uniforms.uScene.value = sceneTarget.texture;
+        composite.uniforms.uPower.value = 0.36;
+        draw(composite, targets[1], null);
+      } else {
+        spread.uniforms.uPower.value = 0.36;
+        draw(spread, targets[1], null);
+      }
       renderer.autoClear = true;
+      return true;
     },
   };
 }

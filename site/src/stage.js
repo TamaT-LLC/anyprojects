@@ -162,10 +162,15 @@ export function createStage(
     width: spring(),
     height: spring(),
   };
+  const viewEntries = Object.entries(view);
   const goal = { yaw: 0, pitch: 0.3, x: 0, y: 0, width: 6, height: 6 };
   const drag = { yaw: 0, pitch: 0, speed: 0, active: false };
   const hover = { x: spring(), y: spring(), goalX: 0, goalY: 0 };
   const labels = [];
+  let takenLeft = new Float64Array(16);
+  let takenTop = new Float64Array(16);
+  let takenWidth = new Float64Array(16);
+  let takenHeight = new Float64Array(16);
   const size = { width: 0, height: 0 };
   const frame = host.querySelector(".frame");
   const box = { left: 0, top: 0, width: 0, height: 0 };
@@ -190,13 +195,13 @@ export function createStage(
   function moveCamera(dt) {
     let rest = 0;
     if (still || !placed) {
-      for (const [key, state] of Object.entries(view)) {
+      for (const [key, state] of viewEntries) {
         state.value = goal[key];
         state.speed = 0;
       }
       placed = true;
     } else {
-      for (const [key, state] of Object.entries(view)) {
+      for (const [key, state] of viewEntries) {
         rest = Math.max(rest, follow(state, goal[key], 3.4, dt));
       }
       rest = Math.max(
@@ -224,7 +229,22 @@ export function createStage(
     camera.lookAt(point);
     camera.updateMatrixWorld();
     right.setFromMatrixColumn(camera.matrixWorld, 0);
-    return { rest, yaw };
+    stage.yaw = yaw;
+    return rest;
+  }
+
+  function findBlocker(left, top, width, height, count) {
+    for (let i = 0; i < count; i += 1) {
+      if (
+        left < takenLeft[i] + takenWidth[i] + LABEL_GAP &&
+        left + width + LABEL_GAP > takenLeft[i] &&
+        top < takenTop[i] + takenHeight[i] + LABEL_GAP &&
+        top + height + LABEL_GAP > takenTop[i]
+      ) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   /**
@@ -232,10 +252,17 @@ export function createStage(
    * 先に置いたラベルと重なるときは、近いほうの上か下へ押し出す。
    */
   function placeLabels(dt) {
-    const taken = [];
+    if (labels.length > takenLeft.length) {
+      const cap = labels.length * 2;
+      takenLeft = new Float64Array(cap);
+      takenTop = new Float64Array(cap);
+      takenWidth = new Float64Array(cap);
+      takenHeight = new Float64Array(cap);
+    }
+    let takenCount = 0;
     let rest = 0;
     for (const label of labels) {
-      const { element, width, height, side, shift, placed } = label;
+      const { element, width, height, side, shift, placed: wasPlaced } = label;
       label.placed = false;
       if (!label.shown) continue;
       point.copy(label.at).addScaledVector(right, label.reach).project(camera);
@@ -245,38 +272,47 @@ export function createStage(
       const down = side === "above" ? -height : side === "below" ? 0 : -height / 2;
       const left = clamp(x + across, LABEL_MARGIN, box.width - width - LABEL_MARGIN);
       const natural = clamp(y + down, LABEL_MARGIN, box.height - height - LABEL_MARGIN);
-      const blocker = (top) =>
-        taken.find(
-          (other) =>
-            left < other.left + other.width + LABEL_GAP &&
-            left + width + LABEL_GAP > other.left &&
-            top < other.top + other.height + LABEL_GAP &&
-            top + height + LABEL_GAP > other.top,
-        );
       let free = natural;
-      let other = blocker(free);
-      const upward = other && free + height / 2 < other.top + other.height / 2;
-      while (other) {
+      let other = findBlocker(left, free, width, height, takenCount);
+      const upward = other >= 0 && free + height / 2 < takenTop[other] + takenHeight[other] / 2;
+      while (other >= 0) {
         // 端数の誤差で同じ相手に当たり続けないよう、わずかに離す。
         free = upward
-          ? other.top - height - LABEL_GAP - 0.01
-          : other.top + other.height + LABEL_GAP + 0.01;
-        other = blocker(free);
+          ? takenTop[other] - height - LABEL_GAP - 0.01
+          : takenTop[other] + takenHeight[other] + LABEL_GAP + 0.01;
+        other = findBlocker(left, free, width, height, takenCount);
       }
       const away =
         x < 0 || y < 0 || x > box.width || y > box.height || free < 0 || free + height > box.height;
-      element.toggleAttribute("data-away", away);
+      if (away !== label.away) {
+        label.away = away;
+        element.toggleAttribute("data-away", away);
+      }
       if (away) continue;
       label.placed = true;
-      if (!still && placed) rest = Math.max(rest, follow(shift, free - natural, 14, dt) * 0.02);
+      if (!still && wasPlaced) rest = Math.max(rest, follow(shift, free - natural, 14, dt) * 0.02);
       // 見え始めるときと、なめらかに動かすと重なるときは、空いた場所へすぐ置く。
-      if (still || !placed || blocker(natural + shift.value)) {
+      if (
+        still ||
+        !wasPlaced ||
+        findBlocker(left, natural + shift.value, width, height, takenCount) >= 0
+      ) {
         shift.value = free - natural;
         shift.speed = 0;
       }
       const top = natural + shift.value;
-      taken.push({ left, top, width, height });
-      element.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`;
+      takenLeft[takenCount] = left;
+      takenTop[takenCount] = top;
+      takenWidth[takenCount] = width;
+      takenHeight[takenCount] = height;
+      takenCount += 1;
+      const tx = Math.round(left * 10);
+      const ty = Math.round(top * 10);
+      if (tx !== label.tx || ty !== label.ty) {
+        label.tx = tx;
+        label.ty = ty;
+        element.style.transform = `translate(${(tx / 10).toFixed(1)}px, ${(ty / 10).toFixed(1)}px)`;
+      }
     }
     return rest;
   }
@@ -310,6 +346,9 @@ export function createStage(
         shift: spring(),
         shown: true,
         placed: false,
+        away: false,
+        tx: Number.NaN,
+        ty: Number.NaN,
         width: 0,
         height: 0,
       };
@@ -327,6 +366,8 @@ export function createStage(
     },
   };
 
+  const isOk = () => !failed;
+
   /** 1 フレームを描く。動きが残っていれば true を返す。 */
   function draw(dt) {
     const eased = pace(performance.now(), moving);
@@ -335,12 +376,10 @@ export function createStage(
       share = eased;
       resize();
     }
-    const { rest, yaw } = moveCamera(dt);
-    stage.yaw = yaw;
+    const rest = moveCamera(dt);
     const busy = update(dt, playing);
-    renderer.render(scene, camera);
     // シェーダーを用意できなかったときは、描画の中で fail が呼ばれている。
-    if (haze && !failed) haze.render(scene, camera);
+    if (!haze?.render(scene, camera, isOk)) renderer.render(scene, camera);
     if (failed) return false;
     if (!host.dataset.live) {
       // 静止画ではラベルの文字を省くことがあるため、表示を切り替えてから大きさを測る。
@@ -360,6 +399,9 @@ export function createStage(
     delete host.dataset.live;
     for (const label of labels) {
       label.placed = false;
+      label.away = false;
+      label.tx = Number.NaN;
+      label.ty = Number.NaN;
       label.element.removeAttribute("data-away");
       label.element.style.transform = "";
     }
@@ -385,9 +427,23 @@ export function createStage(
     if (haze) haze.resize();
   }
 
+  const canvasRect = { left: 0, top: 0, width: 0, height: 0 };
+  let rectDirty = true;
+  const invalidateRect = () => {
+    rectDirty = true;
+  };
+  const syncRect = (area) => {
+    canvasRect.left = area.left;
+    canvasRect.top = area.top;
+    canvasRect.width = area.width;
+    canvasRect.height = area.height;
+    rectDirty = false;
+  };
+
   function refit() {
     const area = canvas.getBoundingClientRect();
     const inner = frame?.getBoundingClientRect() ?? area;
+    syncRect(area);
     size.width = area.width;
     size.height = area.height;
     if (size.width === 0 || size.height === 0) return;
@@ -405,6 +461,8 @@ export function createStage(
   const resizing = new ResizeObserver(refit);
   resizing.observe(canvas);
   if (frame) resizing.observe(frame);
+  window.addEventListener("scroll", invalidateRect, { passive: true });
+  window.addEventListener("resize", invalidateRect, { passive: true });
 
   /** 別のディスプレイへ移すと、大きさはそのままで画素の密度だけが変わることがある。 */
   function watchDensity() {
@@ -420,8 +478,10 @@ export function createStage(
   new IntersectionObserver((entries) => {
     // 素早く動くと、出入りがまとめて届く。最後の状態に合わせる。
     near = entries.at(-1).isIntersecting;
-    if (near) request();
-    else halt();
+    if (near) {
+      rectDirty = true;
+      request();
+    } else halt();
   }).observe(canvas);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) halt();
@@ -430,15 +490,18 @@ export function createStage(
 
   const ratio = new Vector2();
   const locate = (event) => {
-    const rect = canvas.getBoundingClientRect();
+    if (rectDirty || canvasRect.width === 0 || canvasRect.height === 0) {
+      syncRect(canvas.getBoundingClientRect());
+    }
     return ratio.set(
-      ((event.clientX - rect.left) / rect.width) * 2 - 1,
-      1 - ((event.clientY - rect.top) / rect.height) * 2,
+      ((event.clientX - canvasRect.left) / canvasRect.width) * 2 - 1,
+      1 - ((event.clientY - canvasRect.top) / canvasRect.height) * 2,
     );
   };
   const origin = { x: 0, y: 0, travelled: 0 };
   canvas.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
+    invalidateRect();
     drag.active = true;
     drag.speed = 0;
     origin.x = event.clientX;
@@ -479,6 +542,7 @@ export function createStage(
     request();
   };
   const field = tracker ?? canvas;
+  field.addEventListener("pointerenter", invalidateRect);
   field.addEventListener("pointermove", (event) => {
     if (drag.active || event.pointerType !== "mouse") return;
     const at = locate(event);

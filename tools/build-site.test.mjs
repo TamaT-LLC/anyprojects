@@ -4,6 +4,7 @@ import { posix, resolve } from "node:path";
 import test from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { gzipSync } from "node:zlib";
 import { bundlePath, bundleScene } from "./build-site.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -35,6 +36,23 @@ const idsIn = (page) => new Set(tags(read(page)).map(([, { id }]) => id));
 test("コミット済みのバンドルは site/src と three から作り直したものと一致する", async () => {
   const committed = readFileSync(bundlePath, "utf8");
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
+});
+
+test("3D バンドルは未使用の組み込みシェーダーやサブシステムを巻き込まずサイズ上限を守る", () => {
+  const committed = readFileSync(bundlePath, "utf8");
+  const rawKiB = Buffer.byteLength(committed) / 1024;
+  const gzipKiB = gzipSync(committed, { level: 9 }).length / 1024;
+  assert.ok(rawKiB < 420, `lp-scene.js raw size regressed: ${rawKiB.toFixed(1)} KiB`);
+  assert.ok(gzipKiB < 125, `lp-scene.js gzip size regressed: ${gzipKiB.toFixed(1)} KiB`);
+  for (const forbidden of [
+    "PMREMGenerator",
+    "BackgroundBlurGenerator",
+    "WebXRManager",
+    "lights_physical_pars_fragment",
+    "shadowmap_pars_fragment",
+  ]) {
+    assert.ok(!committed.includes(forbidden), `unused Three.js symbol bundled: ${forbidden}`);
+  }
 });
 
 async function load(file) {
@@ -236,6 +254,77 @@ test("光のにじみは GPU が描き込める形式に描き、どれにも描
   }
   assert.deepEqual(drawnTo([], [half, byte]), [byte, "canvas"]);
   assert.deepEqual(drawnTo([], []), []);
+});
+
+test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、非対応・失敗時は安全に退避する", async () => {
+  const { createBloom } = await load("bloom.js");
+  const half = 1016;
+  const byte = 1009;
+  const sceneMarker = { isScene: true };
+  const runCase = ({ maxSamples = 4, writable = [half, byte], ok = () => true } = {}) => {
+    let target = null;
+    let sceneDraws = 0;
+    let totalDraws = 0;
+    const renderer = {
+      domElement: { width: 1440, height: 830 },
+      extensions: { has: (name) => name === "EXT_color_buffer_half_float" },
+      getContext: () => ({
+        MAX_SAMPLES: 0x8d57,
+        FRAMEBUFFER_COMPLETE: true,
+        getParameter: () => maxSamples,
+        checkFramebufferStatus: () => writable.includes(target.texture.type),
+      }),
+      setRenderTarget(next) {
+        target = next;
+      },
+      render(what) {
+        totalDraws += 1;
+        if (what === sceneMarker) sceneDraws += 1;
+      },
+    };
+    const rendered = createBloom(renderer).render(sceneMarker, {}, ok);
+    return { rendered, sceneDraws, totalDraws, finalTarget: target };
+  };
+  // MSAA 対応時はシーン描画を 1 回に抑え、合成パスで画面へ出す。
+  const single = runCase({ maxSamples: 4 });
+  assert.equal(single.rendered, true);
+  assert.equal(single.sceneDraws, 1);
+  assert.equal(single.finalTarget, null);
+  // MSAA オフスクリーン非対応時は既存 2 パスへフォールバックしてアンチエイリアスを保つ。
+  const fallback = runCase({ maxSamples: 0 });
+  assert.equal(fallback.rendered, true);
+  assert.equal(fallback.sceneDraws, 2);
+  assert.equal(fallback.finalTarget, null);
+  // シェーダーエラー時はシーン描画直後に中断し、不要なにじみパスを走らせない。
+  const aborted = runCase({ maxSamples: 4, ok: () => false });
+  assert.equal(aborted.rendered, true);
+  assert.equal(aborted.sceneDraws, 1);
+  assert.equal(aborted.totalDraws, 1);
+  assert.equal(aborted.finalTarget, null);
+  // 描き込める形式がなければ false を返して通常描画へ委ねる。
+  const none = runCase({ writable: [] });
+  assert.equal(none.rendered, false);
+  assert.equal(none.totalDraws, 0);
+});
+
+test("トップページは 3D バンドルを modulepreload し、ホログラムは毎フレーム転送しない", () => {
+  for (const page of landings) {
+    const preloads = tags(read(page)).filter(
+      ([name, { rel }]) => name === "link" && rel === "modulepreload",
+    );
+    assert.deepEqual(
+      preloads.map(([, { href }]) => href),
+      [page === "index.html" ? "dist/lp-scene.js" : "../dist/lp-scene.js"],
+      page,
+    );
+  }
+  const blade = read("src/blade.js");
+  const floatBody = blade.slice(blade.lastIndexOf("float("));
+  assert.doesNotMatch(
+    floatBody,
+    /instanceMatrix\.needsUpdate/,
+    "blade.js float() が毎フレーム転送している",
+  );
 });
 
 /** GLSL の関数呼び出しから引数を取り出す。かっこの中のカンマでは分けない。 */

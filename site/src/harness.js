@@ -60,6 +60,7 @@ export function createHarness(host, { still = false, onPick } = {}) {
     base: 0.35,
     fade: [0.2, 0.2],
   });
+  post.matrixAutoUpdate = false;
   const halo = glow(layers[0].uniforms.uTint.value, 4.2);
   halo.renderOrder = -1;
   halo.material.uniforms.uPower.value = 0.22;
@@ -68,6 +69,14 @@ export function createHarness(host, { still = false, onPick } = {}) {
     stage.camera,
     layers.map(({ mesh }) => mesh),
   );
+
+  function stepSpring(state, goal, stiffness, dt, rest) {
+    if (still) {
+      state.value = goal;
+      return rest;
+    }
+    return Math.max(rest, follow(state, goal, stiffness, dt));
+  }
 
   function update(dt) {
     clock = still ? SCAN.to + 1 : clock + dt;
@@ -78,16 +87,10 @@ export function createHarness(host, { still = false, onPick } = {}) {
       const chosen = i === selected;
       // 選んだ層の上下を開け、引き出す板が隣とぶつからないようにする。
       const rise = i < selected ? 0.34 : i > selected ? -0.3 : 0;
-      const goals = [
-        [y, (1.5 - i) * GAP + rise, 7],
-        [out, chosen ? 1 : 0, 7],
-        [lit, chosen ? 1 : i === hovered ? 0.5 : 0.06, 9],
-        [pass, i < selected ? 0.6 : 0, 6],
-      ];
-      for (const [state, goal, stiffness] of goals) {
-        if (still) state.value = goal;
-        else rest = Math.max(rest, follow(state, goal, stiffness, dt));
-      }
+      rest = stepSpring(y, (1.5 - i) * GAP + rise, 7, dt, rest);
+      rest = stepSpring(out, chosen ? 1 : 0, 7, dt, rest);
+      rest = stepSpring(lit, chosen ? 1 : i === hovered ? 0.5 : 0.06, 9, dt, rest);
+      rest = stepSpring(pass, i < selected ? 0.6 : 0, 6, dt, rest);
       mesh.position.set(out.value * 0.1, y.value + out.value * 0.1, out.value * 1.15);
       mesh.rotation.x = out.value * 0.3;
       mesh.renderOrder = chosen ? 9 : 4 - i;

@@ -19,6 +19,11 @@ function setUpOverview({ createHero }) {
   const modes = all("input[name=mode]", viewer);
   const pause = find(".pause", viewer);
   const tabs = find(".tabs", viewer);
+  const stepsByMode = Object.fromEntries(
+    modes.map(({ value }) => [value, all(`.caption.${value} .steps li`, viewer)]),
+  );
+  let activeStep = null;
+  let lastProgress = "";
   let pinned = false;
   let playing = true;
 
@@ -26,13 +31,17 @@ function setUpOverview({ createHero }) {
     still,
     onPhase(mode, phase) {
       if (still) return;
-      for (const [i, step] of all(`.caption.${mode} .steps li`, viewer).entries()) {
-        if (i === phase) step.setAttribute("aria-current", "step");
-        else step.removeAttribute("aria-current");
-      }
+      const next = stepsByMode[mode]?.[phase] ?? null;
+      if (next === activeStep) return;
+      activeStep?.removeAttribute("aria-current");
+      next?.setAttribute("aria-current", "step");
+      activeStep = next;
     },
     onProgress(ratio) {
-      tabs.style.setProperty("--progress", pinned ? 1 : ratio);
+      const value = pinned ? "1" : ratio.toFixed(4);
+      if (value === lastProgress) return;
+      lastProgress = value;
+      tabs.style.setProperty("--progress", value);
     },
     onEnd() {
       if (pinned) return;
@@ -42,8 +51,10 @@ function setUpOverview({ createHero }) {
     },
     /** 静止画に戻ったら、動いていたあいだの進み具合を消す。 */
     onFail() {
+      lastProgress = "";
       tabs.style.removeProperty("--progress");
-      for (const step of all(".steps [aria-current]", viewer)) step.removeAttribute("aria-current");
+      activeStep?.removeAttribute("aria-current");
+      activeStep = null;
     },
   });
   if (!hero) return;
