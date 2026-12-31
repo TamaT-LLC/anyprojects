@@ -11,6 +11,16 @@ export function selectionText(text: string) {
   return Array.from(text.trim().replace(/\s+/gu, " ")).slice(0, 400).join("").trimEnd();
 }
 
+function replyMarkdownAt(node: Node | null) {
+  const element = node instanceof Element ? node : node?.parentElement;
+  return element?.closest('[data-message-role="assistant"] .ap-markdown');
+}
+
+export function selectedReplyMarkdown(selection: Pick<Selection, "anchorNode" | "focusNode">) {
+  const reply = replyMarkdownAt(selection.anchorNode);
+  return reply && reply === replyMarkdownAt(selection.focusNode) ? reply : null;
+}
+
 export function quotedPrompt(quote: Quote, draft: string) {
   const title = quote.sourceTitle ? `[${selectionText(quote.sourceTitle)}] ` : "";
   return `> ${title}${selectionText(quote.text)}\n\n${draft.trim() || tr("Explain this part in more detail.")}`;

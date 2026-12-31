@@ -916,6 +916,17 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
   expect(await evaluate('!!document.querySelector("[data-learn-active]")')).toBe(true);
   await evaluate('window.selectText(document.querySelector(".ap-reply .ap-markdown p"))');
   await chrome.waitFor(() => '!!document.querySelector(".ap-composer [data-ask-selection]")');
+  await evaluate("getSelection().removeAllRanges()");
+  await chrome.waitFor(() => '!document.querySelector(".ap-composer [data-ask-selection]")');
+  expect(
+    await evaluate(`(() => {
+      const markdown = document.querySelector(".ap-reply .ap-markdown");
+      window.selectText(markdown);
+      return getSelection().anchorNode === markdown && getSelection().focusNode === markdown;
+    })()`),
+  ).toBe(true);
+  await chrome.waitFor(() => '!!document.querySelector(".ap-composer [data-ask-selection]")');
+  await snap("markdown-block-selection");
   await click(".ap-composer [data-ask-selection]");
   await evaluate('window.__composerFixture.setDraft("why?")');
   await click(".ap-send");

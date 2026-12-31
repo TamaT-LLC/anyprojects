@@ -39,7 +39,13 @@ import { permissionModeDescriptions, permissionModeLabels } from "../inspector-h
 import { LazyPanelBoundary } from "../LazyBoundary.js";
 import { ModelPicker } from "../ModelPicker.js";
 import { RepositorySelect } from "../RepositoryControls.js";
-import { AskSelection, type Quote, quotedPrompt, selectionText } from "../selection.js";
+import {
+  AskSelection,
+  type Quote,
+  quotedPrompt,
+  selectedReplyMarkdown,
+  selectionText,
+} from "../selection.js";
 import { TourButton } from "../Tour.js";
 import { Badge, Button, Dialog, Notice } from "../ui/index.js";
 import { WorkRequestStrip } from "../WorkRequestStrip.js";
@@ -222,13 +228,8 @@ export function createTimelineComposer(
     if (!isChat() || !canControlThread() || typeof document === "undefined") return;
     const read = () => {
       const selection = document.getSelection();
-      const start = selection?.anchorNode;
-      const reply = start?.parentElement?.closest('[data-message-role="assistant"] .ap-markdown');
-      const inside =
-        reply &&
-        reply.closest(".ap-chat") === composerTextarea?.closest(".ap-chat") &&
-        selection?.focusNode &&
-        reply.contains(selection.focusNode);
+      const reply = selection && selectedReplyMarkdown(selection);
+      const inside = reply && reply.closest(".ap-chat") === composerTextarea?.closest(".ap-chat");
       setSelectedReply(inside ? selectionText(selection.toString()) : "");
     };
     document.addEventListener("selectionchange", read);

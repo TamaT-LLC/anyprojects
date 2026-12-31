@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildComposerCommandOptions } from "../src/command-options.js";
 import { diagramSelection } from "../src/components/diagram.js";
-import { quotedPrompt, selectionText } from "../src/components/selection.js";
+import { quotedPrompt, selectedReplyMarkdown, selectionText } from "../src/components/selection.js";
 import {
   loadMobileModelPreferences,
   loadPersistedUiSession,
@@ -29,6 +29,25 @@ describe("通常 Chat の図解解説", () => {
       { id: "builtin-diagram", trigger: "/diagram", description: "図解解説" },
     ]);
     expect(options(true).some((o) => o.id === "builtin-diagram")).toBe(false);
+  });
+  it("回答の .ap-markdown 自体を選択でき、別の回答にまたがる選択は拒否する", () => {
+    class Markdown {
+      closest(selector: string) {
+        return selector.endsWith(".ap-markdown") ? this : null;
+      }
+    }
+    vi.stubGlobal("Element", Markdown);
+    try {
+      const reply = new Element();
+      const text = { parentElement: reply } as Text;
+      expect(selectedReplyMarkdown({ anchorNode: reply, focusNode: reply })).toBe(reply);
+      expect(selectedReplyMarkdown({ anchorNode: reply, focusNode: text })).toBe(reply);
+      expect(selectedReplyMarkdown({ anchorNode: text, focusNode: reply })).toBe(reply);
+      expect(selectedReplyMarkdown({ anchorNode: reply, focusNode: new Element() })).toBeNull();
+      expect(selectedReplyMarkdown({ anchorNode: reply, focusNode: null })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
   it("旧 WebKit の位置引数、通常の範囲の順に試し、図解外の選択は拒否する", () => {
     const inside = {};
