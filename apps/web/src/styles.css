@@ -802,6 +802,18 @@
   padding: 8px 10px;
   border-top: 1px solid color-mix(in srgb, var(--fg-default) 5.1%, transparent);
 }
+.ap-controls [data-learn-mode-toggle] {
+  flex-shrink: 0;
+}
+.ap-controls [data-learn-mode-toggle][aria-pressed="true"] {
+  background: var(--accent-surface);
+  color: var(--accent-fg);
+}
+@media (width < 640px) {
+  .ap-controls [data-learn-mode-toggle] {
+    display: none;
+  }
+}
 .ap-controls .ap-model-trigger {
   background: color-mix(in srgb, var(--fg-default) 3.1%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg-default) 4.7%, transparent);

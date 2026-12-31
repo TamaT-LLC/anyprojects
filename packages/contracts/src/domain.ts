@@ -397,6 +397,7 @@ export interface ProjectRepository {
 }
 
 export interface QueuedThreadPrompt {
+  readonly learnMode?: boolean;
   readonly id: string;
   readonly threadId: string;
   readonly projectId: string;
@@ -664,6 +665,7 @@ export function computeFinalTurnDisposition(
   return "silent";
 }
 export interface Turn extends TurnExecutionRoute, TurnAttention {
+  readonly learnMode?: boolean;
   readonly id: string;
   readonly threadId: string;
   readonly engineSessionId: string | null;

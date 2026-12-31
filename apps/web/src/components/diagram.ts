@@ -1,0 +1,165 @@
+const svgNS = "http://www.w3.org/2000/svg";
+const htmlNS = "http://www.w3.org/1999/xhtml";
+const words = (list: string) => new Set(list.split(/\s+/));
+const htmlTags = words(
+  "div section article header footer main aside nav h1 h2 h3 h4 h5 h6 p span strong b em i u s small mark kbd code pre blockquote ul ol li dl dt dd table thead tbody tfoot tr th td caption colgroup col details summary figure figcaption hr br sub sup abbr time meter progress input label style",
+);
+const svgTags = words(
+  "svg g path rect circle ellipse line polyline polygon text tspan defs linearGradient radialGradient stop marker clipPath mask pattern title desc",
+);
+const common = words("class title lang dir aria-label aria-hidden");
+const svgAttributes = words(
+  "viewBox preserveAspectRatio x y dx dy x1 x2 y1 y2 cx cy r rx ry fx fy d points width height transform opacity fill-opacity fill-rule stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity text-anchor dominant-baseline font-size font-weight font-family letter-spacing gradientUnits gradientTransform offset stop-color stop-opacity markerWidth markerHeight markerUnits refX refY orient clipPathUnits maskUnits patternUnits patternTransform",
+);
+const paints = words("fill stroke marker-start marker-mid marker-end clip-path mask");
+const identifier = /^[a-zA-Z0-9_-]+$/;
+let serial = 0;
+
+// CSS エスケープ、外部資源を取れる関数、ホスト・ページに作用する規則は許可しない。
+// コメントを空白に置き換えた同じ文字列を検査・使用する。
+function safeCss(value: string) {
+  const css = value.replace(/\/\*[\s\S]*?\*\//g, " ");
+  if (
+    /\\|\/\*|@(?!media\b)|:host|::(?:part|slotted|view-transition)|-moz-binding|-webkit-user-modify|javascript\s*:|(?:url|src|image(?:-set)?|cross-fade|paint|element|expression|attr)\s*\(/i.test(
+      css,
+    )
+  )
+    return "";
+  return css;
+}
+
+function stylesheet(value: string, prefix: string) {
+  const css = safeCss(value);
+  if (!css) return "";
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(css);
+  function rules(list: CSSRuleList): string {
+    let out = "";
+    for (const rule of list) {
+      if (rule instanceof CSSMediaRule)
+        out += `@media ${rule.conditionText}{${rules(rule.cssRules)}}`;
+      if (!(rule instanceof CSSStyleRule)) continue;
+      const selector = rule.selectorText
+        .replace(/#([\w-]+)/g, `#${prefix}$1`)
+        .replace(/(^|[\s,>+~])(?::root|body|html)\b/gi, "$1.ap-diagram-body");
+      out += `${selector}{${rule.style.cssText}}`;
+    }
+    return out;
+  }
+  return safeCss(rules(sheet.cssRules));
+}
+
+function copyAttributes(source: Element, target: Element, prefix: string) {
+  const tag = source.localName;
+  for (const { name, value } of source.attributes) {
+    if (name === "style") {
+      const css = safeCss(value);
+      if (css) target.setAttribute(name, css);
+    } else if (
+      name === "id" ||
+      (tag === "input" && name === "name") ||
+      (tag === "label" && name === "for")
+    ) {
+      if (identifier.test(value)) target.setAttribute(name, prefix + value);
+    } else if (common.has(name)) {
+      target.setAttribute(name, value);
+    } else if (source.namespaceURI === svgNS) {
+      const ref = /^url\(\s*#([\w-]+)\s*\)$/i.exec(value);
+      if (paints.has(name) && ref) target.setAttribute(name, `url(#${prefix}${ref[1]})`);
+      else if ((paints.has(name) || svgAttributes.has(name)) && safeCss(value) === value)
+        target.setAttribute(name, value);
+    } else if (
+      (tag === "input" && ["type", "checked", "disabled"].includes(name)) ||
+      (tag === "details" && name === "open") ||
+      ((tag === "meter" || tag === "progress") &&
+        ["max", "min", "value", "low", "high", "optimum"].includes(name)) ||
+      ((tag === "th" || tag === "td") && ["colspan", "rowspan"].includes(name))
+    )
+      target.setAttribute(name, value);
+  }
+}
+
+// HTML 全体を生のまま DOMParser に渡すと、ブラウザーによっては画像等を先読みする。
+// 切り離した文書の template 内で解析し、許可要素だけを新規作成する。元ノードは移植しない。
+export function declarativeDiagram(html: string, untrusted: boolean) {
+  if (
+    untrusted !== false ||
+    !html ||
+    typeof DOMParser === "undefined" ||
+    !HTMLElement.prototype.attachShadow
+  )
+    return null;
+  try {
+    const inert = new DOMParser().parseFromString("", "text/html");
+    const template = inert.createElement("template");
+    template.innerHTML = html;
+    const content = template.content;
+    if (content.querySelector("script") || /<script[\s/>]/i.test(html)) return null;
+    for (const element of content.querySelectorAll("*")) {
+      for (const attr of element.attributes) {
+        if (/javascript:/i.test(attr.value.replace(/[\s\p{Cc}]/gu, ""))) return null;
+      }
+    }
+    const prefix = `apd-${++serial}-`;
+    const body = document.createElement("div");
+    body.className = "ap-diagram-body";
+    function append(parent: Element, source: Node, depth: number) {
+      if (depth > 96) return;
+      if (source.nodeType === Node.TEXT_NODE) {
+        parent.append(source.textContent ?? "");
+        return;
+      }
+      if (!(source instanceof Element)) return;
+      const tag = source.localName;
+      const svg = source.namespaceURI === svgNS;
+      if (svg ? !svgTags.has(tag) : source.namespaceURI !== htmlNS || !htmlTags.has(tag)) return;
+      if (tag === "input" && !/^(radio|checkbox)$/i.test(source.getAttribute("type") ?? "")) return;
+      if (tag === "style") {
+        const css = stylesheet(source.textContent ?? "", prefix);
+        if (css) {
+          const style = document.createElement("style");
+          style.textContent = css;
+          parent.append(style);
+        }
+        return;
+      }
+      const target = document.createElementNS(svg ? svgNS : htmlNS, tag);
+      copyAttributes(source, target, prefix);
+      for (const child of source.childNodes) append(target, child, depth + 1);
+      parent.append(target);
+    }
+    for (const node of content.childNodes) append(body, node, 0);
+    if (
+      !body.querySelector(":scope > :not(style)") &&
+      !Array.from(body.childNodes).some(
+        (n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim(),
+      )
+    )
+      return null;
+    return body;
+  } catch {
+    return null;
+  }
+}
+
+export function mountDiagram(host: HTMLElement, body: HTMLElement) {
+  const root = host.attachShadow({ mode: "open" });
+  const reset = document.createElement("style");
+  reset.textContent = `:host {display:block; contain:layout paint style; isolation:isolate; color:var(--fg-default); background:var(--bg-panel); box-sizing:border-box; overflow-x:auto; color-scheme:dark;}
+  *, *::before, *::after {box-sizing:border-box}
+  .ap-diagram-body {padding:1rem; overflow-wrap:anywhere}
+  svg {max-width:100%}
+  text, tspan, .ap-diagram-body {user-select:text; -webkit-user-select:text}`;
+  root.append(reset, body);
+  return root;
+}
+
+export function diagramSelection(root: ShadowRoot) {
+  const local = (root as ShadowRoot & { getSelection?: () => Selection | null }).getSelection?.();
+  const selection = local?.rangeCount ? local : document.getSelection();
+  if (!selection?.rangeCount) return "";
+  const range =
+    selection.getComposedRanges?.({ shadowRoots: [root] })[0] ?? selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return "";
+  return selection.toString();
+}

@@ -14,6 +14,7 @@ import {
   INTERRUPTED_WORKSPACE_PREAMBLE,
   isEngineHandledSlashCommand,
   isEngineLocalOnlySlashCommand,
+  isLeadingSlashCommandPrompt,
   isOverridableClaudeLocalCommand,
   type SlashCommandClassificationOptions,
 } from "../../prompt/composer.js";
@@ -25,6 +26,7 @@ import {
   resolveProjectRepairSettings,
   type Thread,
   type ThreadWorktreeInfo,
+  type TrustLevel,
 } from "./contracts.js";
 import { basename, existsSync, isAbsolute, resolve } from "./filesystem.js";
 import { describeWriteScope } from "./permission-policy.js";
@@ -93,6 +95,16 @@ async function resolveSlashClassificationOptions(
     // Best effort: fall back to live advertised commands if disk scan fails
   }
   return { availableCommandNames, userDefinedCommandNames };
+}
+
+export function learningGuidance(
+  role: Thread["role"],
+  turn?: { readonly learnMode?: boolean; readonly trustLevel: TrustLevel },
+) {
+  if (role !== "chat" || turn?.learnMode !== true || turn.trustLevel !== "trusted") return null;
+  return `[Learning Mode]
+For this turn only, break the answer into clear steps for quick understanding. When explaining concepts, flows, comparisons or code architecture, call present_html with a self-contained visual diagram card alongside the explanation.
+Use only declarative HTML, inline <style> and inline <svg>, <details> or CSS :checked tabs. No <script>, event handlers or external URLs. Use #111215 / #17181b backgrounds, #f4f4f5 text, max-width: 100%, responsive down to 320px. Keep labels selectable with HTML or SVG <text> so readers can ask about any term.`;
 }
 
 export async function composePromptForTurn(
@@ -618,6 +630,9 @@ export async function composePromptForTurn(
           },
         }
       : {}),
+    learningGuidance: isLeadingSlashCommandPrompt(userText)
+      ? null
+      : learningGuidance(thread.role, currentTurn),
     contextHygieneHint,
     lastRewriteVersion: sharedContext.lastRewriteVersion,
     role: thread.role,

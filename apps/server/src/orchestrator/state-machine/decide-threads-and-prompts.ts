@@ -275,6 +275,7 @@ export function decideSendPrompt(
     );
   }
   const activeTurn = findActiveTurnForThread(state, command.threadId);
+  const learning = thread.role === "chat" && command.learnMode === true ? { learnMode: true } : {};
   const waitingWorker =
     thread.role === "worker" &&
     thread.status === "queued" &&
@@ -321,6 +322,7 @@ export function decideSendPrompt(
             id: ctx.nextId(),
             threadId: thread.id,
             projectId: thread.projectId,
+            ...learning,
             text: command.text,
             turnId: command.turnId,
             userMessageId: command.userMessageId,
@@ -503,6 +505,7 @@ export function decideSendPrompt(
 
   const ordinal = getNextOrdinal(state, command.threadId);
   const turn: Turn = {
+    ...learning,
     id: command.turnId,
     threadId: command.threadId,
     engineSessionId: null,

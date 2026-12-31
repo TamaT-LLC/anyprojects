@@ -7,6 +7,7 @@ import {
 import {
   ArrowUp,
   Blocks,
+  BookOpen,
   ChevronDown,
   CodeXml,
   Lightbulb,
@@ -38,6 +39,7 @@ import { permissionModeDescriptions, permissionModeLabels } from "../inspector-h
 import { LazyPanelBoundary } from "../LazyBoundary.js";
 import { ModelPicker } from "../ModelPicker.js";
 import { RepositorySelect } from "../RepositoryControls.js";
+import { AskSelection, type Quote, quotedPrompt, selectionText } from "../selection.js";
 import { TourButton } from "../Tour.js";
 import { Badge, Button, Dialog, Notice } from "../ui/index.js";
 import { WorkRequestStrip } from "../WorkRequestStrip.js";
@@ -201,6 +203,37 @@ export function createTimelineComposer(
   const appliedConfigByKey = () => props.appliedConfigByKey ?? localAppliedConfigByKey();
 
   let composerTextarea: HTMLTextAreaElement | undefined;
+  const learnMode = () => isChat() && props.learnMode === true;
+  const changeLearn = (active: boolean) => {
+    if (!isChat() || !canControlThread()) return;
+    props.onLearnModeChange?.(active);
+    composerTextarea?.focus();
+  };
+  const [quote, setQuote] = createSignal<Quote>();
+  const [selectedReply, setSelectedReply] = createSignal("");
+  const quoteSelection = (selection: Quote) => {
+    if (!isChat() || !canControlThread() || !selection.text) return;
+    setQuote(selection);
+    setSelectedReply("");
+    document.getSelection()?.removeAllRanges();
+    composerTextarea?.focus();
+  };
+  createEffect(() => {
+    if (!isChat() || !canControlThread() || typeof document === "undefined") return;
+    const read = () => {
+      const selection = document.getSelection();
+      const start = selection?.anchorNode;
+      const reply = start?.parentElement?.closest('[data-message-role="assistant"] .ap-markdown');
+      const inside =
+        reply &&
+        reply.closest(".ap-chat") === composerTextarea?.closest(".ap-chat") &&
+        selection?.focusNode &&
+        reply.contains(selection.focusNode);
+      setSelectedReply(inside ? selectionText(selection.toString()) : "");
+    };
+    document.addEventListener("selectionchange", read);
+    onCleanup(() => document.removeEventListener("selectionchange", read));
+  });
   const {
     draft,
     setDraft,
@@ -215,6 +248,7 @@ export function createTimelineComposer(
     dismissComposerOptions,
     displayedSlashError,
     isComposerBlocked,
+    diagramPending,
     handleKeyDown,
     handleInput,
     CommandHints,
@@ -224,6 +258,7 @@ export function createTimelineComposer(
     resetCommands,
   } = createComposerCommands(props, model, {
     textarea: () => composerTextarea,
+    toggleLearn: () => changeLearn(!learnMode()),
     openCompare: () => setComparing(true),
     hasAttachments: () => attachments.items().length > 0,
     submitPrompt: () => submitPrompt(),
@@ -261,6 +296,8 @@ export function createTimelineComposer(
 
   // フォーカス、スレッド切替、コマンド候補、履歴の順で Effect を登録する。
   scroll.observeThread(() => {
+    setQuote(undefined);
+    setSelectedReply("");
     setTarget(undefined);
     setReplyId(undefined);
     setSettingsOpen(false);
@@ -336,7 +373,7 @@ export function createTimelineComposer(
   const waiting = () => props.thread?.status === "queued" || isTurnActive();
   const queueMode = () =>
     waiting() && (props.thread?.role !== "coordinator" || props.activeTurn?.triggerKind === "user");
-  const hasOtherDraft = () => !!draft() || attachments.hasEntries() || !!replyTarget();
+  const hasOtherDraft = () => !!quote() || !!draft() || attachments.hasEntries() || !!replyTarget();
   const promptBlocked = () => !!props.startingChat || !!props.turnPending || !!queued();
   const editQueued = () => {
     const prompt = queued();
@@ -351,7 +388,10 @@ export function createTimelineComposer(
   };
 
   const submitPrompt = () => {
-    const text = draft().trim();
+    const attached = isChat() && quote();
+    const raw = draft().trim();
+    if (diagramPending()) return;
+    const text = attached ? quotedPrompt(attached, raw) : raw;
     if (
       (!text && !attachments.items().length) ||
       attachments.busy() ||
@@ -364,6 +404,7 @@ export function createTimelineComposer(
     }
     if (isChat()) {
       if (!sendWithAttachments(text)) return;
+      setQuote(undefined);
       // 初回送信時は作成の応答を受け取るまで下書きを残す。
       if (!props.newChat) setDraft("");
       setShowCommands(undefined);
@@ -635,6 +676,46 @@ export function createTimelineComposer(
             )}
           </Show>
           <attachments.Tray />
+          <Show when={learnMode()}>
+            <div class="flex min-w-0 items-center gap-2 px-2 pt-1 text-xs" data-learn-active="true">
+              <Badge tone="accent">{tr("Diagram mode")}</Badge>
+              <span class="min-w-0 flex-1 truncate">{tr("Visual HTML explanations")}</span>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={tr("Turn off diagram mode")}
+                onClick={() => changeLearn(false)}
+              >
+                ×
+              </Button>
+            </div>
+          </Show>
+          <Show when={isChat() && canControlThread()}>
+            <AskSelection text={selectedReply()} ask={(text) => quoteSelection({ text })} />
+            <Show when={quote()}>
+              {(q) => (
+                <div
+                  class="flex min-w-0 items-center gap-2 px-2 pt-1 text-xs"
+                  data-composer-quote="true"
+                >
+                  <span class="min-w-0 flex-1 truncate" title={q().text}>
+                    ↩ 「{q().text}」{q().sourceTitle && ` · ${q().sourceTitle}`}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={tr("Remove quote")}
+                    onClick={() => {
+                      setQuote(undefined);
+                      composerTextarea?.focus();
+                    }}
+                  >
+                    ×
+                  </Button>
+                </div>
+              )}
+            </Show>
+          </Show>
           <textarea
             onPaste={attachments.paste}
             ref={composerTextarea}
@@ -788,6 +869,18 @@ export function createTimelineComposer(
                 <Badge>{tr("Read-only")}</Badge>
               </Show>
             </div>
+            <Show when={isChat()}>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-learn-mode-toggle="true"
+                aria-pressed={learnMode()}
+                onClick={() => changeLearn(!learnMode())}
+              >
+                <Icon name={BookOpen} size={14} />
+                {tr("Diagram mode")}
+              </Button>
+            </Show>
             <div class="ap-actions ml-auto flex shrink-0 items-center gap-2">
               <Show when={isTurnActive() && canControlThread() && props.activeTurn}>
                 {(turn) => (
@@ -818,7 +911,8 @@ export function createTimelineComposer(
                   !!submissionBlockedReason() ||
                   (promptBlocked() && (isChat() || draftRepository().parsed.kind === "prompt")) ||
                   attachments.busy() ||
-                  (!hasDraftText() && !attachments.items().length)
+                  diagramPending() ||
+                  (!hasDraftText() && !quote() && !attachments.items().length)
                 }
                 onClick={submitPrompt}
               >
@@ -855,6 +949,17 @@ export function createTimelineComposer(
         </Show>
         <Show when={canControlThread() && welcome() && !isComposerBlocked()}>
           <div class="ap-starters" classList={{ invisible: hasDraftText() }}>
+            <Show when={isChat()}>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-learn-starter="true"
+                onClick={() => changeLearn(true)}
+              >
+                <Icon name={BookOpen} size={15} />
+                {tr("Explain with diagrams")}
+              </Button>
+            </Show>
             <For each={suggestions()}>
               {(starter) => (
                 <button
@@ -876,5 +981,5 @@ export function createTimelineComposer(
       </fieldset>
     </Show>
   );
-  return { attachments, TimelineComposerDock };
+  return { attachments, TimelineComposerDock, quoteSelection };
 }

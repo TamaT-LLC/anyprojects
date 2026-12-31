@@ -162,6 +162,7 @@ function sortPriority(cmd: EngineCommandOption): number {
 }
 
 export function buildComposerCommandOptions(params: {
+  readonly diagramLabel?: string;
   readonly includeWorkspaceCommands: boolean;
   readonly engineCommands: readonly EngineCommandOption[];
 }): readonly ComposerCommandOption[] {
@@ -214,6 +215,20 @@ export function buildComposerCommandOptions(params: {
     });
   }
 
+  if (!params.includeWorkspaceCommands && params.diagramLabel) {
+    const diagram: ComposerCommandOption = {
+      id: "builtin-diagram",
+      trigger: "/diagram",
+      template: "/diagram",
+      name: "diagram",
+      category: "command",
+      source: "builtin",
+      description: params.diagramLabel,
+    };
+    // 同名の外部コマンドは先頭に残し、明示選択用の AnyProjects 項目と区別する。
+    if (seenTriggers.has(diagram.trigger)) result.push(diagram);
+    else result.unshift(diagram);
+  }
   return result;
 }
 

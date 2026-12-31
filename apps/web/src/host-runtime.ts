@@ -410,6 +410,7 @@ function arePersistedUiSnapshotsEqual(
     a.selectedContextDoc === b.selectedContextDoc &&
     a.taskViewMode === b.taskViewMode &&
     a.taskShowCancelled === b.taskShowCancelled &&
+    a.learnByThread === b.learnByThread &&
     a.draftsByThread === b.draftsByThread &&
     a.chatOptions === b.chatOptions &&
     a.recentModels === b.recentModels &&
@@ -664,6 +665,18 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     load: (engine, id) => wsClient?.loadCommands(engine, id) ?? Promise.resolve({}),
   };
 
+  const [learnByThread, setLearnByThread] = createSignal<Record<string, boolean>>(
+    initialSession.learnByThread ?? {},
+  );
+  const newLearnKey = (projectId: string) =>
+    projectId === CHAT_SCOPE ? "new" : chatDraftKey(projectId);
+  const learnKey = () =>
+    store.state.composingChat ? newLearnKey(store.state.projectId) : store.state.selectedThreadId;
+  const learnMode = () => learnByThread()[learnKey() ?? ""] === true;
+  const setLearnMode = (active: boolean) => {
+    const key = learnKey();
+    if (key) setLearnByThread((prev) => ({ ...prev, [key]: active }));
+  };
   const [draftsByThread, setDraftsByThread] = createSignal<Record<string, string>>(
     initialSession.draftsByThread ?? {},
   );
@@ -785,6 +798,13 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
         const { projectId, threadId, submitted } = settlement;
         const key = chatDraftKey(projectId);
         batch(() => {
+          setLearnByThread((prev) => {
+            const draft = newLearnKey(projectId);
+            if (!Object.hasOwn(prev, draft)) return prev;
+            const next = { ...prev, [threadId]: prev[draft] === true };
+            delete next[draft];
+            return next;
+          });
           setDraftsByThread((prev) => {
             if (prev[key] !== submitted) return prev;
             const next = { ...prev };
@@ -1210,6 +1230,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     requestedStaleBodyByThread.clear();
     feedbackDrafts.clear();
     imageDrafts.clear();
+    setLearnByThread({});
     setDraftsByThread({});
     setGoalDraftsByProject({});
     setArchNewByProject({});
@@ -1289,6 +1310,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
           setMobileHosts(hosts);
           setMobileActiveHostId(activeHostId);
           setMobileActiveRouteLabel(activeRouteLabel);
+          setLearnByThread(hostPrefs?.learnByThread ?? {});
           if (hostPrefs?.chatOptions) setChatOptions(hostPrefs.chatOptions);
           if (hostPrefs?.recentModels) setRecentModels(hostPrefs.recentModels);
         });
@@ -1361,6 +1383,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
 
           if (draftHostId) stashMobileRuleDrafts(draftHostId);
           resetForHostSwitch();
+          setLearnByThread(hostPrefs?.learnByThread ?? {});
           if (snapshot.activeHostId)
             setRuleDraftsByProject(mobileRuleDraftsByHost.get(snapshot.activeHostId) ?? {});
         }
@@ -1414,11 +1437,18 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
     });
 
     createEffect(
-      on([mobileActiveHostId, chatOptions, recentModels], ([hostId, options, recent]) => {
-        if (hostId && hostId !== DEMO_HOST_ID) {
-          saveMobileModelPreferences(hostId, { chatOptions: options, recentModels: recent });
-        }
-      }),
+      on(
+        [mobileActiveHostId, chatOptions, recentModels, learnByThread],
+        ([hostId, options, recent, learn]) => {
+          if (hostId && hostId !== DEMO_HOST_ID) {
+            saveMobileModelPreferences(hostId, {
+              chatOptions: options,
+              recentModels: recent,
+              learnByThread: learn,
+            });
+          }
+        },
+      ),
     );
 
     const unsubReconnect = mobileBridge.onReconnectRequested?.((sourceSnapshotSeq) => {
@@ -1449,6 +1479,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
 
       setChatOptions(restored.chatOptions ?? {});
       setRecentModels(restored.recentModels ?? []);
+      setLearnByThread(restored.learnByThread ?? {});
       setDraftsByThread(restored.draftsByThread ?? {});
       setGoalDraftsByProject(restored.goalDraftsByProject ?? {});
       setArchNewByProject(restored.archNewByProject ?? {});
@@ -2012,6 +2043,7 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       selectedContextDoc: selectedContextDoc(),
       taskViewMode: taskViewMode(),
       taskShowCancelled: taskShowCancelled(),
+      learnByThread: learnByThread(),
       draftsByThread: draftsByThread(),
       ...(!omitDesktopModelPrefs
         ? {
@@ -2304,6 +2336,8 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       elicitationDrafts,
       uploadThreadId,
       attachmentState,
+      learnMode,
+      setLearnMode,
       draftsByThread,
       setDraftsByThread,
       goalDraftsByProject,

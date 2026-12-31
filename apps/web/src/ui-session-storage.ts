@@ -27,6 +27,7 @@ export interface PersistedUiSessionState {
   readonly selectedContextDoc?: SharedContextDocName;
   readonly taskViewMode?: TaskBoardViewMode;
   readonly taskShowCancelled?: boolean;
+  readonly learnByThread?: Record<string, boolean>;
   readonly draftsByThread?: Record<string, string>;
   readonly recentModels?: readonly ModelChoice[];
   readonly chatOptions?: Record<string, SwitchEngineInput>;
@@ -253,10 +254,15 @@ function resolveDefaultLocalStorage(): Storage | null {
   }
 }
 
+type MobilePreferences = ModelPreferences & Pick<PersistedUiSessionState, "learnByThread">;
+function learnSettings(raw: unknown) {
+  return filterRecord(raw, (value): value is boolean => typeof value === "boolean");
+}
+
 export function loadMobileModelPreferences(
   hostId: string,
   storage?: Storage | null,
-): ModelPreferences {
+): MobilePreferences {
   const normalizedHostId = hostId.trim();
   if (!normalizedHostId) {
     return {};
@@ -275,6 +281,7 @@ export function loadMobileModelPreferences(
       return {};
     }
     return {
+      learnByThread: learnSettings(data["learnByThread"]) ?? {},
       chatOptions: desktopOptions(data["chatOptions"]),
       recentModels: recentChoices(data["recentModels"]) ?? [],
     };
@@ -285,7 +292,7 @@ export function loadMobileModelPreferences(
 
 export function saveMobileModelPreferences(
   hostId: string,
-  state: ModelPreferences,
+  state: MobilePreferences,
   storage?: Storage | null,
 ): void {
   const normalizedHostId = hostId.trim();
@@ -297,10 +304,11 @@ export function saveMobileModelPreferences(
     return;
   }
   try {
-    // RAM-only protection: never persist drafts, tokens, or message text; store only model choices.
+    // モバイルではモデル設定と学習モードの真偽値だけを保存し、下書き・引用・トークンは保存しない。
     target.setItem(
       `${MOBILE_MODEL_PREFERENCES_KEY_PREFIX}${normalizedHostId}`,
       JSON.stringify({
+        learnByThread: learnSettings(state.learnByThread),
         chatOptions: desktopOptions(state.chatOptions),
         recentModels: recentChoices(state.recentModels) ?? [],
       }),
@@ -385,6 +393,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       return {};
     }
 
+    const learnByThread = learnSettings(parsed["learnByThread"]);
     const draftsByThread = filterRecord(parsed["draftsByThread"], isString);
     const chatOptions = filterRecord(parsed["chatOptions"], isChatOptions);
     const goalDraftsByProject = filterRecord(parsed["goalDraftsByProject"], isGoalDraftState);
@@ -421,6 +430,7 @@ export function loadPersistedUiSession(storage?: Storage | null): PersistedUiSes
       ...(typeof parsed["taskShowCancelled"] === "boolean"
         ? { taskShowCancelled: parsed["taskShowCancelled"] }
         : {}),
+      ...(learnByThread !== undefined ? { learnByThread } : {}),
       ...(draftsByThread !== undefined ? { draftsByThread } : {}),
       ...(chatOptions !== undefined ? { chatOptions } : {}),
       ...(goalDraftsByProject !== undefined ? { goalDraftsByProject } : {}),

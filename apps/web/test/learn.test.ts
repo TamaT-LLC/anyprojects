@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import { buildComposerCommandOptions } from "../src/command-options.js";
+import { quotedPrompt, selectionText } from "../src/components/selection.js";
+import {
+  loadMobileModelPreferences,
+  loadPersistedUiSession,
+  saveMobileModelPreferences,
+  savePersistedUiSession,
+} from "../src/ui-session-storage.js";
+
+describe("通常 Chat の図解解説", () => {
+  it("エンジンの /learn を保ち、同名の /diagram は外部コマンドを優先する", () => {
+    const engineCommands = [
+      { name: "learn", description: "Engine", kind: "command", source: "session" },
+      { name: "Diagram", description: "Project", kind: "skill", source: "project" },
+    ] as const;
+    const options = (workspace: boolean) =>
+      buildComposerCommandOptions({
+        includeWorkspaceCommands: workspace,
+        diagramLabel: "図解解説",
+        engineCommands,
+      });
+    expect(options(false).filter((o) => o.name === "learn")).toMatchObject([
+      { source: "session", trigger: "/learn" },
+    ]);
+    expect(options(false).filter((o) => o.name.toLowerCase() === "diagram")).toMatchObject([
+      { source: "project", description: "Project" },
+      { id: "builtin-diagram", trigger: "/diagram", description: "図解解説" },
+    ]);
+    expect(options(true).some((o) => o.id === "builtin-diagram")).toBe(false);
+  });
+  it("改行や空白をまとめ、絵文字を分断せず400文字で引用する", () => {
+    expect(selectionText("  \n\t")).toBe("");
+    const text = "🌏".repeat(400);
+    expect(selectionText(`  ${text}余分`)).toBe(text);
+    expect(quotedPrompt({ text: "  語句\n  次 ", sourceTitle: "章\n 1" }, "  なぜ？  ")).toBe(
+      "> [章 1] 語句 次\n\nなぜ？",
+    );
+    expect(quotedPrompt({ text: "Term" }, "")).toBe("> Term\n\nExplain this part in more detail.");
+    expect(quotedPrompt({ text: "一語" }, "質問")).toBe("> 一語\n\n質問");
+  });
+  it("セッションとモバイルのホスト別に図解解説の設定を保存し、文字列は取り込まない", () => {
+    const values = new Map<string, string>();
+    const storage: Storage = {
+      get length() {
+        return values.size;
+      },
+      clear: () => values.clear(),
+      key: (index) => [...values.keys()][index] ?? null,
+      removeItem: (key) => values.delete(key),
+      setItem: (key: string, value: string) => values.set(key, value),
+      getItem: (key: string) => values.get(key) ?? null,
+    };
+    const learnByThread = { new: true, a: false, b: true };
+    savePersistedUiSession({ learnByThread }, storage);
+    expect(loadPersistedUiSession(storage).learnByThread).toEqual(learnByThread);
+    saveMobileModelPreferences(
+      "phone",
+      { learnByThread: { ...learnByThread, bad: "secret" } as unknown as Record<string, boolean> },
+      storage,
+    );
+    expect(loadMobileModelPreferences("phone", storage).learnByThread).toEqual(learnByThread);
+    expect(loadMobileModelPreferences("other", storage).learnByThread).toBeUndefined();
+    expect([...values.values()].join("")).not.toContain("secret");
+  });
+});

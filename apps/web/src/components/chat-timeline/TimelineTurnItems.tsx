@@ -584,6 +584,7 @@ export function createTimelineItemRenderer(
   props: ChatTimelineProps,
   model: TimelineModel,
   fork: { allowed: () => boolean; open: (id: string) => void },
+  quoteSelection: (quote: import("../selection.js").Quote) => void,
 ) {
   const {
     effectiveMediaSession,
@@ -709,6 +710,9 @@ export function createTimelineItemRenderer(
           <HtmlArtifactCard
             artifact={resolved() as HtmlArtifactSummary}
             request={props.requestHtmlArtifact}
+            onQuoteSelection={
+              model.isChat() && model.canControlThread() ? quoteSelection : undefined
+            }
             ready={props.isConnected}
           />
         );

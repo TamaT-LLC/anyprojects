@@ -79,6 +79,7 @@ import type { ToolFailureAttribution } from "./tool-diagnostics.js";
 
 /** 最初のメッセージとチャットを同じトランザクションで確定する。 */
 export interface StartChatCommand {
+  readonly learnMode?: boolean;
   readonly type: "StartChat";
   readonly projectId: string;
   readonly threadId: string;
@@ -252,6 +253,7 @@ export interface ClearQueuedThreadPromptCommand {
 }
 
 export interface SendPromptCommand {
+  readonly learnMode?: boolean;
   /** クライアントからの通常発話だけが予約できる。 */
   readonly queueIfBusy?: boolean;
   readonly deferAfterInterrupt?: boolean;
@@ -1614,6 +1616,7 @@ export type ClientCommandPayload =
   | {
       readonly type: "SendPrompt";
       readonly consumeQueuedPromptId?: string;
+      readonly learnMode?: boolean;
       readonly targetWorkRequestId?: string | null;
       readonly surfaceSubmission?: import("./surface.js").SurfaceSubmission;
       readonly attachments?: readonly import("./attachments.js").PromptAttachment[];
