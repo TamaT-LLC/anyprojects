@@ -38,11 +38,6 @@
   .ap-ui-button[data-variant="primary"]:enabled:hover {
     filter: brightness(1.12);
   }
-  .ap-ui-button[data-variant="secondary"][aria-pressed="true"] {
-    background: var(--accent-surface);
-    border-color: var(--accent-border);
-    color: var(--accent-fg);
-  }
   .ap-ui-button[data-variant="ghost"] {
     background: transparent;
     border-color: transparent;
@@ -194,9 +189,6 @@
     background: color-mix(in srgb, var(--bg-well) 14%, transparent);
     border-color: color-mix(in srgb, var(--bg-well) 28%, transparent);
     color: var(--bg-well);
-  }
-  .ap-ui-button[data-variant="secondary"][aria-pressed="true"] .ap-ui-badge {
-    background: var(--bg-well);
   }
   @media (pointer: coarse) {
     .ap-ui-button {

@@ -315,6 +315,7 @@ export function EngineAuthControls(props: EngineAuthProps) {
             props.accounts.activeAccountId !== "default" &&
             props.auth.nextAction === "login"
           ) &&
+          !(canLogin() && props.auth.nextAction === "login") &&
           guidance(props.engine, props.auth)
         }
       >

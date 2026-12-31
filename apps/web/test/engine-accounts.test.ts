@@ -20,23 +20,28 @@ import {render} from "solid-js/web";
 import {ProjectEngineAccounts} from "/src/components/SettingsPanels.tsx";
 import {EngineUsagePopover} from "/src/components/EngineUsagePopover.tsx";
 import {Badge,Button} from "/src/components/ui/index.ts";
-import {setLocalePreference} from "/src/i18n/index.ts";
+import {setLocalePreference,t} from "/src/i18n/index.ts";
 setLocalePreference("ja");
 const [active,setActive]=createSignal("default");
 const [authState,setAuthState]=createSignal("authenticated");
+const [loginEngines,setLoginEngines]=createSignal(["codex"]);
 const calls=[];
 const client={engineAuth:()=>({ok:true}),authRequestId:()=>null,workspaceVerified:()=>true,isMobileWorkspaceCurrent:()=>true,requestEngineAuth:action=>{
   if(action.kind==="resume")return;
   calls.push(action);
   if(action.kind==="select_account")setActive(action.accountId);
 }};
-const primary = document.createElement("div");
-document.body.append(primary);
-render(()=><Button variant="primary"><Badge tone="success">OK</Badge></Button>,primary);
+const buttons=document.createElement("div");
+document.body.append(buttons);
+render(()=><>
+  <Button variant="primary"><Badge tone="success">OK</Badge></Button>
+  <Button variant="secondary" aria-pressed={true}><Badge tone="success">OK</Badge></Button>
+  <Button variant="secondary" aria-pressed={false}><Badge tone="success">OK</Badge></Button>
+</>,buttons);
 const defaultAccount={id:"default",label:"Default",isDefault:true,authState:"authenticated"};
 const usage={
   engines:{claude:{pools:[{modelHint:null,meters:[{window:"PT5H",usedPercent:19,resetsAt:3600000}]}]}},
-  refreshingEngines:[],authActions:{login:["codex"],logout:["claude","codex"]},
+  refreshingEngines:[],authActions:{get login(){return loginEngines()},logout:["claude","codex"]},
   auth:{
     claude:{state:"authenticated",nextAction:"none",profilePath:"~/.claude"},
     codex:{
@@ -69,6 +74,15 @@ const paint=color=>{
   ctx.fillStyle=color;
   ctx.fillRect(0,0,1,1);
 };
+// キャンバス上でもアカウント欄外のトグルには背景が透けないこと。
+const pressed=buttons.querySelector('[aria-pressed=true]');
+const idle=buttons.querySelector('[aria-pressed=false]');
+const background=el=>getComputedStyle(el).backgroundColor;
+paint(background(pressed));
+if(ctx.getImageData(0,0,1,1).data[3]!==255 ||
+  background(pressed)!==background(idle) ||
+  background(pressed.querySelector('.ap-ui-badge'))!==background(idle.querySelector('.ap-ui-badge')))
+  throw Error("account styles leaked to other toggles");
 const luminance=()=>{
   const [r,g,b]=Array.from(ctx.getImageData(0,0,1,1).data,c=>{
     const v=c/255;
@@ -117,15 +131,26 @@ const checkUsage=tone=>{
 };
 checkUsage("success");
 const codex=root.closest('[data-usage-engine=codex]');
-for(const state of ["login_required","reauth_required","unknown"]){
-  setAuthState(state);
-  const login=codex.querySelector('[data-engine-login]');
-  const guidance=login?.parentElement.innerText;
-  if(!login || login.disabled || !guidance.includes("Codex") ||
-    (state!=="unknown" && !guidance.includes("codex login")) ||
-    login.getBoundingClientRect().bottom>codex.querySelector('.ap-usage-no-quota').getBoundingClientRect().top)
-    throw Error("sign-in guidance "+state);
+for(const locale of ["en","ja"]){
+  setLocalePreference(locale);
+  const wait=t("New Codex turns will wait until sign-in ends.");
+  const refresh=t("Check the CLI settings on this host and refresh.");
+  for(const state of ["login_required","reauth_required","unknown"]){
+    setAuthState(state);
+    const login=codex.querySelector('[data-engine-login]');
+    const guidance=codex.innerText;
+    if(!login || login.disabled || !guidance.includes(wait) || guidance.includes("codex login") ||
+      guidance.includes(refresh)!==(state==="unknown") ||
+      login.getBoundingClientRect().bottom>codex.querySelector('.ap-usage-no-quota').getBoundingClientRect().top)
+      throw Error("sign-in guidance "+locale+" "+state);
+    fits();
+  }
+  setAuthState("login_required");
+  setLoginEngines([]);
+  if(codex.querySelector('[data-engine-login]') || codex.innerText.includes(wait) ||
+    !codex.innerText.includes("codex login"))throw Error("CLI fallback "+locale);
   fits();
+  setLoginEngines(["codex"]);
 }
 setAuthState("authenticated");
 const click=name=>root.querySelector(name).click();

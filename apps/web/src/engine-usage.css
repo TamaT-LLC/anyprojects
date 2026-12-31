@@ -288,6 +288,16 @@
   display: none;
 }
 
+[data-engine-accounts] .ap-ui-button[aria-pressed="true"] {
+  background: var(--accent-surface);
+  border-color: var(--accent-border);
+  color: var(--accent-fg);
+}
+
+[data-engine-accounts] .ap-ui-button[aria-pressed="true"] .ap-ui-badge {
+  background: var(--bg-well);
+}
+
 .ap-auth summary {
   cursor: pointer;
   list-style: revert;
