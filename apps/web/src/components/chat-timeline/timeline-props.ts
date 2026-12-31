@@ -125,6 +125,8 @@ export interface ChatTimelineProps extends ProjectActions {
   readonly onSendQueuedPrompt?: (
     prompt: import("@anyprojects/contracts").QueuedThreadPrompt,
   ) => void;
+  readonly learnMode?: boolean;
+  readonly onLearnModeChange?: (active: boolean) => void;
   readonly onSendPrompt: (
     text: string,
     attachments?: readonly import("@anyprojects/contracts").PromptAttachment[],

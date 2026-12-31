@@ -54,7 +54,11 @@ export type { ChatTimelineProps } from "./chat-timeline/timeline-props.js";
 export function ChatTimeline(props: ChatTimelineProps) {
   const model = createTimelineModel(props);
   const scroll = createTimelineScroll(props, model);
-  const { attachments, TimelineComposerDock } = createTimelineComposer(props, model, scroll);
+  const { attachments, TimelineComposerDock, quoteSelection } = createTimelineComposer(
+    props,
+    model,
+    scroll,
+  );
   const allowed = () =>
     model.canControlThread() &&
     !!props.thread &&
@@ -63,7 +67,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
     isCommandAllowedForAuthContext("ForkThread", props.authContext);
   const [forkId, setForkId] = createSignal<string>();
   const close = () => setForkId(undefined);
-  const renderTimelineItem = createTimelineItemRenderer(props, model, { allowed, open: setForkId });
+  const renderTimelineItem = createTimelineItemRenderer(
+    props,
+    model,
+    { allowed, open: setForkId },
+    quoteSelection,
+  );
   const { welcome, canControlThread, hiddenOlderCount, timelineGroups } = model;
   const { bindViewport, bindContent, handleScroll, loadOlderMessages, requestOlderHistoryPage } =
     scroll;

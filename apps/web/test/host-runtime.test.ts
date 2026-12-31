@@ -336,6 +336,7 @@ it("画面の解除後も ACK は送信時と同じ下書きだけを消し、�
       submitted: "text",
     });
   };
+  drafts.setLearnMode(true);
   drafts.handleDraftChange("text");
   send("failed");
   unmount();
@@ -347,11 +348,35 @@ it("画面の解除後も ACK は送信時と同じ下書きだけを消し、�
   });
   expect(drafts.currentThreadDraft()).toBe("text");
   expect(commands.startingChat()).toBe(false);
+  expect(drafts.learnMode()).toBe(true);
   send("edited");
   drafts.handleDraftChange("new");
   store.onCommandAck({ t: "command.ack", commandId: "edited", ok: true, seq: 1 });
   expect(drafts.draftsByThread()[chatDraftKey(CHAT_SCOPE)]).toBe("new");
+  store.onSnapshot({
+    t: "snapshot",
+    epoch: "e",
+    seq: 1,
+    state: {
+      projectId: CHAT_SCOPE,
+      projects: {},
+      repositories: {},
+      threads: {
+        t: newConversation(
+          { id: "t", role: "chat", title: "t", preferredEngine: "codex", projectId: CHAT_SCOPE },
+          1,
+        ),
+      },
+      turns: {},
+      timeline: {},
+      items: {},
+      permissions: {},
+    },
+  });
+  expect(store.state.selectedThreadId).toBe("t");
+  expect(drafts.learnMode()).toBe(true);
   store.newChat(CHAT_SCOPE);
+  expect(drafts.learnMode()).toBe(false);
   drafts.handleDraftChange("text");
   send("ok");
   store.onCommandAck({ t: "command.ack", commandId: "ok", ok: true, seq: 2 });

@@ -3504,6 +3504,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     );
   }
   function sendPrompt(input: {
+    readonly learnMode?: boolean;
     readonly consumeQueuedPromptId?: string;
     readonly targetWorkRequestId?: string;
     readonly attachments?: readonly import("@anyprojects/contracts").PromptAttachment[];
@@ -3545,6 +3546,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     const res = sendCommand(
       {
         type: "SendPrompt",
+        ...(input.learnMode ? { learnMode: true } : {}),
         ...(input.consumeQueuedPromptId
           ? { consumeQueuedPromptId: input.consumeQueuedPromptId }
           : {}),

@@ -427,6 +427,8 @@ function Workspace(props: {
     verification: { setVerifiedProject },
     persistence: { desktopDraftsPersisted, clearHost },
     drafts: {
+      learnMode,
+      setLearnMode,
       draftsByThread,
       setDraftsByThread,
       goalDraftsByProject,
@@ -1794,6 +1796,7 @@ function Workspace(props: {
       const threadId = uploadThreadId() ?? ulid();
       const result = wsClient?.sendChatCommand({
         type: "StartChat",
+        ...(learnMode() ? { learnMode: true } : {}),
         ...(attachments ? { attachments } : {}),
         threadId,
         userMessageId: ulid(),
@@ -1823,6 +1826,7 @@ function Workspace(props: {
       projectId,
       threadId,
       text,
+      ...(selectedThread()?.role === "chat" && learnMode() ? { learnMode: true } : {}),
       ...(targetWorkRequestId ? { targetWorkRequestId } : {}),
       ...(attachments ? { attachments } : {}),
     }).sent;
@@ -3006,6 +3010,8 @@ function Workspace(props: {
                       onRequestCreateProject={requestNewProject}
                       draft={currentThreadDraft()}
                       onDraftChange={handleDraftChange}
+                      learnMode={learnMode()}
+                      onLearnModeChange={setLearnMode}
                       modelDraftsByKey={modelDraftsByKey()}
                       onModelDraftChange={(key, next) => {
                         setModelDraftsByKey((prev) => {

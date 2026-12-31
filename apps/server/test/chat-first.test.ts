@@ -45,6 +45,10 @@ import {
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
+import {
+  composePromptForTurn,
+  learningGuidance,
+} from "../src/runtime/session-manager/turn-prompt.js";
 import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
 import { WsGateway } from "../src/ws/gateway.js";
@@ -93,6 +97,86 @@ const promote = {
   destination: { kind: "new", projectId: "a", primaryThreadId: "main", name: "A" },
 } as const;
 const release = { ...move, projectId: "a", destination: { kind: "unfiled" } } as const;
+
+it("図解解説は信頼済み Chat の当該ターンだけに注入し、予約・履歴の本文を保つ", async () => {
+  const { db, queue, send, cancel } = open();
+  const projectId = CHAT_SCOPE;
+  const text = "図で教えて";
+  await send({ ...begin, text, learnMode: true });
+  const prompt = {
+    type: "SendPrompt",
+    projectId,
+    threadId: "chat",
+    text: "次の質問",
+    userMessageId: "next",
+    turnId: "t2",
+  } as const;
+  await send({ ...prompt, learnMode: true });
+  const reservation = queue.getState().threads.chat?.queuedPrompt;
+  expect(reservation?.learnMode).toBe(true);
+  if (!reservation) throw new Error("予約がありません");
+  await cancel(projectId);
+  await send({ ...prompt, consumeQueuedPromptId: reservation.id, learnMode: false, text: "変更" });
+  await cancel(projectId);
+  await send({ ...prompt, turnId: "t3", userMessageId: "other", text: "通常" });
+  await cancel(projectId);
+  await send({ ...prompt, turnId: "agy", userMessageId: "cmd", learnMode: true, text: "/learn" });
+  const state = queue.getState();
+  const chat = state.threads.chat;
+  if (!chat) throw new Error("Chat がありません");
+  for (const [id, message] of [
+    ["turn", text],
+    ["t2", prompt.text],
+    ["t3", "通常"],
+    ["agy", "/learn"],
+  ] as const) {
+    const composed = await composePromptForTurn(
+      {
+        commandQueue: queue,
+        mainDb: db,
+        contractVersion: 2,
+        contractReinjectInterval: 10,
+      } as Parameters<typeof composePromptForTurn>[0],
+      chat,
+      {
+        engine: id === "agy" ? "antigravity" : "codex",
+        client: { getCancelSemantics: () => "unknown", getModelSwitchMode: () => "unknown" },
+        contractVersionInjected: null,
+      } as unknown as Parameters<typeof composePromptForTurn>[2],
+      id,
+      message,
+      ".",
+      null,
+    );
+    const guided = id === "turn" || id === "t2";
+    expect(composed.body.includes("[Learning Mode]")).toBe(guided);
+    if (id === "agy") expect(composed.promptBlocks?.[0]).toEqual({ type: "text", text: "/learn" });
+    if (guided) expect(composed.body).toContain("present_html");
+    expect(composed.body.endsWith(message)).toBe(true);
+  }
+  const replay = new EventSink(db)
+    .readUpcastedEvents(null)
+    .reduce(
+      (prev, event) => applyEventToState(prev, event as DomainEvent),
+      createEmptyOrchestratorState(),
+    );
+  expect(replay.messages.msg?.text).toBe(text);
+  expect(replay.messages.next?.text).toBe(prompt.text);
+  expect(replay.messages.other?.text).toBe("通常");
+  for (const role of ["coordinator", "worker"] as const)
+    expect(learningGuidance(role, state.turns.turn)).toBeNull();
+  expect(learningGuidance("chat", { trustLevel: "untrusted", learnMode: true })).toBeNull();
+  await send(create);
+  await send({
+    ...prompt,
+    turnId: "t4",
+    userMessageId: "coord",
+    projectId: "a",
+    threadId: "main",
+    learnMode: true,
+  });
+  expect(queue.getState().turns.t4?.learnMode).toBeUndefined();
+});
 
 function organize(
   projectId: string,

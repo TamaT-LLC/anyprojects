@@ -33,6 +33,12 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 export function validateClientCommandPayloadFields(payload: ClientCommandPayload): void {
+  if (
+    (payload.type === "StartChat" || payload.type === "SendPrompt") &&
+    payload.learnMode !== undefined &&
+    typeof payload.learnMode !== "boolean"
+  )
+    throw new CommandQueueError("INVALID_COMMAND", "Invalid learnMode");
   if (!Object.hasOwn(REMOTE_COMMAND_ACCESS, payload.type)) {
     throw new CommandQueueError(
       "UNSUPPORTED_COMMAND",

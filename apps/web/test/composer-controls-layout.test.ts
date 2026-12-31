@@ -26,6 +26,11 @@ import { ChatTimeline } from "./components/ChatTimeline";
 import { SubscriptionsPanel } from "./components/SubscriptionsPanel";
 import { setLocalePreference } from "./i18n/index";
 import { projectActivity } from "./project-activity";
+import { declarativeDiagram } from "./components/diagram";
+window.sanitizeDiagram=declarativeDiagram;
+const [learning,setLearning]=createSignal(false);
+const [example,showExample]=createSignal(null);
+window.showExample=showExample;
 
 const [leftOpen, setLeftOpen] = createSignal(true);
 const [rightOpen, setRightOpen] = createSignal(false);
@@ -114,6 +119,7 @@ const noop = () => {};
 
 function FixtureApp() {
  let action;
+ window.openCommands=()=>action("commands");
  const [priority,setPriority]=createSignal(1);
  window.setPriority=setPriority;
  const [duplicate,setDuplicate]=createSignal(false);
@@ -220,9 +226,13 @@ function FixtureApp() {
             surfaceTarget={surface()} onSurfaceLocationEnd={()=>setSurface(undefined)}
             hasMoreHistory={!history() && requests().length>0}
             onLoadOlderHistory={()=>{queueMicrotask(()=>setHistory(true));return true}}
-            itemIds={history()?["origin","msg-1"]:["msg-1"]}
+            learnMode={learning()} onLearnModeChange={setLearning}
+            newChat={example()==="empty"}
+            requestHtmlArtifact={async()=>example().html}
+            itemIds={example()?example()==="empty"?[]:["msg-1","art"]:history()?["origin","msg-1"]:["msg-1"]}
             items={{
               ...(history()?{origin:{id:"origin",kind:"message",turnId:activeTurn.id,role:"user",text:"Start",status:"complete",createdAt:900}}:{}),
+              ...(example() && example()!=="empty"?{art:{kind:"htmlArtifact",id:"art",threadId:thread().id,turnId:activeTurn.id,title:"Flow",untrusted:!!example().untrusted,byteLength:500,ordinal:2,createdAt:1100}}:{}),
               "msg-1": {
                 id: "msg-1",
                 kind: "message",
@@ -259,7 +269,7 @@ function FixtureApp() {
             transfer={async () => ({ t: "attachment", ok: true })}
             uploadThreadId={baseThread.id}
             onSendPrompt={(text,_,id)=>{window.sent.push(text);window.target=id;return true}}
-            commandCatalog={{connected:duplicate(),load:async engine=>({[engine]:{commands:[{trigger:"/CoMpArE",kind:"command",source:"user",name:"Compare",description:"Engine comparison"}]}})}}
+            commandCatalog={{connected:duplicate(),load:async (engine,threadId)=>({[engine]:{commands:[...(threadId==="other"?[{name:"diagram",kind:"skill",source:"project",description:"Custom diagram"},{name:"learn",kind:"command",source:"session",description:"Engine command"}]:[]),{trigger:"/CoMpArE",kind:"command",source:"user",name:"Compare",description:"Engine comparison"}]}})}}
             onBtwRequested={noop}
             onForkThread={noop}
             onStartArena={noop}
@@ -684,6 +694,305 @@ function assertSingleRowDesktop(metrics: LayoutMetrics, label: string) {
     ).toBeLessThanOrEqual(metrics.controlsRight + 0.5);
   }
   expect(metrics.controlsHeight, `${label}: toolbar height`).toBeLessThanOrEqual(58);
+}
+
+async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => Promise<void>) {
+  const evaluate = (code: string) => chrome.evaluate(code);
+  const click = (selector: string) => evaluate(`document.querySelector('${selector}').click()`);
+  await evaluate(
+    `window.__composerFixture.setPanels({left:false,right:false});window.__composerFixture.setDraft("");window.sent=[];window.enterThread("worker")`,
+  );
+  expect(await evaluate('!!document.querySelector("[data-learn-mode-toggle]")')).toBe(false);
+  await evaluate('window.enterThread("chat");window.showExample("empty")');
+  await click("[data-learn-starter]");
+  expect(await evaluate("document.activeElement.tagName")).toBe("TEXTAREA");
+  expect(await evaluate('document.querySelector("[data-learn-mode-toggle]").offsetWidth')).toBe(0);
+  expect(await evaluate('document.querySelector("[data-learn-active]").innerText')).toContain(
+    "図解解説",
+  );
+  await snap("learn-mobile");
+  await click("[data-learn-active] button");
+  await evaluate("window.openCommands()");
+  await click('[data-command-trigger="/diagram"]');
+  expect(await evaluate("document.activeElement.tagName")).toBe("TEXTAREA");
+  expect(await evaluate('document.querySelector("[data-learn-mode-toggle]").ariaPressed')).toBe(
+    "true",
+  );
+  await evaluate(
+    `window.enterCommand=()=>document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))`,
+  );
+  for (const char of "/diagram-foo") {
+    await chrome.call("Input.insertText", { text: char });
+  }
+  const draftValue = 'document.querySelector(".ap-composer textarea").value';
+  const active = '!!document.querySelector("[data-learn-active]")';
+  expect(await evaluate(draftValue)).toBe("/diagram-foo");
+  expect(await evaluate(active)).toBe(true);
+  await evaluate("window.enterCommand()");
+  expect(await evaluate("window.sent")).toEqual(["/diagram-foo"]);
+  await evaluate('window.sent=[];window.typeCompare("/diagram")');
+  expect(await evaluate(draftValue)).toBe("/diagram");
+  expect(await evaluate(active)).toBe(true);
+  await evaluate("window.enterCommand()");
+  expect(await evaluate(draftValue)).toBe("");
+  expect(await evaluate(active)).toBe(false);
+  await evaluate('window.typeCompare("  /diagram  ")');
+  await click(".ap-send");
+  expect(await evaluate(active)).toBe(true);
+  expect(await evaluate(draftValue)).toBe("");
+  expect(await evaluate("window.sent")).toEqual([]);
+  await click("[data-learn-active] button");
+
+  const supported = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width"><title>Steps</title>
+    <style>:root {font-size:16px} #one:checked ~ label {font-weight:700}</style></head>
+    <body><input type="checkbox" id="one"><label for="one">Step</label>
+    <section role="region" lang="en" dir="ltr" data-step="1" aria-labelledby="heading">
+      <h2 id="heading">Request flow</h2>
+      <svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc"
+           viewBox="0 0 320 80" width="100%" preserveAspectRatio="xMidYMid meet">
+        <title id="title">Request</title><desc id="desc">From client to server</desc>
+        <defs>
+          <linearGradient id="blue"><stop offset="0" stop-color="navy"/><stop offset="1" stop-color="teal"/></linearGradient>
+          <marker id="arrow" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto">
+            <path d="M0 0 L10 5 L0 10 Z" fill="currentColor"/>
+          </marker>
+          <clipPath id="bounds"><rect width="320" height="80" rx="8" clip-rule="nonzero"/></clipPath>
+        </defs>
+        <g clip-path="url('#bounds')" fill="currentColor">
+          <rect width="320" height="80" fill="url(#blue)"/>
+          <line x1="100" y1="40" x2="220" y2="40" stroke="currentColor" stroke-width="2"
+                stroke-dasharray="6 3" stroke-dashoffset="1" stroke-miterlimit="4"
+                vector-effect="non-scaling-stroke" marker-end="url(#arrow)"/>
+          <text x="16" y="40" dominant-baseline="middle" paint-order="stroke fill">Client</text>
+          <text x="240" y="40" alignment-baseline="middle" letter-spacing="1">Server</text>
+        </g>
+      </svg>
+      <details open><summary>Steps</summary>
+        <table><thead><tr><th scope="col" id="from">From</th><th scope="col" id="to">To</th></tr></thead>
+        <tbody><tr><td headers="from">Client</td><td headers="to">Server</td></tr>
+        <tr><td headers="from to" colspan="2">HTTPS</td></tr></tbody></table>
+      </details>
+    </section></body></html>`;
+  expect(
+    await evaluate(`(()=>{
+    const {body,lossless}=window.sanitizeDiagram(${JSON.stringify(supported)},false);
+    const el=selector=>body.querySelector(selector);
+    const attr=(selector,name)=>el(selector).getAttribute(name);
+    const ref=selector=>"url(#"+el(selector).id+")";
+    return {
+      lossless, role:attr("section","role"), step:el("section").dataset.step,
+      scope:attr("th","scope"), xmlns:attr("svg","xmlns"), open:el("details").open,
+      heading:attr("section","aria-labelledby")===el("h2").id,
+      labels:attr("svg","aria-labelledby")===el("svg title").id+" "+el("desc").id,
+      headers:attr("td[colspan]","headers")===el("th").id+" "+el("th:last-child").id,
+      arrow:el("marker").id!=="arrow" && attr("line","marker-end")===ref("marker"),
+      clip:attr("g","clip-path")===ref("clipPath"),
+      gradient:attr("g rect","fill")===ref("linearGradient")
+    };
+  })()`),
+  ).toEqual({
+    lossless: true,
+    role: "region",
+    step: "1",
+    scope: "col",
+    xmlns: "http://www.w3.org/2000/svg",
+    open: true,
+    heading: true,
+    labels: true,
+    headers: true,
+    arrow: true,
+    clip: true,
+    gradient: true,
+  });
+  const unsupported = [
+    "<canvas></canvas>",
+    "<video></video>",
+    "<iframe></iframe>",
+    "<form></form>",
+    '<img src="https://example.invalid/">',
+    "<svg><foreignObject/></svg>",
+    '<svg xmlns="https://example.invalid/"></svg>',
+    '<svg><line marker-end="url(https://example.invalid/#arrow)"/></svg>',
+    '<svg><path vector-effect="url(https://example.invalid/)"/></svg>',
+    '<section role="region" data-step="1" onclick="bad()"></section>',
+    '<input type="file">',
+    '<p style="background:url(x)">X</p>',
+    "<style>:scope {display:none}</style>",
+    "<style>@import 'x';</style>",
+  ];
+  expect(
+    await evaluate(
+      `${JSON.stringify(unsupported)}.filter(extra=>window.sanitizeDiagram("<p>OK</p>"+extra,false)?.lossless!==false)`,
+    ),
+  ).toEqual([]);
+
+  const html = `<!doctype html><style>#one:checked ~ label {font-weight:700}</style>
+    <section onclick="bad()"><input type="radio" name="g" id="one"><label for="one">First</label>
+    <details open><summary>Steps</summary><strong style="font-size:18px">First    step</strong></details>
+    <svg viewBox="0 0 230 60"><defs><linearGradient id="paint"><stop offset="0" stop-color="teal"/></linearGradient></defs><rect width="230" height="60" fill="url(#paint)"/><text x="10" y="35">Next step</text>
+    <foreignObject><p>bad</p></foreignObject><use href="https://example.invalid/"/></svg>
+    <style>@import 'https://example.invalid/';</style><style>:host{display:none}</style>
+    <div style="background:url(https://example.invalid/)"></div>
+    <img src="https://example.invalid/"><iframe></iframe><form></form></section>`;
+  expect(
+    await evaluate(`(()=>{
+    const {body:a}=window.sanitizeDiagram(${JSON.stringify(html)},false);
+    const {body:b}=window.sanitizeDiagram(${JSON.stringify(html)},false);
+    return [a.querySelector("input").id!==b.querySelector("input").id,
+      a.querySelector("input").name!==b.querySelector("input").name,
+      a.querySelector("label").htmlFor===a.querySelector("input").id,
+      a.querySelector("rect").getAttribute("fill")==="url(#"+a.querySelector("linearGradient").id+")",
+      a.querySelector("strong").style.fontSize,
+      /https:|@import|:host|onclick|foreignObject|iframe|img|<use|<form/.test(a.outerHTML),
+      window.sanitizeDiagram('<a href="java&#x09;script:bad()">x</a>',false),
+      window.sanitizeDiagram("<svg><script>bad()</script></svg>",false),
+      window.sanitizeDiagram("<p>safe</p>",true)]
+  })()`),
+  ).toEqual([true, true, true, true, "18px", false, null, null, null]);
+  await evaluate(`window.showExample({html:${JSON.stringify(html)}})`);
+  await chrome.waitFor(() => '!!document.querySelector("[data-html-diagram]")?.shadowRoot');
+  expect(await evaluate('document.querySelector("[data-html-omitted]").innerText')).toBe(
+    "一部の非対応要素を省略して表示しています。",
+  );
+  expect(
+    await evaluate('document.querySelector("[data-html-omitted]").offsetHeight'),
+  ).toBeGreaterThan(0);
+  await click("[data-html-view]");
+  expect(await evaluate('!!document.querySelector("[data-html-omitted]")')).toBe(false);
+  expect(await evaluate('document.querySelector(".ap-html-card pre").textContent')).toBe(html);
+  await click("[data-html-view]");
+  await click(".ap-html-card header button:last-child");
+  expect(await evaluate('document.querySelector(".ap-html-card").offsetHeight')).toBe(844);
+  await evaluate(`window.selectText=node=>{const range=document.createRange();range.selectNodeContents(node);getSelection().removeAllRanges();getSelection().addRange(range)};
+    window.diagram=document.querySelector("[data-html-diagram]").shadowRoot;
+    window.diagram.querySelector("label").click();
+    window.selectText(window.diagram.querySelector("strong"))`);
+  expect(await evaluate('getComputedStyle(window.diagram.querySelector("label")).fontWeight')).toBe(
+    "700",
+  );
+  await chrome.waitFor(() => '!!document.querySelector(".ap-html-card [data-ask-selection]")');
+  expect(
+    await evaluate(
+      'document.querySelector(".ap-html-card .ap-selection").getBoundingClientRect().bottom',
+    ),
+  ).toBe(844);
+  await chrome.call("Emulation.setSafeAreaInsetsOverride", { insets: { top: 47 } });
+  await snap("learn-selection");
+  expect(
+    await evaluate(`(()=>{
+    const card=document.querySelector(".ap-html-card");
+    const body=window.diagram.querySelector(".ap-diagram-body");
+    body.style.minHeight="200vh";
+    card.scrollTop=500;
+    const header=card.querySelector("header");
+    const metrics=[card.scrollTop,header.getBoundingClientRect().top,
+      getComputedStyle(card).paddingTop,getComputedStyle(header).paddingTop];
+    card.scrollTop=0;body.style.minHeight="";
+    return metrics;
+  })()`),
+  ).toEqual([500, 0, "0px", "47px"]);
+  await chrome.call("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  await click(".ap-html-card [data-ask-selection]");
+  expect(await evaluate('!!document.querySelector(".ap-html-card[aria-modal=true]")')).toBe(false);
+  expect(await evaluate("document.activeElement.tagName")).toBe("TEXTAREA");
+  await snap("learn-quote");
+  await click(".ap-send");
+  expect(await evaluate("window.sent")).toEqual([
+    "> [Flow] First step\n\nこれについて詳しく教えてください。",
+  ]);
+  expect(await evaluate('!!document.querySelector("[data-composer-quote]")')).toBe(false);
+  await chrome.setViewport(1280, 800);
+  await click("[data-learn-mode-toggle]");
+  expect(
+    await evaluate('document.querySelector("[data-learn-mode-toggle]").offsetWidth'),
+  ).toBeGreaterThan(0);
+  await snap("learn-desktop");
+  await evaluate(`window.typeCompare("/learn")`);
+  await chrome.waitFor(() => "!!document.querySelector('[data-command-trigger=\"/learn\"]')");
+  await evaluate("window.enterCommand()");
+  await evaluate(`window.typeCompare("/diagram"); window.enterCommand()`);
+  expect(await evaluate("window.sent.slice(-2)")).toEqual(["/learn", "/diagram"]);
+  expect(await evaluate('!!document.querySelector("[data-learn-active]")')).toBe(true);
+  await evaluate('window.selectText(document.querySelector(".ap-reply .ap-markdown p"))');
+  await chrome.waitFor(() => '!!document.querySelector(".ap-composer [data-ask-selection]")');
+  await evaluate("getSelection().removeAllRanges()");
+  await chrome.waitFor(() => '!document.querySelector(".ap-composer [data-ask-selection]")');
+  expect(
+    await evaluate(`(() => {
+      const markdown = document.querySelector(".ap-reply .ap-markdown");
+      window.selectText(markdown);
+      return getSelection().anchorNode === markdown && getSelection().focusNode === markdown;
+    })()`),
+  ).toBe(true);
+  await chrome.waitFor(() => '!!document.querySelector(".ap-composer [data-ask-selection]")');
+  await snap("markdown-block-selection");
+  await click(".ap-composer [data-ask-selection]");
+  await evaluate('window.__composerFixture.setDraft("why?")');
+  await click(".ap-send");
+  expect(await evaluate("window.sent.at(-1)")).toBe(
+    "> Composer toolbar layout verification fixture.\n\nwhy?",
+  );
+  for (const example of [
+    { html: "<script>bad()</script>" },
+    { html: "<p>unsafe</p>", untrusted: true },
+  ]) {
+    await evaluate(`window.showExample(${JSON.stringify(example)})`);
+    await chrome.waitFor(() => '!!document.querySelector(".ap-html-card pre")');
+    expect(await evaluate('document.querySelector(".ap-html-card pre").textContent')).toBe(
+      example.html,
+    );
+    expect(
+      await evaluate('!!document.querySelector(".ap-html-card iframe,[data-html-diagram]")'),
+    ).toBe(false);
+  }
+  await evaluate(`window.anyprojectsDesktop={rendererSandboxed:true,htmlFrameGuarded:true};
+    window.showExample({html:${JSON.stringify(supported)}})`);
+  await chrome.waitFor(() => '!!document.querySelector("[data-html-diagram]")?.shadowRoot');
+  await snap("diagram-svg-table");
+  expect(await evaluate('!!document.querySelector("[data-html-omitted],[data-html-start]")')).toBe(
+    false,
+  );
+  for (const extra of ["<canvas></canvas>", "<style>:scope {display:none}</style>"]) {
+    const partial = `<p>Original</p>${extra}`;
+    await evaluate(`window.showExample({html:${JSON.stringify(partial)}})`);
+    await chrome.waitFor(() => '!!document.querySelector("[data-html-start]")');
+    expect(await evaluate('document.querySelector(".ap-html-card pre").textContent')).toBe(partial);
+    expect(
+      await evaluate('!!document.querySelector("[data-html-diagram],.ap-html-card iframe")'),
+    ).toBe(false);
+  }
+  await evaluate(
+    `window.showExample({html:'<p style="margin:0;font:20px/30px sans-serif">Sandbox text</p><script>void 0</script>'})`,
+  );
+  await chrome.waitFor(() => '!!document.querySelector("[data-html-start]")');
+  await click("[data-html-start]");
+  await chrome.waitFor(
+    () => 'document.querySelector(".ap-html-card iframe")?.style.height==="120px"',
+  );
+  const point = await chrome.evaluate<{ x: number; y: number }>(`(async()=>{
+    const frame=document.querySelector(".ap-html-card iframe");
+    frame.scrollIntoView({block:"center",behavior:"instant"});
+    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+    const rect=frame.getBoundingClientRect();
+    return {x:rect.left+22,y:rect.top+22};
+  })()`);
+
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await chrome.call("Input.dispatchMouseEvent", {
+      type,
+      ...point,
+      button: "left",
+      clickCount: 2,
+    });
+  }
+  await chrome.waitFor(() => '!!document.querySelector(".ap-html-card [data-ask-selection]")');
+  await click(".ap-html-card [data-ask-selection]");
+  expect(await evaluate('document.querySelector("[data-composer-quote]").innerText')).toContain(
+    "Sandbox",
+  );
+  await click("[data-composer-quote] button");
+  expect(await evaluate('document.querySelector(".ap-send").disabled')).toBe(true);
 }
 
 async function assertMobileTopBars(chrome: ChromeCdpSession) {
@@ -1293,6 +1602,7 @@ describe("Composer toolbar desktop & responsive layout (real Chrome)", () => {
           () => 'document.querySelectorAll("[data-subscription-id]").length===3',
         );
         await assertMobileTopBars(chrome);
+        await assertLearning(chrome, snap);
       } finally {
         await chrome.close();
         await server.close();

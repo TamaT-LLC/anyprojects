@@ -261,6 +261,7 @@ export function normalizeClientCommand(
       const projectId = payload.projectId ?? CHAT_SCOPE;
       return {
         type: "StartChat",
+        ...(payload.learnMode === true ? { learnMode: true } : {}),
         projectId,
         threadId: payload.threadId,
         userMessageId: payload.userMessageId,
@@ -377,6 +378,7 @@ export function normalizeClientCommand(
     case "SendPrompt": {
       return {
         type: "SendPrompt",
+        ...(payload.learnMode === true ? { learnMode: true } : {}),
         queueIfBusy: true,
         ...(payload.consumeQueuedPromptId
           ? { consumeQueuedPromptId: payload.consumeQueuedPromptId }
@@ -1848,6 +1850,7 @@ export class CommandQueue {
         command = {
           ...rest,
           text: queued.text,
+          learnMode: queued.learnMode === true,
           ...(queued.attachments ? { attachments: queued.attachments } : {}),
           ...(queued.targetWorkRequestId
             ? { targetWorkRequestId: queued.targetWorkRequestId }

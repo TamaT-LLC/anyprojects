@@ -212,9 +212,11 @@ Agent-generated media and independent verification captures (e.g. Playwright scr
 
 ### 3.7 HTML previews in chat
 
-Each `present_html` result has its own timeline card. It opens in source view with copy and expand controls. Untrusted input carries a warning. Markdown HTML fences remain code blocks.
+In regular Chat, choose `/diagram` from the menu or send it on its own to toggle diagram mode. You can also enable it with **Explain with diagrams** on the welcome screen or **Diagram** at 640px and wider. If the engine already provides that command, submitting it invokes the engine command. Choose the AnyProjects menu entry to toggle diagram mode. Only trusted turns receive the diagram guidance in the prompt preamble. History keeps the user's own message.
 
-Verified macOS Desktop warns that WebRTC and similar channels may transmit data. Only **Show preview** on that card starts execution. Permission does not persist. Browsers, Windows and Linux Desktop, Android, iOS, older main processes, disabled sandboxes and tokens left in the page or base URL restrict the card to source view.
+Each `present_html` result has its own timeline card with copy and expand controls. Trusted scriptless diagrams open immediately in a shadow root when the renderer can rebuild them using allowed HTML, SVG and CSS. If the renderer would omit unsupported content, desktops with isolated preview offer a click to open it. Mobile and other environments show the supported content with an omission notice. **Source** shows the original. In regular Chat, select text in a diagram or assistant reply and choose **Ask about this** to quote it. The question waits for you to send it. Markdown HTML fences remain code blocks.
+
+Untrusted input carries a warning. Untrusted, scripted and unsupported documents open in source view. Verified macOS Desktop warns that WebRTC and similar channels may transmit data. Only **Show preview** on that card starts execution. Permission does not persist. Browsers, Windows and Linux Desktop, Android, iOS, older main processes, disabled sandboxes and tokens left in the page or base URL restrict the card to source view.
 
 #### Interactive surfaces in chat (#124)
 

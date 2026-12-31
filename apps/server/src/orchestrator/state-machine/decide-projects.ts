@@ -510,6 +510,7 @@ export function decideStartChat(
   // 最初の発話にも通常のターン状態機械と at-most-once 制約を適用する (単一 applyEventsToState パスで確定)。
   const ordinal = getNextOrdinal(state, threadId);
   const turn: Turn = {
+    ...(command.learnMode === true ? { learnMode: true } : {}),
     id: turnId,
     threadId,
     engineSessionId: null,

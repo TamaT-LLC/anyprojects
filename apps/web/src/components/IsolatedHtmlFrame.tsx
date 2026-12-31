@@ -52,6 +52,7 @@ export function IsolatedHtmlFrame(props: {
   html: string;
   title: string;
   controls?: (controls: FrameControls) => JSX.Element;
+  onSelection?: ((text: string) => void) | undefined;
   onStarting?: () => void;
   onSettled?: () => void;
   onNavigation?: () => void;
@@ -72,6 +73,7 @@ export function IsolatedHtmlFrame(props: {
         }
         function stop() {
           if (runningFrames.delete(stop)) {
+            props.onSelection?.("");
             props.onSettled?.();
             props.interactive?.stop();
           }
@@ -151,10 +153,16 @@ export function IsolatedHtmlFrame(props: {
                           if (
                             !frame.contentWindow ||
                             event.source !== frame.contentWindow ||
-                            event.origin !== "null" ||
-                            event.data?.type !== "anyprojects.html.height"
+                            event.origin !== "null"
                           )
                             return;
+                          if (event.data?.type === "anyprojects.html.selection") {
+                            const text: unknown = event.data.text;
+                            if (typeof text === "string" && text.length <= 800)
+                              props.onSelection?.(text);
+                            return;
+                          }
+                          if (event.data?.type !== "anyprojects.html.height") return;
                           const value: unknown = event.data.height;
                           if (typeof value !== "number" || !Number.isFinite(value)) return;
                           resize(value);
@@ -167,7 +175,9 @@ export function IsolatedHtmlFrame(props: {
                           if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
                         });
                         frame.srcdoc = isolatedSrcdoc(
-                          (receiveSurface ? surfaceBridgeScript(token) : htmlHeightReporter) + html,
+                          (receiveSurface
+                            ? surfaceBridgeScript(token)
+                            : htmlHeightReporter(!!props.onSelection)) + html,
                         );
                       } else frame.srcdoc = isolatedSrcdoc(html);
                     }}
@@ -193,8 +203,16 @@ export function IsolatedHtmlFrame(props: {
   );
 }
 
-// 子から親へは高さだけを通知する。親では送信元フレームと opaque origin を検証する。
-const htmlHeightReporter = `<script>
+// 親で送信元と opaque origin を検証する。選択文字はユーザーが引用を選んだ時だけ下書きに渡す。
+const htmlHeightReporter = (selection: boolean) => `<script>
+${
+  selection
+    ? `document.addEventListener("selectionchange", () => {
+  const text = Array.from(String(document.getSelection() ?? "").trim().replace(/\\s+/g," ").slice(0,800)).slice(0,400).join("");
+  parent.postMessage({type:"anyprojects.html.selection",text},"*");
+});`
+    : ""
+}
 addEventListener("DOMContentLoaded", () => {
   const body = document.body;
   if (!body) return;

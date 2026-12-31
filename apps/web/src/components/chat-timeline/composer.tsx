@@ -92,6 +92,7 @@ function CommandSurface(props: { sheet: boolean; close: () => void; children: JS
 
 interface ComposerActions {
   textarea: () => HTMLTextAreaElement | undefined;
+  toggleLearn: () => void;
   openCompare: () => void;
   hasAttachments: () => boolean;
   submitPrompt: () => void;
@@ -202,9 +203,27 @@ export function createComposerCommands(
   const allCommandOptions = createMemo(() =>
     buildComposerCommandOptions({
       includeWorkspaceCommands: !isChat(),
+      ...(isChat() ? { diagramLabel: tr("Toggle visual diagram explanation mode") } : {}),
       engineCommands: commandCatalogByKey()[catalogScopeKey()] ?? [],
     }),
   );
+
+  // 入力中の /diagram-foo は消さず、送信時だけ同名の外部コマンドを優先する。
+  const diagramDraft = createMemo(() => isChat() && draft().trim().toLowerCase() === "/diagram");
+  const diagramPending = () => diagramDraft() && commandsLoading();
+  const submitDiagram = () => {
+    if (
+      !diagramDraft() ||
+      allCommandOptions().some(
+        (option) => option.trigger.toLowerCase() === "/diagram" && option.id !== "builtin-diagram",
+      )
+    )
+      return false;
+    setDraft("");
+    closeCommands();
+    actions.toggleLearn();
+    return true;
+  };
 
   const filteredCommandOptions = createMemo(() => {
     const tq = triggerQuery();
@@ -252,7 +271,7 @@ export function createComposerCommands(
     });
 
     createEffect(() => {
-      const open = showCommandPopover();
+      const open = showCommandPopover() || diagramDraft();
       const source = props.commandCatalog;
       const engine = currentEngine();
       const connected = source?.connected ?? false;
@@ -341,6 +360,13 @@ export function createComposerCommands(
     actions.openCompare();
   };
   const selectCommandOption = (option: ComposerCommandOption) => {
+    if (isChat() && option.id === "builtin-diagram") {
+      const trigger = triggerQuery();
+      if (trigger) setDraft(draft().slice(trigger.end).trimStart());
+      closeCommands();
+      actions.toggleLearn();
+      return;
+    }
     if (option.id === "builtin-compare") return confirmCompare();
     const nextDraft = applyComposerCommandToDraft(draft(), option);
     setRecentCommands((ids) => [option.id, ...ids.filter((id) => id !== option.id)].slice(0, 4));
@@ -384,11 +410,12 @@ export function createComposerCommands(
       }
     }
     if (ev.key === "Enter" && !ev.shiftKey) {
+      if (diagramDraft() && activeCommandIndex() === 0) return false;
       const chosen = options[activeCommandIndex()];
       const tq = triggerQuery();
       if (chosen) {
         const exactTyped = tq !== null && tq.token.toLowerCase() === chosen.trigger.toLowerCase();
-        if (chosen.id === "builtin-compare" || !exactTyped) {
+        if (chosen.id === "builtin-compare" || chosen.id === "builtin-diagram" || !exactTyped) {
           ev.preventDefault();
           selectCommandOption(chosen);
           return true;
@@ -566,6 +593,9 @@ export function createComposerCommands(
                               {(argHint) => <span class="ap-command-hint">{argHint()}</span>}
                             </Show>
                             <span class="ap-command-badges">
+                              <Show when={opt.id === "builtin-diagram"}>
+                                <span class="ap-command-badge">AnyProjects</span>
+                              </Show>
                               <Show when={opt.source === "project"}>
                                 <span class="ap-command-badge" data-kind="project">
                                   {commandSourceLabels.project}
@@ -616,6 +646,8 @@ export function createComposerCommands(
     dismissComposerOptions,
     displayedSlashError,
     isComposerBlocked,
+    diagramPending,
+    submitDiagram,
     handleKeyDown,
     handleInput,
     CommandHints,
