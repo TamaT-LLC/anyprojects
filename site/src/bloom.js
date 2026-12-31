@@ -112,17 +112,17 @@ void main() {
     }
   }
 
+  /** GPU がオフスクリーン MSAA で使えるサンプル数（2 未満なら 0）。 */
+  function msaaSamples() {
+    const gl = renderer.getContext();
+    const maxSamples = typeof gl.getParameter === "function" ? gl.getParameter(gl.MAX_SAMPLES) : 0;
+    return maxSamples >= 2 ? Math.min(MSAA_SAMPLES, maxSamples) : 0;
+  }
+
   /** type（および指定サンプル数の MSAA）の描画先に、GPU が実際に描き込めるかを確かめる。 */
   function writable(type, samples = 0) {
     if (type === HalfFloatType && !WIDE.some((name) => renderer.extensions.has(name))) return false;
     const gl = renderer.getContext();
-    if (
-      samples > 0 &&
-      typeof gl.getParameter === "function" &&
-      gl.getParameter(gl.MAX_SAMPLES) < 2
-    ) {
-      return false;
-    }
     const target = new WebGLRenderTarget(1, 1, { type, samples, stencilBuffer: false });
     renderer.setRenderTarget(target);
     const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
@@ -144,11 +144,13 @@ void main() {
    */
   function prepare() {
     disposeTargets();
-    const singleType = [HalfFloatType, UnsignedByteType].find((t) => writable(t, MSAA_SAMPLES));
+    const samples = msaaSamples();
+    const singleType =
+      samples >= 2 ? [HalfFloatType, UnsignedByteType].find((t) => writable(t, samples)) : null;
     if (singleType) {
       sceneTarget = new WebGLRenderTarget(1, 1, {
         type: singleType,
-        samples: MSAA_SAMPLES,
+        samples,
         depthBuffer: true,
         stencilBuffer: false,
       });
@@ -197,11 +199,12 @@ void main() {
         }
         draw(downsample, sceneTarget, targets[0]);
       } else {
-        renderer.setRenderTarget(null);
-        renderer.render(scene, view);
-        if (ok && !ok()) return true;
         renderer.setRenderTarget(targets[0]);
         renderer.render(scene, view);
+        if (ok && !ok()) {
+          renderer.setRenderTarget(null);
+          return true;
+        }
       }
       for (let i = 1; i < targets.length; i += 1) {
         shrink.uniforms.uFloor.value = i === 1 ? 0.42 : 0;
@@ -217,6 +220,10 @@ void main() {
         composite.uniforms.uPower.value = 0.36;
         draw(composite, targets[1], null);
       } else {
+        renderer.autoClear = true;
+        renderer.setRenderTarget(null);
+        renderer.render(scene, view);
+        renderer.autoClear = false;
         spread.uniforms.uPower.value = 0.36;
         draw(spread, targets[1], null);
       }

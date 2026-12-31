@@ -150,7 +150,7 @@ export function createStage(
   if (!renderer) return null;
   canvas.setAttribute("aria-hidden", "true");
   host.append(canvas);
-  const haze = bloom && createBloom(renderer);
+  const haze = bloom ? createBloom(renderer) : null;
 
   const scene = new Scene();
   const camera = new PerspectiveCamera(FIELD_OF_VIEW, 1, 0.5, 60);
@@ -379,7 +379,8 @@ export function createStage(
     const rest = moveCamera(dt);
     const busy = update(dt, playing);
     // シェーダーを用意できなかったときは、描画の中で fail が呼ばれている。
-    if (!haze?.render(scene, camera, isOk)) renderer.render(scene, camera);
+    const drawn = haze !== null ? haze.render(scene, camera, isOk) : false;
+    if (!drawn) renderer.render(scene, camera);
     if (failed) return false;
     if (!host.dataset.live) {
       // 静止画ではラベルの文字を省くことがあるため、表示を切り替えてから大きさを測る。

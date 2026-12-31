@@ -5,6 +5,7 @@ import test from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { gzipSync } from "node:zlib";
+import { build } from "esbuild";
 import { bundlePath, bundleScene } from "./build-site.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -256,7 +257,7 @@ test("光のにじみは GPU が描き込める形式に描き、どれにも描
   assert.deepEqual(drawnTo([], []), []);
 });
 
-test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、非対応・失敗時は安全に退避する", async () => {
+test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、MAX_SAMPLES 上限や失敗時は安全に退避する", async () => {
   const { createBloom } = await load("bloom.js");
   const half = 1016;
   const byte = 1009;
@@ -265,6 +266,7 @@ test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 �
     let target = null;
     let sceneDraws = 0;
     let totalDraws = 0;
+    let sceneTargetSamples = null;
     const renderer = {
       domElement: { width: 1440, height: 830 },
       extensions: { has: (name) => name === "EXT_color_buffer_half_float" },
@@ -272,28 +274,45 @@ test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 �
         MAX_SAMPLES: 0x8d57,
         FRAMEBUFFER_COMPLETE: true,
         getParameter: () => maxSamples,
-        checkFramebufferStatus: () => writable.includes(target.texture.type),
+        checkFramebufferStatus: () => {
+          assert.ok(
+            target.samples <= maxSamples,
+            `samples (${target.samples}) exceeds MAX_SAMPLES (${maxSamples})`,
+          );
+          return writable.includes(target.texture.type);
+        },
       }),
       setRenderTarget(next) {
         target = next;
       },
       render(what) {
         totalDraws += 1;
-        if (what === sceneMarker) sceneDraws += 1;
+        if (what === sceneMarker) {
+          sceneDraws += 1;
+          if (sceneTargetSamples === null) sceneTargetSamples = target?.samples ?? 0;
+        }
       },
     };
     const rendered = createBloom(renderer).render(sceneMarker, {}, ok);
-    return { rendered, sceneDraws, totalDraws, finalTarget: target };
+    return { rendered, sceneDraws, totalDraws, sceneTargetSamples, finalTarget: target };
   };
-  // MSAA 対応時はシーン描画を 1 回に抑え、合成パスで画面へ出す。
-  const single = runCase({ maxSamples: 4 });
-  assert.equal(single.rendered, true);
-  assert.equal(single.sceneDraws, 1);
-  assert.equal(single.finalTarget, null);
+  // MSAA 対応時は MAX_SAMPLES に応じてクランプしつつシーン描画を 1 回に抑え、合成パスで画面へ出す。
+  const single8 = runCase({ maxSamples: 8 });
+  assert.equal(single8.rendered, true);
+  assert.equal(single8.sceneDraws, 1);
+  assert.equal(single8.sceneTargetSamples, 4);
+  assert.equal(single8.finalTarget, null);
+  // モバイル GPU (MAX_SAMPLES === 2) でも 4 を要求せず 2 にクランプする。
+  const single2 = runCase({ maxSamples: 2 });
+  assert.equal(single2.rendered, true);
+  assert.equal(single2.sceneDraws, 1);
+  assert.equal(single2.sceneTargetSamples, 2);
+  assert.equal(single2.finalTarget, null);
   // MSAA オフスクリーン非対応時は既存 2 パスへフォールバックしてアンチエイリアスを保つ。
   const fallback = runCase({ maxSamples: 0 });
   assert.equal(fallback.rendered, true);
   assert.equal(fallback.sceneDraws, 2);
+  assert.equal(fallback.sceneTargetSamples, 0);
   assert.equal(fallback.finalTarget, null);
   // シェーダーエラー時はシーン描画直後に中断し、不要なにじみパスを走らせない。
   const aborted = runCase({ maxSamples: 4, ok: () => false });
@@ -305,6 +324,130 @@ test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 �
   const none = runCase({ writable: [] });
   assert.equal(none.rendered, false);
   assert.equal(none.totalDraws, 0);
+});
+
+test("bloom: false のステージ（#layers / createHarness）は例外なく直接描画して live 状態になる", async () => {
+  // WebGLRenderer だけを最小モックに差し替え、stage.js の draw() を bloom: false で実際に実行する。
+  const renderCalls = [];
+  const { outputFiles } = await build({
+    absWorkingDir: root,
+    entryPoints: [resolve(root, "site/src/stage.js")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    plugins: [
+      {
+        name: "mock-three-renderer",
+        setup({ onResolve, onLoad }) {
+          onResolve({ filter: /^three$/ }, () => ({ path: "mock-three", namespace: "test" }));
+          onLoad({ filter: /^mock-three$/, namespace: "test" }, () => ({
+            loader: "js",
+            contents: `
+              export class Vector2 { constructor(x=0,y=0){this.x=x;this.y=y;} set(x,y){this.x=x;this.y=y;return this;} }
+              export class Vector3 {
+                constructor(x=0,y=0,z=0){this.x=x;this.y=y;this.z=z;}
+                set(x,y,z){this.x=x;this.y=y;this.z=z;return this;}
+                copy(v){this.x=v.x;this.y=v.y;this.z=v.z;return this;}
+                addScaledVector(v,s){this.x+=v.x*s;this.y+=v.y*s;this.z+=v.z*s;return this;}
+                setFromMatrixColumn(){return this;}
+                project(){return this;}
+              }
+              export class Scene {}
+              export class PerspectiveCamera {
+                constructor(){this.aspect=1;this.position=new Vector3();this.matrixWorld={};}
+                lookAt(){}
+                updateMatrixWorld(){}
+                setViewOffset(){}
+              }
+              export class Raycaster { setFromCamera(){} intersectObjects(){return [];} }
+              export class WebGLRenderer {
+                constructor({ canvas }){this.domElement=canvas;this.debug={};}
+                setPixelRatio(){}
+                setSize(){}
+                render(scene, camera){globalThis.__stageTestRenders.push([scene, camera]);}
+              }
+              export class BufferGeometry { setAttribute(){return this;} }
+              export class Float32BufferAttribute {}
+              export class Mesh {}
+              export class PlaneGeometry { translate(){return this;} }
+              export class ShaderMaterial {}
+              export class OrthographicCamera {}
+              export class WebGLRenderTarget { setSize(){} dispose(){} }
+              export const DoubleSide = 2, FrontSide = 0, HalfFloatType = 1016, UnsignedByteType = 1009;
+            `,
+          }));
+        },
+      },
+    ],
+    write: false,
+  });
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    ResizeObserver: globalThis.ResizeObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    __stageTestRenders: globalThis.__stageTestRenders,
+  };
+  try {
+    let rafCb = null;
+    let resizeCb = null;
+    let ioCb = null;
+    const fakeCanvas = {
+      setAttribute() {},
+      addEventListener() {},
+      setPointerCapture() {},
+      getContext: (type) => (type === "webgl2" ? {} : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }),
+    };
+    globalThis.__stageTestRenders = renderCalls;
+    globalThis.document = {
+      hidden: false,
+      createElement: () => fakeCanvas,
+      addEventListener() {},
+    };
+    globalThis.window = { devicePixelRatio: 2, addEventListener() {} };
+    globalThis.matchMedia = () => ({ addEventListener() {} });
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        resizeCb = cb;
+      }
+      observe() {}
+    };
+    globalThis.IntersectionObserver = class {
+      constructor(cb) {
+        ioCb = cb;
+      }
+      observe() {}
+    };
+    globalThis.requestAnimationFrame = (cb) => {
+      rafCb = cb;
+      return 1;
+    };
+    globalThis.cancelAnimationFrame = () => {
+      rafCb = null;
+    };
+    const { createStage } = await import(
+      `data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`
+    );
+    const host = {
+      dataset: {},
+      append() {},
+      querySelector: () => null,
+    };
+    const stage = createStage(host, { still: true, bloom: false, update: () => false });
+    assert.ok(stage);
+    resizeCb();
+    ioCb([{ isIntersecting: true }]);
+    assert.ok(rafCb, "rAF が予約されていること");
+    rafCb(performance.now());
+    assert.equal(renderCalls.length, 1);
+    assert.equal(host.dataset.live, "true");
+  } finally {
+    Object.assign(globalThis, saved);
+  }
 });
 
 test("トップページは 3D バンドルを modulepreload し、ホログラムは毎フレーム転送しない", () => {
