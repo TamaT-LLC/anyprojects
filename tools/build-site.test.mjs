@@ -189,6 +189,20 @@ test("描画の間隔を測り続けても、使うメモリーは増えない",
   }
 });
 
+test("ロゴと画面は、視点を何周回しても読める向きに戻る", async () => {
+  const { trail } = await load("stage.js");
+  const lap = Math.PI * 2;
+  const apart = (yaw) => trail(yaw, 0.24) - yaw;
+  for (let yaw = -3 * lap; yaw < 3 * lap; yaw += 0.01) {
+    assert.ok(Math.abs(apart(yaw)) < 0.241);
+    assert.ok(Math.abs(apart(yaw + lap) - apart(yaw)) < 1e-9);
+    // 周回の境目でも、向きは急に変わらない。
+    assert.ok(Math.abs(apart(yaw + 0.01) - apart(yaw)) < 0.003);
+  }
+  // 視点の角度に係数を掛けて向きを決めると、1 周ごとにずれが増えていく。
+  assert.doesNotMatch(read("src/hero.js"), /stage\.yaw \*/);
+});
+
 test("光のにじみは GPU が描き込める形式に描き、どれにも描き込めなければ付けない", async () => {
   const { createBloom } = await load("bloom.js");
   // three の HalfFloatType と UnsignedByteType。

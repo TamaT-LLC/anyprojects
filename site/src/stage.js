@@ -27,6 +27,12 @@ export function follow(state, goal, stiffness, dt) {
 }
 
 /**
+ * 視点の回転に少し遅れて付いていく向き。厚みを見せながら、読める向きを保つものに使う。
+ * 遅れは lag までで、1 周ごとに 0 へ戻る。何周回しても、同じ視点からは同じ向きに見える。
+ */
+export const trail = (yaw, lag) => yaw - Math.sin(yaw) * lag;
+
+/**
  * 次のフレームで draw を呼び、true が返る間は続ける。
  * draw の中で request を呼ばれても描画が二重に走らないよう、予約は常に 1 つまでにする。
  *

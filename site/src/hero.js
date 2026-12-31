@@ -15,7 +15,7 @@ import { createBand, createDeck, createFloor, createReticle } from "./dial.js";
 import { COLORS, crystal, faceted, glow, plate, ray, sheet, time } from "./gl.js";
 import { createPlateArt } from "./plate-art.js";
 import { createPrism, HEART } from "./prism.js";
-import { clamp, createStage } from "./stage.js";
+import { clamp, createStage, trail } from "./stage.js";
 import { createStream } from "./stream.js";
 
 const RADIUS = 3;
@@ -713,10 +713,10 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd, on
     prism.halo.material.uniforms.uColor.value = tone;
     prism.halo.material.uniforms.uPower.value = 0.32 + core * 0.6;
     // ロゴと画面は、回しても読める向きを保つ。少しだけ斜めに向け、厚みを見せる。
-    prism.group.rotation.y = stage.yaw * 0.78 - 0.3;
+    prism.group.rotation.y = trail(stage.yaw, 0.24) - 0.3;
     for (const { group, angle, float } of nodes) {
       const side = Math.cos(angle + stage.yaw);
-      group.rotation.y = stage.yaw * 0.94 - side * 0.3;
+      group.rotation.y = trail(stage.yaw, 0.065) - side * 0.3;
       float(side < 0 ? -1 : 1, time.value);
     }
     // 低い位置から見る学習モードでは輪を水平に近づけ、核の前で交差させない。
