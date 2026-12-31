@@ -7,7 +7,7 @@ import { appleJwt, publishAppStore } from "./publish-app-store.mjs";
 import { googleJwt, publishGooglePlay } from "./publish-google-play.mjs";
 import { parseReleaseNotes, readReleaseNotes } from "./store-release-notes.mjs";
 
-const version = "0.6.1";
+const version = "0.6.2";
 const kit = readFileSync(
   new URL("../docs/store/play-store-and-app-store.md", import.meta.url),
   "utf8",
@@ -27,14 +27,14 @@ const account = { client_email: "test@example.invalid", private_key: pem(rsa.pri
 test("提出キットの日英原稿と審査メモは改行込みの見出し文字数と一致する", () => {
   assert.deepEqual(Object.keys(notes), ["ja-JP", "en-US"]);
   for (const text of Object.values(notes)) {
-    assert.ok(text.startsWith("v0.6.1\n") && text.length <= 500 && text.includes("Coordinator"));
+    assert.ok(text.startsWith("v0.6.2\n") && text.length <= 500 && text.includes("Coordinator"));
   }
   const blocks = [...kit.matchAll(/（(\d+)\/500 文字）\n\n```text\n([\s\S]*?)\n```/g)];
   assert.equal(blocks.length, 4);
   for (const [, length, text] of blocks)
     assert.ok(text.length === Number(length) && text.length <= 500);
   assert.deepEqual(parseReleaseNotes(kit.replaceAll("\n", "\r\n")), notes);
-  assert.throws(() => readReleaseNotes("0.6.2"), /バージョン/);
+  assert.throws(() => readReleaseNotes("0.6.3"), /バージョン/);
   assert.throws(() => parseReleaseNotes(kit.replace("## ja-JP", "## ja")), /ja-JP/);
   for (const value of [" ", "😀".repeat(251)]) {
     assert.throws(() => parseReleaseNotes(kit.replace(notes["en-US"], value)), /文字数/);

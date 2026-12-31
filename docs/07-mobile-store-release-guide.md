@@ -38,7 +38,7 @@ Apple Developer で明示的な App ID `com.tamat.anyprojects.mobile` に Push N
 
 ### Xcode での検証
 
-Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。v0.6.1 のビルド番号は 11 です。再提出時はビルド番号を増やします。
+Xcode と CocoaPods を用意し、`pnpm build:ios --sync-only` で同期します。最低対応は iOS 15.5 です。`pnpm build:ios` で端末向け、`pnpm build:ios --simulator` でシミュレーター向けに署名なしでコンパイルします。v0.6.2 のビルド番号は 12 です。再提出時はビルド番号を増やします。
 
 `build-ios` と `upload-ios-testflight` は GitHub-hosted の `xcode-27` ランナーで動きます。`build-ios` はランナー上の最新の安定版 Xcode を選び、Xcode と iOS SDK のバージョンを記録します。安定版が見つからない場合や、どちらかが 27 未満の場合は、アーカイブ前に失敗します。App Store Connect は 2027 年 4 月から iOS 27 SDK 以降でのビルドを必須とします（ITMS-90725）。アーカイブの Privacy Report で、[PrivacyInfo.xcprivacy](../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy) と各 SDK の宣言が実際のデータ収集・API 利用に一致するか確認してください。
 
@@ -60,7 +60,7 @@ App Store Connect で同じ Bundle ID のアプリを作成します。自動送
 
 ## Store Publish による手動送信
 
-GitHub Actions で **Store Publish**（`.github/workflows/store-publish.yml`、`workflow_dispatch`）を `main` から実行します。リリースタグ（例 `v0.6.1`）と対象（`both`、`ios`、`android`）を選び、`docs/store/play-store-and-app-store.md` のリリースノートがタグと一致するか確認します。既定では App Review に提出して承認後に自動公開し、Google Play は製品版トラックに `completed` で送信します。
+GitHub Actions で **Store Publish**（`.github/workflows/store-publish.yml`、`workflow_dispatch`）を `main` から実行します。リリースタグ（例 `v0.6.2`）と対象（`both`、`ios`、`android`）を選び、`docs/store/play-store-and-app-store.md` のリリースノートがタグと一致するか確認します。既定では App Review に提出して承認後に自動公開し、Google Play は製品版トラックに `completed` で送信します。
 
 - **iOS** — `tools/publish-app-store.mjs` は既存の Secrets `APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID` で App Store Connect のバージョンを作成・更新し、更新時のみ提出キットから `ja` と `en-US` の「新機能」を設定して、処理済みの TestFlight ビルドを割り当てます。保存だけなら `ios_submit_for_review` をオフにし、承認後に手動公開する場合は `MANUAL` を選びます。`ios_uses_non_exempt_encryption` が `unset` なら輸出申告は変更しません。
   - `ios_supersede_pending_review`（既定オン）は、ほかの審査項目を含まない場合に限り、審査待ち・審査中の旧版や同じ版の別ビルドを取り下げ、編集可能な下書きを再利用します。保存時に現在の審査を維持するには、`ios_submit_for_review` とこの設定の両方をオフにしてください。

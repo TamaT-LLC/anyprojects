@@ -412,7 +412,7 @@ describe("daemon drain", () => {
   const base: DaemonStatusSnapshot = {
     phase: "draining",
     pid: 42,
-    version: "0.6.1",
+    version: "0.6.2",
     protocolVersion: 1,
     startedAt: 0,
     wsPort: 4000,
@@ -443,7 +443,7 @@ describe("control.sock NDJSON", () => {
         kind: "request",
         id: "2",
         method: "drain.begin",
-        params: { reason: "update", pendingUpdateVersion: "0.6.1" },
+        params: { reason: "update", pendingUpdateVersion: "0.6.2" },
       },
       {
         kind: "request",
