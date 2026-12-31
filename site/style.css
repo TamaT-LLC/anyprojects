@@ -120,6 +120,9 @@ li::marker,
     gap: 0.9rem;
   }
   article {
-    margin-top: 2.8rem;
+    margin-block: 2.5rem 3.5rem;
+  }
+  h2 {
+    margin-top: 1.7em;
   }
 }
