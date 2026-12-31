@@ -30,12 +30,14 @@ export const COLORS = {
 
 /** 視点から注視点までの距離。奥の要素を暗くする基準として全マテリアルで共有する。 */
 export const focus = { value: 10 };
+/** 回転や流れに使う時刻（秒）。一時停止中は進まない。 */
+export const time = { value: 0 };
 
-const FADE = `
+export const FADE = `
 uniform float uFocus;
 float depthFade(float z) { return clamp(1.0 + (uFocus + z) * 0.12, 0.4, 1.15); }`;
 
-const SURFACE_VERTEX = `
+export const SURFACE_VERTEX = `
 varying vec3 vNormal;
 varying vec3 vView;
 varying vec3 vLocal;
@@ -65,26 +67,62 @@ void main() {
   gl_Position = projectionMatrix * mv;
 }`;
 
-// 撮影用の照明を式で作る。環境マップの画像を使わず、面取りに硬い反射を入れる。
-const STUDIO = `
-float studio(vec3 r) {
-  float key = smoothstep(0.3, 0.98, dot(r, normalize(vec3(-0.45, 0.78, 0.42))));
-  float strip = smoothstep(0.1, 0.0, abs(r.x - 0.42)) * smoothstep(-0.25, 0.55, r.y);
-  float low = smoothstep(0.55, 1.0, dot(r, normalize(vec3(0.7, -0.6, 0.35))));
-  return key + strip * 0.8 + low * 0.45;
+// 撮影用の照明を式で作る。環境マップの画像を使わず、面光源・帯光・地平線の映り込みを置く。
+// r は視点から見た向き（x: 右、y: 上、z: 手前）。
+export const STUDIO = `
+vec3 studio(vec3 r) {
+  vec3 c = mix(vec3(0.010, 0.022, 0.046), vec3(0.034, 0.074, 0.140), r.y * 0.5 + 0.5);
+  float key = dot(r, normalize(vec3(-0.50, 0.74, 0.45)));
+  c += vec3(0.80, 0.93, 1.00) * (smoothstep(0.70, 0.97, key) * 0.7 + smoothstep(0.95, 0.985, key) * 1.2);
+  c += vec3(0.66, 0.70, 1.00) * smoothstep(0.080, 0.035, abs(r.x - 0.55)) * smoothstep(-0.45, 0.25, r.y);
+  c += vec3(0.40, 0.86, 1.00) * smoothstep(0.034, 0.010, abs(r.x + 0.78)) * smoothstep(-0.6, 0.1, r.y) * 0.8;
+  c += vec3(0.16, 0.50, 0.78) * exp(-r.y * r.y * 90.0) * 0.4;
+  c += vec3(0.05, 0.24, 0.40) * smoothstep(-0.15, -0.95, r.y);
+  return c;
 }`;
 
-const ROUNDED = `
+// 円盤に描く目盛りと弧。px は半径方向と円周方向での 1 画素の幅で、細い線を画素の幅で薄める。
+// 角度は 1 周を 1 とする。
+export const DIAL = `
+const float TAU = 6.2831853;
+struct Polar { float r; float a; vec2 px; };
+Polar polar(vec2 p) {
+  float r = max(length(p), 0.0001);
+  vec2 e = p / r;
+  vec2 u = dFdx(p);
+  vec2 v = dFdy(p);
+  vec2 px = vec2(length(vec2(dot(u, e), dot(v, e))), length(vec2(dot(u, vec2(-e.y, e.x)), dot(v, vec2(-e.y, e.x)))));
+  return Polar(r, fract(atan(p.y, p.x) / TAU), px);
+}
+float stroke(float d, float w, float px) {
+  float wide = max(w, px * 0.6);
+  return smoothstep(wide + px * 0.6, wide - px * 0.6, abs(d)) * (w / wide);
+}
+float hoop(Polar q, float at, float w) { return stroke(q.r - at, w, q.px.x); }
+float ticks(Polar q, float count, float from, float to, float w) {
+  float gap = TAU * q.r / count;
+  float line = stroke((abs(fract(q.a * count) - 0.5) - 0.5) * gap, w, q.px.y);
+  float band = smoothstep(from - q.px.x, from, q.r) * smoothstep(to + q.px.x, to, q.r);
+  // 1 画素より細かい目盛りは、ちらつかないよう平均の明るさにする。
+  return band * mix(line, 2.0 * w / gap, smoothstep(0.25, 0.6, q.px.y / gap));
+}
+float arc(Polar q, float at, float w, float start, float size) {
+  float s = fract(q.a - start);
+  float soft = q.px.y / (TAU * q.r);
+  return stroke(q.r - at, w, q.px.x) * smoothstep(0.0, soft, s) * smoothstep(size, size - soft, s);
+}`;
+
+export const ROUNDED = `
 float roundedBox(vec2 p, vec2 half_, float r) {
   vec2 q = abs(p) - half_ + r;
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }`;
 
-function material(vertexShader, fragmentShader, uniforms, options = {}) {
+export function material(vertexShader, fragmentShader, uniforms, options = {}) {
   return new ShaderMaterial({
     vertexShader,
     fragmentShader,
-    uniforms: { uFocus: focus, uDim: { value: 1 }, ...uniforms },
+    uniforms: { uFocus: focus, uTime: time, uDim: { value: 1 }, ...uniforms },
     transparent: true,
     premultipliedAlpha: true,
     depthWrite: false,
@@ -93,41 +131,8 @@ function material(vertexShader, fragmentShader, uniforms, options = {}) {
   });
 }
 
-/** 縁で色が分かれるガラス。 */
-export function glass(tint, { body = 0.5, glow = 0 } = {}) {
-  return material(
-    SURFACE_VERTEX,
-    `
-uniform vec3 uTint;
-uniform float uBody;
-uniform float uGlow;
-uniform float uDim;
-varying vec3 vNormal;
-varying vec3 vView;
-varying float vFade;
-${STUDIO}
-void main() {
-  vec3 v = normalize(vView);
-  vec3 n = normalize(vNormal);
-  if (dot(n, v) < 0.0) n = -n;
-  float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.4);
-  vec3 split = vec3(
-    studio(reflect(-v, normalize(n + vec3(0.07, 0.02, 0.0)))),
-    studio(reflect(-v, n)),
-    studio(reflect(-v, normalize(n - vec3(0.07, 0.02, 0.0))))
-  );
-  vec3 color = uTint * uBody * (0.3 + 0.7 * rim);
-  color += split * (0.16 + 0.5 * rim) * mix(vec3(1.0), uTint, 0.55);
-  color += uTint * uGlow * (0.7 + 0.6 * rim);
-  float k = uDim * vFade;
-  gl_FragColor = vec4(color * k, clamp(uBody * (0.5 + 0.5 * rim), 0.0, 1.0) * min(k, 1.0));
-}`,
-    { uTint: { value: tint }, uBody: { value: body }, uGlow: { value: glow } },
-  );
-}
-
-/** 結晶。面の境界を重心座標から描くため、線用の描画を増やさない。 */
-export function crystal(tint) {
+/** 結晶。面の境界を重心座標から描くため、線用の描画を増やさない。mirrored は床に映る像。 */
+export function crystal(tint, mirrored = false) {
   return material(
     SURFACE_VERTEX,
     `
@@ -146,22 +151,33 @@ void main() {
   if (dot(n, v) < 0.0) n = -n;
   float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.0);
   vec3 w = fwidth(vCorner);
-  vec3 e = smoothstep(w * 1.3, w * 0.3, vCorner);
+  vec3 e = smoothstep(w * 1.2, w * 0.2, vCorner);
   float edge = max(max(e.x, e.y), e.z);
-  // 根元の光が先端へ抜けるように見せ、面ごとの明暗で形を伝える。
-  float root = smoothstep(1.05, -0.15, vLocal.y);
+  // 根元の光が先端へ抜けるように見せ、面ごとの明暗と中を通る光で形を伝える。
+  float root = smoothstep(1.0, -0.1, vLocal.y);
   float facet = clamp(dot(n, normalize(vec3(-0.55, 0.6, 0.58))), 0.0, 1.0);
   vec3 deep = uTint * uTint * uTint;
-  vec3 color = deep * (0.16 + 0.55 * facet) + uTint * (0.18 * rim + facet * facet * 0.2);
-  color += mix(deep, uTint, root) * root * (0.22 + uGlow * 0.7);
-  color += studio(reflect(-v, n)) * 0.3 * mix(vec3(1.0), uTint, 0.5);
-  color += uTint * edge * (0.24 + uGlow * 0.16);
+  vec3 through = vec3(
+    studio(refract(-v, n, 0.700)).r, studio(refract(-v, n, 0.680)).g, studio(refract(-v, n, 0.660)).b);
+  vec3 color = deep * (0.07 + 0.34 * facet * facet) + uTint * 0.20 * rim;
+  color += through * (deep + 0.25) * 0.75;
+  color += mix(deep, uTint, root) * root * root * (0.08 + uGlow * 0.30);
+  color += studio(reflect(-v, n)) * (0.22 + 0.5 * rim);
+  color += uTint * edge * (0.34 + uGlow * 0.26);
   float k = uDim * vFade;
+  #ifdef MIRRORED
+  gl_FragColor = vec4(color * k * 0.30 * smoothstep(0.75, 0.0, vLocal.y), 0.0);
+  #else
   gl_FragColor = vec4(color * k, 0.86 * min(k * 1.4, 1.0));
+  #endif
 }`,
     { uTint: { value: tint }, uGlow: { value: 0 } },
     // 奥の面と稜線を隠し、線画ではなく立体に見せる。
-    { defines: { BARYCENTRIC: "" }, side: FrontSide, depthWrite: true },
+    {
+      defines: { BARYCENTRIC: "", ...(mirrored && { MIRRORED: "" }) },
+      side: FrontSide,
+      depthWrite: !mirrored,
+    },
   );
 }
 
@@ -184,6 +200,7 @@ uniform float uPass;
 uniform float uBlock;
 uniform float uBug;
 uniform float uScan;
+uniform float uWave;
 uniform float uDim;
 varying vec3 vNormal;
 varying vec3 vView;
@@ -217,6 +234,10 @@ void main() {
   color += uBlockColor * mask.g * max(uBug * swept, uBlock) * 1.15;
   color += state * beam * 0.55;
   color += state * (uPass * 0.08 + uBlock * 0.14);
+  // 差分が触れた点から広がる波紋。
+  float swell = length(p) / uHalf - uWave * 1.6;
+  float ripple = exp(-swell * swell * 700.0) + 0.35 * exp(-pow(swell + 0.16, 2.0) * 900.0);
+  color += frame * ripple * step(0.001, uWave) * (1.0 - uWave) * 0.6;
   float glare = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 3.0);
   color += state * glare * 0.12;
   float body = 0.16 + 0.42 * uLit;
@@ -235,90 +256,7 @@ void main() {
       uBlock: { value: 0 },
       uBug: { value: 0 },
       uScan: { value: 0 },
-    },
-  );
-}
-
-/** Worktree で書き進むコードを表す小さな画面。行は書いた量と判定に応じて色を変える。 */
-export function terminal(tint, seed, size) {
-  return material(
-    `
-varying vec2 vUv;
-varying float vFade;
-${FADE}
-void main() {
-  vUv = uv;
-  vec4 mv = modelViewMatrix * vec4(position, 1.0);
-  vFade = depthFade(mv.z);
-  gl_Position = projectionMatrix * mv;
-}`,
-    `
-uniform vec2 uSize;
-uniform vec3 uTint;
-uniform vec3 uPassColor;
-uniform vec3 uBlockColor;
-uniform float uSeed;
-uniform float uWork;
-uniform float uPass;
-uniform float uBlock;
-uniform float uLit;
-uniform float uGhost;
-uniform float uDim;
-varying vec2 vUv;
-varying float vFade;
-${ROUNDED}
-float hash(float n) { return fract(sin(n * 127.1 + uSeed * 31.7) * 43758.5453); }
-void main() {
-  vec2 p = (vUv - 0.5) * uSize;
-  float px = fwidth(p.y);
-  float d = roundedBox(p, uSize * 0.5, 0.08);
-  float mask = smoothstep(px, -px, d);
-  float edge = smoothstep(0.011 + px, 0.011, abs(d + 0.011));
-  vec3 state = mix(mix(uTint, uPassColor, uPass), uBlockColor, uBlock);
-  float k = uDim * vFade;
-  if (uGhost > 0.5) {
-    gl_FragColor = vec4(state * edge * 0.4, 0.0) * mask * k + vec4(0.02, 0.045, 0.085, 0.5) * mask * min(k, 1.0) * 0.6;
-    return;
-  }
-  vec3 color = vec3(0.035, 0.062, 0.108) + state * (0.05 + 0.13 * (vUv.y - 0.2)) * (0.6 + uLit);
-  float left = -uSize.x * 0.5 + 0.11;
-  float headY = uSize.y * 0.5 - 0.105;
-  float mark = smoothstep(px, -px, length(p - vec2(left + 0.02, headY)) - 0.03);
-  float title = smoothstep(px, -px, roundedBox(p - vec2(left + 0.24, headY), vec2(0.14, 0.014), 0.014));
-  color = mix(color, state, mark);
-  color = mix(color, vec3(0.55, 0.66, 0.8), title * 0.8);
-  float rows = 6.0;
-  float height = (uSize.y - 0.29) / rows;
-  float y = uSize.y * 0.5 - 0.2 - p.y;
-  float row = floor(y / height);
-  if (row >= 0.0 && row < rows) {
-    float cell = (fract(y / height) - 0.5) * height;
-    float indent = floor(hash(row) * 3.0) * 0.075;
-    float len = 0.22 + hash(row + 9.0) * (uSize.x - 0.62);
-    float grown = clamp(uWork * (rows + 0.6) - row, 0.0, 1.0) * len;
-    float ink = smoothstep(px, -px, roundedBox(vec2(p.x - left - indent - grown * 0.5, cell), vec2(grown * 0.5, 0.0155), 0.0155));
-    float changed = step(0.45, hash(row + 21.0));
-    float broken = step(0.62, hash(row + 40.0));
-    vec3 tone = mix(vec3(0.33, 0.43, 0.57), mix(uTint, uPassColor, uPass), changed);
-    tone = mix(tone, uBlockColor, uBlock * max(broken, step(2.5, row) * step(row, 3.5)));
-    color = mix(color, tone, ink * step(0.004, grown));
-  }
-  color = mix(color, state, edge * (0.62 + 0.38 * max(uLit, max(uPass, uBlock))));
-  // 明るさを落としても地は透かさず、奥の光の帯が文字に重ならないようにする。
-  float alpha = 0.92 * mask * min(k * 1.6, 1.0);
-  gl_FragColor = vec4(color * mask * k, alpha);
-}`,
-    {
-      uSize: { value: new Vector2(...size) },
-      uTint: { value: tint },
-      uPassColor: { value: COLORS.pass },
-      uBlockColor: { value: COLORS.block },
-      uSeed: { value: seed },
-      uWork: { value: 0 },
-      uPass: { value: 0 },
-      uBlock: { value: 0 },
-      uLit: { value: 0 },
-      uGhost: { value: 0 },
+      uWave: { value: 0 },
     },
   );
 }
@@ -328,10 +266,21 @@ const straight = ribbonGeometry(1);
 const curved = ribbonGeometry(48);
 
 /**
- * 常に正面を向く光の帯。from と to を結ぶ直線か、半径と角度で決まる水平の円弧を描く。
+ * 常に正面を向く光の帯。from と to を結ぶ直線か、半径と角度で決まる円弧を描く。
+ * arch は円弧の中ほどを持ち上げる高さと、中心へ寄せる割合。spread は終わりの幅の倍率。
  * head を 0 から 1 へ動かすと、その位置を光の粒が流れる。
  */
-export function ray({ from, to, arc, color, base = 0.4, width = 0.09, fade = [0.02, 0.02] }) {
+export function ray({
+  from,
+  to,
+  arc,
+  arch = [0, 0],
+  color,
+  base = 0.4,
+  width = 0.09,
+  spread = 1,
+  fade = [0.02, 0.02],
+}) {
   const mesh = new Mesh(
     arc ? curved : straight,
     material(
@@ -339,14 +288,17 @@ export function ray({ from, to, arc, color, base = 0.4, width = 0.09, fade = [0.
 uniform vec3 uFrom;
 uniform vec3 uTo;
 uniform vec4 uArc;
-uniform float uWidth;
+uniform vec2 uArch;
+uniform vec2 uWidth;
 varying vec2 vPoint;
 varying float vFade;
 ${FADE}
 vec3 along(float t) {
   #ifdef ARC
   float a = mix(uArc.x, uArc.y, t);
-  return vec3(cos(a) * uArc.z, uArc.w, sin(a) * uArc.z);
+  float rise = sin(t * 3.14159265);
+  float r = uArc.z * (1.0 - uArch.y * rise);
+  return vec3(cos(a) * r, uArc.w + uArch.x * rise, sin(a) * r);
   #else
   return mix(uFrom, uTo, t);
   #endif
@@ -357,7 +309,8 @@ void main() {
   vec3 side = normalize(cross(normalize(q - p), normalize(-p)));
   vPoint = position.xy;
   vFade = depthFade(p.z);
-  gl_Position = projectionMatrix * vec4(p + side * position.y * uWidth, 1.0);
+  float wide = mix(uWidth.x, uWidth.y, position.x);
+  gl_Position = projectionMatrix * vec4(p + side * position.y * wide, 1.0);
 }`,
       `
 uniform vec3 uColor;
@@ -387,7 +340,8 @@ void main() {
         uFrom: { value: from ?? new Vector3() },
         uTo: { value: to ?? new Vector3() },
         uArc: { value: arc ?? [0, 0, 0, 0] },
-        uWidth: { value: width },
+        uArch: { value: arch },
+        uWidth: { value: [width, width * spread] },
         uColor: { value: color },
         uPulseColor: { value: color },
         uBase: { value: base },
@@ -407,7 +361,7 @@ void main() {
 
 const quad = new PlaneGeometry(1, 1);
 
-/** 光源のにじみ。後処理のブルームの代わりに使う。 */
+/** 光源のまわりの淡い光。常に正面を向く。 */
 export function glow(color, size) {
   const mesh = new Mesh(
     quad,

@@ -35,10 +35,14 @@ test("コミット済みのバンドルは site/src と three から作り直し
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
 });
 
+async function loadStage() {
+  const code = await bundleScene("site/src/stage.js");
+  return import(`data:text/javascript,${encodeURIComponent(code)}`);
+}
+
 /** 予約の番号が first から始まる環境で、描画の予約が常に 1 つまでであることを確かめる。 */
 async function keepsOneFrame(first) {
-  const code = await bundleScene("site/src/stage.js");
-  const { createLoop } = await import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const { createLoop } = await loadStage();
   const queue = new Map();
   globalThis.requestAnimationFrame = (callback) => {
     let id = first;
@@ -114,6 +118,52 @@ test("描画の予約は、描画の途中で頼まれても 1 つに保つ", ()
 
 test("描画の予約は、番号が 0 の環境でも 1 つに保つ", () => keepsOneFrame(0));
 
+test("描画が間に合わないときだけ画素を減らし、減らしても速くならなければ戻す", async () => {
+  const { createPacer } = await loadStage();
+  /** share 倍の画素を描くのにかかる時間を cost で決め、seconds 秒のあいだ描き続けた後の倍率を返す。 */
+  const settle = (cost, seconds = 20) => {
+    const pace = createPacer();
+    let share = 1;
+    let frame = 0;
+    for (let now = 0; now < seconds * 1000; now += cost(share, frame)) {
+      share = pace(now);
+      frame += 1;
+    }
+    return share;
+  };
+  assert.equal(
+    settle(() => 1000 / 60),
+    1,
+  );
+  // 読み込み中の引っかかりや、描画を止めていた時間は数えない。
+  assert.equal(
+    settle((_, frame) => (frame % 12 === 3 ? 400 : 1000 / 60)),
+    1,
+  );
+  // 画素の数に比例して遅いときは、間に合うまで減らす。
+  assert.equal(
+    settle((share) => Math.max(1000 / 60, 40 * share * share)),
+    0.75,
+  );
+  assert.equal(
+    settle((share) => Math.max(1000 / 60, 60 * share * share)),
+    0.75 ** 2,
+  );
+  // どれだけ遅くても、減らし続けはしない。
+  assert.equal(
+    settle((share) => 600 * share * share, 60),
+    0.75 ** 3,
+  );
+  // 省電力で 1 秒 30 回に抑えられているときは、画素を減らさない。
+  assert.equal(
+    settle(() => 1000 / 30),
+    1,
+  );
+  // 操作のたびに 1 枚だけ描くときは、間隔が空いていても遅いとはみなさない。
+  const pace = createPacer();
+  for (let now = 2000; now < 60_000; now += 2000) assert.equal(pace(now, false), 1);
+});
+
 test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
   for (const page of landings) {
     const html = read(page);
@@ -126,6 +176,20 @@ test("トップページは外部の資源を読み込まず、CSP が拒む書�
   }
   for (const file of ["lp.css", "lp.js", "dist/lp-scene.js"]) {
     assert.doesNotMatch(read(file), /@import|unpkg|jsdelivr|googleapis|gstatic/, file);
+  }
+});
+
+test("共有したときに出る画像があり、伝えている大きさと一致する", () => {
+  const image = readFileSync(resolve(root, "site/ogp.png"));
+  assert.equal(image.toString("latin1", 1, 4), "PNG");
+  for (const page of landings) {
+    const meta = new Map(
+      tags(read(page)).map(([, { property, name, content }]) => [property ?? name, content]),
+    );
+    assert.equal(meta.get("og:image"), "https://tamat-llc.github.io/anyprojects/ogp.png", page);
+    assert.equal(meta.get("og:image:width"), String(image.readUInt32BE(16)), page);
+    assert.equal(meta.get("og:image:height"), String(image.readUInt32BE(20)), page);
+    assert.equal(meta.get("twitter:card"), "summary_large_image", page);
   }
 });
 
