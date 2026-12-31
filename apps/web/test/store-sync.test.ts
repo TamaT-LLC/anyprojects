@@ -809,7 +809,7 @@ describe("Workspace SolidJS Store Sync Invariants", () => {
         daemonStatus: {
           phase,
           pid: 1,
-          version: "0.6.1",
+          version: "0.6.2",
           protocolVersion: 1,
           startedAt: 1,
           wsPort: 43120,
