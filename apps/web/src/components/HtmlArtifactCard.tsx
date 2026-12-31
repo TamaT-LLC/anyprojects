@@ -11,6 +11,7 @@ import {
 import { t as tr } from "../i18n/index.js";
 import { declarativeDiagram, diagramSelection, mountDiagram } from "./diagram.js";
 import { IsolatedHtmlFrame } from "./IsolatedHtmlFrame.js";
+import { currentHtmlRenderMode } from "./isolated-html.js";
 import { AskSelection, type Quote, selectionText } from "./selection.js";
 import { Button } from "./ui/index.js";
 
@@ -46,7 +47,10 @@ function CardBody(props: CardBodyProps) {
   const [crashed, setCrashed] = createSignal(false);
   const [navigated, setNavigated] = createSignal(false);
   const [html, setHtml] = createSignal("");
-  const diagram = createMemo(() => declarativeDiagram(html(), item.untrusted));
+  const diagram = createMemo(() => {
+    const result = declarativeDiagram(html(), item.untrusted);
+    return result && !result.lossless && currentHtmlRenderMode() === "click" ? null : result;
+  });
   const [source, setSource] = createSignal(false);
   const [selected, setSelected] = createSignal("");
   const canQuote = () => item.untrusted === false && !!props.onQuoteSelection;
@@ -210,6 +214,11 @@ function CardBody(props: CardBodyProps) {
               {tr(copy())}
             </Button>
           </Show>
+          <Show when={diagram()?.lossless === false && !source()}>
+            <span data-html-omitted="true" role="status">
+              {tr("Some unsupported HTML elements were omitted.")}
+            </span>
+          </Show>
           <button type="button" ref={expandButton} onClick={toggle}>
             {expanded() ? tr("Close") : tr("Expand")}
           </button>
@@ -309,7 +318,7 @@ function CardBody(props: CardBodyProps) {
               />
             }
           >
-            {(body) => (
+            {({ body }) => (
               <Show when={!source()} fallback={<pre>{html()}</pre>}>
                 <div data-html-diagram="true" ref={(host) => bindDiagram(host, body)} />
               </Show>

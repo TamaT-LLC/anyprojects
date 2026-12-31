@@ -719,12 +719,55 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     "true",
   );
   await evaluate(
-    `{const field=document.querySelector(".ap-composer textarea"); field.value="/diagram";field.dispatchEvent(new InputEvent("input",{bubbles:true}))}`,
+    `window.enterCommand=()=>document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))`,
   );
-  await chrome.waitFor(() => 'document.querySelector(".ap-composer textarea").value===""');
-  expect(await evaluate('document.querySelector(".ap-composer textarea").value')).toBe("");
-  expect(await evaluate('!!document.querySelector("[data-learn-active]")')).toBe(false);
+  for (const char of "/diagram-foo") {
+    await chrome.call("Input.insertText", { text: char });
+  }
+  const draftValue = 'document.querySelector(".ap-composer textarea").value';
+  const active = '!!document.querySelector("[data-learn-active]")';
+  expect(await evaluate(draftValue)).toBe("/diagram-foo");
+  expect(await evaluate(active)).toBe(true);
+  await evaluate("window.enterCommand()");
+  expect(await evaluate("window.sent")).toEqual(["/diagram-foo"]);
+  await evaluate('window.sent=[];window.typeCompare("/diagram")');
+  expect(await evaluate(draftValue)).toBe("/diagram");
+  expect(await evaluate(active)).toBe(true);
+  await evaluate("window.enterCommand()");
+  expect(await evaluate(draftValue)).toBe("");
+  expect(await evaluate(active)).toBe(false);
+  await evaluate('window.typeCompare("  /diagram  ")');
+  await click(".ap-send");
+  expect(await evaluate(active)).toBe(true);
+  expect(await evaluate(draftValue)).toBe("");
   expect(await evaluate("window.sent")).toEqual([]);
+  await click("[data-learn-active] button");
+
+  const supported = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width"><title>Steps</title>
+    <style>:root {font-size:16px} #one:checked ~ label {font-weight:700}</style></head>
+    <body><input type="checkbox" id="one"><label for="one">Step</label>
+    <svg><title>Label</title><text>Ready</text></svg></body></html>`;
+  expect(
+    await evaluate(`window.sanitizeDiagram(${JSON.stringify(supported)},false).lossless`),
+  ).toBe(true);
+  const unsupported = [
+    "<canvas></canvas>",
+    "<video></video>",
+    "<iframe></iframe>",
+    "<form></form>",
+    '<img src="https://example.invalid/">',
+    "<svg><foreignObject/></svg>",
+    '<input type="file">',
+    '<p style="background:url(x)">X</p>',
+    "<style>:scope {display:none}</style>",
+    "<style>@import 'x';</style>",
+  ];
+  expect(
+    await evaluate(
+      `${JSON.stringify(unsupported)}.filter(extra=>window.sanitizeDiagram("<p>OK</p>"+extra,false)?.lossless!==false)`,
+    ),
+  ).toEqual([]);
 
   const html = `<!doctype html><style>#one:checked ~ label {font-weight:700}</style>
     <section onclick="bad()"><input type="radio" name="g" id="one"><label for="one">First</label>
@@ -736,8 +779,8 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     <img src="https://example.invalid/"><iframe></iframe><form></form></section>`;
   expect(
     await evaluate(`(()=>{
-    const a=window.sanitizeDiagram(${JSON.stringify(html)},false);
-    const b=window.sanitizeDiagram(${JSON.stringify(html)},false);
+    const {body:a}=window.sanitizeDiagram(${JSON.stringify(html)},false);
+    const {body:b}=window.sanitizeDiagram(${JSON.stringify(html)},false);
     return [a.querySelector("input").id!==b.querySelector("input").id,
       a.querySelector("input").name!==b.querySelector("input").name,
       a.querySelector("label").htmlFor===a.querySelector("input").id,
@@ -751,7 +794,14 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
   ).toEqual([true, true, true, true, "18px", false, null, null, null]);
   await evaluate(`window.showExample({html:${JSON.stringify(html)}})`);
   await chrome.waitFor(() => '!!document.querySelector("[data-html-diagram]")?.shadowRoot');
+  expect(await evaluate('document.querySelector("[data-html-omitted]").innerText')).toBe(
+    "一部の非対応要素を省略して表示しています。",
+  );
+  expect(
+    await evaluate('document.querySelector("[data-html-omitted]").offsetHeight'),
+  ).toBeGreaterThan(0);
   await click("[data-html-view]");
+  expect(await evaluate('!!document.querySelector("[data-html-omitted]")')).toBe(false);
   expect(await evaluate('document.querySelector(".ap-html-card pre").textContent')).toBe(html);
   await click("[data-html-view]");
   await click(".ap-html-card header button:last-child");
@@ -770,6 +820,17 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     ),
   ).toBe(844);
   await snap("learn-selection");
+  expect(
+    await evaluate(`(()=>{
+    const card=document.querySelector(".ap-html-card");
+    const body=window.diagram.querySelector(".ap-diagram-body");
+    body.style.minHeight="200vh";
+    card.scrollTop=500;
+    const metrics=[card.scrollTop,card.querySelector("header").getBoundingClientRect().top];
+    card.scrollTop=0;body.style.minHeight="";
+    return metrics;
+  })()`),
+  ).toEqual([500, 0]);
   await click(".ap-html-card [data-ask-selection]");
   expect(await evaluate('!!document.querySelector(".ap-html-card[aria-modal=true]")')).toBe(false);
   expect(await evaluate("document.activeElement.tagName")).toBe("TEXTAREA");
@@ -787,9 +848,7 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
   await snap("learn-desktop");
   await evaluate(`window.typeCompare("/learn")`);
   await chrome.waitFor(() => "!!document.querySelector('[data-command-trigger=\"/learn\"]')");
-  await evaluate(
-    `window.enterCommand=()=>document.querySelector(".ap-composer textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true})); window.enterCommand()`,
-  );
+  await evaluate("window.enterCommand()");
   await evaluate(`window.typeCompare("/diagram"); window.enterCommand()`);
   expect(await evaluate("window.sent.slice(-2)")).toEqual(["/learn", "/diagram"]);
   expect(await evaluate('!!document.querySelector("[data-learn-active]")')).toBe(true);
@@ -815,7 +874,23 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     ).toBe(false);
   }
   await evaluate(`window.anyprojectsDesktop={rendererSandboxed:true,htmlFrameGuarded:true};
-    window.showExample({html:'<p style="margin:0;font:20px/30px sans-serif">Sandbox text</p><script>void 0</script>'})`);
+    window.showExample({html:${JSON.stringify(supported)}})`);
+  await chrome.waitFor(() => '!!document.querySelector("[data-html-diagram]")?.shadowRoot');
+  expect(await evaluate('!!document.querySelector("[data-html-omitted],[data-html-start]")')).toBe(
+    false,
+  );
+  for (const extra of ["<canvas></canvas>", "<style>:scope {display:none}</style>"]) {
+    const partial = `<p>Original</p>${extra}`;
+    await evaluate(`window.showExample({html:${JSON.stringify(partial)}})`);
+    await chrome.waitFor(() => '!!document.querySelector("[data-html-start]")');
+    expect(await evaluate('document.querySelector(".ap-html-card pre").textContent')).toBe(partial);
+    expect(
+      await evaluate('!!document.querySelector("[data-html-diagram],.ap-html-card iframe")'),
+    ).toBe(false);
+  }
+  await evaluate(
+    `window.showExample({html:'<p style="margin:0;font:20px/30px sans-serif">Sandbox text</p><script>void 0</script>'})`,
+  );
   await chrome.waitFor(() => '!!document.querySelector("[data-html-start]")');
   await click("[data-html-start]");
   await chrome.waitFor(

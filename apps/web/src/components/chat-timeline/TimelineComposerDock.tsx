@@ -249,6 +249,7 @@ export function createTimelineComposer(
     displayedSlashError,
     isComposerBlocked,
     diagramPending,
+    submitDiagram,
     handleKeyDown,
     handleInput,
     CommandHints,
@@ -390,7 +391,7 @@ export function createTimelineComposer(
   const submitPrompt = () => {
     const attached = isChat() && quote();
     const raw = draft().trim();
-    if (diagramPending()) return;
+    if (diagramPending() || (canControlThread() && submitDiagram())) return;
     const text = attached ? quotedPrompt(attached, raw) : raw;
     if (
       (!text && !attachments.items().length) ||

@@ -208,33 +208,22 @@ export function createComposerCommands(
     }),
   );
 
-  // 貼り付けなどでカタログより先に入力が完了した場合も、同名のスキルを横取りしない。
-  const [typedDiagram, setTypedDiagram] = createSignal(false);
-  const diagramConflict = () =>
-    allCommandOptions().some(
-      (option) => option.trigger.toLowerCase() === "/diagram" && option.id !== "builtin-diagram",
-    );
-  const diagramPending = () =>
-    isChat() && draft().trimStart().toLowerCase() === "/diagram" && commandsLoading();
-  createEffect(() => {
+  // 入力中の /diagram-foo は消さず、送信時だけ同名の外部コマンドを優先する。
+  const diagramDraft = createMemo(() => isChat() && draft().trim().toLowerCase() === "/diagram");
+  const diagramPending = () => diagramDraft() && commandsLoading();
+  const submitDiagram = () => {
     if (
-      !typedDiagram() ||
-      !isChat() ||
-      !showCommandPopover() ||
-      draft().trimStart().toLowerCase() !== "/diagram"
+      !diagramDraft() ||
+      allCommandOptions().some(
+        (option) => option.trigger.toLowerCase() === "/diagram" && option.id !== "builtin-diagram",
+      )
     )
-      return;
-    if (
-      props.commandCatalog?.connected &&
-      loadedTurnEpochByKey()[catalogScopeKey()] !== turnCompletionTick()
-    )
-      return;
-    setTypedDiagram(false);
-    if (diagramConflict()) return;
+      return false;
     setDraft("");
     closeCommands();
     actions.toggleLearn();
-  });
+    return true;
+  };
 
   const filteredCommandOptions = createMemo(() => {
     const tq = triggerQuery();
@@ -282,7 +271,7 @@ export function createComposerCommands(
     });
 
     createEffect(() => {
-      const open = showCommandPopover();
+      const open = showCommandPopover() || diagramDraft();
       const source = props.commandCatalog;
       const engine = currentEngine();
       const connected = source?.connected ?? false;
@@ -421,10 +410,7 @@ export function createComposerCommands(
       }
     }
     if (ev.key === "Enter" && !ev.shiftKey) {
-      if (diagramPending()) {
-        ev.preventDefault();
-        return true;
-      }
+      if (diagramDraft() && activeCommandIndex() === 0) return false;
       const chosen = options[activeCommandIndex()];
       const tq = triggerQuery();
       if (chosen) {
@@ -460,9 +446,6 @@ export function createComposerCommands(
   const handleInput = (ev: InputEvent & { currentTarget: HTMLTextAreaElement }) => {
     const prevTrigger = triggerQuery()?.token ?? null;
     const nextValue = ev.currentTarget.value;
-    setTypedDiagram(
-      isChat() && !ev.isComposing && nextValue.trimStart().toLowerCase() === "/diagram",
-    );
     setDraft(nextValue);
     const nextTrigger =
       extractLeadingTriggerQuery(nextValue, currentEngine() === "codex")?.token ?? null;
@@ -477,7 +460,6 @@ export function createComposerCommands(
     }
   };
   const resetCommands = () => {
-    setTypedDiagram(false);
     setShowCommands(undefined);
     setManualFilter("");
     setActiveCommandIndex(0);
@@ -665,6 +647,7 @@ export function createComposerCommands(
     displayedSlashError,
     isComposerBlocked,
     diagramPending,
+    submitDiagram,
     handleKeyDown,
     handleInput,
     CommandHints,

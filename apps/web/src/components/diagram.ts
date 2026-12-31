@@ -20,7 +20,7 @@ let serial = 0;
 function safeCss(value: string) {
   const css = value.replace(/\/\*[\s\S]*?\*\//g, " ");
   if (
-    /\\|\/\*|@(?!media\b)|:host|::(?:part|slotted|view-transition)|-moz-binding|-webkit-user-modify|javascript\s*:|(?:url|src|image(?:-set)?|cross-fade|paint|element|expression|attr)\s*\(/i.test(
+    /\\|\/\*|@(?!media\b)|:(?:host|scope)|::(?:part|slotted|view-transition)|-moz-binding|-webkit-user-modify|javascript\s*:|(?:url|src|image(?:-set)?|cross-fade|paint|element|expression|attr)\s*\(/i.test(
       css,
     )
   )
@@ -33,12 +33,17 @@ function stylesheet(value: string, prefix: string) {
   if (!css) return "";
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(css);
-  function rules(list: CSSRuleList): string {
+  function rules(list: CSSRuleList): string | null {
     let out = "";
     for (const rule of list) {
-      if (rule instanceof CSSMediaRule)
-        out += `@media ${rule.conditionText}{${rules(rule.cssRules)}}`;
-      if (!(rule instanceof CSSStyleRule)) continue;
+      if (rule instanceof CSSMediaRule) {
+        const nested = rules(rule.cssRules);
+        if (nested === null) return null;
+        out += `@media ${rule.conditionText}{${nested}}`;
+        continue;
+      }
+      // ネストしたセレクターは style.cssText に含まれない。
+      if (!(rule instanceof CSSStyleRule) || rule.cssRules?.length) return null;
       const selector = rule.selectorText
         .replace(/#([\w-]+)/g, `#${prefix}$1`)
         .replace(/(^|[\s,>+~])(?::root|body|html)\b/gi, "$1.ap-diagram-body");
@@ -46,7 +51,7 @@ function stylesheet(value: string, prefix: string) {
     }
     return out;
   }
-  return safeCss(rules(sheet.cssRules));
+  return safeCss(rules(sheet.cssRules) ?? "");
 }
 
 function copyAttributes(source: Element, target: Element, prefix: string) {
@@ -103,8 +108,12 @@ export function declarativeDiagram(html: string, untrusted: boolean) {
     const prefix = `apd-${++serial}-`;
     const body = document.createElement("div");
     body.className = "ap-diagram-body";
+    let lossless = true;
     function append(parent: Element, source: Node, depth: number) {
-      if (depth > 96) return;
+      if (depth > 96) {
+        lossless = false;
+        return;
+      }
       if (source.nodeType === Node.TEXT_NODE) {
         parent.append(source.textContent ?? "");
         return;
@@ -112,10 +121,28 @@ export function declarativeDiagram(html: string, untrusted: boolean) {
       if (!(source instanceof Element)) return;
       const tag = source.localName;
       const svg = source.namespaceURI === svgNS;
-      if (svg ? !svgTags.has(tag) : source.namespaceURI !== htmlNS || !htmlTags.has(tag)) return;
-      if (tag === "input" && !/^(radio|checkbox)$/i.test(source.getAttribute("type") ?? "")) return;
+      // template の断片解析では html / head / body は元から展開されている。
+      if (
+        source.namespaceURI === htmlNS &&
+        (tag === "title" ||
+          (tag === "meta" &&
+            !source.hasAttribute("http-equiv") &&
+            (source.hasAttribute("charset") ||
+              source.getAttribute("name")?.toLowerCase() === "viewport")))
+      )
+        return;
+      const allowed = svg ? svgTags.has(tag) : source.namespaceURI === htmlNS && htmlTags.has(tag);
+      if (
+        !allowed ||
+        (tag === "input" && !/^(radio|checkbox)$/i.test(source.getAttribute("type") ?? ""))
+      ) {
+        lossless = false;
+        return;
+      }
       if (tag === "style") {
-        const css = stylesheet(source.textContent ?? "", prefix);
+        const value = source.textContent?.trim() ?? "";
+        const css = stylesheet(value, prefix);
+        if ((value && !css) || source.hasAttribute("media")) lossless = false;
         if (css) {
           const style = document.createElement("style");
           style.textContent = css;
@@ -125,6 +152,7 @@ export function declarativeDiagram(html: string, untrusted: boolean) {
       }
       const target = document.createElementNS(svg ? svgNS : htmlNS, tag);
       copyAttributes(source, target, prefix);
+      if (target.attributes.length !== source.attributes.length) lossless = false;
       for (const child of source.childNodes) append(target, child, depth + 1);
       parent.append(target);
     }
@@ -136,7 +164,7 @@ export function declarativeDiagram(html: string, untrusted: boolean) {
       )
     )
       return null;
-    return body;
+    return { body, lossless };
   } catch {
     return null;
   }
@@ -154,12 +182,28 @@ export function mountDiagram(host: HTMLElement, body: HTMLElement) {
   return root;
 }
 
+function selectionRange(selection: Selection, root: ShadowRoot) {
+  try {
+    const range = selection.getComposedRanges?.({ shadowRoots: [root] })[0];
+    if (range) return range;
+  } catch {
+    // 旧 WebKit はオプション辞書ではなく ShadowRoot を直接受け取る。
+    try {
+      const legacy = selection.getComposedRanges as unknown as (root: ShadowRoot) => StaticRange[];
+      const range = legacy.call(selection, root)[0];
+      if (range) return range;
+    } catch {
+      // 両方の呼び出し形式が使えない環境では通常の選択範囲を検査する。
+    }
+  }
+  return selection.getRangeAt(0);
+}
+
 export function diagramSelection(root: ShadowRoot) {
   const local = (root as ShadowRoot & { getSelection?: () => Selection | null }).getSelection?.();
   const selection = local?.rangeCount ? local : document.getSelection();
   if (!selection?.rangeCount) return "";
-  const range =
-    selection.getComposedRanges?.({ shadowRoots: [root] })[0] ?? selection.getRangeAt(0);
+  const range = selectionRange(selection, root);
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return "";
   return selection.toString();
 }

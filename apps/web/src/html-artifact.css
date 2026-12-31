@@ -113,6 +113,18 @@
   gap: 0.5rem;
   padding: 0.75rem 1rem;
 }
+.ap-html-card[aria-modal="true"] > header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ap-html-card header [data-html-omitted] {
+  order: 1;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
 .ap-html-card header strong {
   flex: 1;
   min-width: 6rem;
@@ -216,7 +228,7 @@
   .ap-html-card header:has([data-html-view]) strong {
     flex-basis: 100%;
   }
-  .ap-html-card header:has([data-html-view]) > span {
+  .ap-html-card header:has([data-html-view]) > span:not([data-html-omitted]) {
     display: none;
   }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildComposerCommandOptions } from "../src/command-options.js";
+import { diagramSelection } from "../src/components/diagram.js";
 import { quotedPrompt, selectionText } from "../src/components/selection.js";
 import {
   loadMobileModelPreferences,
@@ -28,6 +29,30 @@ describe("通常 Chat の図解解説", () => {
       { id: "builtin-diagram", trigger: "/diagram", description: "図解解説" },
     ]);
     expect(options(true).some((o) => o.id === "builtin-diagram")).toBe(false);
+  });
+  it("旧 WebKit の位置引数、通常の範囲の順に試し、図解外の選択は拒否する", () => {
+    const inside = {};
+    const range = { startContainer: inside, endContainer: inside };
+    const outside = { ...range, endContainer: {} };
+    let legacy = true;
+    let fallback = outside;
+    const root = {
+      contains: (node: unknown) => node === inside,
+      getSelection: () => ({
+        rangeCount: 1,
+        getComposedRanges(arg: unknown) {
+          if (legacy && arg === root) return [range];
+          throw new TypeError();
+        },
+        getRangeAt: () => fallback,
+        toString: () => "Steps",
+      }),
+    } as unknown as ShadowRoot;
+    expect(diagramSelection(root)).toBe("Steps");
+    legacy = false;
+    expect(diagramSelection(root)).toBe("");
+    fallback = range;
+    expect(diagramSelection(root)).toBe("Steps");
   });
   it("改行や空白をまとめ、絵文字を分断せず400文字で引用する", () => {
     expect(selectionText("  \n\t")).toBe("");
