@@ -411,8 +411,9 @@ export function createStage(
   }
   watchDensity();
 
-  new IntersectionObserver(([entry]) => {
-    near = entry.isIntersecting;
+  new IntersectionObserver((entries) => {
+    // 素早く動くと、出入りがまとめて届く。最後の状態に合わせる。
+    near = entries.at(-1).isIntersecting;
     if (near) request();
     else halt();
   }).observe(canvas);

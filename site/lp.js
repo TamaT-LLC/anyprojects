@@ -85,8 +85,9 @@ function setUpLayers({ createHarness }) {
 /** 図が画面に近づいたら 3D を読み込む。読み込めなければ静止画のまま使える。 */
 function whenNear(target, setUp) {
   const observer = new IntersectionObserver(
-    ([entry]) => {
-      if (!entry.isIntersecting) return;
+    (entries) => {
+      // 素早く動くと、出入りがまとめて届く。1 件でも近づいていれば読み込む。
+      if (!entries.some(({ isIntersecting }) => isIntersecting)) return;
       observer.disconnect();
       loadScene().then(setUp, () => {});
     },
