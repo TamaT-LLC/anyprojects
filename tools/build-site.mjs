@@ -9,7 +9,9 @@ import { build } from "esbuild";
 
 const root = resolve(import.meta.dirname, "..");
 const entry = resolve(root, "site/src/lp-scene.js");
-const threeSrc = realpathSync(resolve(root, "apps/web/node_modules/three/src"));
+const threeDir = realpathSync(resolve(root, "apps/web/node_modules/three"));
+const threeSrc = resolve(threeDir, "src");
+const threeLicense = readFileSync(resolve(threeDir, "LICENSE"), "utf8").trim();
 export const bundlePath = resolve(root, "site/dist/lp-scene.js");
 
 /**
@@ -205,6 +207,12 @@ const slimThree = {
   },
 };
 
+const licenseFooter = `/*!\n * Three.js\n *\n${threeLicense
+  .replaceAll("*/", "*\\/")
+  .split("\n")
+  .map((line) => (line ? ` * ${line}` : " *"))
+  .join("\n")}\n */`;
+
 export async function bundleScene(path = entry) {
   const { outputFiles } = await build({
     absWorkingDir: root,
@@ -214,6 +222,7 @@ export async function bundleScene(path = entry) {
     minify: true,
     target: "es2022",
     legalComments: "eof",
+    footer: { js: licenseFooter },
     plugins: [slimThree],
     write: false,
   });

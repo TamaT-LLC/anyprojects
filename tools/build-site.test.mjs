@@ -39,12 +39,16 @@ test("コミット済みのバンドルは site/src と three から作り直し
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
 });
 
-test("3D バンドルは未使用の組み込みシェーダーやサブシステムを巻き込まずサイズ上限を守る", () => {
+test("3D バンドルは未使用の組み込みシェーダーやサブシステムを巻き込まずサイズ上限とライセンス表記を守る", () => {
   const committed = readFileSync(bundlePath, "utf8");
   const rawKiB = Buffer.byteLength(committed) / 1024;
   const gzipKiB = gzipSync(committed, { level: 9 }).length / 1024;
   assert.ok(rawKiB < 420, `lp-scene.js raw size regressed: ${rawKiB.toFixed(1)} KiB`);
   assert.ok(gzipKiB < 125, `lp-scene.js gzip size regressed: ${gzipKiB.toFixed(1)} KiB`);
+  const license = readFileSync(resolve(root, "apps/web/node_modules/three/LICENSE"), "utf8").trim();
+  for (const line of license.split("\n").filter(Boolean)) {
+    assert.ok(committed.includes(line), `Three.js LICENSE line missing from bundle: ${line}`);
+  }
   for (const forbidden of [
     "PMREMGenerator",
     "BackgroundBlurGenerator",
@@ -257,29 +261,48 @@ test("光のにじみは GPU が描き込める形式に描き、どれにも描
   assert.deepEqual(drawnTo([], []), []);
 });
 
-test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、MAX_SAMPLES 上限や失敗時は安全に退避する", async () => {
+test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、MAX_SAMPLES・実寸 FBO 失敗・リサイズ超過時は安全に退避する", async () => {
   const { createBloom } = await load("bloom.js");
   const half = 1016;
   const byte = 1009;
   const sceneMarker = { isScene: true };
-  const runCase = ({ maxSamples = 4, writable = [half, byte], ok = () => true } = {}) => {
+  const MAX_SAMPLES = 0x8d57;
+  const MAX_TEXTURE_SIZE = 0x0d33;
+  const MAX_RENDERBUFFER_SIZE = 0x84e8;
+  const makeCase = ({
+    width = 1440,
+    height = 830,
+    maxSamples = 4,
+    maxTextureSize = 16384,
+    maxRenderbufferSize = 16384,
+    writable = [half, byte],
+    completeAt = () => true,
+  } = {}) => {
     let target = null;
     let sceneDraws = 0;
     let totalDraws = 0;
     let sceneTargetSamples = null;
+    const domElement = { width, height };
     const renderer = {
-      domElement: { width: 1440, height: 830 },
+      domElement,
       extensions: { has: (name) => name === "EXT_color_buffer_half_float" },
       getContext: () => ({
-        MAX_SAMPLES: 0x8d57,
+        MAX_SAMPLES,
+        MAX_TEXTURE_SIZE,
+        MAX_RENDERBUFFER_SIZE,
         FRAMEBUFFER_COMPLETE: true,
-        getParameter: () => maxSamples,
+        getParameter: (pname) => {
+          if (pname === MAX_SAMPLES) return maxSamples;
+          if (pname === MAX_TEXTURE_SIZE) return maxTextureSize;
+          if (pname === MAX_RENDERBUFFER_SIZE) return maxRenderbufferSize;
+          return 0;
+        },
         checkFramebufferStatus: () => {
           assert.ok(
             target.samples <= maxSamples,
             `samples (${target.samples}) exceeds MAX_SAMPLES (${maxSamples})`,
           );
-          return writable.includes(target.texture.type);
+          return writable.includes(target.texture.type) && completeAt(target);
         },
       }),
       setRenderTarget(next) {
@@ -293,35 +316,69 @@ test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 �
         }
       },
     };
-    const rendered = createBloom(renderer).render(sceneMarker, {}, ok);
-    return { rendered, sceneDraws, totalDraws, sceneTargetSamples, finalTarget: target };
+    const bloom = createBloom(renderer);
+    return {
+      domElement,
+      bloom,
+      run(ok = () => true) {
+        sceneDraws = 0;
+        totalDraws = 0;
+        sceneTargetSamples = null;
+        const rendered = bloom.render(sceneMarker, {}, ok);
+        return { rendered, sceneDraws, totalDraws, sceneTargetSamples, finalTarget: target };
+      },
+    };
   };
   // MSAA 対応時は MAX_SAMPLES に応じてクランプしつつシーン描画を 1 回に抑え、合成パスで画面へ出す。
-  const single8 = runCase({ maxSamples: 8 });
+  const single8 = makeCase({ maxSamples: 8 }).run();
   assert.equal(single8.rendered, true);
   assert.equal(single8.sceneDraws, 1);
   assert.equal(single8.sceneTargetSamples, 4);
   assert.equal(single8.finalTarget, null);
   // モバイル GPU (MAX_SAMPLES === 2) でも 4 を要求せず 2 にクランプする。
-  const single2 = runCase({ maxSamples: 2 });
+  const single2 = makeCase({ maxSamples: 2 }).run();
   assert.equal(single2.rendered, true);
   assert.equal(single2.sceneDraws, 1);
   assert.equal(single2.sceneTargetSamples, 2);
   assert.equal(single2.finalTarget, null);
   // MSAA オフスクリーン非対応時は既存 2 パスへフォールバックしてアンチエイリアスを保つ。
-  const fallback = runCase({ maxSamples: 0 });
+  const fallback = makeCase({ maxSamples: 0 }).run();
   assert.equal(fallback.rendered, true);
   assert.equal(fallback.sceneDraws, 2);
   assert.equal(fallback.sceneTargetSamples, 0);
   assert.equal(fallback.finalTarget, null);
+  // 1x1 検証は通っても実寸の MSAA FBO が不完全なら 1/4 解像度の 2 パスへ安全に退避する。
+  const realSizeMsaaFail = makeCase({
+    completeAt: (t) => !(t.samples > 0 && t.width > 1),
+  }).run();
+  assert.equal(realSizeMsaaFail.rendered, true);
+  assert.equal(realSizeMsaaFail.sceneDraws, 2);
+  assert.equal(realSizeMsaaFail.sceneTargetSamples, 0);
+  assert.equal(realSizeMsaaFail.finalTarget, null);
+  // 1x1 は通るが実寸も縮小 FBO も不完全なときは全解放し、false を返して通常描画へ委ねる。
+  const realSizeAllFail = makeCase({
+    completeAt: (t) => t.width <= 1 && t.height <= 1,
+  }).run();
+  assert.equal(realSizeAllFail.rendered, false);
+  assert.equal(realSizeAllFail.totalDraws, 0);
+  // リサイズで幅が MAX_RENDERBUFFER_SIZE を超えた場合、1/4 解像度が収まれば 2 パスへ退避する。
+  const ultrawide = makeCase({ width: 1440, height: 830, maxRenderbufferSize: 4096 });
+  assert.equal(ultrawide.run().sceneDraws, 1);
+  ultrawide.domElement.width = 8192;
+  ultrawide.domElement.height = 400;
+  ultrawide.bloom.resize();
+  const afterResize = ultrawide.run();
+  assert.equal(afterResize.rendered, true);
+  assert.equal(afterResize.sceneDraws, 2);
+  assert.equal(afterResize.sceneTargetSamples, 0);
   // シェーダーエラー時はシーン描画直後に中断し、不要なにじみパスを走らせない。
-  const aborted = runCase({ maxSamples: 4, ok: () => false });
+  const aborted = makeCase({ maxSamples: 4 }).run(() => false);
   assert.equal(aborted.rendered, true);
   assert.equal(aborted.sceneDraws, 1);
   assert.equal(aborted.totalDraws, 1);
   assert.equal(aborted.finalTarget, null);
   // 描き込める形式がなければ false を返して通常描画へ委ねる。
-  const none = runCase({ writable: [] });
+  const none = makeCase({ writable: [] }).run();
   assert.equal(none.rendered, false);
   assert.equal(none.totalDraws, 0);
 });
@@ -468,6 +525,7 @@ test("トップページは 3D バンドルを modulepreload し、ホログラ�
     /instanceMatrix\.needsUpdate/,
     "blade.js float() が毎フレーム転送している",
   );
+  assert.match(read("src/hero.js"), /const amounts = new Float64Array\(/);
 });
 
 /** GLSL の関数呼び出しから引数を取り出す。かっこの中のカンマでは分けない。 */

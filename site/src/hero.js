@@ -152,7 +152,7 @@ function createCrystals() {
   const up = new Vector3(0, 1, 0);
   const lean = new Vector3();
   const size = new Vector3();
-  const amounts = new Float32Array(shards.length).fill(-1);
+  const amounts = new Float64Array(shards.length).fill(-1);
   const grow = (index, amount) => {
     if (amounts[index] === amount) return;
     amounts[index] = amount;

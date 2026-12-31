@@ -40,6 +40,8 @@ ${fragmentShader}`,
 export function createBloom(renderer) {
   let sceneTarget = null;
   let targets = [];
+  let activeType = null;
+  let verified = false;
   const camera = new OrthographicCamera();
   const screen = new Mesh(new PlaneGeometry(2, 2));
   screen.frustumCulled = false;
@@ -103,30 +105,52 @@ void main() {
 
   function resize() {
     const { width, height } = renderer.domElement;
-    if (sceneTarget) sceneTarget.setSize(Math.max(1, width), Math.max(1, height));
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    if (sceneTarget) sceneTarget.setSize(w, h);
     for (const [i, target] of targets.entries()) {
-      target.setSize(
-        Math.max(1, Math.ceil(width / SCALES[i])),
-        Math.max(1, Math.ceil(height / SCALES[i])),
-      );
+      target.setSize(Math.max(1, Math.ceil(w / SCALES[i])), Math.max(1, Math.ceil(h / SCALES[i])));
     }
+    verified = false;
   }
 
   /** GPU がオフスクリーン MSAA で使えるサンプル数（2 未満なら 0）。 */
   function msaaSamples() {
     const gl = renderer.getContext();
-    const maxSamples = typeof gl.getParameter === "function" ? gl.getParameter(gl.MAX_SAMPLES) : 0;
+    const maxSamples =
+      typeof gl.getParameter === "function" && gl.MAX_SAMPLES !== undefined
+        ? gl.getParameter(gl.MAX_SAMPLES)
+        : 0;
     return maxSamples >= 2 ? Math.min(MSAA_SAMPLES, maxSamples) : 0;
+  }
+
+  /** 指定寸法が GPU のテクスチャ・レンダーバッファ上限に収まるかを確かめる。 */
+  function fits(width, height) {
+    const gl = renderer.getContext();
+    if (typeof gl.getParameter !== "function") return true;
+    const maxTex =
+      gl.MAX_TEXTURE_SIZE !== undefined ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : Infinity;
+    const maxRb =
+      gl.MAX_RENDERBUFFER_SIZE !== undefined ? gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) : Infinity;
+    const limit = Math.min(maxTex > 0 ? maxTex : Infinity, maxRb > 0 ? maxRb : Infinity);
+    return width <= limit && height <= limit;
+  }
+
+  /** 実際の描画先サイズで FBO が完全かを確かめる。 */
+  function checkComplete(target) {
+    if (!fits(target.width, target.height)) return false;
+    const gl = renderer.getContext();
+    renderer.setRenderTarget(target);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    renderer.setRenderTarget(null);
+    return complete;
   }
 
   /** type（および指定サンプル数の MSAA）の描画先に、GPU が実際に描き込めるかを確かめる。 */
   function writable(type, samples = 0) {
     if (type === HalfFloatType && !WIDE.some((name) => renderer.extensions.has(name))) return false;
-    const gl = renderer.getContext();
     const target = new WebGLRenderTarget(1, 1, { type, samples, stencilBuffer: false });
-    renderer.setRenderTarget(target);
-    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    renderer.setRenderTarget(null);
+    const complete = checkComplete(target);
     target.dispose();
     return complete;
   }
@@ -136,6 +160,37 @@ void main() {
     sceneTarget = null;
     for (const target of targets) target.dispose();
     targets = [];
+    activeType = null;
+  }
+
+  /**
+   * 初回描画やリサイズ後の実寸で描画先のサイズ上限・FBO 完全性を検証する。
+   * 実寸 MSAA 描画先が使えない場合は解放して 1/4 解像度の 2 パスへ退避し、
+   * 縮小描画先も使えなければ全解放して通常描画へ戻す。
+   */
+  function ensureReady() {
+    if (verified) return targets.length > 0;
+    verified = true;
+    if (targets.length === 0) return false;
+    if (sceneTarget && !checkComplete(sceneTarget)) {
+      sceneTarget.dispose();
+      sceneTarget = null;
+      const prev = targets[0];
+      const next = new WebGLRenderTarget(prev.width, prev.height, {
+        type: activeType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      prev.dispose();
+      targets[0] = next;
+    }
+    for (const target of targets) {
+      if (!checkComplete(target)) {
+        disposeTargets();
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -148,6 +203,7 @@ void main() {
     const singleType =
       samples >= 2 ? [HalfFloatType, UnsignedByteType].find((t) => writable(t, samples)) : null;
     if (singleType) {
+      activeType = singleType;
       sceneTarget = new WebGLRenderTarget(1, 1, {
         type: singleType,
         samples,
@@ -164,6 +220,7 @@ void main() {
       );
     } else {
       const type = [HalfFloatType, UnsignedByteType].find((t) => writable(t, 0));
+      activeType = type ?? null;
       targets = type
         ? SCALES.map(
             (_, i) =>
@@ -189,7 +246,7 @@ void main() {
      * @param {() => boolean} [ok] 描画続行可能か（シェーダーエラー時は false）
      */
     render(scene, view, ok) {
-      if (targets.length === 0) return false;
+      if (!ensureReady()) return false;
       if (sceneTarget) {
         renderer.setRenderTarget(sceneTarget);
         renderer.render(scene, view);
