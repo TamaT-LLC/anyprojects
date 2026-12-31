@@ -1844,9 +1844,9 @@ header {
 .next .concept {
   color: #b9d4f2;
 }
-/* 1 つ目の図は低いので、縦に積むときは上の余白を詰める。 */
+/* 1 つ目の SVG に含まれる上下の空白を、図の縮尺に合わせて詰める。 */
 .generations > :first-child .concept {
-  margin-block: -2rem 0;
+  margin-block: max(-13%, -3rem) max(-4%, -0.9rem);
 }
 .concept .bad {
   color: var(--block);
@@ -2474,8 +2474,19 @@ header {
   color: var(--mute);
   font-size: 0.86rem;
 }
-.platforms .button {
+.platforms .button,
+.stores {
   margin-top: 1rem;
+}
+.stores {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+.stores .button {
+  margin-top: 0;
+  padding-inline: 0.35rem;
+  white-space: nowrap;
 }
 .more {
   margin-top: 0.5rem;
@@ -2611,6 +2622,71 @@ footer {
     border-top: 1px solid var(--line);
   }
 }
+/* 4 列で幅が狭いときは端末の札を上辺に移し、製品名と重ならないようにする。 */
+@media (1000px <= width < 1280px) {
+  .platforms section {
+    padding-inline: 0.9rem;
+  }
+  .yours {
+    top: -0.75rem;
+    right: 0.9rem;
+    background: #163942;
+  }
+  .stores .button {
+    font-size: 0.82rem;
+  }
+}
+@media (width < 1000px) {
+  /* 背景が続く区間では、前後の節の余白を重ねずに一度だけ取る。 */
+  main {
+    --section-gap: clamp(3.4rem, 8vw, 4.25rem);
+  }
+  .hero {
+    padding-block: 1.8rem var(--section-gap);
+  }
+  .overview {
+    padding-top: 1.25rem;
+  }
+  .frame {
+    height: clamp(22rem, 104vw, 36rem);
+    margin-bottom: 0.75rem;
+  }
+  .stage:not([data-live]) ~ .captions .steps {
+    padding-right: 0;
+  }
+  .points {
+    row-gap: 0.5rem;
+    margin-top: 1.4rem;
+  }
+  .simple {
+    padding-block: 0;
+  }
+  .why,
+  .control {
+    padding-block: var(--section-gap) 0;
+  }
+  .learning,
+  .harness,
+  .download {
+    padding-block: var(--section-gap);
+  }
+  .heading {
+    margin-bottom: clamp(1.6rem, 4vw, 2.2rem);
+  }
+  .faq {
+    margin-top: var(--section-gap);
+  }
+  .generations > section {
+    padding-block: 1.2rem 0.65rem;
+  }
+  .generations .concept {
+    margin-inline: auto;
+    margin-bottom: 0.8rem;
+  }
+  .generations .next {
+    padding-top: 1.6rem;
+  }
+}
 @media (width < 560px) {
   .pill {
     display: none;
@@ -2631,6 +2707,14 @@ footer {
     padding-inline: 0.57rem;
     font-size: 0.8rem;
   }
+  .cta {
+    flex-direction: column;
+  }
+  .cta .button.large {
+    flex: none;
+    padding: 0.6rem 1rem;
+    font-size: 0.92rem;
+  }
 }
 /* 見出しの上の札は 2 行に分け、間の点を省いて、枠を文字の幅に合わせる。 */
 @media (width < 520px) {
@@ -2641,10 +2725,85 @@ footer {
     display: block;
   }
 }
-/* 狭い画面では実アプリと同じく、パネルを会話に重ねて 1 枚ずつ見せる。 */
 @media (width < 700px) {
+  .overview .captions {
+    row-gap: 0.65rem;
+  }
+  .steps {
+    padding-right: 0;
+  }
+  .pause {
+    position: static;
+    justify-self: end;
+  }
+  /* 狭い画面では実アプリと同じく、パネルを会話に重ねて 1 枚ずつ見せる。 */
   #scene-ask:not(:checked) ~ .window .chat {
     display: none;
+  }
+  .window {
+    /* 場面を切り替えても、折り返しの多い検証結果とほぼ同じ高さを保つ。 */
+    min-height: clamp(31rem, 42rem - 28vw, 35.5rem);
+    margin-top: 1rem;
+  }
+  .pane {
+    gap: 0.65rem;
+    padding: 0.75rem;
+  }
+  .ticket {
+    gap: 0.5rem;
+    padding: 0.7rem;
+  }
+  .proofs li {
+    padding: 0.5rem;
+    column-gap: 0.25rem;
+  }
+  .rounds li {
+    padding-block: 0.4rem;
+  }
+  .card,
+  .generations .next,
+  .platforms section {
+    padding-inline: 1rem;
+  }
+  .demo,
+  .device {
+    margin-top: 1.1rem;
+  }
+  .demo,
+  .proposals,
+  .recommend,
+  .request {
+    padding-inline: 0.75rem;
+  }
+  .routing :is(th, td) {
+    padding-right: 0.3rem;
+  }
+  .routing :is(th, td):last-child {
+    padding-right: 0;
+  }
+  .routing .engine {
+    padding-inline: 0.35rem;
+  }
+  .routing [colspan] .engine {
+    white-space: normal;
+  }
+  .candidate {
+    grid-template-columns: min(45%, 8.4rem) 1fr;
+    column-gap: 0.65rem;
+    padding-inline: 0.6rem;
+  }
+  .candidate .preview {
+    padding-inline: 0.5rem;
+  }
+  .candidate :is(.banner, .ok) {
+    text-wrap: balance;
+  }
+  .harness aside {
+    margin-top: 1.6rem;
+    padding: 1rem;
+  }
+  .faq :is(summary, p) {
+    margin-inline: 1.25rem 0.5rem;
   }
 }
 /* これより狭い幅では、本文の先頭にある同じボタンに任せる。 */
@@ -2652,14 +2811,51 @@ footer {
   .button.compact {
     display: none;
   }
-  .cta {
-    flex-direction: column;
-  }
   .pane {
     padding: 0.6rem;
   }
   .proofs {
     grid-template-columns: 1fr;
+  }
+  .tiers li {
+    grid-template-columns: 1fr;
+    gap: 0.2rem;
+  }
+  .tiers .learned {
+    margin-left: 0.95rem;
+  }
+  .proposals .button {
+    flex: 1;
+    min-width: 0;
+    padding-inline: 0.4rem;
+  }
+  .routing {
+    padding-inline: 0.55rem;
+  }
+  .routing thead th {
+    word-break: normal;
+    text-wrap: pretty;
+  }
+  .candidate {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .candidate > b {
+    order: -1;
+  }
+  .candidate .preview {
+    margin-bottom: 0.5rem;
+  }
+  .platforms h3 {
+    font-size: 1.15rem;
+  }
+  .platforms > section > .button {
+    padding-inline: 0.75rem;
+  }
+  .yours {
+    right: 1rem;
+    padding-inline: 0.5rem;
   }
 }
 @media (width >= 700px) {
@@ -2760,7 +2956,7 @@ footer {
   .hero-copy > .lead {
     font-size: 1.06rem;
   }
-  :is(.hero-copy > *, .points) {
+  :is(.hero-copy, .points) {
     max-width: min(33rem, 42vw);
   }
   .hero-copy > :is(h1, .kicker) {

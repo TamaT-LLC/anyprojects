@@ -327,6 +327,28 @@ test("リンクとページ内の参照は、サブパスで公開しても解�
   }
 });
 
+test("ダウンロード欄のモバイル版から両ストア、導入ガイド、APK に移動できる", () => {
+  for (const page of landings) {
+    const download = read(page).match(/<section [^>]*id="download"[^>]*>[^]*?<div class="faq">/);
+    const mobile = download?.[0].match(/<section data-for="mobile">[^]*?<\/section>/);
+    assert.ok(mobile, page);
+    const links = tags(mobile[0])
+      .filter(([name]) => name === "a")
+      .map(([, { href }]) => href.replaceAll("&amp;", "&"));
+    const ja = page === "index.html";
+    assert.deepEqual(
+      links,
+      [
+        ja ? "https://apps.apple.com/jp/app/id6850744093" : "https://apps.apple.com/app/id6850744093",
+        `https://play.google.com/store/apps/details?id=com.tamat.anyprojects.mobile${ja ? "&hl=ja" : ""}`,
+        "./support/",
+        "https://github.com/TamaT-LLC/anyprojects/releases/latest",
+      ],
+      page,
+    );
+  }
+});
+
 test("ストア審査用ページへ、ヘッダーとフッターの両方から移動できる", () => {
   for (const page of landings) {
     for (const area of ["header", "footer"]) {
