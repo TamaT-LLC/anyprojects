@@ -2477,16 +2477,19 @@ header {
 .platforms .button,
 .stores {
   margin-top: 1rem;
+  align-self: center;
 }
 .stores {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
 }
-.stores .button {
-  margin-top: 0;
-  padding-inline: 0.35rem;
-  white-space: nowrap;
+.stores img {
+  display: block;
+  width: auto;
+  height: 40px;
 }
 .more {
   margin-top: 0.5rem;
@@ -2627,13 +2630,14 @@ footer {
   .platforms section {
     padding-inline: 0.9rem;
   }
+  /* バッジの左右は通常の 1.3rem を保ち、1280px で再び折り返すのを防ぐ。 */
+  .stores {
+    margin-inline: 0.4rem;
+  }
   .yours {
     top: -0.75rem;
     right: 0.9rem;
     background: #163942;
-  }
-  .stores .button {
-    font-size: 0.82rem;
   }
 }
 @media (width < 1000px) {
@@ -2852,6 +2856,9 @@ footer {
   }
   .platforms > section > .button {
     padding-inline: 0.75rem;
+  }
+  .stores {
+    margin-inline: -0.25rem;
   }
   .yours {
     right: 1rem;
