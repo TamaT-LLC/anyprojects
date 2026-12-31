@@ -56,6 +56,8 @@ describe("Web SolidJS reactivity optimizations", () => {
       readonly pendingInteractiveCount: number;
       readonly runsAfterTitleChange: number;
       readonly updatedTitle: string | undefined;
+      readonly runsAfterUntrustedChange: number;
+      readonly updatedSurfaceUntrusted: boolean | undefined;
     }>(`
       import { batch, createMemo, createRoot } from "solid-js";
       import { createStore } from "solid-js/store";
@@ -167,6 +169,11 @@ describe("Web SolidJS reactivity optimizations", () => {
             const updatedTitle = activity().threadSummaries?.["th-1"]?.title;
             const runsAfterTitleChange = activityRuns;
 
+            // Untrusted flag change on a pending interactive surface MUST recompute (used by InspectorInboxPanel warning badge)
+            setStore("threadSummaries", "th-1", "pendingInteractive", 0, "untrusted", true);
+            const updatedSurfaceUntrusted = activity().pendingInteractive[0]?.untrusted;
+            const runsAfterUntrustedChange = activityRuns;
+
             return {
               runsAfterInit,
               runsAfterUnrelated,
@@ -176,6 +183,8 @@ describe("Web SolidJS reactivity optimizations", () => {
               pendingInteractiveCount,
               runsAfterTitleChange,
               updatedTitle,
+              runsAfterUntrustedChange,
+              updatedSurfaceUntrusted,
             };
           } finally {
             dispose();
@@ -193,6 +202,8 @@ describe("Web SolidJS reactivity optimizations", () => {
       pendingInteractiveCount: 1,
       runsAfterTitleChange: 4,
       updatedTitle: "Renamed Worker",
+      runsAfterUntrustedChange: 5,
+      updatedSurfaceUntrusted: true,
     });
   });
 

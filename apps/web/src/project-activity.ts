@@ -106,9 +106,12 @@ export function areActivityThreadSummariesEqual(
       for (let j = 0; j < surfA.length; j += 1) {
         if (
           surfA[j]?.id !== surfB[j]?.id ||
+          surfA[j]?.threadId !== surfB[j]?.threadId ||
+          surfA[j]?.surfaceId !== surfB[j]?.surfaceId ||
           surfA[j]?.revision !== surfB[j]?.revision ||
           surfA[j]?.submittedRevision !== surfB[j]?.submittedRevision ||
-          surfA[j]?.title !== surfB[j]?.title
+          surfA[j]?.title !== surfB[j]?.title ||
+          Boolean(surfA[j]?.untrusted) !== Boolean(surfB[j]?.untrusted)
         ) {
           return false;
         }
