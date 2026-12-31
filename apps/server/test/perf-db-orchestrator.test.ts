@@ -3286,4 +3286,271 @@ describe("Prompt Composer Edge Cases & Unsorted Input Determinism", () => {
       db.close();
     }
   });
+
+  it("uses covering indexes for blob/receipt maintenance and avoids full-table scans on startup state recovery", () => {
+    const db = new MainDb(":memory:");
+    try {
+      const explain = (sql: string, ...params: unknown[]): string =>
+        (db.reader.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
+          .map((r) => r.detail)
+          .join(" | ");
+
+      const pruneBlobsPlan = explain(
+        `SELECT b.rowid
+         FROM blobs b
+         WHERE b.created_at < ?
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.preamble_blob_sha256 = b.sha256)
+           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.output_blob_sha256 = b.sha256)
+         ORDER BY b.created_at ASC
+         LIMIT ?`,
+        1_000_000,
+        128,
+      );
+      expect(pruneBlobsPlan).toContain("USING COVERING INDEX idx_blobs_created_sha");
+      expect(pruneBlobsPlan).not.toContain("TEMP B-TREE");
+
+      const pruneReceiptsPlan = explain(
+        `SELECT rowid
+         FROM command_receipts
+         WHERE created_at < ?
+           AND rowid NOT IN (
+             SELECT rowid FROM command_receipts ORDER BY created_at DESC, rowid DESC LIMIT ?
+           )
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+        1_000_000,
+        1000,
+        1000,
+      );
+      expect(pruneReceiptsPlan).toContain("USING COVERING INDEX idx_command_receipts_created");
+      expect(pruneReceiptsPlan).not.toContain("TEMP B-TREE");
+
+      const reverseTurnPlan = explain(
+        `SELECT seq, payload_json FROM event_log
+         WHERE event_type = 'TurnRequested' AND project_id = ?
+         ORDER BY seq DESC`,
+        "proj-1",
+      );
+      expect(reverseTurnPlan).toContain("USING INDEX idx_event_log_type_project_seq");
+      expect(reverseTurnPlan).not.toContain("TEMP B-TREE");
+
+      const splitMessagesPlan = explain(
+        `SELECT * FROM messages WHERE thread_id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(["th-1", "th-2"]),
+      );
+      expect(splitMessagesPlan).toContain("USING INDEX idx_messages_thread_ord");
+      expect(splitMessagesPlan).not.toContain("SCAN messages");
+
+      const splitToolCallsPlan = explain(
+        `SELECT * FROM tool_calls WHERE thread_id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(["th-1", "th-2"]),
+      );
+      expect(splitToolCallsPlan).toContain("USING INDEX idx_tool_calls_thread_ord");
+      expect(splitToolCallsPlan).not.toContain("SCAN tool_calls");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("preserves exact autonomous counters and pending failovers under reverse early-exit and candidate-scoped recovery", () => {
+    const db = new MainDb(":memory:");
+    const sink = new EventSink(db);
+    try {
+      let state = createEmptyOrchestratorState();
+      let seqCounter = 0;
+      const now = 1_750_000_000_000;
+      const commitCmd = (command: Parameters<typeof decide>[1], projectId: string) => {
+        seqCounter += 1;
+        const result = decide(state, command, {
+          commandId: `cmd-rev-${seqCounter}`,
+          now: now + seqCounter * 100,
+          nextId: () => `id-rev-${seqCounter}-${Math.random().toString(36).slice(2, 8)}`,
+        });
+        sink.commit({
+          commandId: `cmd-rev-${seqCounter}`,
+          commandType: command.type,
+          projectId,
+          now: now + seqCounter * 100,
+          events: result.events,
+          outboxEffects: result.outboxEffects,
+        });
+        state = result.nextState;
+      };
+
+      // Create two projects with maxAutonomousTurns = 5
+      for (const idx of [1, 2]) {
+        commitCmd(
+          {
+            type: "CreateProject",
+            projectId: `p-rev-${idx}`,
+            name: `Proj ${idx}`,
+            rootPath: `/tmp/rev-${idx}`,
+            repoId: `r-rev-${idx}`,
+            defaultBaseBranch: "main",
+            primaryThreadId: `coord-rev-${idx}`,
+            defaultCoordinatorEngine: "claude",
+            defaultWorkerEngine: "codex",
+          },
+          `p-rev-${idx}`,
+        );
+        commitCmd(
+          {
+            type: "UpdateProjectSettings",
+            projectId: `p-rev-${idx}`,
+            maxAutonomousTurns: 5,
+          },
+          `p-rev-${idx}`,
+        );
+      }
+
+      // Insert raw event_log scenarios testing MainChatMigrated, Paused/Resumed, user reset,
+      // and legacy/current FailoverSuggested & FailoverResolved clearance rules.
+      const insertEvent = (
+        projectId: string,
+        aggregateKind: string,
+        aggregateId: string,
+        eventType: string,
+        payload: Record<string, unknown>,
+      ) => {
+        seqCounter += 1;
+        db.writer
+          .prepare(
+            `INSERT INTO event_log
+             (event_id, project_id, repo_id, aggregate_kind, aggregate_id, event_type, event_version, command_id, payload_json, created_at)
+             VALUES (?, ?, NULL, ?, ?, ?, 1, ?, ?, ?)`,
+          )
+          .run(
+            `ev-raw-${seqCounter}`,
+            projectId,
+            aggregateKind,
+            aggregateId,
+            eventType,
+            `cmd-raw-${seqCounter}`,
+            JSON.stringify(payload),
+            now + seqCounter * 10,
+          );
+      };
+
+      // Project 1: oldCoord user -> oldCoord inbox -> MainChatMigrated(oldCoord) -> oldCoord user (ignored!) -> coord-rev-1 inbox
+      insertEvent("p-rev-1", "turn", "t-old-u", "TurnRequested", {
+        turn: {
+          id: "t-old-u",
+          threadId: "old-coord-1",
+          triggerKind: "user",
+          trustLevel: "trusted",
+        },
+      });
+      insertEvent("p-rev-1", "turn", "t-old-i1", "TurnRequested", {
+        turn: {
+          id: "t-old-i1",
+          threadId: "old-coord-1",
+          triggerKind: "inbox",
+          trustLevel: "trusted",
+        },
+      });
+      insertEvent("p-rev-1", "thread", "old-coord-1", "MainChatMigrated", {
+        threadId: "old-coord-1",
+      });
+      // Post-migration user turn on old-coord-1 must NOT reset p-rev-1 autonomous turns
+      insertEvent("p-rev-1", "turn", "t-old-u2", "TurnRequested", {
+        turn: {
+          id: "t-old-u2",
+          threadId: "old-coord-1",
+          triggerKind: "user",
+          trustLevel: "trusted",
+        },
+      });
+      insertEvent("p-rev-1", "turn", "t-new-i2", "TurnRequested", {
+        turn: {
+          id: "t-new-i2",
+          threadId: "coord-rev-1",
+          triggerKind: "inbox",
+          trustLevel: "trusted",
+        },
+      });
+
+      // Project 2: inbox -> AutonomousLoopPaused(consecutiveTurns: 5) -> remains paused
+      insertEvent("p-rev-2", "turn", "t2-i1", "TurnRequested", {
+        turn: {
+          id: "t2-i1",
+          threadId: "coord-rev-2",
+          triggerKind: "inbox",
+          trustLevel: "trusted",
+        },
+      });
+      insertEvent("p-rev-2", "project", "p-rev-2", "AutonomousLoopPaused", {
+        consecutiveTurns: 5,
+      });
+
+      // Failover scenarios:
+      // 1) coord-rev-1: accepted with legacy missing trustLevel during active untrusted turn -> survives!
+      insertEvent("p-rev-1", "turn", "t-untrust-active", "TurnRequested", {
+        turn: {
+          id: "t-untrust-active",
+          threadId: "coord-rev-1",
+          triggerKind: "handover",
+          trustLevel: "untrusted",
+        },
+      });
+      insertEvent("p-rev-1", "failover", "fs-1", "FailoverSuggested", {
+        suggestion: {
+          id: "fs-1",
+          projectId: "p-rev-1",
+          threadId: "coord-rev-1",
+          failedEngine: "claude",
+          suggestedEngine: "codex",
+          reason: "quota",
+          status: "accepted",
+          createdAt: now,
+          resolvedAt: now,
+        },
+      });
+      // 2) coord-rev-2: accepted then cleared by ThreadEngineSwitched to a different engine
+      insertEvent("p-rev-2", "failover", "fs-2", "FailoverResolved", {
+        suggestion: {
+          id: "fs-2",
+          projectId: "p-rev-2",
+          threadId: "coord-rev-2",
+          failedEngine: "claude",
+          suggestedEngine: "codex",
+          reason: "quota",
+          status: "accepted",
+          trustLevel: "trusted",
+          createdAt: now,
+          resolvedAt: now,
+        },
+      });
+      insertEvent("p-rev-2", "thread", "coord-rev-2", "ThreadEngineSwitched", {
+        threadId: "coord-rev-2",
+        engine: "antigravity",
+      });
+
+      const restored = db.readOrchestratorState();
+      expect(restored.autonomousTurnsSinceUserByProject["p-rev-1"]).toBe(2);
+      expect(restored.autonomousPausedByProject["p-rev-1"]).toBe(false);
+      expect(restored.autonomousTurnsSinceUserByProject["p-rev-2"]).toBe(5);
+      expect(restored.autonomousPausedByProject["p-rev-2"]).toBe(true);
+
+      // Single-project snapshot must match global orchestrator state
+      const snap1 = db.readWorkspaceSnapshot("p-rev-1");
+      expect(snap1.state.autonomousTurnsSinceUser).toBe(2);
+      expect(snap1.state.autonomousPaused).toBe(false);
+      const snap2 = db.readWorkspaceSnapshot("p-rev-2");
+      expect(snap2.state.autonomousTurnsSinceUser).toBe(5);
+      expect(snap2.state.autonomousPaused).toBe(true);
+
+      // Pending handover recovery checks
+      expect(restored.pendingHandoverByThread["coord-rev-1"]).toEqual({
+        suggestionId: "fs-1",
+        failedEngine: "claude",
+        targetEngine: "codex",
+        reason: "quota",
+        isAuto: true,
+        trustLevel: "untrusted",
+      });
+      expect(restored.pendingHandoverByThread["coord-rev-2"]).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 });

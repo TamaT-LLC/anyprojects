@@ -47,9 +47,7 @@ import {
   isPrDraftDirty,
 } from "./components/diff-draft.js";
 import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
-import { EngineUsagePopover } from "./components/EngineUsagePopover.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
-import { InteractiveSurface } from "./components/InteractiveSurface.js";
 import {
   canApproveAndEnableAutoTrusted,
   canApproveAndEnableAutoWorktree,
@@ -72,7 +70,6 @@ import {
   type RightPaneTab,
   type UpdateVerificationSpecInput,
 } from "./components/RightInspector.js";
-import { SharedFilePreview } from "./components/SharedFilePreview.js";
 import { SystemStatusBar } from "./components/SystemStatusBar.js";
 import {
   type AppendContextEntryInput,
@@ -86,12 +83,9 @@ import {
   type ReplaceContextSectionInput,
   resolveRuleSubmission,
 } from "./components/shared-context-drafts.js";
-import { SpaceStage } from "./components/space/SpaceStage.js";
-import { SpaceThreadDrawer } from "./components/space/SpaceThreadDrawer.js";
 import { spaceMainProps } from "./components/space/space-view.js";
 import type { CreateSubscriptionInput } from "./components/subscription-meta.js";
 import { textOnlyPreview } from "./components/TextOnlyPreview.js";
-import { Tour } from "./components/Tour.js";
 import type { RequestDialog } from "./components/WorkRequestStrip.js";
 import { createWorkspacePanels, WorkspaceHeader } from "./components/WorkspaceHeader.js";
 import {
@@ -114,7 +108,12 @@ import {
   triggerMobileHaptic,
 } from "./mobile-bridge.js";
 import { rememberModel } from "./model-options.js";
-import { contextForProject, projectActivity } from "./project-activity.js";
+import {
+  areActivityThreadSummariesEqual,
+  contextForProject,
+  pickActivityThreadSummaries,
+  projectActivity,
+} from "./project-activity.js";
 import {
   formatConnectionModeLabel,
   isRemoteSupervisorContext,
@@ -165,6 +164,24 @@ const MoveChatDialog = lazy(() =>
 const RemotePairingGate = lazy(() =>
   import("./components/RemotePairingGate.js").then((m) => ({ default: m.RemotePairingGate })),
 );
+const EngineUsagePopover = lazy(() =>
+  import("./components/EngineUsagePopover.js").then((m) => ({ default: m.EngineUsagePopover })),
+);
+const InteractiveSurface = lazy(() =>
+  import("./components/InteractiveSurface.js").then((m) => ({ default: m.InteractiveSurface })),
+);
+const SharedFilePreview = lazy(() =>
+  import("./components/SharedFilePreview.js").then((m) => ({ default: m.SharedFilePreview })),
+);
+const SpaceStage = lazy(() =>
+  import("./components/space/SpaceStage.js").then((m) => ({ default: m.SpaceStage })),
+);
+const SpaceThreadDrawer = lazy(() =>
+  import("./components/space/SpaceThreadDrawer.js").then((m) => ({
+    default: m.SpaceThreadDrawer,
+  })),
+);
+const Tour = lazy(() => import("./components/Tour.js").then((m) => ({ default: m.Tour })));
 
 const EMPTY_HISTORY_LOADING: Readonly<Record<string, boolean>> = {};
 export function shouldReportDesktopUnsavedDrafts(input: {
@@ -1206,12 +1223,18 @@ function Workspace(props: {
       .sort((a, b) => a.createdAt - b.createdAt);
   });
 
+  const activityThreadSummaries = createMemo(
+    () => pickActivityThreadSummaries(store.state.threadSummaries, store.state.projectId),
+    undefined,
+    { equals: areActivityThreadSummariesEqual },
+  );
+
   const activity = createMemo(() =>
     projectActivity({
       requests: Object.values(store.state.workRequests),
       projectId: store.state.projectId,
       threads: projectThreads(),
-      threadSummaries: store.state.threadSummaries,
+      threadSummaries: activityThreadSummaries(),
       tasks: projectTasks(),
       arenas: projectArenas(),
       permissions: allPermissions(),
@@ -2667,22 +2690,28 @@ function Workspace(props: {
           </Show>
           <Show when={canPreviewFile() && previewTarget()} keyed>
             {(target) => (
-              <SharedFilePreview
-                target={target}
-                projectId={store.state.projectId}
-                status={isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline"}
-                onOpen={(action) => wsClient.requestFilePreview(action)}
-                onClose={closePreview}
-              />
+              <LazyPanelBoundary modal onDismiss={closePreview}>
+                <SharedFilePreview
+                  target={target}
+                  projectId={store.state.projectId}
+                  status={isWorkspaceCurrent() ? "ready" : isConnected() ? "syncing" : "offline"}
+                  onOpen={(action) => wsClient.requestFilePreview(action)}
+                  onClose={closePreview}
+                />
+              </LazyPanelBoundary>
             )}
           </Show>
           <Show when={tourOpen()}>
-            <Tour
-              onClose={() => setTourOpen(false)}
-              onCreate={
-                store.isCommandAllowed("CreateProject") ? () => requestNewProject(false) : undefined
-              }
-            />
+            <LazyPanelBoundary modal onDismiss={() => setTourOpen(false)}>
+              <Tour
+                onClose={() => setTourOpen(false)}
+                onCreate={
+                  store.isCommandAllowed("CreateProject")
+                    ? () => requestNewProject(false)
+                    : undefined
+                }
+              />
+            </LazyPanelBoundary>
           </Show>
           <SystemStatusBar
             desktopUpdate={desktopUpdate()}
@@ -2910,12 +2939,14 @@ function Workspace(props: {
               />
               <Switch>
                 <Match when={space.open()}>
-                  <SpaceStage
-                    space={space}
-                    summaries={store.state.threadSummaries}
-                    drawerOpen={() => panels.right() && rightTab() === "thread"}
-                    onOpenDrawer={() => openPanel("thread")}
-                  />
+                  <LazyPanelBoundary>
+                    <SpaceStage
+                      space={space}
+                      summaries={store.state.threadSummaries}
+                      drawerOpen={() => panels.right() && rightTab() === "thread"}
+                      onOpenDrawer={() => openPanel("thread")}
+                    />
+                  </LazyPanelBoundary>
                 </Match>
                 <Match when={!selectedArena()}>
                   <div class="ap-chat-stage">
@@ -3114,11 +3145,13 @@ function Workspace(props: {
                     />
                     <Show when={surface()?.id} keyed>
                       {(id) => (
-                        <InteractiveSurface
-                          runtime={props.runtime}
-                          artifact={store.state.items[id] as HtmlArtifactSummary}
-                          close={() => setSurfaceId(undefined)}
-                        />
+                        <LazyPanelBoundary>
+                          <InteractiveSurface
+                            runtime={props.runtime}
+                            artifact={store.state.items[id] as HtmlArtifactSummary}
+                            close={() => setSurfaceId(undefined)}
+                          />
+                        </LazyPanelBoundary>
                       )}
                     </Show>
                   </div>
@@ -3205,59 +3238,65 @@ function Workspace(props: {
             <RightInspector
               spaceActive={space.open()}
               spaceThreadDrawer={() => (
-                <SpaceThreadDrawer
-                  onView={(id, away) => {
-                    if (space.open() && panels.right() && rightTab() === "thread")
-                      replies.drawer(id, away);
-                  }}
-                  space={space}
-                  store={store}
-                  privileged={wsClient.privileged}
-                  drafts={props.runtime.drafts.elicitationDrafts}
-                  submitting={isSubmittingElicitation()}
-                  onResolvePermission={handleResolvePermission}
-                  onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
-                  onGrantFolder={grantFolder}
-                  onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
-                  onResolveElicitation={handleResolveElicitation}
-                  onOpenDiff={openThreadDiff}
-                  getDraft={(tid) => draftsByThread()[tid] ?? ""}
-                  setDraft={(tid, value) =>
-                    setDraftsByThread((prev) => ({ ...prev, [tid]: value }))
-                  }
-                  hasAttachments={hasSpaceAttachments}
-                  canSendPrompt={canSendSpacePrompt}
-                  onSendPrompt={(projectId, threadId, text) =>
-                    canSendSpacePrompt(projectId, threadId) &&
-                    sendPrompt({ projectId, threadId, text }).sent
-                  }
-                  onCancelTurn={(projectId, threadId, turnId) => {
-                    const turn = store.state.turns[turnId];
-                    if (
-                      spaceTargetCurrent(projectId, threadId) &&
-                      store.isCommandAllowed("CancelTurn") &&
-                      store.state.latestTurnIdByThread[threadId] === turnId &&
-                      turn?.threadId === threadId &&
-                      isLiveTurn(turn)
-                    )
-                      wsClient?.cancelTurn({
-                        projectId,
-                        threadId,
-                        turnId,
-                        reason: "Cancelled by user",
-                      });
-                  }}
-                  onOpenCompare={(id) =>
-                    space.leaveForDetail(
-                      () => handleSelectArena(id),
-                      id,
-                      panels.right() && rightTab() === "thread",
-                    )
-                  }
-                  onOpenFull={() =>
-                    space.leaveForDetail(exitSpace, null, panels.right() && rightTab() === "thread")
-                  }
-                />
+                <LazyPanelBoundary>
+                  <SpaceThreadDrawer
+                    onView={(id, away) => {
+                      if (space.open() && panels.right() && rightTab() === "thread")
+                        replies.drawer(id, away);
+                    }}
+                    space={space}
+                    store={store}
+                    privileged={wsClient.privileged}
+                    drafts={props.runtime.drafts.elicitationDrafts}
+                    submitting={isSubmittingElicitation()}
+                    onResolvePermission={handleResolvePermission}
+                    onApproveAndEnableAutoWorktree={approveAndUpgrade("auto_worktree")}
+                    onGrantFolder={grantFolder}
+                    onApproveAndEnableAutoTrusted={approveAndUpgrade("auto_trusted")}
+                    onResolveElicitation={handleResolveElicitation}
+                    onOpenDiff={openThreadDiff}
+                    getDraft={(tid) => draftsByThread()[tid] ?? ""}
+                    setDraft={(tid, value) =>
+                      setDraftsByThread((prev) => ({ ...prev, [tid]: value }))
+                    }
+                    hasAttachments={hasSpaceAttachments}
+                    canSendPrompt={canSendSpacePrompt}
+                    onSendPrompt={(projectId, threadId, text) =>
+                      canSendSpacePrompt(projectId, threadId) &&
+                      sendPrompt({ projectId, threadId, text }).sent
+                    }
+                    onCancelTurn={(projectId, threadId, turnId) => {
+                      const turn = store.state.turns[turnId];
+                      if (
+                        spaceTargetCurrent(projectId, threadId) &&
+                        store.isCommandAllowed("CancelTurn") &&
+                        store.state.latestTurnIdByThread[threadId] === turnId &&
+                        turn?.threadId === threadId &&
+                        isLiveTurn(turn)
+                      )
+                        wsClient?.cancelTurn({
+                          projectId,
+                          threadId,
+                          turnId,
+                          reason: "Cancelled by user",
+                        });
+                    }}
+                    onOpenCompare={(id) =>
+                      space.leaveForDetail(
+                        () => handleSelectArena(id),
+                        id,
+                        panels.right() && rightTab() === "thread",
+                      )
+                    }
+                    onOpenFull={() =>
+                      space.leaveForDetail(
+                        exitSpace,
+                        null,
+                        panels.right() && rightTab() === "thread",
+                      )
+                    }
+                  />
+                </LazyPanelBoundary>
               )}
               onLocateSurface={(threadId, id) => {
                 space.close();
@@ -3619,25 +3658,27 @@ function Workspace(props: {
 
           <Show when={usagePopoverAnchor()}>
             {(anchor) => (
-              <EngineUsagePopover
-                hostName={usageHostName()}
-                hostId={props.runtime.hostId() ?? "local"}
-                activeHostId={pool?.activeId() ?? props.runtime.hostId() ?? "local"}
-                anchor={anchor()}
-                authClient={
-                  authContext().mode === "local" ||
-                  (!isRemoteSupervisor() && store.state.mediaDeliveryMode === "e2ee_chunk")
-                    ? (wsClient ?? undefined)
-                    : undefined
-                }
-                usage={store.state.engineUsage}
-                engineCircuits={store.state.engineCircuits}
-                nowMs={store.circuitNowMs()}
-                isConnected={isConnected()}
-                canRefresh={!isRemoteSupervisor()}
-                onRefresh={handleRefreshEngineUsage}
-                onClose={() => setUsagePopoverAnchor(null)}
-              />
+              <LazyPanelBoundary onDismiss={() => setUsagePopoverAnchor(null)}>
+                <EngineUsagePopover
+                  hostName={usageHostName()}
+                  hostId={props.runtime.hostId() ?? "local"}
+                  activeHostId={pool?.activeId() ?? props.runtime.hostId() ?? "local"}
+                  anchor={anchor()}
+                  authClient={
+                    authContext().mode === "local" ||
+                    (!isRemoteSupervisor() && store.state.mediaDeliveryMode === "e2ee_chunk")
+                      ? (wsClient ?? undefined)
+                      : undefined
+                  }
+                  usage={store.state.engineUsage}
+                  engineCircuits={store.state.engineCircuits}
+                  nowMs={store.circuitNowMs()}
+                  isConnected={isConnected()}
+                  canRefresh={!isRemoteSupervisor()}
+                  onRefresh={handleRefreshEngineUsage}
+                  onClose={() => setUsagePopoverAnchor(null)}
+                />
+              </LazyPanelBoundary>
             )}
           </Show>
 

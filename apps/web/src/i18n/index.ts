@@ -4,7 +4,7 @@ import {
   type UiLocalePreference,
 } from "@anyprojects/contracts";
 import { createSignal, type JSX, onCleanup } from "solid-js";
-import { en, ja, type TranslationKey } from "./messages.js";
+import { type EnMessage, en, ja, resolveEnglish, type TranslationKey } from "./messages.js";
 
 export { en, ja, type TranslationKey };
 
@@ -108,9 +108,9 @@ type Tokens<S extends string> = S extends `${string}{${infer Name}}${infer Tail}
   ? Name | Tokens<Tail>
   : never;
 type MismatchedKeys = {
-  [K in TranslationKey]: [Tokens<(typeof en)[K]>, Tokens<(typeof ja)[K]>] extends [
+  [K in TranslationKey]: [Tokens<EnMessage<K>>, Tokens<(typeof ja)[K]>] extends [
     Tokens<(typeof ja)[K]>,
-    Tokens<(typeof en)[K]>,
+    Tokens<EnMessage<K>>,
   ]
     ? never
     : K;
@@ -122,7 +122,7 @@ export function t<K extends TranslationKey>(
   ...args: [Tokens<K>] extends [never] ? [] : [params: Readonly<Record<Tokens<K>, unknown>>]
 ): string;
 export function t(key: TranslationKey, params?: Readonly<Record<string, unknown>>): string {
-  const value = (locale() === "ja" ? ja : en)[key];
+  const value = locale() === "ja" ? ja[key] : resolveEnglish(key);
   return params
     ? value.replace(/\{(\w+)\}/g, (token, name: string) =>
         Object.hasOwn(params, name) ? String(params[name]) : token,
@@ -135,7 +135,7 @@ export function tParts<K extends TranslationKey>(
   key: K,
   parts: Readonly<Record<Tokens<K>, JSX.Element>>,
 ): JSX.Element {
-  const value = (locale() === "ja" ? ja : en)[key];
+  const value = locale() === "ja" ? ja[key] : resolveEnglish(key);
   return value
     .split(/(\{\w+\})/g)
     .map((part, index) => (index % 2 === 0 ? part : parts[part.slice(1, -1) as Tokens<K>]));

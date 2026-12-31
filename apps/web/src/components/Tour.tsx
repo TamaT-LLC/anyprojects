@@ -1,19 +1,12 @@
-import {
-  BookOpen,
-  Clock3,
-  Compass,
-  FolderGit2,
-  GitCompare,
-  MessageSquare,
-  Send,
-  SquarePen,
-} from "lucide";
+import { BookOpen, Clock3, FolderGit2, GitCompare, MessageSquare, Send, SquarePen } from "lucide";
 import { createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import { Icon } from "./Icon.js";
 import { TourScene } from "./TourScene.js";
 import { Button } from "./ui/index.js";
+
+export { TourButton } from "./TourButton.js";
 
 const project = {
   icon: FolderGit2,
@@ -344,19 +337,6 @@ const guides = [
     steps: code,
   },
 ];
-
-export function TourButton(props: { sidebar?: boolean; onOpen: () => void }) {
-  return (
-    <button
-      type="button"
-      class={props.sidebar ? "ap-nav-row" : "ap-small"}
-      aria-haspopup="dialog"
-      onClick={props.onOpen}
-    >
-      <Icon name={Compass} size={16} /> {tr("Product tour")}
-    </button>
-  );
-}
 
 export function Tour(props: { onClose: () => void; onCreate: (() => void) | undefined }) {
   const [story, setStory] = createSignal(true);

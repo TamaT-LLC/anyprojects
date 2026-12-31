@@ -32,6 +32,28 @@ interface TurnFooterData {
 }
 
 const EMPTY_TURN_FOOTER_MAP: ReadonlyMap<string, TurnFooterData> = new Map();
+const EMPTY_SILENT_GROUPS: ReadonlyMap<string, Map<string, string[]>> = new Map();
+
+interface TimelineGroupsResult {
+  readonly keys: readonly string[];
+  readonly groups: ReadonlyMap<string, Map<string, string[]>>;
+}
+
+function areTimelineGroupsEqual(a: TimelineGroupsResult, b: TimelineGroupsResult): boolean {
+  if (a === b) return true;
+  if (!areStringListsEqual(a.keys, b.keys)) return false;
+  if (a.groups.size !== b.groups.size) return false;
+  if (a.groups.size === 0) return true;
+  for (const [key, groupA] of a.groups) {
+    const groupB = b.groups.get(key);
+    if (!groupB || groupA.size !== groupB.size) return false;
+    for (const [turnId, idsA] of groupA) {
+      const idsB = groupB.get(turnId);
+      if (!idsB || !areStringListsEqual(idsA, idsB)) return false;
+    }
+  }
+  return true;
+}
 
 export function areStringListsEqual(a: readonly string[], b: readonly string[]): boolean {
   if (a === b) return true;
@@ -94,30 +116,60 @@ export function createTimelineModel(props: ChatTimelineProps) {
     undefined,
     { equals: areStringListsEqual },
   );
-  const timelineGroups = createMemo(() => {
-    const keys: string[] = [];
-    const groups = new Map<string, Map<string, string[]>>();
-    let group: Map<string, string[]> | undefined;
-    for (const id of windowedIds()) {
-      const item = props.items[id];
-      const tid = item && "turnId" in item ? item.turnId : null;
-      if (!tid || props.turns?.[tid]?.disposition !== "silent") {
-        group = undefined;
-        keys.push(id);
-        continue;
+  const timelineGroups = createMemo(
+    (): TimelineGroupsResult => {
+      const ids = windowedIds();
+      const turns = props.turns;
+      const compute = (itemsMap: Readonly<Record<string, TimelineItem>>): TimelineGroupsResult => {
+        if (!turns || ids.length === 0) {
+          return { keys: ids, groups: EMPTY_SILENT_GROUPS };
+        }
+        let hasSilent = false;
+        for (let i = 0; i < ids.length; i += 1) {
+          const item = itemsMap[ids[i] as string];
+          const tid = item && "turnId" in item ? item.turnId : null;
+          if (tid && turns[tid]?.disposition === "silent") {
+            hasSilent = true;
+            break;
+          }
+        }
+        if (!hasSilent) {
+          return { keys: ids, groups: EMPTY_SILENT_GROUPS };
+        }
+        const keys: string[] = [];
+        const groups = new Map<string, Map<string, string[]>>();
+        let group: Map<string, string[]> | undefined;
+        for (let i = 0; i < ids.length; i += 1) {
+          const id = ids[i] as string;
+          const item = itemsMap[id];
+          const tid = item && "turnId" in item ? item.turnId : null;
+          if (!tid || turns[tid]?.disposition !== "silent") {
+            group = undefined;
+            keys.push(id);
+            continue;
+          }
+          if (!group) {
+            group = new Map();
+            const key = `silent:${id}`;
+            groups.set(key, group);
+            keys.push(key);
+          }
+          const list = group.get(tid);
+          if (list) list.push(id);
+          else group.set(tid, [id]);
+        }
+        return { keys, groups };
+      };
+      if (props.timelineVersion !== undefined) {
+        void props.timelineVersion;
+        const rawItems = untrack(() => unwrap(props.items));
+        return compute(rawItems);
       }
-      if (!group) {
-        group = new Map();
-        const key = `silent:${id}`;
-        groups.set(key, group);
-        keys.push(key);
-      }
-      const ids = group.get(tid);
-      if (ids) ids.push(id);
-      else group.set(tid, [id]);
-    }
-    return { keys, groups };
-  });
+      return compute(props.items);
+    },
+    undefined,
+    { equals: areTimelineGroupsEqual },
+  );
   const hiddenOlderCount = () => Math.max(0, visibleIds().length - windowedIds().length);
   const latestTurnId = createMemo(() => {
     if (props.activeTurn?.id) {
