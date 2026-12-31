@@ -210,16 +210,21 @@ export function createPrism() {
     const geometry = extrude(shape, DEPTH, CUT);
     const mesh = new Mesh(geometry, refractive(COLORS[name], wallsOf(shape)));
     mesh.renderOrder = 2;
+    mesh.matrixAutoUpdate = false;
     const edge = new LineSegments(new EdgesGeometry(geometry, 24), outline(COLORS[name], 0.34));
     edge.renderOrder = 3;
+    edge.matrixAutoUpdate = false;
     group.add(mesh, edge);
     return mesh;
   });
   const heart = new Mesh(extrude(trace(MARK.heart), 0.2, 0.04), luminous(COLORS.light));
   heart.renderOrder = 4;
+  heart.matrixAutoUpdate = false;
   const halo = glow(COLORS.light, 3.4);
   halo.position.y = HEART;
   halo.renderOrder = 1;
+  halo.updateMatrix();
+  halo.matrixAutoUpdate = false;
   group.add(halo, heart);
   return { group, legs, heart, halo };
 }

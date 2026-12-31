@@ -4,6 +4,8 @@ import { posix, resolve } from "node:path";
 import test from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { gzipSync } from "node:zlib";
+import { build } from "esbuild";
 import { bundlePath, bundleScene } from "./build-site.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -35,6 +37,27 @@ const idsIn = (page) => new Set(tags(read(page)).map(([, { id }]) => id));
 test("コミット済みのバンドルは site/src と three から作り直したものと一致する", async () => {
   const committed = readFileSync(bundlePath, "utf8");
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
+});
+
+test("3D バンドルは未使用の組み込みシェーダーやサブシステムを巻き込まずサイズ上限とライセンス表記を守る", () => {
+  const committed = readFileSync(bundlePath, "utf8");
+  const rawKiB = Buffer.byteLength(committed) / 1024;
+  const gzipKiB = gzipSync(committed, { level: 9 }).length / 1024;
+  assert.ok(rawKiB < 420, `lp-scene.js raw size regressed: ${rawKiB.toFixed(1)} KiB`);
+  assert.ok(gzipKiB < 125, `lp-scene.js gzip size regressed: ${gzipKiB.toFixed(1)} KiB`);
+  const license = readFileSync(resolve(root, "apps/web/node_modules/three/LICENSE"), "utf8").trim();
+  for (const line of license.split("\n").filter(Boolean)) {
+    assert.ok(committed.includes(line), `Three.js LICENSE line missing from bundle: ${line}`);
+  }
+  for (const forbidden of [
+    "PMREMGenerator",
+    "BackgroundBlurGenerator",
+    "WebXRManager",
+    "lights_physical_pars_fragment",
+    "shadowmap_pars_fragment",
+  ]) {
+    assert.ok(!committed.includes(forbidden), `unused Three.js symbol bundled: ${forbidden}`);
+  }
 });
 
 async function load(file) {
@@ -236,6 +259,273 @@ test("光のにじみは GPU が描き込める形式に描き、どれにも描
   }
   assert.deepEqual(drawnTo([], [half, byte]), [byte, "canvas"]);
   assert.deepEqual(drawnTo([], []), []);
+});
+
+test("光のにじみは MSAA オフスクリーン対応時にシーンを 1 回だけ描き、MAX_SAMPLES・実寸 FBO 失敗・リサイズ超過時は安全に退避する", async () => {
+  const { createBloom } = await load("bloom.js");
+  const half = 1016;
+  const byte = 1009;
+  const sceneMarker = { isScene: true };
+  const MAX_SAMPLES = 0x8d57;
+  const MAX_TEXTURE_SIZE = 0x0d33;
+  const MAX_RENDERBUFFER_SIZE = 0x84e8;
+  const makeCase = ({
+    width = 1440,
+    height = 830,
+    maxSamples = 4,
+    maxTextureSize = 16384,
+    maxRenderbufferSize = 16384,
+    writable = [half, byte],
+    completeAt = () => true,
+  } = {}) => {
+    let target = null;
+    let sceneDraws = 0;
+    let totalDraws = 0;
+    let sceneTargetSamples = null;
+    const domElement = { width, height };
+    const renderer = {
+      domElement,
+      extensions: { has: (name) => name === "EXT_color_buffer_half_float" },
+      getContext: () => ({
+        MAX_SAMPLES,
+        MAX_TEXTURE_SIZE,
+        MAX_RENDERBUFFER_SIZE,
+        FRAMEBUFFER_COMPLETE: true,
+        getParameter: (pname) => {
+          if (pname === MAX_SAMPLES) return maxSamples;
+          if (pname === MAX_TEXTURE_SIZE) return maxTextureSize;
+          if (pname === MAX_RENDERBUFFER_SIZE) return maxRenderbufferSize;
+          return 0;
+        },
+        checkFramebufferStatus: () => {
+          assert.ok(
+            target.samples <= maxSamples,
+            `samples (${target.samples}) exceeds MAX_SAMPLES (${maxSamples})`,
+          );
+          return writable.includes(target.texture.type) && completeAt(target);
+        },
+      }),
+      setRenderTarget(next) {
+        target = next;
+      },
+      render(what) {
+        totalDraws += 1;
+        if (what === sceneMarker) {
+          sceneDraws += 1;
+          if (sceneTargetSamples === null) sceneTargetSamples = target?.samples ?? 0;
+        }
+      },
+    };
+    const bloom = createBloom(renderer);
+    return {
+      domElement,
+      bloom,
+      run(ok = () => true) {
+        sceneDraws = 0;
+        totalDraws = 0;
+        sceneTargetSamples = null;
+        const rendered = bloom.render(sceneMarker, {}, ok);
+        return { rendered, sceneDraws, totalDraws, sceneTargetSamples, finalTarget: target };
+      },
+    };
+  };
+  // MSAA 対応時は MAX_SAMPLES に応じてクランプしつつシーン描画を 1 回に抑え、合成パスで画面へ出す。
+  const single8 = makeCase({ maxSamples: 8 }).run();
+  assert.equal(single8.rendered, true);
+  assert.equal(single8.sceneDraws, 1);
+  assert.equal(single8.sceneTargetSamples, 4);
+  assert.equal(single8.finalTarget, null);
+  // モバイル GPU (MAX_SAMPLES === 2) でも 4 を要求せず 2 にクランプする。
+  const single2 = makeCase({ maxSamples: 2 }).run();
+  assert.equal(single2.rendered, true);
+  assert.equal(single2.sceneDraws, 1);
+  assert.equal(single2.sceneTargetSamples, 2);
+  assert.equal(single2.finalTarget, null);
+  // MSAA オフスクリーン非対応時は既存 2 パスへフォールバックしてアンチエイリアスを保つ。
+  const fallback = makeCase({ maxSamples: 0 }).run();
+  assert.equal(fallback.rendered, true);
+  assert.equal(fallback.sceneDraws, 2);
+  assert.equal(fallback.sceneTargetSamples, 0);
+  assert.equal(fallback.finalTarget, null);
+  // 1x1 検証は通っても実寸の MSAA FBO が不完全なら 1/4 解像度の 2 パスへ安全に退避する。
+  const realSizeMsaaFail = makeCase({
+    completeAt: (t) => !(t.samples > 0 && t.width > 1),
+  }).run();
+  assert.equal(realSizeMsaaFail.rendered, true);
+  assert.equal(realSizeMsaaFail.sceneDraws, 2);
+  assert.equal(realSizeMsaaFail.sceneTargetSamples, 0);
+  assert.equal(realSizeMsaaFail.finalTarget, null);
+  // 1x1 は通るが実寸も縮小 FBO も不完全なときは全解放し、false を返して通常描画へ委ねる。
+  const realSizeAllFail = makeCase({
+    completeAt: (t) => t.width <= 1 && t.height <= 1,
+  }).run();
+  assert.equal(realSizeAllFail.rendered, false);
+  assert.equal(realSizeAllFail.totalDraws, 0);
+  // リサイズで幅が MAX_RENDERBUFFER_SIZE を超えた場合、1/4 解像度が収まれば 2 パスへ退避する。
+  const ultrawide = makeCase({ width: 1440, height: 830, maxRenderbufferSize: 4096 });
+  assert.equal(ultrawide.run().sceneDraws, 1);
+  ultrawide.domElement.width = 8192;
+  ultrawide.domElement.height = 400;
+  ultrawide.bloom.resize();
+  const afterResize = ultrawide.run();
+  assert.equal(afterResize.rendered, true);
+  assert.equal(afterResize.sceneDraws, 2);
+  assert.equal(afterResize.sceneTargetSamples, 0);
+  // シェーダーエラー時はシーン描画直後に中断し、不要なにじみパスを走らせない。
+  const aborted = makeCase({ maxSamples: 4 }).run(() => false);
+  assert.equal(aborted.rendered, true);
+  assert.equal(aborted.sceneDraws, 1);
+  assert.equal(aborted.totalDraws, 1);
+  assert.equal(aborted.finalTarget, null);
+  // 描き込める形式がなければ false を返して通常描画へ委ねる。
+  const none = makeCase({ writable: [] }).run();
+  assert.equal(none.rendered, false);
+  assert.equal(none.totalDraws, 0);
+});
+
+test("bloom: false のステージ（#layers / createHarness）は例外なく直接描画して live 状態になる", async () => {
+  // WebGLRenderer だけを最小モックに差し替え、stage.js の draw() を bloom: false で実際に実行する。
+  const renderCalls = [];
+  const { outputFiles } = await build({
+    absWorkingDir: root,
+    entryPoints: [resolve(root, "site/src/stage.js")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    plugins: [
+      {
+        name: "mock-three-renderer",
+        setup({ onResolve, onLoad }) {
+          onResolve({ filter: /^three$/ }, () => ({ path: "mock-three", namespace: "test" }));
+          onLoad({ filter: /^mock-three$/, namespace: "test" }, () => ({
+            loader: "js",
+            contents: `
+              export class Vector2 { constructor(x=0,y=0){this.x=x;this.y=y;} set(x,y){this.x=x;this.y=y;return this;} }
+              export class Vector3 {
+                constructor(x=0,y=0,z=0){this.x=x;this.y=y;this.z=z;}
+                set(x,y,z){this.x=x;this.y=y;this.z=z;return this;}
+                copy(v){this.x=v.x;this.y=v.y;this.z=v.z;return this;}
+                addScaledVector(v,s){this.x+=v.x*s;this.y+=v.y*s;this.z+=v.z*s;return this;}
+                setFromMatrixColumn(){return this;}
+                project(){return this;}
+              }
+              export class Scene {}
+              export class PerspectiveCamera {
+                constructor(){this.aspect=1;this.position=new Vector3();this.matrixWorld={};}
+                lookAt(){}
+                updateMatrixWorld(){}
+                setViewOffset(){}
+              }
+              export class Raycaster { setFromCamera(){} intersectObjects(){return [];} }
+              export class WebGLRenderer {
+                constructor({ canvas }){this.domElement=canvas;this.debug={};}
+                setPixelRatio(){}
+                setSize(){}
+                render(scene, camera){globalThis.__stageTestRenders.push([scene, camera]);}
+              }
+              export class BufferGeometry { setAttribute(){return this;} }
+              export class Float32BufferAttribute {}
+              export class Mesh {}
+              export class PlaneGeometry { translate(){return this;} }
+              export class ShaderMaterial {}
+              export class OrthographicCamera {}
+              export class WebGLRenderTarget { setSize(){} dispose(){} }
+              export const DoubleSide = 2, FrontSide = 0, HalfFloatType = 1016, UnsignedByteType = 1009;
+            `,
+          }));
+        },
+      },
+    ],
+    write: false,
+  });
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    ResizeObserver: globalThis.ResizeObserver,
+    IntersectionObserver: globalThis.IntersectionObserver,
+    matchMedia: globalThis.matchMedia,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    __stageTestRenders: globalThis.__stageTestRenders,
+  };
+  try {
+    let rafCb = null;
+    let resizeCb = null;
+    let ioCb = null;
+    const fakeCanvas = {
+      setAttribute() {},
+      addEventListener() {},
+      setPointerCapture() {},
+      getContext: (type) => (type === "webgl2" ? {} : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }),
+    };
+    globalThis.__stageTestRenders = renderCalls;
+    globalThis.document = {
+      hidden: false,
+      createElement: () => fakeCanvas,
+      addEventListener() {},
+    };
+    globalThis.window = { devicePixelRatio: 2, addEventListener() {} };
+    globalThis.matchMedia = () => ({ addEventListener() {} });
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        resizeCb = cb;
+      }
+      observe() {}
+    };
+    globalThis.IntersectionObserver = class {
+      constructor(cb) {
+        ioCb = cb;
+      }
+      observe() {}
+    };
+    globalThis.requestAnimationFrame = (cb) => {
+      rafCb = cb;
+      return 1;
+    };
+    globalThis.cancelAnimationFrame = () => {
+      rafCb = null;
+    };
+    const { createStage } = await import(
+      `data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`
+    );
+    const host = {
+      dataset: {},
+      append() {},
+      querySelector: () => null,
+    };
+    const stage = createStage(host, { still: true, bloom: false, update: () => false });
+    assert.ok(stage);
+    resizeCb();
+    ioCb([{ isIntersecting: true }]);
+    assert.ok(rafCb, "rAF が予約されていること");
+    rafCb(performance.now());
+    assert.equal(renderCalls.length, 1);
+    assert.equal(host.dataset.live, "true");
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
+
+test("トップページは 3D バンドルを modulepreload し、ホログラムは毎フレーム転送しない", () => {
+  for (const page of landings) {
+    const preloads = tags(read(page)).filter(
+      ([name, { rel }]) => name === "link" && rel === "modulepreload",
+    );
+    assert.deepEqual(
+      preloads.map(([, { href }]) => href),
+      [page === "index.html" ? "dist/lp-scene.js" : "../dist/lp-scene.js"],
+      page,
+    );
+  }
+  const blade = read("src/blade.js");
+  const floatBody = blade.slice(blade.lastIndexOf("float("));
+  assert.doesNotMatch(
+    floatBody,
+    /instanceMatrix\.needsUpdate/,
+    "blade.js float() が毎フレーム転送している",
+  );
+  assert.match(read("src/hero.js"), /const amounts = new Float64Array\(/);
 });
 
 /** GLSL の関数呼び出しから引数を取り出す。かっこの中のカンマでは分けない。 */

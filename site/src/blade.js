@@ -141,10 +141,13 @@ void main() {
   );
 }
 
-/** 差分だけを抜き出した、半透明の薄い層。 */
+/** 差分だけを抜き出した、半透明の薄い層。浮遊と左右反転は頂点シェーダーで行い毎フレーム転送を省く。 */
 function hologram(uniforms) {
   return material(
     `
+uniform float uTime;
+uniform float uSeed;
+uniform float uOutward;
 varying vec2 vUv;
 varying float vLayer;
 varying float vFade;
@@ -152,7 +155,10 @@ ${FADE}
 void main() {
   vUv = uv;
   vLayer = float(gl_InstanceID);
-  vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+  vec4 p = instanceMatrix * vec4(position, 1.0);
+  p.x += instanceMatrix[3].x * (uOutward - 1.0);
+  p.y += sin(uTime * 0.9 + (uSeed - 1.0) * 1.7 + vLayer * 1.1) * 0.012;
+  vec4 mv = modelViewMatrix * p;
   vFade = depthFade(mv.z);
   gl_Position = projectionMatrix * mv;
 }`,
@@ -231,14 +237,24 @@ export function createBlades(names) {
       uBlock: { value: 0 },
       uLit: { value: 0 },
       uDim: { value: 1 },
+      uOutward: { value: 1 },
     };
     const group = new Group();
     const case_ = new Mesh(body, chassis(uniforms));
+    case_.matrixAutoUpdate = false;
     const layers = new InstancedMesh(sheet, hologram(uniforms), LAYERS.length);
     layers.frustumCulled = false;
     layers.renderOrder = 7;
+    layers.matrixAutoUpdate = false;
+    for (const [k, [x, y, z, scale]] of LAYERS.entries()) {
+      spot.set(x, y, z);
+      layers.setMatrixAt(k, matrix.compose(spot, turn, size.setScalar(scale)));
+    }
+    layers.instanceMatrix.needsUpdate = true;
     const halo = glow(COLORS[name], 3);
     halo.position.z = -0.3;
+    halo.updateMatrix();
+    halo.matrixAutoUpdate = false;
     group.add(case_, layers, halo);
     return {
       name,
@@ -247,13 +263,8 @@ export function createBlades(names) {
       halo,
       uniforms,
       /** 画面の外側へ向けて差分の層を並べる。outward は右なら 1、左なら -1。 */
-      float(outward, t) {
-        for (const [k, [x, y, z, scale]] of LAYERS.entries()) {
-          const drift = Math.sin(t * 0.9 + i * 1.7 + k * 1.1) * 0.012;
-          spot.set(x * outward, y + drift, z);
-          layers.setMatrixAt(k, matrix.compose(spot, turn, size.setScalar(scale)));
-        }
-        layers.instanceMatrix.needsUpdate = true;
+      float(outward) {
+        uniforms.uOutward.value = outward;
       },
     };
   });
