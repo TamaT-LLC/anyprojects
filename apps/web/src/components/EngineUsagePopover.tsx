@@ -27,7 +27,7 @@ import { HostLabelContext } from "../host-label.js";
 import { t as tr } from "../i18n/index.js";
 import { dismissSheet } from "../motion.js";
 import type { WorkspaceWsClient } from "../ws-client.js";
-import { EngineAuthDetails } from "./EngineAuth.js";
+import { EngineAuthControls, EngineAuthDetails } from "./EngineAuth.js";
 import { ENGINE_META, ProviderIcon } from "./EngineBadge.js";
 import { EngineLogin, engineLoginKey, loginError } from "./EngineLogin.js";
 import { Icon } from "./Icon.js";
@@ -299,18 +299,7 @@ function EngineUsageCard(props: {
         </div>
       </div>
 
-      <Show when={props.auth}>
-        {(auth) => (
-          <EngineAuthDetails
-            engine={props.engine}
-            accounts={props.accounts}
-            auth={auth()}
-            actions={props.actions}
-            request={props.request}
-            disabled={props.disabled}
-          />
-        )}
-      </Show>
+      <Show when={props.auth}>{(auth) => <EngineAuthControls {...props} auth={auth()} />}</Show>
       <Show when={circuitResetNote()}>
         {(note) => (
           <Notice tone="danger" role="status">
@@ -392,6 +381,7 @@ function EngineUsageCard(props: {
           </details>
         </Show>
       </div>
+      <Show when={props.auth}>{(auth) => <EngineAuthDetails {...props} auth={auth()} />}</Show>
     </Card>
   );
 }

@@ -118,11 +118,12 @@
   }
 
   .ap-usage-dialog::backdrop {
-    background: color-mix(in srgb, var(--bg-well) 65%, transparent);
+    background: color-mix(in srgb, var(--bg-well) 78%, transparent);
   }
 }
 
 .ap-usage-header {
+  background: var(--bg-canvas);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -141,7 +142,7 @@
 
 .ap-usage-updated {
   font-size: var(--text-xs);
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   white-space: nowrap;
 }
 
@@ -153,6 +154,10 @@
   overflow-y: auto;
 }
 
+.ap-usage-card {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
 .ap-login {
   padding: 10px;
   border: 1px solid var(--border-subtle);
@@ -204,10 +209,10 @@
 .ap-usage-syncing,
 .ap-usage-no-quota {
   font-size: var(--text-xs);
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 .ap-usage-track {
-  height: 4px;
+  height: 6px;
   width: 100%;
   border-radius: var(--radius-lg);
   background: var(--border-strong);
@@ -279,6 +284,10 @@
   overflow-wrap: anywhere;
 }
 
+.ap-auth:empty {
+  display: none;
+}
+
 .ap-auth summary {
   cursor: pointer;
   list-style: revert;
@@ -294,7 +303,7 @@
   color: var(--fg-default);
 }
 
-.ap-auth p {
+.ap-auth details p {
   margin: 4px 0 0;
 }
 
@@ -374,7 +383,7 @@
   opacity: 0.6;
   cursor: default;
 }
-.ap-login-actions :is(a, [data-login-submit], [data-engine-login]) {
+.ap-login-actions :is(a, [data-login-submit]) {
   background: var(--fg-default);
   color: var(--bg-well);
   font-weight: var(--weight-semibold);

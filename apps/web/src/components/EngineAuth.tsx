@@ -29,6 +29,12 @@ export function EngineAuthBadge(props: { readonly auth: EngineAuthStatus }) {
   );
 }
 
+function authTone(state: EngineAuthState) {
+  if (state === "authenticated") return "success";
+  if (state === "login_required" || state === "reauth_required") return "privileged";
+  return "neutral";
+}
+
 function guidance(engine: EngineId, auth: EngineAuthStatus) {
   switch (auth.nextAction) {
     case "login":
@@ -56,6 +62,7 @@ function guidance(engine: EngineId, auth: EngineAuthStatus) {
 interface AccountProps {
   readonly engine: EngineId;
   readonly accounts: EngineAccountsState;
+  readonly showAuthState: boolean;
   readonly disabled: boolean | undefined;
   readonly request: ((action: EngineAuthAction) => void) | undefined;
 }
@@ -106,52 +113,53 @@ function AccountSwitcher(props: AccountProps) {
       }
     >
       <Show when={props.request || props.accounts.accounts.length > 1}>
-        <div data-engine-accounts={props.engine} class="my-2 flex min-w-0 flex-col gap-1">
-          <div class="flex min-w-0 flex-wrap items-center gap-1">
-            <For each={props.accounts.accounts}>
-              {(account) => {
-                const selected = () => account.id === props.accounts.activeAccountId;
-                const name = () => (account.isDefault ? tr("Default") : account.label);
-                return (
-                  <Button
-                    size="sm"
-                    class="min-w-0 max-w-full"
-                    variant={selected() ? "primary" : "secondary"}
-                    title={name()}
-                    data-engine-account-select={account.id}
-                    aria-pressed={selected()}
-                    disabled={!props.request || props.disabled}
-                    onClick={() => {
-                      if (selected()) return;
-                      setEditing(undefined);
-                      props.request?.({
-                        kind: "select_account",
-                        engine: props.engine,
-                        accountId: account.id,
-                      });
-                    }}
-                  >
-                    <span class="min-w-0 truncate">{name()}</span>
-                    <Show when={account.authState}>
-                      {(state) => (
-                        <Badge
-                          class="shrink-0"
-                          tone={state() === "authenticated" ? "success" : "neutral"}
-                        >
-                          {tr(labels[state()])}
-                        </Badge>
-                      )}
-                    </Show>
-                  </Button>
-                );
-              }}
-            </For>
-          </div>
+        <div
+          data-engine-accounts={props.engine}
+          class="flex w-full min-w-0 flex-wrap items-center gap-1.5"
+        >
+          <For each={props.accounts.accounts}>
+            {(account) => {
+              const selected = () => account.id === props.accounts.activeAccountId;
+              const name = () => (account.isDefault ? tr("Default") : account.label);
+              return (
+                <Button
+                  size="sm"
+                  class="min-w-0 max-w-full"
+                  variant="secondary"
+                  title={name()}
+                  data-engine-account-select={account.id}
+                  aria-pressed={selected()}
+                  disabled={!props.request || props.disabled}
+                  onClick={() => {
+                    if (selected()) return;
+                    setEditing(undefined);
+                    props.request?.({
+                      kind: "select_account",
+                      engine: props.engine,
+                      accountId: account.id,
+                    });
+                  }}
+                >
+                  <span class="min-w-0 truncate">{name()}</span>
+                  <Show when={account.authState}>
+                    {(state) => (
+                      <Badge
+                        tone={authTone(state())}
+                        data-auth-state={props.showAuthState ? state() : undefined}
+                      >
+                        {tr(labels[state()])}
+                      </Badge>
+                    )}
+                  </Show>
+                </Button>
+              );
+            }}
+          </For>
           <Show when={props.request}>
             <Show
               when={editing() && (editing() === "add" || editing() === active()?.id)}
               fallback={
-                <div class="flex flex-wrap gap-1">
+                <>
                   <Show when={props.accounts.accounts.length < ENGINE_ACCOUNT_LIMIT}>
                     <Button
                       size="sm"
@@ -183,11 +191,11 @@ function AccountSwitcher(props: AccountProps) {
                       {tr("Remove")}
                     </Button>
                   </Show>
-                </div>
+                </>
               }
             >
               <form
-                class="flex min-w-0 flex-wrap items-center gap-1"
+                class="flex min-w-0 basis-full flex-wrap items-center gap-1.5"
                 onSubmit={(e) => {
                   e.preventDefault();
                   submit();
@@ -230,14 +238,27 @@ function AccountSwitcher(props: AccountProps) {
   );
 }
 
-export function EngineAuthDetails(props: {
+interface EngineAuthProps {
   readonly accounts?: EngineAccountsState | undefined;
   readonly engine: EngineId;
   readonly actions?: EngineUsageSnapshot["authActions"];
   readonly request?: ((action: EngineAuthAction) => void) | undefined;
   readonly disabled?: boolean | undefined;
   readonly auth: EngineAuthStatus;
-}) {
+}
+
+function showAuthOnSingleAccount(props: EngineAuthProps) {
+  const accounts = props.accounts;
+  return !!(
+    props.request &&
+    accounts?.supportsMultiple &&
+    accounts.accounts.length === 1 &&
+    accounts.accounts[0]?.authState === "authenticated" &&
+    props.auth.state === "authenticated"
+  );
+}
+
+export function EngineAuthControls(props: EngineAuthProps) {
   const canLogin = () =>
     props.request &&
     supportsEngineLogin(props.engine) &&
@@ -260,56 +281,28 @@ export function EngineAuthDetails(props: {
     props.request?.({ kind: "start", engine });
   };
   return (
-    <div class="ap-auth">
+    <div class="ap-auth flex flex-col items-start gap-1.5">
       <Show when={props.accounts}>
         {(accounts) => (
           <AccountSwitcher
             engine={props.engine}
             accounts={accounts()}
+            showAuthState={showAuthOnSingleAccount(props)}
             request={props.request}
             disabled={props.disabled}
           />
         )}
       </Show>
-      <details>
-        <summary>
-          <EngineAuthBadge auth={props.auth} />
-          <span>{tr("Profile storage")}</span>
-        </summary>
-        <code data-auth-profile="">{props.auth.profilePath}</code>
-        <p>
-          {tr(
-            "When rebuilding the host or container, preserve this profile and the OS credential store. AnyProjects never imports credentials from other clients.",
-          )}
-        </p>
-      </details>
-      <Show when={props.request && props.auth.state !== "not_installed"}>
-        <div class="ap-login-actions">
-          <Show when={canLogin()}>
-            <button
-              type="button"
-              data-engine-login={props.engine}
-              disabled={props.disabled}
-              onClick={start}
-            >
-              {tr("Sign in")}
-            </button>
-          </Show>
-          <Show
-            when={
-              props.actions?.logout.includes(props.engine) && props.auth.state !== "login_required"
-            }
-          >
-            <button
-              type="button"
-              data-engine-logout={props.engine}
-              disabled={props.disabled}
-              onClick={() => props.request?.({ kind: "logout", engine: props.engine })}
-            >
-              {tr("Sign out")}
-            </button>
-          </Show>
-        </div>
+      <Show when={canLogin()}>
+        <Button
+          size="sm"
+          variant="primary"
+          data-engine-login={props.engine}
+          disabled={props.disabled}
+          onClick={start}
+        >
+          {tr("Sign in")}
+        </Button>
       </Show>
       <Show when={canLogin() && props.engine === "codex"}>
         <p>{tr("New Codex turns will wait until sign-in ends.")}</p>
@@ -322,11 +315,48 @@ export function EngineAuthDetails(props: {
             props.accounts.activeAccountId !== "default" &&
             props.auth.nextAction === "login"
           ) &&
-          !(canLogin() && props.auth.nextAction === "login") &&
           guidance(props.engine, props.auth)
         }
       >
         {(message) => <p>{message()}</p>}
+      </Show>
+    </div>
+  );
+}
+
+export function EngineAuthDetails(props: EngineAuthProps) {
+  return (
+    <div class="ap-auth flex flex-wrap items-center justify-between gap-1.5">
+      <details class="min-w-0 flex-1 open:basis-full">
+        <summary>
+          <Show when={!showAuthOnSingleAccount(props)}>
+            <EngineAuthBadge auth={props.auth} />
+          </Show>
+          <span>{tr("Profile storage")}</span>
+        </summary>
+        <code data-auth-profile="">{props.auth.profilePath}</code>
+        <p>
+          {tr(
+            "When rebuilding the host or container, preserve this profile and the OS credential store. AnyProjects never imports credentials from other clients.",
+          )}
+        </p>
+      </details>
+      <Show
+        when={
+          props.request &&
+          props.auth.state !== "not_installed" &&
+          props.auth.state !== "login_required" &&
+          props.actions?.logout.includes(props.engine)
+        }
+      >
+        <Button
+          size="sm"
+          data-engine-logout={props.engine}
+          disabled={props.disabled}
+          onClick={() => props.request?.({ kind: "logout", engine: props.engine })}
+        >
+          {tr("Sign out")}
+        </Button>
       </Show>
     </div>
   );

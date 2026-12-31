@@ -19,39 +19,126 @@ import {createSignal} from "solid-js";
 import {render} from "solid-js/web";
 import {ProjectEngineAccounts} from "/src/components/SettingsPanels.tsx";
 import {EngineUsagePopover} from "/src/components/EngineUsagePopover.tsx";
+import {Badge,Button} from "/src/components/ui/index.ts";
 import {setLocalePreference} from "/src/i18n/index.ts";
 setLocalePreference("ja");
 const [active,setActive]=createSignal("default");
+const [authState,setAuthState]=createSignal("authenticated");
 const calls=[];
 const client={engineAuth:()=>({ok:true}),authRequestId:()=>null,workspaceVerified:()=>true,isMobileWorkspaceCurrent:()=>true,requestEngineAuth:action=>{
   if(action.kind==="resume")return;
   calls.push(action);
   if(action.kind==="select_account")setActive(action.accountId);
 }};
-const usage={engines:{},refreshingEngines:[],authActions:{login:["codex"],logout:[]},
-  auth:{codex:{state:"login_required",nextAction:"login",profilePath:"~/.codex"}},
-  accounts:{codex:{supportsMultiple:true,get activeAccountId(){return active()},accounts:[
-    {id:"default",label:"Default",isDefault:true,authState:"authenticated"},
-    {id:"work",label:"W".repeat(48),isDefault:false,authState:"reauth_required"}
-  ]}}};
-render(()=><EngineUsagePopover authClient={client} usage={usage} engineCircuits={{}} isConnected={true} nowMs={0}/>,document.body);
+const primary = document.createElement("div");
+document.body.append(primary);
+render(()=><Button variant="primary"><Badge tone="success">OK</Badge></Button>,primary);
+const defaultAccount={id:"default",label:"Default",isDefault:true,authState:"authenticated"};
+const usage={
+  engines:{claude:{pools:[{modelHint:null,meters:[{window:"PT5H",usedPercent:19,resetsAt:3600000}]}]}},
+  refreshingEngines:[],authActions:{login:["codex"],logout:["claude","codex"]},
+  auth:{
+    claude:{state:"authenticated",nextAction:"none",profilePath:"~/.claude"},
+    codex:{
+      get state(){return active()==="default"?authState():"reauth_required"},
+      get nextAction(){return this.state==="authenticated"?"none":this.state==="unknown"?"refresh":"login"},
+      profilePath:"~/.codex"
+    }
+  },
+  accounts:{
+    claude:{supportsMultiple:true,activeAccountId:"default",accounts:[defaultAccount]},
+    codex:{supportsMultiple:true,get activeAccountId(){return active()},accounts:[
+      defaultAccount,
+      {id:"work",label:"W".repeat(48),isDefault:false,authState:"reauth_required"}
+    ]}
+  }
+};
+render(()=><EngineUsagePopover authClient={client} usage={usage} engineCircuits={{}} isConnected={true} canRefresh={true} nowMs={0}/>,document.body);
 try{
-if(innerWidth!==390)throw Error(String(innerWidth));
+if(innerWidth!==390||innerHeight!==844)throw Error([innerWidth,innerHeight].join("x"));
 const root=document.querySelector('[data-engine-accounts=codex]');
-const fits=()=>[root,root.closest('dialog'),root.closest('.ap-usage-list')].every(el=>{
+const dialog=root.closest('dialog');
+const fits=()=>[dialog,...dialog.querySelectorAll('.ap-usage-list,.ap-usage-card,.ap-ui-body,[data-engine-accounts],button,form,summary')].every(el=>{
   if(el.scrollWidth>el.clientWidth || el.getBoundingClientRect().right>390)throw Error([innerWidth,el.className,el.scrollWidth,el.clientWidth,el.getBoundingClientRect().right].join(" "));
   return true;
 });
+
+// Chrome に半透明トークンと color-mix を祖先の背景から順に合成させる。
+const ctx=document.createElement("canvas").getContext("2d",{willReadFrequently:true});
+const paint=color=>{
+  ctx.fillStyle=color;
+  ctx.fillRect(0,0,1,1);
+};
+const luminance=()=>{
+  const [r,g,b]=Array.from(ctx.getImageData(0,0,1,1).data,c=>{
+    const v=c/255;
+    return v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4;
+  });
+  return 0.2126*r+0.7152*g+0.0722*b;
+};
+const checkContrast=(selector,min=4.5)=>{
+  const elements=document.querySelectorAll(selector);
+  if(!elements.length)throw Error("missing "+selector);
+  for(const el of elements){
+    if(!el.getClientRects().length)throw Error("hidden "+selector);
+    const layers=[];
+    for(let node=el;node;node=node.parentElement)layers.push(getComputedStyle(node).backgroundColor);
+    ctx.clearRect(0,0,1,1);
+    layers.reverse().forEach(paint);
+    const bg=luminance();
+    paint(getComputedStyle(el).color);
+    const fg=luminance();
+    const ratio=(Math.max(bg,fg)+0.05)/(Math.min(bg,fg)+0.05);
+    if(!(ratio>=min))throw Error([document.documentElement.lang,selector,ratio,min].join(" "));
+  }
+};
+const checkUsage=tone=>{
+  for(const locale of ["en","ja"]){
+    setLocalePreference(locale);
+    fits();
+    const selected='[data-engine-accounts=codex] [data-engine-account-select][aria-pressed=true]';
+    checkContrast(selected,10);
+    checkContrast(selected+" > span:first-child",10);
+    checkContrast(selected+" .ap-ui-badge[data-tone="+tone+"]",10);
+    checkContrast('.ap-ui-button[data-variant=primary] .ap-ui-badge',8);
+    checkContrast('.ap-usage-updated',7);
+    checkContrast('.ap-usage-meter-reset',7);
+    checkContrast('[data-auth-state]');
+    checkContrast('[data-engine-logout]');
+    const claude=dialog.querySelector('[data-usage-engine=claude]');
+    if(claude.querySelectorAll('[data-auth-state=authenticated]').length!==1 ||
+      claude.querySelector('summary .ap-auth-badge'))throw Error("single account status");
+    const top=selector=>claude.querySelector(selector).getBoundingClientRect().top;
+    if(top('[data-engine-account-select]')!==top('[data-engine-account-add]') ||
+      !(top('[data-engine-account-add]')<top('.ap-usage-track') &&
+        top('.ap-usage-track')<top('.ap-usage-consumption') &&
+        top('.ap-usage-consumption')<top('[data-engine-logout]')))throw Error("usage order "+locale);
+  }
+};
+checkUsage("success");
+const codex=root.closest('[data-usage-engine=codex]');
+for(const state of ["login_required","reauth_required","unknown"]){
+  setAuthState(state);
+  const login=codex.querySelector('[data-engine-login]');
+  const guidance=login?.parentElement.innerText;
+  if(!login || login.disabled || !guidance.includes("Codex") ||
+    (state!=="unknown" && !guidance.includes("codex login")) ||
+    login.getBoundingClientRect().bottom>codex.querySelector('.ap-usage-no-quota').getBoundingClientRect().top)
+    throw Error("sign-in guidance "+state);
+  fits();
+}
+setAuthState("authenticated");
 const click=name=>root.querySelector(name).click();
 const enter=label=>{
   const input=root.querySelector('[data-engine-account-label-input=codex]');
   input.value=label;
   input.dispatchEvent(new Event("input",{bubbles:true}));
-  if(!fits())throw Error("editor overflow");
+  for(const locale of ["en","ja"]){setLocalePreference(locale);fits()}
   click('button[type=submit]');
 };
 const work='[data-engine-account-select=work]';
 click(work);
+checkUsage("privileged");
 if(root.querySelector(work).getAttribute("aria-pressed")!=="true"||calls.length!==1||!fits())throw Error("switch");
 click('[data-engine-account-add=codex]');
 enter("  仕事  ");
@@ -111,7 +198,7 @@ parent.document.body.dataset.result=encodeURIComponent(JSON.stringify(calls));
 `;
 
 it.skipIf(!existsSync(chrome))(
-  "390px でホストの切替・追加・改名・削除とプロジェクトの固定・読込・削除後の解除ができる",
+  "390px で日英の使用量のコントラストと配置、アカウント操作、プロジェクトの固定と解除を検証する",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ap-accounts-dom-"));
     try {
