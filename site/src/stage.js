@@ -70,7 +70,9 @@ export function createLoop(ready, draw) {
  * 1 つ前の大きさに戻して以後は変えない。
  */
 export function createPacer({ slow = 25, step = 0.75, least = 0.4 } = {}) {
-  const gaps = [];
+  // 開いたままにしても増えないよう、決まった数の間隔だけを上書きしながら使う。
+  const gaps = new Float64Array(64);
+  let count = 0;
   let share = 1;
   let settled = false;
   let before = 0;
@@ -78,18 +80,26 @@ export function createPacer({ slow = 25, step = 0.75, least = 0.4 } = {}) {
   let from = 0;
   /** following は、前の描画から休まずに続いているとき true。 */
   return (now, following = true) => {
-    // 描くものがなく止まっていた時間は、描画の遅さに数えない。
-    if (following) gaps.push(now - last);
+    const gap = now - last;
     last = now;
-    if (settled || gaps.length < 8 || now - from < 800) return share;
+    if (settled) return share;
+    // 描くものがなく止まっていた時間は、描画の遅さに数えない。
+    if (following) {
+      gaps[count % gaps.length] = gap;
+      count += 1;
+    }
+    if (count < 8 || now - from < 800) return share;
     // 読み込みの途中や、描画を止めていたあいだの長い間隔に左右されないよう、中央の値で比べる。
-    const pace = gaps.sort((a, b) => a - b)[gaps.length >> 1];
-    gaps.length = 0;
+    const recent = gaps.subarray(0, count).sort();
+    const pace = recent[recent.length >> 1];
+    count = 0;
     from = now;
     if (before > 0 && pace > before * 0.85) {
       share /= step;
       settled = true;
-    } else if (pace > slow && share * step >= least) {
+    } else if (share * step < least) {
+      settled = true;
+    } else if (pace > slow) {
       before = pace;
       share *= step;
     } else {
@@ -120,13 +130,14 @@ function createRenderer(canvas) {
  * @param {boolean} options.still 動きを減らす設定。視点は補間せず、操作のたびに 1 枚だけ描く
  * @param {(dt: number, playing: boolean) => boolean} options.update 動きが残っていれば true を返す
  * @param {(ratio: Vector2 | null, clicked: boolean) => void} [options.onPoint]
+ * @param {() => void} [options.onFail] 途中で WebGL を使えなくなり、静止画に戻したときに呼ぶ
  * @param {number} [options.lowest] 見下ろす角度の下限
  * @param {boolean} [options.bloom] 明るい部分の光をにじませる
  * @param {HTMLElement} [options.tracker] マウスの位置に視点を合わせる範囲
  */
 export function createStage(
   host,
-  { still, update, onPoint, lowest = -0.25, bloom = false, tracker },
+  { still, update, onPoint, onFail, lowest = -0.25, bloom = false, tracker },
 ) {
   const canvas = document.createElement("canvas");
   const renderer = createRenderer(canvas);
@@ -158,6 +169,7 @@ export function createStage(
 
   const pace = createPacer();
   let share = 1;
+  let density = 1;
   let moving = false;
   let near = false;
   let playing = !still;
@@ -312,7 +324,8 @@ export function createStage(
   /** 1 フレームを描く。動きが残っていれば true を返す。 */
   function draw(dt) {
     const eased = pace(performance.now(), moving);
-    if (eased !== share) {
+    // 画素の密度が変わったことを知らせない環境もあるため、描くたびにも比べる。
+    if (eased !== share || window.devicePixelRatio !== density) {
       share = eased;
       resize();
     }
@@ -320,24 +333,31 @@ export function createStage(
     stage.yaw = yaw;
     const busy = update(dt, playing);
     renderer.render(scene, camera);
-    if (haze) haze.render(scene, camera);
     // シェーダーを用意できなかったときは、描画の中で fail が呼ばれている。
+    if (haze && !failed) haze.render(scene, camera);
     if (failed) return false;
+    if (!host.dataset.live) {
+      // 静止画ではラベルの文字を省くことがあるため、表示を切り替えてから大きさを測る。
+      host.dataset.live = "true";
+      measureLabels();
+    }
     const settling = placeLabels(dt);
-    host.dataset.live = "true";
-    moving = playing || drag.active || busy || Math.max(rest, settling) > 0.002;
+    // 押しているだけでは描き続けない。動かしたときの描画は pointermove が頼む。
+    moving = playing || busy || Math.max(rest, settling) > 0.002;
     return moving;
   }
 
-  /** 静止画に戻す。ラベルも CSS で決めた位置に戻す。 */
+  /** 静止画に戻す。ラベルも CSS で決めた位置に戻し、初めから 3D を使えないときと同じ表示にする。 */
   function fail() {
     failed = true;
     halt();
     delete host.dataset.live;
-    for (const { element } of labels) {
-      element.removeAttribute("data-away");
-      element.style.transform = "";
+    for (const label of labels) {
+      label.placed = false;
+      label.element.removeAttribute("data-away");
+      label.element.style.transform = "";
     }
+    onFail?.();
   }
 
   renderer.debug.onShaderError = fail;
@@ -347,17 +367,19 @@ export function createStage(
   });
   canvas.addEventListener("webglcontextrestored", () => {
     failed = false;
+    if (haze) haze.prepare();
     request();
   });
 
   function resize() {
+    density = window.devicePixelRatio;
     const crowd = Math.sqrt(MAX_PIXELS / (size.width * size.height));
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2, crowd) * share);
+    renderer.setPixelRatio(Math.min(density, 2, crowd) * share);
     renderer.setSize(size.width, size.height, false);
     if (haze) haze.resize();
   }
 
-  const resizing = new ResizeObserver(() => {
+  function refit() {
     const area = canvas.getBoundingClientRect();
     const inner = frame?.getBoundingClientRect() ?? area;
     size.width = area.width;
@@ -373,9 +395,21 @@ export function createStage(
     measureLabels();
     // 大きさを変えると描画内容が消えるため、停止中でも描き直す。
     request();
-  });
+  }
+  const resizing = new ResizeObserver(refit);
   resizing.observe(canvas);
   if (frame) resizing.observe(frame);
+
+  /** 別のディスプレイへ移すと、大きさはそのままで画素の密度だけが変わることがある。 */
+  function watchDensity() {
+    const query = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    const change = () => {
+      watchDensity();
+      refit();
+    };
+    query.addEventListener("change", change, { once: true });
+  }
+  watchDensity();
 
   new IntersectionObserver(([entry]) => {
     near = entry.isIntersecting;
@@ -404,7 +438,6 @@ export function createStage(
     origin.y = event.clientY;
     origin.travelled = 0;
     canvas.setPointerCapture(event.pointerId);
-    request();
   });
   canvas.addEventListener("pointermove", (event) => {
     if (drag.active) {
@@ -416,6 +449,7 @@ export function createStage(
       drag.yaw -= dx * 0.007;
       drag.pitch = clamp(drag.pitch + dy * 0.004, -0.5, 0.6);
       drag.speed = still ? 0 : clamp(-dx * 0.25, -4, 4);
+      if (dx !== 0 || dy !== 0) request();
       return;
     }
     if (event.pointerType === "mouse") onPoint?.(locate(event), false);
@@ -424,20 +458,22 @@ export function createStage(
     if (!drag.active) return;
     drag.active = false;
     if (event.type === "pointerup" && origin.travelled < 6) onPoint?.(locate(event), true);
-    request();
+    // 離した勢いで回り続ける。
+    if (drag.speed !== 0) request();
   };
   canvas.addEventListener("pointerup", release);
   canvas.addEventListener("pointercancel", release);
   canvas.addEventListener("pointerleave", () => onPoint?.(null, false));
 
   const lean = (x, y) => {
+    if (still) return;
     hover.goalX = -clamp(x, -1, 1);
     hover.goalY = -clamp(y, -1, 1);
     request();
   };
   const field = tracker ?? canvas;
   field.addEventListener("pointermove", (event) => {
-    if (still || drag.active || event.pointerType !== "mouse") return;
+    if (drag.active || event.pointerType !== "mouse") return;
     const at = locate(event);
     lean(at.x, at.y);
   });

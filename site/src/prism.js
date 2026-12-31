@@ -143,8 +143,7 @@ Exit travel(vec3 p, vec3 d, float ior) {
 void main() {
   vec3 n = normalize(vFacing);
   vec3 d = normalize(vPlace - vEye);
-  float facing = clamp(-dot(n, d), 0.0, 1.0);
-  float fresnel = 0.05 + 0.95 * pow(1.0 - facing, 5.0);
+  float fresnel = 0.05 + 0.95 * pow(1.0 - clamp(-dot(n, d), 0.0, 1.0), 5.0);
   vec3 inside;
   vec3 seams;
   vec3 warm;
@@ -154,7 +153,7 @@ void main() {
     float dye = exp(-e.path * (1.0 - uTint[i]) * 1.5);
     float gap = distance(e.at, uHeart);
     inside[i] = studio(normalize(normalMatrix * e.to))[i] * dye;
-    seams[i] = smoothstep(0.022, 0.004, e.seam) * dye;
+    seams[i] = (1.0 - smoothstep(0.004, 0.022, e.seam)) * dye;
     warm[i] = (0.05 + uGlow * 0.55) / (1.0 + gap * gap * 7.0);
   }
   vec3 color = inside * 1.15 + uTint * uTint * 0.11;

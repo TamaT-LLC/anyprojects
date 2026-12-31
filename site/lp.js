@@ -40,6 +40,11 @@ function setUpOverview({ createHero }) {
       next.checked = true;
       hero.setMode(next.value);
     },
+    /** 静止画に戻ったら、動いていたあいだの進み具合を消す。 */
+    onFail() {
+      tabs.style.removeProperty("--progress");
+      for (const step of all(".steps [aria-current]", viewer)) step.removeAttribute("aria-current");
+    },
   });
   if (!hero) return;
 

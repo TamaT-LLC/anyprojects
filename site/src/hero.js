@@ -204,7 +204,7 @@ function createNodes() {
   });
 }
 
-export function createHero(host, { still = false, onPhase, onProgress, onEnd } = {}) {
+export function createHero(host, { still = false, onPhase, onProgress, onEnd, onFail } = {}) {
   let mode = "team";
   let clock = 0;
   let round = 0;
@@ -214,6 +214,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
   const stage = createStage(host, {
     still,
     update,
+    onFail: rewind,
     lowest: 0.06,
     bloom: true,
     tracker: host.closest(".hero"),
@@ -362,10 +363,19 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
 
   let relabel = false;
   function tag(name, state) {
-    const { dataset } = labels[name].element;
+    const label = labels[name];
+    const { dataset } = label.element;
     if (dataset.state === state) return;
+    label.drawn ??= dataset.state;
     dataset.state = state;
     relabel = true;
+  }
+
+  /** 静止画に戻ったとき、ラベルを静止画に描いてある状態に戻す。復帰したら、いまの段階を伝え直す。 */
+  function rewind() {
+    for (const [name, { drawn }] of Object.entries(labels)) if (drawn) tag(name, drawn);
+    phase = -1;
+    onFail?.();
   }
 
   /** モードごとに見せるラベルと、その向きを決める。 */
@@ -722,7 +732,7 @@ export function createHero(host, { still = false, onPhase, onProgress, onEnd } =
       phase = reached;
       onPhase?.(mode, phase);
     }
-    if (playing) onProgress?.(clock / story.length);
+    if (!still) onProgress?.(clock / story.length);
     if (relabel) {
       relabel = false;
       stage.measureLabels();

@@ -115,7 +115,7 @@ void main() {
     if (reach > 0.00001) along = step_ / reach;
     size = 0.011 + 0.012 * seed.w;
     stretch = 1.0 + min(reach * 95.0, 7.0);
-    power = (0.45 + 0.75 * seed.z) * smoothstep(0.0, 0.03, t) * smoothstep(1.0, 0.95, t);
+    power = (0.45 + 0.75 * seed.z) * smoothstep(0.0, 0.03, t) * (1.0 - smoothstep(0.95, 1.0, t));
     vColor = paint(t, seed.y);
   }
   mv.xy += along * position.x * size * stretch + vec2(-along.y, along.x) * position.y * size;
@@ -127,7 +127,7 @@ uniform float uDim;
 varying vec2 vPoint;
 varying vec3 vColor;
 void main() {
-  float g = exp(-dot(vPoint, vPoint) * 3.2) * smoothstep(1.0, 0.6, length(vPoint));
+  float g = exp(-dot(vPoint, vPoint) * 3.2) * (1.0 - smoothstep(0.6, 1.0, length(vPoint)));
   gl_FragColor = vec4(vColor * g * uDim, 0.0);
 }`,
       {

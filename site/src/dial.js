@@ -37,10 +37,10 @@ uniform float uTime;
 varying vec2 vPlane;
 ${DIAL}
 float lattice(vec2 p, float w) {
-  vec2 px = vec2(length(vec2(dFdx(p.x), dFdy(p.x))), length(vec2(dFdx(p.y), dFdy(p.y))));
+  vec2 px = max(vec2(length(vec2(dFdx(p.x), dFdy(p.x))), length(vec2(dFdx(p.y), dFdy(p.y)))), 0.0001);
   vec2 d = 0.5 - abs(fract(p) - 0.5);
   vec2 wide = max(vec2(w), px * 0.6);
-  vec2 line = smoothstep(wide + px * 0.6, wide - px * 0.6, d) * w / wide;
+  vec2 line = (1.0 - smoothstep(wide - px * 0.6, wide + px * 0.6, d)) * w / wide;
   line = mix(line, vec2(2.0 * w), smoothstep(0.25, 0.6, px));
   return max(line.x, line.y);
 }
@@ -85,9 +85,10 @@ void main() {
     vec2 d = vPlane - vec2(cos(a), sin(a)) * uRadius;
     color += uTints[i] * exp(-dot(d, d) * 0.9) * 0.26;
   }
-  color += uWaveColor * exp(-pow((q.r - uWave) * 3.2, 2.0)) * smoothstep(9.0, 1.0, uWave) * step(0.001, uWave) * 0.6;
+  float front = (q.r - uWave) * 3.2;
+  color += uWaveColor * exp(-front * front) * (1.0 - smoothstep(1.0, 9.0, uWave)) * step(0.001, uWave) * 0.6;
   color += uLight * (0.020 + 0.05 * uCore) * close;
-  color *= far * uDim * smoothstep(38.0, 12.0, q.r);
+  color *= far * uDim * (1.0 - smoothstep(12.0, 38.0, q.r));
   color += (noise(gl_FragCoord.xy) - 0.5) / 255.0;
   gl_FragColor = vec4(max(color, 0.0), 0.0);
 }`,
@@ -133,10 +134,10 @@ void main() {
   bold += arc(q, 1.31, 0.014, 0.71 - t * 0.018, 0.05);
   bold += (arc(q, 1.60, 0.007, t * 0.012, 0.31) + arc(q, 1.60, 0.007, 0.56 + t * 0.012, 0.18)) * 0.6;
   // 監視している向きへゆっくり回る、淡い扇形の光。
-  float sweep = pow(fract(q.a + t * 0.05), 5.0) * smoothstep(1.17, 0.5, q.r) * smoothstep(0.34, 0.36, q.r);
+  float sweep = pow(fract(q.a + t * 0.05), 5.0) * (1.0 - smoothstep(0.5, 1.17, q.r)) * smoothstep(0.34, 0.36, q.r);
   vec3 color = uLight * (fine * 0.30 + bold * 0.42 + sweep * 0.10);
   color += uLight * exp(-q.r * q.r * 9.0) * (0.10 + 0.25 * uCore);
-  color *= smoothstep(2.0, 1.2, q.r) * uDim * vFade;
+  color *= (1.0 - smoothstep(1.2, 2.0, q.r)) * uDim * vFade;
   gl_FragColor = vec4(color, 0.0);
 }`,
       { uLight: { value: COLORS.sky }, uUnit: { value: radius }, uCore: { value: 0 } },
@@ -179,7 +180,7 @@ void main() {
   vec3 tone = mix(uLight, uShade, smoothstep(-0.5, 0.6, vPlane.x));
   vec3 color = tone * (fine * 0.20 + bold * 0.34) * (1.0 + uCore * 0.6);
   color += tone * exp(-q.r * q.r * 4.5) * (0.13 + 0.20 * uCore);
-  gl_FragColor = vec4(color * uDim * smoothstep(1.0, 0.9, q.r), 0.0);
+  gl_FragColor = vec4(color * uDim * (1.0 - smoothstep(0.9, 1.0, q.r)), 0.0);
 }`,
       {
         uSize: { value: size },
@@ -268,11 +269,10 @@ varying vec3 vView;
 varying vec3 vTurn;
 varying float vFade;
 ${STUDIO}
-float notch(float count, float share) {
-  float x = vTurn.x * count;
-  float px = fwidth(x);
-  float d = 0.5 - abs(fract(x) - 0.5);
-  return mix(smoothstep(share + px, share - px, d), share * 2.0, smoothstep(0.3, 0.7, px));
+float notch(float count, float share, float width) {
+  float px = width * count;
+  float d = 0.5 - abs(fract(vTurn.x * count) - 0.5);
+  return mix(1.0 - smoothstep(share - px, share + px, d), share * 2.0, smoothstep(0.3, 0.7, px));
 }
 void main() {
   vec3 v = normalize(vView);
@@ -282,16 +282,19 @@ void main() {
   int i = int(q) % 4;
   float f = fract(q);
   vec3 tint = mix(uTints[i], uTints[(i + 1) % 4], smoothstep(0.3, 0.7, f));
-  float close = exp(-pow(min(f, 1.0 - f) * 4.2, 2.0));
+  float apart = min(f, 1.0 - f) * 4.2;
+  float close = exp(-apart * apart);
   float graze = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
   vec3 color = studio(reflect(-v, n)) * vec3(0.44, 0.55, 0.70) * (0.6 + graze) + vec3(0.010, 0.020, 0.036);
   float y = vTurn.y;
+  // 隣の画素との差は、分岐の中では結果が決まらないため、面で分ける前に求める。
+  float width = max(fwidth(vTurn.x), 0.000001);
   if (face == 4) {
-    float tall = notch(uCount / 5.0, 0.05);
-    float mark = max(tall * step(y, 0.62), notch(uCount, 0.16) * step(y, 0.34));
+    float tall = notch(uCount / 5.0, 0.05, width);
+    float mark = max(tall * step(y, 0.62), notch(uCount, 0.16, width) * step(y, 0.34));
     color = mix(color, tint * 0.9 + 0.06, mark * (0.35 + 0.5 * close));
   } else if (face == 2 || face == 6) {
-    float groove = smoothstep(0.24, 0.18, abs(y - 0.5));
+    float groove = 1.0 - smoothstep(0.18, 0.24, abs(y - 0.5));
     float dash = smoothstep(0.02, 0.05, fract(vTurn.x * uSegments - uTime * uSpin * 0.1));
     float run = 0.45 + 0.55 * pow(fract(vTurn.x * 4.0 - uTime * uSpin * 0.12), 3.0);
     color *= 1.0 - groove * 0.8;

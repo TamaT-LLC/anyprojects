@@ -42,7 +42,7 @@ ${ROUNDED}
 vec3 stateColor() { return mix(mix(uTint, uPassColor, uPass), uBlockColor, uBlock); }
 float hash(float n) { return fract(sin(n * 127.1 + uSeed * 31.7) * 43758.5453); }
 float bar(vec2 p, vec2 from, vec2 to, float r, float px) {
-  return smoothstep(px, -px, roundedBox(p - (from + to) * 0.5, (to - from) * 0.5, r));
+  return 1.0 - smoothstep(-px, px, roundedBox(p - (from + to) * 0.5, (to - from) * 0.5, r));
 }`;
 
 function chassis(uniforms) {
@@ -61,8 +61,8 @@ ${STUDIO}
 vec3 display(vec2 p, vec2 size, vec3 tone, float px) {
   vec3 color = vec3(0.016, 0.032, 0.062) + tone * (0.030 + 0.075 * uLit) * (1.3 - p.y / size.y);
   color = mix(color, vec3(0.030, 0.056, 0.098), step(p.y, 0.135));
-  color += tone * smoothstep(px, 0.0, abs(p.y - 0.135)) * 0.35;
-  color = mix(color, tone, smoothstep(px, -px, length(p - vec2(0.075, 0.068)) - 0.024));
+  color += tone * (1.0 - smoothstep(0.0, px, abs(p.y - 0.135))) * 0.35;
+  color = mix(color, tone, 1.0 - smoothstep(-px, px, length(p - vec2(0.075, 0.068)) - 0.024));
   color = mix(color, vec3(0.62, 0.72, 0.86), bar(p, vec2(0.135, 0.054), vec2(0.40, 0.082), 0.014, px) * 0.85);
   for (int i = 0; i < 5; i++) {
     float k = float(i);
@@ -82,7 +82,7 @@ vec3 display(vec2 p, vec2 size, vec3 tone, float px) {
   ink = mix(ink, uBlockColor, uBlock * broken);
   // 変更した行は地にも色を敷き、左端に印を付ける。
   float band = max(added, uBlock * broken) * step(0.02, shown);
-  color += ink * band * 0.13 * smoothstep(gap * 0.5, gap * 0.5 - px * 2.0, abs(y));
+  color += ink * band * 0.13 * (1.0 - smoothstep(gap * 0.5 - px * 2.0, gap * 0.5, abs(y)));
   color = mix(color, ink, band * step(p.x, 0.018));
   color = mix(color, vec3(0.20, 0.27, 0.39), bar(vec2(p.x, y), vec2(0.045, -0.008), vec2(0.078, 0.008), 0.006, px));
   float x = 0.13 + floor(hash(row) * 3.0) * 0.07;
@@ -109,26 +109,28 @@ void main() {
   vec3 mirror = studio(reflect(-v, n));
   vec3 color = mirror * vec3(0.44, 0.54, 0.68) * (0.6 + graze) + vec3(0.012, 0.022, 0.038);
   float power = 0.5 + 0.5 * uLit + 0.35 * max(uPass, uBlock);
+  // 隣の画素との差は、分岐の中では結果が決まらないため、面で分ける前に求める。
+  float px = max(fwidth(vLocal.x), 0.0001);
   if (vFacing.z > 0.9) {
-    float px = fwidth(vLocal.x);
     float inset = -roundedBox(vLocal.xy, uSize * 0.5, ${CORNER.toFixed(3)});
     vec2 size = uSize - ${(BEZEL * 2).toFixed(3)};
     vec2 p = vec2(vLocal.x + size.x * 0.5, size.y * 0.5 - vLocal.y);
     vec3 screen = display(p, size, tone, px);
     // 画面のガラスに、斜めの淡い映り込みを入れる。
-    float glare = smoothstep(0.0, 0.5, vLocal.x * 0.55 + vLocal.y) * smoothstep(0.62, 0.5, vLocal.x * 0.55 + vLocal.y);
+    float slant = vLocal.x * 0.55 + vLocal.y;
+    float glare = smoothstep(0.0, 0.5, slant) * (1.0 - smoothstep(0.5, 0.62, slant));
     screen += mirror * 0.22 + vec3(0.5, 0.7, 1.0) * glare * 0.022;
     color = mix(color, screen, smoothstep(${BEZEL.toFixed(3)} - px, ${BEZEL.toFixed(3)} + px, inset));
-    float seam = smoothstep(0.009 + px, 0.009, abs(inset - ${BEZEL.toFixed(3)}));
+    float seam = 1.0 - smoothstep(0.009, 0.009 + px, abs(inset - ${BEZEL.toFixed(3)}));
     color = mix(color, tone, seam * min(power, 1.0));
   } else if (abs(vFacing.x) > 0.9) {
     // 側面: 放熱の溝と、縦に走る導光。
-    float slot = smoothstep(0.30, 0.22, abs(fract(vLocal.y * 17.0) - 0.5)) * step(abs(vLocal.y), uSize.y * 0.34);
+    float slot = (1.0 - smoothstep(0.22, 0.30, abs(fract(vLocal.y * 17.0) - 0.5))) * step(abs(vLocal.y), uSize.y * 0.34);
     color *= 1.0 - slot * 0.75;
-    color += tone * smoothstep(0.016, 0.006, abs(vLocal.z - 0.045)) * step(abs(vLocal.y), uSize.y * 0.38) * power;
+    color += tone * (1.0 - smoothstep(0.006, 0.016, abs(vLocal.z - 0.045))) * step(abs(vLocal.y), uSize.y * 0.38) * power;
   } else if (vFacing.y > 0.9) {
     // 上面: 離れて見ても状態がわかる光の帯。
-    color += tone * smoothstep(0.034, 0.018, abs(vLocal.z)) * step(abs(vLocal.x), uSize.x * 0.32) * (power + 0.4);
+    color += tone * (1.0 - smoothstep(0.018, 0.034, abs(vLocal.z))) * step(abs(vLocal.x), uSize.x * 0.32) * (power + 0.4);
   } else {
     color = color * 1.5 + tone * 0.10 * power;
   }
@@ -162,13 +164,13 @@ varying float vFade;
 ${STATE}
 void main() {
   vec2 p = vec2(vUv.x, 1.0 - vUv.y) * uSheet;
-  float px = fwidth(p.x);
+  float px = max(fwidth(p.x), 0.0001);
   float d = -roundedBox(p - uSheet * 0.5, uSheet * 0.5, 0.035);
   vec3 tone = stateColor();
   float inside = smoothstep(-px, px, d);
-  float edge = smoothstep(0.004 + px, 0.004, abs(d - 0.005));
+  float edge = 1.0 - smoothstep(0.004, 0.004 + px, abs(d - 0.005));
   vec2 corner = min(p, uSheet - p);
-  float bracket = smoothstep(0.009 + px, 0.009, abs(d - 0.009)) * step(max(corner.x, corner.y), 0.12);
+  float bracket = (1.0 - smoothstep(0.009, 0.009 + px, abs(d - 0.009))) * step(max(corner.x, corner.y), 0.12);
   vec3 color = tone * (0.045 + 0.05 * uLit + edge * 0.34 + bracket * 0.8);
   color += tone * 0.03 * step(0.5, fract(p.y * 46.0));
   float rows = 5.0;

@@ -74,15 +74,15 @@ vec3 studio(vec3 r) {
   vec3 c = mix(vec3(0.010, 0.022, 0.046), vec3(0.034, 0.074, 0.140), r.y * 0.5 + 0.5);
   float key = dot(r, normalize(vec3(-0.50, 0.74, 0.45)));
   c += vec3(0.80, 0.93, 1.00) * (smoothstep(0.70, 0.97, key) * 0.7 + smoothstep(0.95, 0.985, key) * 1.2);
-  c += vec3(0.66, 0.70, 1.00) * smoothstep(0.080, 0.035, abs(r.x - 0.55)) * smoothstep(-0.45, 0.25, r.y);
-  c += vec3(0.40, 0.86, 1.00) * smoothstep(0.034, 0.010, abs(r.x + 0.78)) * smoothstep(-0.6, 0.1, r.y) * 0.8;
+  c += vec3(0.66, 0.70, 1.00) * (1.0 - smoothstep(0.035, 0.080, abs(r.x - 0.55))) * smoothstep(-0.45, 0.25, r.y);
+  c += vec3(0.40, 0.86, 1.00) * (1.0 - smoothstep(0.010, 0.034, abs(r.x + 0.78))) * smoothstep(-0.6, 0.1, r.y) * 0.8;
   c += vec3(0.16, 0.50, 0.78) * exp(-r.y * r.y * 90.0) * 0.4;
-  c += vec3(0.05, 0.24, 0.40) * smoothstep(-0.15, -0.95, r.y);
+  c += vec3(0.05, 0.24, 0.40) * (1.0 - smoothstep(-0.95, -0.15, r.y));
   return c;
 }`;
 
 // 円盤に描く目盛りと弧。px は半径方向と円周方向での 1 画素の幅で、細い線を画素の幅で薄める。
-// 角度は 1 周を 1 とする。
+// 角度は 1 周を 1 とする。中心では向きも幅も決まらないため、角度を 0 とし、幅に下限を付ける。
 export const DIAL = `
 const float TAU = 6.2831853;
 struct Polar { float r; float a; vec2 px; };
@@ -92,24 +92,24 @@ Polar polar(vec2 p) {
   vec2 u = dFdx(p);
   vec2 v = dFdy(p);
   vec2 px = vec2(length(vec2(dot(u, e), dot(v, e))), length(vec2(dot(u, vec2(-e.y, e.x)), dot(v, vec2(-e.y, e.x)))));
-  return Polar(r, fract(atan(p.y, p.x) / TAU), px);
+  return Polar(r, dot(p, p) > 0.0 ? fract(atan(p.y, p.x) / TAU) : 0.0, max(px, 0.0001));
 }
 float stroke(float d, float w, float px) {
   float wide = max(w, px * 0.6);
-  return smoothstep(wide + px * 0.6, wide - px * 0.6, abs(d)) * (w / wide);
+  return (1.0 - smoothstep(wide - px * 0.6, wide + px * 0.6, abs(d))) * (w / wide);
 }
 float hoop(Polar q, float at, float w) { return stroke(q.r - at, w, q.px.x); }
 float ticks(Polar q, float count, float from, float to, float w) {
   float gap = TAU * q.r / count;
   float line = stroke((abs(fract(q.a * count) - 0.5) - 0.5) * gap, w, q.px.y);
-  float band = smoothstep(from - q.px.x, from, q.r) * smoothstep(to + q.px.x, to, q.r);
+  float band = smoothstep(from - q.px.x, from, q.r) * (1.0 - smoothstep(to, to + q.px.x, q.r));
   // 1 画素より細かい目盛りは、ちらつかないよう平均の明るさにする。
   return band * mix(line, 2.0 * w / gap, smoothstep(0.25, 0.6, q.px.y / gap));
 }
 float arc(Polar q, float at, float w, float start, float size) {
   float s = fract(q.a - start);
   float soft = q.px.y / (TAU * q.r);
-  return stroke(q.r - at, w, q.px.x) * smoothstep(0.0, soft, s) * smoothstep(size, size - soft, s);
+  return stroke(q.r - at, w, q.px.x) * smoothstep(0.0, soft, s) * (1.0 - smoothstep(size - soft, size, s));
 }`;
 
 export const ROUNDED = `
@@ -150,11 +150,12 @@ void main() {
   vec3 n = normalize(vNormal);
   if (dot(n, v) < 0.0) n = -n;
   float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.0);
-  vec3 w = fwidth(vCorner);
-  vec3 e = smoothstep(w * 1.2, w * 0.2, vCorner);
+  // 四角形の対角線の成分は変化しないため、幅に下限を付ける。
+  vec3 w = max(fwidth(vCorner), 0.0001);
+  vec3 e = 1.0 - smoothstep(w * 0.2, w * 1.2, vCorner);
   float edge = max(max(e.x, e.y), e.z);
   // 根元の光が先端へ抜けるように見せ、面ごとの明暗と中を通る光で形を伝える。
-  float root = smoothstep(1.0, -0.1, vLocal.y);
+  float root = 1.0 - smoothstep(-0.1, 1.0, vLocal.y);
   float facet = clamp(dot(n, normalize(vec3(-0.55, 0.6, 0.58))), 0.0, 1.0);
   vec3 deep = uTint * uTint * uTint;
   vec3 through = vec3(
@@ -166,7 +167,7 @@ void main() {
   color += uTint * edge * (0.34 + uGlow * 0.26);
   float k = uDim * vFade;
   #ifdef MIRRORED
-  gl_FragColor = vec4(color * k * 0.30 * smoothstep(0.75, 0.0, vLocal.y), 0.0);
+  gl_FragColor = vec4(color * k * 0.30 * (1.0 - smoothstep(0.0, 0.75, vLocal.y)), 0.0);
   #else
   gl_FragColor = vec4(color * k, 0.86 * min(k * 1.4, 1.0));
   #endif
@@ -213,20 +214,22 @@ void main() {
   vec3 state = mix(mix(uTint, uPassColor, uPass), uBlockColor, uBlock);
   // 縁は面より早く判定の色に変え、面の模様を読めるまま止まったことを伝える。
   vec3 frame = mix(state, uBlockColor, min(uBlock * 8.0, 1.0));
+  // 隣の画素との差を使う計算は、分岐の中では結果が決まらないため、面で分ける前に済ませる。
+  vec2 p = vLocal.xz;
+  float d = -roundedBox(p, vec2(uHalf), uRadius);
+  float px = max(fwidth(d), 0.0001);
+  vec2 uv = vec2(p.x, -p.y) / uHalf * 0.5 + 0.5;
+  // 模様は上の面だけに描く。下の面にも描くと厚みの分だけずれて二重に見える。
+  vec3 mask = texture2D(uArt, uv).rgb * step(0.5, vFacing.y);
   if (abs(vFacing.y) < 0.5) {
     gl_FragColor = vec4(frame * min(0.34 + 0.5 * uLit + 0.3 * uPass + 0.3 * uBlock, 0.95) * k, 0.35 * min(k, 1.0));
     return;
   }
-  vec2 p = vLocal.xz;
-  float d = -roundedBox(p, vec2(uHalf), uRadius);
-  float px = fwidth(d);
-  float line = smoothstep(uHalf * 0.018 + px, uHalf * 0.018, d);
-  float falloff = smoothstep(uHalf * 0.5, 0.0, d);
-  vec2 uv = vec2(p.x, -p.y) / uHalf * 0.5 + 0.5;
-  // 模様は上の面だけに描く。下の面にも描くと厚みの分だけずれて二重に見える。
-  vec3 mask = texture2D(uArt, uv).rgb * step(0.5, vFacing.y);
+  float line = 1.0 - smoothstep(uHalf * 0.018, uHalf * 0.018 + px, d);
+  float falloff = 1.0 - smoothstep(0.0, uHalf * 0.5, d);
   float swept = smoothstep(0.0, 0.06, uScan - uv.x);
-  float beam = exp(-pow((uv.x - uScan) * 26.0, 2.0)) * step(0.001, uScan) * step(uScan, 1.0);
+  float off = (uv.x - uScan) * 26.0;
+  float beam = exp(-off * off) * step(0.001, uScan) * step(uScan, 1.0);
   vec3 color = frame * line * 0.7 + mix(state, frame, falloff) * falloff * (0.1 + 0.12 * uLit);
   color += state * (0.03 + 0.03 * uLit);
   color += mix(uTint, vec3(1.0), 0.3 * uLit) * mask.r * (0.36 + 0.5 * uLit);
@@ -236,9 +239,10 @@ void main() {
   color += state * (uPass * 0.08 + uBlock * 0.14);
   // 差分が触れた点から広がる波紋。
   float swell = length(p) / uHalf - uWave * 1.6;
-  float ripple = exp(-swell * swell * 700.0) + 0.35 * exp(-pow(swell + 0.16, 2.0) * 900.0);
+  float echo = swell + 0.16;
+  float ripple = exp(-swell * swell * 700.0) + 0.35 * exp(-echo * echo * 900.0);
   color += frame * ripple * step(0.001, uWave) * (1.0 - uWave) * 0.6;
-  float glare = pow(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 3.0);
+  float glare = pow(max(1.0 - abs(dot(normalize(vNormal), normalize(vView))), 0.0), 3.0);
   color += state * glare * 0.12;
   float body = 0.16 + 0.42 * uLit;
   vec3 ground = vec3(0.024, 0.05, 0.09);
@@ -330,9 +334,10 @@ void main() {
   float halo = exp(-s * 9.0) * (1.0 - s);
   float ends = smoothstep(0.0, uEnds.x, vPoint.x) * smoothstep(0.0, uEnds.y, 1.0 - vPoint.x);
   float x = mix(vPoint.x, 1.0 - vPoint.x, uBack);
-  float trail = smoothstep(uHead - uTail, uHead, x) * smoothstep(uHead + 0.012, uHead, x);
+  float trail = smoothstep(uHead - uTail, uHead, x) * (1.0 - smoothstep(uHead, uHead + 0.012, x));
   vec3 color = uColor * uBase * (core + halo * 0.16);
-  float head = exp(-pow((uHead - x) * 16.0, 2.0));
+  float off = (uHead - x) * 16.0;
+  float head = exp(-off * off);
   color += uPulseColor * uPulse * (trail * trail * (core * 1.5 + halo * 0.6) + head * halo * 0.75);
   gl_FragColor = vec4(color * ends * uDim * vFade, 0.0);
 }`,
@@ -387,7 +392,7 @@ varying float vFade;
 void main() {
   float r = length(vPoint);
   float g = exp(-r * r * 5.0) * 0.55 + exp(-r * r * 60.0) * 0.9;
-  gl_FragColor = vec4(uColor * g * smoothstep(1.0, 0.7, r) * uPower * uDim * vFade, 0.0);
+  gl_FragColor = vec4(uColor * g * (1.0 - smoothstep(0.7, 1.0, r)) * uPower * uDim * vFade, 0.0);
 }`,
       { uColor: { value: color }, uSize: { value: size }, uPower: { value: 1 } },
     ),

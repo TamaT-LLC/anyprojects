@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { posix, resolve } from "node:path";
 import test from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { bundlePath, bundleScene } from "./build-site.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -35,14 +37,14 @@ test("コミット済みのバンドルは site/src と three から作り直し
   assert.ok(committed === (await bundleScene()), "node tools/build-site.mjs で作り直してください");
 });
 
-async function loadStage() {
-  const code = await bundleScene("site/src/stage.js");
+async function load(file) {
+  const code = await bundleScene(`site/src/${file}`);
   return import(`data:text/javascript,${encodeURIComponent(code)}`);
 }
 
 /** 予約の番号が first から始まる環境で、描画の予約が常に 1 つまでであることを確かめる。 */
 async function keepsOneFrame(first) {
-  const { createLoop } = await loadStage();
+  const { createLoop } = await load("stage.js");
   const queue = new Map();
   globalThis.requestAnimationFrame = (callback) => {
     let id = first;
@@ -119,7 +121,7 @@ test("描画の予約は、描画の途中で頼まれても 1 つに保つ", ()
 test("描画の予約は、番号が 0 の環境でも 1 つに保つ", () => keepsOneFrame(0));
 
 test("描画が間に合わないときだけ画素を減らし、減らしても速くならなければ戻す", async () => {
-  const { createPacer } = await loadStage();
+  const { createPacer } = await load("stage.js");
   /** share 倍の画素を描くのにかかる時間を cost で決め、seconds 秒のあいだ描き続けた後の倍率を返す。 */
   const settle = (cost, seconds = 20) => {
     const pace = createPacer();
@@ -164,6 +166,101 @@ test("描画が間に合わないときだけ画素を減らし、減らして�
   for (let now = 2000; now < 60_000; now += 2000) assert.equal(pace(now, false), 1);
 });
 
+test("描画の間隔を測り続けても、使うメモリーは増えない", async () => {
+  const { createPacer } = await load("stage.js");
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc");
+  const used = () => {
+    collect();
+    const { heapUsed, arrayBuffers } = process.memoryUsage();
+    return heapUsed + arrayBuffers;
+  };
+  // 間に合っているとき、省電力で抑えられて倍率が元に戻ったとき、下限まで減らしたとき。
+  for (const cost of [() => 1000 / 60, () => 1000 / 30, (share) => 600 * share * share]) {
+    const pace = createPacer();
+    let now = 0;
+    const draw = (times) => {
+      for (let i = 0; i < times; i += 1) now += cost(pace(now));
+    };
+    draw(1000);
+    const before = used();
+    draw(1_000_000);
+    assert.ok(used() - before < 500_000);
+  }
+});
+
+test("光のにじみは GPU が描き込める形式に描き、どれにも描き込めなければ付けない", async () => {
+  const { createBloom } = await load("bloom.js");
+  // three の HalfFloatType と UnsignedByteType。
+  const half = 1016;
+  const byte = 1009;
+  /** 使える拡張と描き込める形式を決めてにじみを付け、描いた先の形式を順に返す。 */
+  const drawnTo = (extensions, writable) => {
+    const drawn = new Set();
+    let target = null;
+    const renderer = {
+      domElement: { width: 1440, height: 830 },
+      extensions: { has: (name) => extensions.includes(name) },
+      getContext: () => ({
+        FRAMEBUFFER_COMPLETE: true,
+        checkFramebufferStatus: () => writable.includes(target.texture.type),
+      }),
+      setRenderTarget(next) {
+        target = next;
+      },
+      render() {
+        drawn.add(target?.texture.type ?? "canvas");
+      },
+    };
+    createBloom(renderer).render();
+    return [...drawn];
+  };
+  for (const name of ["EXT_color_buffer_half_float", "EXT_color_buffer_float"]) {
+    assert.deepEqual(drawnTo([name], [half, byte]), [half, "canvas"]);
+    // 拡張があっても、実際には描き込めないことがある。
+    assert.deepEqual(drawnTo([name], [byte]), [byte, "canvas"]);
+  }
+  assert.deepEqual(drawnTo([], [half, byte]), [byte, "canvas"]);
+  assert.deepEqual(drawnTo([], []), []);
+});
+
+/** GLSL の関数呼び出しから引数を取り出す。かっこの中のカンマでは分けない。 */
+function callsOf(name, source) {
+  return [...source.matchAll(new RegExp(`\\b${name}\\(`, "g"))].map(({ index }) => {
+    const values = [""];
+    let depth = 0;
+    for (const letter of source.slice(index + name.length + 1)) {
+      if (letter === ")" && depth === 0) break;
+      if (letter === "(") depth += 1;
+      if (letter === ")") depth -= 1;
+      if (letter === "," && depth === 0) values.push("");
+      else values[values.length - 1] += letter;
+    }
+    return values.map((value) => value.trim());
+  });
+}
+
+test("シェーダーは、GLSL が結果を定めない引数を smoothstep と pow に渡さない", () => {
+  /** 変数をすべて 1 とみなした式の値。 */
+  const valueOf = (text) =>
+    runInNewContext(text.replace(/\$\{[^}]*\}/g, "1").replace(/[a-z_][\w.]*/gi, "1"));
+  let checked = 0;
+  for (const file of readdirSync(resolve(root, "site/src"))) {
+    const source = read(`src/${file}`);
+    for (const [low, high] of callsOf("smoothstep", source)) {
+      assert.ok(valueOf(low) < valueOf(high), `${file}: smoothstep(${low}, ${high}, …)`);
+      checked += 1;
+    }
+    for (const [base] of callsOf("pow", source)) {
+      assert.match(base, /^(?:(?:clamp|fract|max)\(|1\.0 - clamp\()/, `${file}: pow(${base}, …)`);
+      checked += 1;
+    }
+    // 画素の幅は 0 になりうるため、下限を付けて上下の境界を分ける。
+    assert.doesNotMatch(source, /(?<!max\()fwidth\(/, file);
+  }
+  assert.ok(checked > 0);
+});
+
 test("トップページは外部の資源を読み込まず、CSP が拒む書き方もしない", () => {
   for (const page of landings) {
     const html = read(page);
@@ -190,6 +287,9 @@ test("共有したときに出る画像があり、伝えている大きさと�
     assert.equal(meta.get("og:image:width"), String(image.readUInt32BE(16)), page);
     assert.equal(meta.get("og:image:height"), String(image.readUInt32BE(20)), page);
     assert.equal(meta.get("twitter:card"), "summary_large_image", page);
+    assert.equal(meta.get("twitter:image"), meta.get("og:image"), page);
+    assert.ok(meta.get("og:image:alt"), page);
+    assert.equal(meta.get("twitter:image:alt"), meta.get("og:image:alt"), page);
   }
 });
 

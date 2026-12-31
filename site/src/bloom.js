@@ -5,11 +5,14 @@ import {
   OrthographicCamera,
   PlaneGeometry,
   ShaderMaterial,
+  UnsignedByteType,
   Vector2,
   WebGLRenderTarget,
 } from "three";
 
 const SCALES = [4, 8, 16, 32, 64];
+/** HalfFloatType の描画先に描き込むための拡張。どちらかがあればよい。 */
+const WIDE = ["EXT_color_buffer_half_float", "EXT_color_buffer_float"];
 
 const pass = (fragmentShader, uniforms, options = {}) =>
   new ShaderMaterial({
@@ -34,9 +37,7 @@ ${fragmentShader}`,
   });
 
 export function createBloom(renderer) {
-  const targets = SCALES.map(
-    (_, i) => new WebGLRenderTarget(1, 1, { type: HalfFloatType, depthBuffer: i === 0 }),
-  );
+  let targets = [];
   const camera = new OrthographicCamera();
   const screen = new Mesh(new PlaneGeometry(2, 2));
   screen.frustumCulled = false;
@@ -73,15 +74,44 @@ void main() {
     renderer.render(screen, camera);
   }
 
+  function resize() {
+    const { width, height } = renderer.domElement;
+    for (const [i, target] of targets.entries()) {
+      target.setSize(Math.ceil(width / SCALES[i]), Math.ceil(height / SCALES[i]));
+    }
+  }
+
+  /** type の描画先に、GPU が実際に描き込めるかを確かめる。 */
+  function writable(type) {
+    if (type === HalfFloatType && !WIDE.some((name) => renderer.extensions.has(name))) return false;
+    const gl = renderer.getContext();
+    const target = new WebGLRenderTarget(1, 1, { type });
+    renderer.setRenderTarget(target);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    renderer.setRenderTarget(null);
+    target.dispose();
+    return complete;
+  }
+
+  /**
+   * 描画先を用意する。1 より明るい光を残せる形式を優先し、描き込めなければ 8 ビットの形式にする。
+   * どちらも使えなければ描画先を持たず、にじみを付けない。
+   */
+  function prepare() {
+    const type = [HalfFloatType, UnsignedByteType].find(writable);
+    targets = type
+      ? SCALES.map((_, i) => new WebGLRenderTarget(1, 1, { type, depthBuffer: i === 0 }))
+      : [];
+    resize();
+  }
+  prepare();
+
   return {
-    resize() {
-      const { width, height } = renderer.domElement;
-      for (const [i, target] of targets.entries()) {
-        target.setSize(Math.ceil(width / SCALES[i]), Math.ceil(height / SCALES[i]));
-      }
-    },
+    prepare,
+    resize,
     /** 直前に描いた画面の上に、にじみだけを足す。 */
     render(scene, view) {
+      if (targets.length === 0) return;
       renderer.setRenderTarget(targets[0]);
       renderer.render(scene, view);
       for (let i = 1; i < targets.length; i += 1) {
