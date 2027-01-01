@@ -19,7 +19,13 @@ import {
   type ProjectionOp,
   type ServerFrame,
 } from "./protocol.js";
-import { createSnapshotBroadcastCache, MAX_DELTA_REPLAY_BATCH } from "./subscriptions.js";
+import {
+  createSnapshotBroadcastCache,
+  groupProjection,
+  MAX_DELTA_REPLAY_BATCH,
+  scopedOps,
+  supervisorProject,
+} from "./subscriptions.js";
 import { flushMessageToClients, markMessageCompleted } from "./utf16-stream.js";
 
 const MAX_DELTA_HISTORY_PROJECTS = 12;
@@ -54,7 +60,7 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
     ) {
       continue;
     }
-    if (affected.has(client.projectId)) {
+    if (affected.has(client.projectId) || Object.keys(result.state.repoGroups ?? {}).length) {
       const liveThreads: string[] = [];
       for (const id of client.liveThreads) {
         const thread = result.state.threads[id];
@@ -84,6 +90,14 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
 export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCommandResult): void {
   // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
   if (
+    result.events.some(
+      (e) =>
+        e.eventType === "ProjectGroupAssigned" ||
+        e.eventType === "RepoGroupUpdated" ||
+        e.eventType === "RepoGroupCreated" ||
+        e.eventType === "ProjectClosed",
+    ) ||
+    (result.command.type === "CreateProject" && result.command.repoGroupId) ||
     result.command.type === "TrashPastArenas" ||
     result.command.type === "TrashArchivedWorkers" ||
     result.command.type === "ManageLibraryItem" ||
@@ -257,6 +271,47 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     opsByProject.set(defaultProjectId, []);
   }
 
+  const hasIntakeChange =
+    Object.keys(result.state.projectIntakeReceipts ?? {}).length > 0 &&
+    result.events.some((e) =>
+      [
+        "ProjectIntakeEnqueued",
+        "InboxBatchDelivered",
+        "TurnCompleted",
+        "TurnInterrupted",
+        "TurnFailed",
+        "MessageCompleted",
+        "DecisionUpserted",
+        "DecisionResolved",
+        "DecisionInvalidated",
+        "WorkRequestUpserted",
+      ].includes(e.eventType),
+    );
+  if (hasIntakeChange) {
+    const cards = groupProjection(result.state, false, "");
+    for (const [id, list] of opsByProject)
+      list.push({
+        op: "repoGroups.changed",
+        ...(id === "@global" ? groupProjection(result.state, false, id) : cards),
+      });
+    for (const client of gateway.subscribedClients) {
+      if (
+        opsByProject.has(client.projectId) ||
+        client.ws.readyState !== WebSocket.OPEN ||
+        !isClientStillAuthorized(gateway, client)
+      )
+        continue;
+      if (client.authContext?.mode === "remote" && client.authContext.scope === "supervisor")
+        continue;
+      gateway.hooks.sendFrame(client.ws, {
+        t: "threadSummaries",
+        summaries: [],
+        ...(client.projectId === "@global"
+          ? groupProjection(result.state, false, client.projectId)
+          : cards),
+      });
+    }
+  }
   const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
   const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
   let snapshotCache: SnapshotBroadcastCache | undefined;
@@ -348,7 +403,17 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
           };
           serializedDelta = JSON.stringify(deltaFrame);
         }
-        if (!sendSerializedFrame(gateway, client, serializedDelta)) {
+        const supervisor =
+          client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
+        const json = supervisor
+          ? JSON.stringify({
+              t: "delta",
+              prevSeq: projPrevSeq,
+              seq: projSeq,
+              ops: scopedOps(result.state, true, projId, projOps),
+            })
+          : serializedDelta;
+        if (!sendSerializedFrame(gateway, client, json)) {
           continue;
         }
         client.lastSentSeq = projSeq;
@@ -472,7 +537,20 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
       ...(projects.length ? { projects } : {}),
     } satisfies ServerFrame);
     for (const client of gateway.subscribedClients) {
-      if (client.ws.readyState === WebSocket.OPEN) sendSerializedFrame(gateway, client, serialized);
+      if (client.ws.readyState === WebSocket.OPEN) {
+        if (
+          projects.some((p) => p.repoGroupId) &&
+          client.authContext?.mode === "remote" &&
+          client.authContext.scope === "supervisor"
+        )
+          gateway.hooks.sendFrame(client.ws, {
+            t: "threadSummaries",
+            summaries,
+            projects: projects.map((p) => supervisorProject(result.state, p)),
+            ...groupProjection(result.state, true, client.projectId),
+          });
+        else sendSerializedFrame(gateway, client, serialized);
+      }
     }
   }
 }

@@ -1304,7 +1304,9 @@ export class UdsMcpServer {
     if (items.length === 0) {
       return [];
     }
-    return items.filter((i) => i.trustLevel === "trusted").map(buildInboxPointer);
+    return items
+      .filter((i) => i.kind !== "user_message" && i.trustLevel === "trusted")
+      .map(buildInboxPointer);
   }
 
   private async dispatchToolCall(

@@ -30,11 +30,13 @@ import {
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { AttachmentStore } from "../src/attachments.js";
 import { EventSink, MainDb } from "../src/db/index.js";
-import { THREAD_COLUMNS_SQL } from "../src/db/schema.js";
+import { Phase10MigrationError } from "../src/db/main-db/connection.js";
+import { REQUIRED_SCHEMA_COUNT_SQL, THREAD_COLUMNS_SQL } from "../src/db/schema.js";
 import { GitWorktreeService } from "../src/git/worktree.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import {
@@ -51,6 +53,7 @@ import {
 } from "../src/runtime/session-manager/turn-prompt.js";
 import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
+import { groupProjection, scopedOps } from "../src/ws/gateway/subscriptions.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const dirs: string[] = [];
@@ -1383,7 +1386,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(29);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(30);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }
@@ -1542,6 +1545,72 @@ describe("Chat から Coordinator への引き継ぎ", () => {
       },
     };
   }
+
+  it("RepoGroup の WS 受付で supervisor を拒否し、一文起票の再送結果を返す", async () => {
+    const createGroup = {
+      type: "CreateRepoGroup",
+      projectId: "@global",
+      repoGroupId: "g",
+      name: "案件",
+    };
+    const cmd = {
+      type: "CreateProject",
+      repoGroupId: "g",
+      expectedGroupVersion: 1,
+      initialIntake: { dispatchId: "once", text: "実装を調査する" },
+    };
+    const limited = setup("supervisor");
+    try {
+      for (const payload of [
+        createGroup,
+        cmd,
+        {
+          type: "ManageLibraryItem",
+          projectId: "@global",
+          target: { kind: "repo_group", repoGroupId: "g" },
+          action: { kind: "archive" },
+          expectedVersion: 0,
+        },
+      ]) {
+        expect(await limited.request(payload)).toMatchObject({
+          t: "command.error",
+          code: "REMOTE_SCOPE_FORBIDDEN",
+        });
+      }
+      expect(limited.queue.getState().repoGroups).toEqual({});
+    } finally {
+      await limited.close();
+    }
+    const local = setup();
+    try {
+      expect(await local.request(createGroup)).toMatchObject({ t: "command.ack", ok: true });
+      const ack = await local.request(cmd, "create");
+      expect(ack).toMatchObject({
+        t: "command.ack",
+        deliveries: [
+          {
+            projectId: expect.any(String),
+            coordinatorThreadId: expect.any(String),
+            intakeId: expect.any(String),
+          },
+        ],
+      });
+      expect(await local.request(cmd, "create")).toEqual(ack);
+      expect(
+        await local.request(
+          { ...cmd, initialIntake: { ...cmd.initialIntake, text: "変更" } },
+          "create",
+        ),
+      ).toMatchObject({
+        t: "command.error",
+        code: "INVALID_STATE",
+        details: { reason: "DISPATCH_ID_CONFLICT" },
+      });
+      expect(Object.keys(local.queue.getState().projects)).toHaveLength(1);
+    } finally {
+      await local.close();
+    }
+  });
 
   it("所属後の発話と相対ファイル名だけを送り、同じ ID の再送でターンを重複させない", async () => {
     const { db, dir, send, cancel, request, queue, handler, close } = setup("full");
@@ -1829,5 +1898,781 @@ describe("Chat から Coordinator への引き継ぎ", () => {
     expect(text).toContain("Assistant: 最後の応答");
     expect(text?.length).toBeLessThan(20500);
     expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+});
+
+describe("RepoGroup の保存と配送", () => {
+  const group = {
+    type: "CreateRepoGroup",
+    projectId: "@global",
+    repoGroupId: "g",
+    name: "案件",
+    maxConcurrentWorkers: 1,
+  } as const;
+  const child = {
+    type: "CreateProject",
+    repoGroupId: "g",
+    expectedGroupVersion: 1,
+    projectId: "a",
+    primaryThreadId: "main",
+    name: "A",
+  } as const;
+  const intake = (dispatchId: string, text: string) =>
+    ({
+      type: "EnqueueProjectIntake",
+      projectId: "@global",
+      repoGroupId: "g",
+      dispatchId,
+      targets: [{ projectId: "a", text }],
+    }) as const;
+  it("一文での起票を再起動後に再送しても ID と複製済みの設定を保つ", async () => {
+    const h = open();
+    await h.send({
+      ...group,
+      worktreeSetupScript: "echo test",
+      repositories: [
+        {
+          id: "r",
+          kind: "git",
+          rootPath: "/src",
+          defaultBaseBranch: "main",
+          isPrimary: true,
+          verificationSpec: {
+            commands: [{ id: "test", label: "test", executable: "pnpm", args: ["test"] }],
+            surfaceGlobs: ["**"],
+            testGlobs: ["*.test.ts"],
+          },
+        },
+      ],
+    });
+    const cmd = {
+      type: "CreateProject",
+      repoGroupId: "g",
+      expectedGroupVersion: 1,
+      initialIntake: { dispatchId: "once", text: "\n  調査する\n詳細" },
+    } as const;
+    const first = await h.send(cmd);
+    const receipt = first.state.groupDispatchReceipts.once;
+    const dst = receipt?.deliveries[0];
+    if (!dst) throw new Error("配送先なし");
+    expect(first.state.projects[dst.projectId]).toMatchObject({
+      repoGroupId: "g",
+      name: "調査する",
+      worktreeSetupScript: "echo test",
+    });
+    const copy = Object.values(first.state.repositories)[0];
+    expect(copy?.groupRepoId).toBe("r");
+    expect(first.state.verificationSpecs[copy?.id ?? ""]?.specHash).toHaveLength(64);
+    h.db.close();
+    const restart = open(h.dir);
+    const again = await restart.send(cmd);
+    expect(again.events).toHaveLength(0);
+    expect(again.state.groupDispatchReceipts.once).toEqual(receipt);
+    expect(again.state.repositories[copy?.id ?? ""]?.groupRepoId).toBe("r");
+    for (const table of ["projects", "threads", "project_intakes", "coordinator_inbox"])
+      expect(restart.db.writer.prepare(`SELECT COUNT(*) n FROM ${table}`).get()).toEqual({ n: 1 });
+    await expect(
+      restart.send({ ...cmd, initialIntake: { dispatchId: "once", text: "変更" } }),
+    ).rejects.toMatchObject({ details: { reason: "DISPATCH_ID_CONFLICT" } });
+  });
+  it("所属は明示的に変更し、設定は CAS で同時に更新する", async () => {
+    const h = open();
+    await h.send(create);
+    expect(h.db.writer.prepare("SELECT repo_group_id FROM projects").get()).toEqual({
+      repo_group_id: null,
+    });
+    await h.send({ ...group, type: "CreateRepoGroupFromProject", projectId: "a" });
+    const settings = {
+      type: "UpdateProjectSettings",
+      projectId: "a",
+      worktreeCopyPaths: ["a.txt"],
+      alsoUpdateGroupDefault: true,
+      expectedGroupVersion: 1,
+    } as const;
+    await h.send(settings);
+    await expect(h.send(settings)).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    expect(h.db.readOrchestratorState().repoGroups.g?.worktreeCopyPaths).toEqual(["a.txt"]);
+    await h.send({ type: "AssignProjectRepoGroup", projectId: "a", repoGroupId: null });
+    expect(h.db.readOrchestratorState().projects.a?.repoGroupId).toBeFalsy();
+  });
+  it("宛先順は無視し、宛先増減・経路変更・重複・単体の上限超過を一括拒否する", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.send({ ...child, projectId: "b", primaryThreadId: "second" });
+    const a = intake("one", "本文");
+    const both = { ...a, targets: [...a.targets, { projectId: "b", text: "別の本文" }] };
+    await h.send(a);
+    await expect(h.send(both)).rejects.toMatchObject({
+      details: { reason: "DISPATCH_ID_CONFLICT" },
+    });
+    await h.send({ ...both, dispatchId: "two" });
+    expect(
+      (await h.send({ ...both, dispatchId: "two", targets: [...both.targets].reverse() })).events,
+    ).toHaveLength(0);
+    await expect(h.send({ ...a, dispatchId: "two" })).rejects.toMatchObject({
+      details: { reason: "DISPATCH_ID_CONFLICT" },
+    });
+    await expect(h.send({ ...a, targets: [...a.targets, ...a.targets] })).rejects.toMatchObject({
+      details: { reason: "DUPLICATE_INTAKE_TARGET" },
+    });
+    await expect(
+      h.send({
+        type: a.type,
+        projectId: a.projectId,
+        dispatchId: a.dispatchId,
+        targets: a.targets,
+      }),
+    ).rejects.toMatchObject({ details: { reason: "DISPATCH_ID_CONFLICT" } });
+    await expect(h.send(intake("big", "🙂".repeat(16385)))).rejects.toThrow();
+    expect(Object.keys(h.queue.getState().projectIntakeReceipts)).toHaveLength(3);
+  });
+  it("自律処理を中断せず、同じ時刻の全文を FIFO で 2 回に分けて配達する", async () => {
+    const h = open(undefined, () => 1000);
+    await h.send(group);
+    await h.send(child);
+    const scheduler = new InboxScheduler({ mainDb: h.db, commandQueue: h.queue });
+    try {
+      const ids = { projectId: "a", threadId: "main", turnId: "auto" };
+      await h.queue.enqueue({
+        source: "runtime",
+        command: {
+          ...ids,
+          type: "SendPrompt",
+          text: "通知",
+          triggerKind: "inbox",
+          userMessageId: "msg",
+          trustLevel: "trusted",
+        },
+      });
+      const first = "一".repeat(20000);
+      const second = "二".repeat(18000);
+      expect(
+        (await h.send(intake("one", first))).events.filter(
+          (e) => e.eventType === "AutonomousLoopResumed",
+        ),
+      ).toHaveLength(1);
+      await h.send(intake("two", second));
+      expect(h.queue.getActiveTurnForThread("main")?.id).toBe("auto");
+      expect(scheduler.getPendingNotificationPointers("main")).toEqual([]);
+      expect(scheduler.getInboxLinesForTurn("main", "auto")).toEqual([]);
+      for (const [index, text] of [first, second].entries()) {
+        const turnId = h.queue.getActiveTurnForThread("main")?.id ?? "";
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...ids, turnId, engineSessionId: null },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "StartTurnStreaming", ...ids, turnId },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "CompleteTurn", ...ids, turnId },
+        });
+        await vi.waitFor(() =>
+          expect(h.queue.getActiveTurnForThread("main")?.triggerKind).toBe("user"),
+        );
+        const next = h.queue.getActiveTurnForThread("main")?.id ?? "";
+        expect(scheduler.getInboxLinesForTurn("main", next)).toEqual([]);
+        expect(
+          Object.values(h.db.readOrchestratorState().messages).find((m) => m.turnId === next)?.text,
+        ).toBe(text);
+        expect(
+          Object.values(h.db.readOrchestratorState().projectIntakeReceipts).filter(
+            (i) => i.deliveredTurnId,
+          ),
+        ).toHaveLength(index + 1);
+      }
+    } finally {
+      scheduler.close();
+    }
+  });
+  it("本文の確定に失敗したターンを一括撤回し、再試行で区切りを含む上限ぴったりの入力を保存する", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    const first = "😀".repeat(16382);
+    await h.send(intake("first", first));
+    await h.send(intake("second", "完了"));
+    const deliver = () =>
+      h.queue.enqueue({
+        source: "runtime",
+        command: { type: "StartIntakeTurn", projectId: "a", threadId: "main" },
+      });
+    h.db.writer.exec(
+      "CREATE TRIGGER reject_delivery BEFORE UPDATE OF delivered_turn_id ON project_intakes BEGIN SELECT RAISE(ABORT,'delivery failed'); END",
+    );
+    await expect(deliver()).rejects.toThrow("delivery failed");
+    h.db.writer.exec("DROP TRIGGER reject_delivery");
+    for (const state of [h.queue.getState(), h.db.readOrchestratorState()]) {
+      expect(Object.keys(state.turns)).toHaveLength(0);
+      expect(Object.keys(state.messages)).toHaveLength(0);
+      expect(Object.values(state.inboxItems).map((i) => i.status)).toEqual(["pending", "pending"]);
+    }
+    const result = await deliver();
+    expect(Object.values(result.state.messages).map((m) => m.text)).toEqual([`${first}\n\n完了`]);
+    expect(
+      Object.values(groupProjection(result.state, false, "a").projectIntakes ?? {}).map(
+        (c) => c.status,
+      ),
+    ).toEqual(["running", "running"]);
+    await h.cancel("a", "main");
+    expect(
+      Object.values(
+        groupProjection(h.db.readOrchestratorState(), false, "a").projectIntakes ?? {},
+      ).map((c) => c.status),
+    ).toEqual(["interrupted", "interrupted"]);
+  });
+  it("承認したフォルダだけに共有書き込みを付け、既存 Project の設定は親の更新後も保つ", async () => {
+    const h = open();
+    await h.send({
+      ...group,
+      permissionMode: "auto_worktree",
+      repositories: ["r", "other"].map((id) => ({
+        id,
+        kind: "folder" as const,
+        rootPath: `/src/${id}`,
+        defaultBaseBranch: "",
+        isPrimary: id === "r",
+        sharedWrite: true,
+      })),
+    });
+    await h.send({ ...child, permissionMode: "auto_trusted", sharedWriteGroupRepoIds: ["r"] });
+    await h.send({
+      type: "UpdateRepoGroup",
+      projectId: "@global",
+      repoGroupId: "g",
+      expectedVersion: 1,
+      permissionMode: "standard",
+      repositories: [],
+    });
+    const state = h.db.readOrchestratorState();
+    expect(state.projects.a?.permissionMode).toBe("auto_worktree");
+    expect(state.repoGroups.g?.permissionMode).toBe("standard");
+    const copies = Object.values(state.repositories);
+    expect(copies).toHaveLength(2);
+    expect(copies.filter((r) => r.sharedWrite).map((r) => r.rootPath)).toEqual(["/src/r"]);
+    expect(copies.every((r) => !r.groupRepoId)).toBe(true);
+    await expect(
+      h.send({ ...child, projectId: "b", primaryThreadId: "other" }),
+    ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+  });
+  it("未配達のみ再開し中断後は再送しない", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.send(intake("first", "未配達"));
+    h.db.close();
+    const r = open(h.dir);
+    const scheduler = new InboxScheduler({ mainDb: r.db, commandQueue: r.queue });
+    try {
+      scheduler.resumePendingIntakeInboxes();
+      await vi.waitFor(() => expect(r.queue.getActiveTurnForThread("main")).toBeDefined());
+      await r.cancel("a", "main");
+      scheduler.resumePendingIntakeInboxes();
+      await scheduler.flushInboxNow("a", "main");
+      expect(Object.values(r.db.readOrchestratorState().turns).map((t) => t.status)).toEqual([
+        "interrupted",
+      ]);
+    } finally {
+      scheduler.close();
+    }
+  });
+  it("完了時に明示した Subscription 停止と昇格を一括確定する", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateSubscription",
+        projectId: "a",
+        subscriptionId: "s",
+        name: "監視",
+        enabled: true,
+        config: { source: "github_pr", repo: "acme/app", events: ["opened"] },
+      },
+    });
+    const close = {
+      type: "CloseProject",
+      projectId: "a",
+      promotion: {
+        expectedDocVersion: 1,
+        sections: [{ sectionId: "rule", heading: "規約", body: "固定" }],
+      },
+    } as const;
+    await expect(h.send(close)).rejects.toMatchObject({
+      details: { blockers: { subscriptions: 1 } },
+    });
+    await expect(
+      h.send({
+        ...close,
+        disableSubscriptionIds: ["s"],
+        promotion: { ...close.promotion, expectedDocVersion: 2 },
+      }),
+    ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    expect(h.db.readOrchestratorState().subscriptions.s?.enabled).toBe(true);
+    await h.send({ ...close, disableSubscriptionIds: ["s"] });
+    const state = h.db.readOrchestratorState();
+    expect(state.subscriptions.s?.enabled).toBe(false);
+    expect(state.projects.a?.library?.status).toBe("archived");
+    expect(state.repoGroupContextDocs["g:architecture"]?.sections).toEqual(
+      close.promotion.sections,
+    );
+    await expect(h.send(intake("late", "遅延"))).rejects.toThrow();
+  });
+});
+
+describe("RepoGroup v30 移行", () => {
+  function schema(db: MainDb) {
+    const w = db.writer;
+    expect(w.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 123 });
+    expect(w.pragma("user_version", { simple: true })).toBe(30);
+    expect(w.pragma("foreign_key_check")).toEqual([]);
+    return [
+      w.pragma("table_info(project_intakes)"),
+      w.pragma("foreign_key_list(project_intakes)"),
+      w
+        .prepare(
+          "SELECT name,sql FROM sqlite_master WHERE tbl_name='project_intakes' AND type IN ('index','trigger') ORDER BY name",
+        )
+        .all(),
+    ];
+  }
+  const removeGroups = `DROP INDEX idx_projects_group; DROP INDEX idx_project_repositories_group_repo;
+ ALTER TABLE projects DROP COLUMN repo_group_id;
+ ALTER TABLE project_repositories DROP COLUMN group_repo_id;
+ DROP TABLE repo_group_context_entries;DROP TABLE repo_group_context_docs;
+ DROP TABLE repo_group_repositories;DROP TABLE repo_groups;
+ PRAGMA user_version=29;`;
+  it.each(["v29", "06"])(
+    "%s の既存行を保持し新規 DB と同じ列、索引、外部キー、トリガーに収束する",
+    async (version) => {
+      const h = open();
+      await h.send(create);
+      const original = schema(h.db);
+      const old = h.db.writer;
+      const root = old.prepare("SELECT rootpage FROM sqlite_master WHERE name='projects'").get();
+      old.exec(removeGroups);
+      if (version === "v29")
+        old.exec(
+          "DROP TABLE project_intakes; DROP INDEX idx_projects_active_alias;ALTER TABLE projects DROP COLUMN alias",
+        );
+      else
+        old.exec(
+          "DROP TRIGGER project_intakes_require_id_insert; DROP TRIGGER project_intakes_require_id_update; DROP INDEX idx_project_intakes_fifo; ALTER TABLE project_intakes DROP COLUMN origin_message_id;ALTER TABLE project_intakes DROP COLUMN origin_kind",
+        );
+      h.db.close();
+      const next = open(h.dir);
+      expect(schema(next.db)).toEqual(original);
+      expect(
+        next.db.writer.prepare("SELECT rootpage FROM sqlite_master WHERE name='projects'").get(),
+      ).toEqual(root);
+      expect(next.db.writer.prepare("SELECT id,repo_group_id FROM projects").get()).toEqual({
+        id: "a",
+        repo_group_id: null,
+      });
+      const insert = next.db.writer.prepare(
+        "INSERT INTO project_intakes(id,dispatch_id,project_id,coordinator_thread_id,wire_body_sha256,body_text,created_at) VALUES(?,'d','a','main','hash','text',1)",
+      );
+      expect(() => insert.run(null)).toThrow("MISSING_INTAKE_ID");
+      insert.run("i");
+      expect(() => next.db.writer.exec("UPDATE project_intakes SET id=NULL")).toThrow(
+        "MISSING_INTAKE_ID",
+      );
+      next.db.close();
+      expect(schema(open(h.dir).db)).toEqual(original);
+    },
+  );
+  it.each(["@global", "NULL"])("不正な既存 ID %s は DDL 実行前に拒否する", async (value) => {
+    const h = open();
+    await h.send(create);
+    const w = h.db.writer;
+    w.exec(removeGroups);
+    if (value === "@global") {
+      w.exec("PRAGMA foreign_keys=OFF; UPDATE projects SET id='@global',library_status='trashed'");
+    } else
+      w.exec(
+        "DROP TRIGGER project_intakes_require_id_insert; INSERT INTO project_intakes(dispatch_id,project_id,coordinator_thread_id,wire_body_sha256,body_text,created_at) VALUES('d','a','main','hash','text',1)",
+      );
+    h.db.close();
+    const path = join(h.dir, "main.db");
+    expect(() => new MainDb(path)).toThrow(Phase10MigrationError);
+    const db = new Database(path, { readonly: true });
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(29);
+      expect(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE name='repo_groups'").get(),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+});
+describe("RepoGroup の直列化と権限", () => {
+  const group = {
+    type: "CreateRepoGroup",
+    projectId: "@global",
+    repoGroupId: "g",
+    name: "案件",
+    maxConcurrentWorkers: 1,
+  } as const;
+  const intake = {
+    type: "EnqueueProjectIntake",
+    projectId: "@global",
+    repoGroupId: "g",
+    dispatchId: "dispatch",
+    targets: [{ projectId: "a", text: "配送" }],
+  } as const;
+  async function setup() {
+    const h = open();
+    await h.send({
+      ...group,
+      repositories: [
+        {
+          id: "repo",
+          kind: "git",
+          rootPath: "/src",
+          defaultBaseBranch: "main",
+          checkoutIdentity: "same",
+          isPrimary: true,
+        },
+      ],
+    });
+    for (const id of ["a", "b"])
+      await h.send({
+        ...create,
+        projectId: id,
+        primaryThreadId: `${id}-main`,
+        repoGroupId: "g",
+        expectedGroupVersion: 1,
+      });
+    return h;
+  }
+  it("supervisor には使用中の最小メタデータだけを返す", async () => {
+    const h = await setup();
+    for (const type of [
+      "ManageLibraryItem",
+      "CreateRepoGroup",
+      "CreateRepoGroupFromProject",
+      "UpdateRepoGroup",
+      "AssignProjectRepoGroup",
+      "EnqueueProjectIntake",
+      "CloseProject",
+    ] as const) {
+      expect(isCommandAllowedForRemoteScope(type, "supervisor")).toBe(false);
+      expect(isCommandAllowedForRemoteScope(type, "full")).toBe(true);
+    }
+    for (const id of ["@global", "@chats"])
+      await expect(h.send({ ...create, projectId: id })).rejects.toMatchObject({
+        code: "INVALID_STATE",
+      });
+    await h.send({ ...group, repoGroupId: "empty" });
+    await h.send(intake);
+    const s = h.queue.getState();
+    const visible = { repoGroups: { g: { id: "g", name: "案件" } } };
+    expect(groupProjection(s, true, "a")).toEqual(visible);
+    const full = groupProjection(s, false, "a");
+    expect(Object.values(full.projectIntakes ?? {})[0]?.status).toBe("pending");
+    expect(scopedOps(s, true, "a", [{ op: "repoGroups.changed", ...full }])).toEqual([
+      { op: "repoGroups.changed", ...visible },
+    ]);
+    await h.send({
+      type: "ManageLibraryItem",
+      projectId: "@global",
+      target: { kind: "repo_group", repoGroupId: "g" },
+      action: { kind: "archive" },
+      expectedVersion: 0,
+    });
+    expect(groupProjection(h.queue.getState(), true, "a")).toEqual({ repoGroups: {} });
+  });
+  it("CancelTurn から送信までの予約区間に配送が割り込まない", async () => {
+    const h = await setup();
+    const ids = { projectId: "a", threadId: "a-main" };
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...ids,
+        turnId: "auto",
+        triggerKind: "inbox",
+        trustLevel: "trusted",
+        userMessageId: "first",
+        text: "自律",
+      },
+    });
+    const scheduler = new InboxScheduler({
+      mainDb: h.db,
+      commandQueue: h.queue,
+      waitForTurnSettled: async () => {
+        expect(await scheduler.flushInboxNow("a", "a-main")).toBeNull();
+        expect(h.queue.getActiveTurnForThread("a-main")).toBeUndefined();
+      },
+    });
+    try {
+      await h.send(intake);
+      await scheduler.handleCoordinatorUserPrompt("local", {
+        type: "SendPrompt",
+        ...ids,
+        userMessageId: "second",
+        turnId: "direct",
+        text: "直接",
+      });
+      expect(h.queue.getActiveTurnForThread("a-main")?.id).toBe("direct");
+      expect(h.queue.getPendingInboxItemsForThread("a-main").map((i) => i.kind)).toEqual([
+        "user_message",
+      ]);
+      await h.cancel("a", "a-main");
+      await vi.waitFor(() => expect(h.queue.getActiveTurnForThread("a-main")).toBeDefined());
+      expect(h.queue.getPendingInboxItemsForThread("a-main")).toHaveLength(0);
+    } finally {
+      scheduler.close();
+    }
+  });
+  it("クローズと配送を直列化し、先に届いた未配達の指示を保護する", async () => {
+    const h = await setup();
+    const results = await Promise.allSettled([
+      h.send(intake),
+      h.send({ type: "CloseProject", projectId: "a" }),
+    ]);
+    expect(results[1]).toMatchObject({
+      status: "rejected",
+      reason: { details: { blockers: { intakes: 1 } } },
+    });
+    await expect(
+      h.send({ type: "AssignProjectRepoGroup", projectId: "a", repoGroupId: null }),
+    ).rejects.toThrow();
+    await h.send({ type: "CloseProject", projectId: "b" });
+    expect(h.queue.getState().projects.a?.library?.status ?? "active").toBe("active");
+  });
+  it("兄弟 Project の Worker は予約枠を共有し、同一ファイルの変更だけを双方の Decision にする", async () => {
+    const h = await setup();
+    const q = h.queue;
+    q.setCheckpointReader(async (_root, _base, ref) =>
+      ref === "ref-a" ? ["./src/file.ts", "unique.ts"] : ["src/file.ts"],
+    );
+    for (const projectId of ["a", "b"]) {
+      const threadId = `${projectId}-worker`;
+      const repoId = Object.values(q.getState().repositories).find(
+        (r) => r.projectId === projectId,
+      )?.id;
+      if (!repoId) throw new Error("接続先なし");
+      await h.send({
+        type: "CreateThread",
+        projectId,
+        threadId,
+        title: threadId,
+        role: "worker",
+        repoId,
+      });
+      await q.enqueue({
+        source: "runtime",
+        command: {
+          type: "RecordWorktreeCreated",
+          projectId,
+          worktree: {
+            threadId,
+            repoId,
+            worktreePath: `/tmp/${threadId}`,
+            branchName: threadId,
+            baseBranch: "main",
+            baseCommit: "base",
+          },
+        },
+      });
+    }
+    const prompt = (id: string) =>
+      ({
+        type: "SendPrompt",
+        projectId: id,
+        threadId: `${id}-worker`,
+        turnId: `turn-${id}`,
+        userMessageId: `msg-${id}`,
+        text: "変更",
+      }) as const;
+    await h.send(prompt("a"));
+    await expect(h.send(prompt("b"))).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    for (const id of ["a", "b"]) {
+      const { projectId, threadId, turnId } = prompt(id);
+      if (id === "b") await h.send(prompt(id));
+      const ids = { projectId, threadId, turnId };
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+      });
+      await q.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", ...ids, endCheckpointRef: `ref-${id}` },
+      });
+    }
+    const state = h.db.readOrchestratorState();
+    const decisions = Object.values(state.decisions).filter(
+      (d) => d.reason === "group_checkpoint_conflict",
+    );
+    expect(decisions.map((d) => d.projectId).sort()).toEqual(["a", "b"]);
+    expect(decisions[0]?.evidence?.summary).toContain("src/file.ts");
+    expect(decisions[0]?.evidence?.summary).not.toContain("unique.ts");
+    expect(Object.keys(state.checkpointPaths)).toHaveLength(2);
+    const d = decisions.find((item) => item.projectId === "a");
+    const repoId = state.worktrees["a-worker"]?.repoId;
+    if (!d || !repoId) throw new Error("競合の証拠がありません");
+    await h.send({
+      type: "UpdateRepositoryVerificationSpec",
+      projectId: "a",
+      repoId,
+      commands: [{ id: "tests", label: "tests", executable: "pnpm", args: ["test"] }],
+      surfaceGlobs: ["**"],
+      testGlobs: ["*.test.ts"],
+    });
+    const reviewed = await h.send({
+      type: "ResolveDecision",
+      projectId: "a",
+      decisionId: d.id,
+      optionId: "reviewed",
+    });
+    expect(
+      reviewed.events.some(
+        (e) => e.eventType === "VerificationQueued" && e.payload.run.threadId === "a-worker",
+      ),
+    ).toBe(true);
+    expect(
+      Object.values(reviewed.state.decisions).some(
+        (item) =>
+          item.projectId === "b" &&
+          item.reason === "group_checkpoint_conflict" &&
+          item.status === "pending",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("RepoGroup の並行受理", () => {
+  it("MCP 予約はグループ全体で上限に達したときに待機し、失敗で枠が空く", async () => {
+    const h = open();
+    await h.send({
+      type: "CreateRepoGroup",
+      projectId: "@global",
+      name: "group",
+      repoGroupId: "g",
+      maxConcurrentWorkers: 1,
+    });
+    for (const id of ["a", "b"]) {
+      await h.send({
+        ...create,
+        projectId: id,
+        primaryThreadId: `coord-${id}`,
+        repoGroupId: "g",
+        expectedGroupVersion: 1,
+      });
+      await h.send({
+        type: "SendPrompt",
+        projectId: id,
+        threadId: `coord-${id}`,
+        turnId: `ct-${id}`,
+        userMessageId: `cm-${id}`,
+        text: "タスク",
+      });
+      await h.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "SpawnWorkerFromMcp",
+          projectId: id,
+          coordinatorThreadId: `coord-${id}`,
+          coordinatorTurnId: `ct-${id}`,
+          callerRole: "coordinator",
+          trustLevel: "trusted",
+          workerThreadId: `w-${id}`,
+          taskId: `t-${id}`,
+          initialTurnId: `t0-${id}`,
+          initialUserMessageId: `m-${id}`,
+          taskTitle: "作業",
+          prompt: "実装",
+          promptHash: id,
+          newWorkRequestTitle: "依頼",
+        },
+      });
+    }
+    expect(h.queue.getState().threads["w-a"]?.status).toBe("running");
+    expect(h.queue.getState().threads["w-b"]?.status).toBe("queued");
+    const promote = {
+      type: "SendPrompt",
+      projectId: "b",
+      threadId: "w-b",
+      turnId: "wb",
+      userMessageId: "mb",
+      text: "開始",
+      promoteQueued: true,
+      promoteTaskId: "t-b",
+    } as const;
+    await expect(h.queue.enqueue({ source: "runtime", command: promote })).rejects.toMatchObject({
+      code: "THREAD_BUSY",
+    });
+    await h.cancel("a", "w-a");
+    await h.queue.enqueue({ source: "runtime", command: promote });
+    expect(h.queue.getActiveTurnForThread("w-b")?.id).toBe("wb");
+  });
+  it("過去の untrusted は維持し、通常通知、既知の alias、遅延停止を分離する", async () => {
+    const h = open();
+    await h.send(create);
+    await h.send({ type: "UpdateProjectSettings", projectId: "a", maxAutonomousTurns: 1 });
+    const ids = { projectId: "a", threadId: "main" };
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "SendPrompt",
+        ...ids,
+        triggerKind: "inbox",
+        trustLevel: "untrusted",
+        turnId: "old",
+        userMessageId: "external",
+        text: "外部",
+      },
+    });
+    await h.cancel("a", "main");
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "EnqueueInboxItem",
+        ...ids,
+        itemId: "secret",
+        kind: "worker_question",
+        refId: "worker",
+        refRev: 1,
+        wakes: true,
+        trustLevel: "untrusted",
+        summary: "外部本文",
+      },
+    });
+    const dispatch = (text: string) =>
+      h.send({
+        type: "EnqueueProjectIntake",
+        projectId: "@global",
+        dispatchId: "global-1",
+        targets: [{ projectId: "a", text }],
+      });
+    await expect(dispatch("＠allに通知")).rejects.toMatchObject({
+      details: { reason: "AMBIGUOUS_ALIAS_HEADER" },
+    });
+    await dispatch("宛先は \\@all、正規表現は \\@list");
+    const paused = await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "PauseAutonomousLoop", ...ids, consecutiveTurns: 1, reason: "古い上限" },
+    });
+    expect(paused.events).toHaveLength(0);
+    const scheduler = new InboxScheduler({ mainDb: h.db, commandQueue: h.queue });
+    try {
+      await scheduler.flushInboxNow("a", "main");
+      const active = h.queue.getActiveTurnForThread("main");
+      expect(active?.trustLevel).toBe("untrusted");
+      expect(
+        Object.values(h.queue.getState().messages).find((m) => m.turnId === active?.id)?.text,
+      ).toBe("宛先は @all、正規表現は \\@list");
+      expect(scheduler.getPendingNotificationPointers("main")).toEqual([]);
+      expect(h.queue.getPendingInboxItemsForThread("main").map((i) => i.id)).toEqual(["secret"]);
+    } finally {
+      scheduler.close();
+    }
   });
 });

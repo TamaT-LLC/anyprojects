@@ -145,7 +145,78 @@ export interface MoveChatCommand {
 // 1 回の作成要求で daemon が起動する Git 検証の件数を制限する。
 export const MAX_INITIAL_REPOSITORIES = 64;
 
-export interface CreateProjectCommand {
+export interface GroupCreationOptions {
+  readonly repoGroupId?: string;
+  readonly expectedGroupVersion?: number;
+  readonly initialIntake?: { readonly dispatchId: string; readonly text: string };
+  readonly permissionMode?: PermissionMode;
+  readonly sharedWriteGroupRepoIds?: readonly string[];
+}
+export interface GroupDefaultUpdate {
+  readonly alsoUpdateGroupDefault?: boolean;
+  readonly expectedGroupVersion?: number;
+}
+type GroupSettings = Pick<
+  UpdateProjectSettingsCommand,
+  | "maxConcurrentWorkers"
+  | "permissionMode"
+  | "routingPreset"
+  | "slotProfileOverrides"
+  | "slotRouteOverrides"
+  | "engineAccountOverrides"
+  | "worktreeSetupScript"
+  | "worktreeCopyPaths"
+> & {
+  readonly defaultCoordinatorEngine?: EngineId;
+  readonly defaultWorkerEngine?: EngineId;
+  readonly repositories?: readonly Omit<import("./domain.js").RepoGroupRepository, "repoGroupId">[];
+};
+export type RepoGroupCommand = { readonly projectId: string } & (
+  | ({
+      readonly type: "CreateRepoGroup";
+      readonly repoGroupId: string;
+      readonly name: string;
+    } & GroupSettings)
+  | {
+      readonly type: "CreateRepoGroupFromProject";
+      readonly repoGroupId: string;
+      readonly name: string;
+    }
+  | ({
+      readonly type: "UpdateRepoGroup";
+      readonly repoGroupId: string;
+      readonly name?: string;
+      readonly expectedVersion: number;
+    } & GroupSettings)
+  | {
+      readonly type: "AssignProjectRepoGroup";
+      readonly repoGroupId: string | null;
+      readonly expectedGroupVersion?: number;
+      readonly repositoryLinks?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly type: "EnqueueProjectIntake";
+      readonly repoGroupId?: string;
+      readonly dispatchId: string;
+      readonly targets: readonly { readonly projectId: string; readonly text: string }[];
+    }
+  | {
+      readonly type: "CloseProject";
+      readonly disableSubscriptionIds?: readonly string[];
+      readonly expectedGroupVersion?: number;
+      readonly repoGroupId?: string;
+      readonly promotion?: {
+        readonly expectedDocVersion: number;
+        readonly sections: readonly import("./domain.js").SharedContextSection[];
+      };
+    }
+);
+export interface StartIntakeTurnCommand {
+  readonly type: "StartIntakeTurn";
+  readonly projectId: string;
+  readonly threadId: string;
+}
+export interface CreateProjectCommand extends GroupCreationOptions {
   readonly primaryKind?: ProjectRepositoryKind;
   readonly additionalRepositories?: readonly {
     rootPath: string;
@@ -253,6 +324,7 @@ export interface ClearQueuedThreadPromptCommand {
 }
 
 export interface SendPromptCommand {
+  readonly deliverInboxItemIds?: readonly string[];
   readonly learnMode?: boolean;
   /** クライアントからの通常発話だけが予約できる。 */
   readonly queueIfBusy?: boolean;
@@ -925,7 +997,7 @@ export interface DismissFailoverCommand {
   readonly suggestionId: string;
 }
 
-export interface UpdateProjectSettingsCommand {
+export interface UpdateProjectSettingsCommand extends GroupDefaultUpdate {
   readonly engineAccountOverrides?: EngineAccountOverridesPatch;
   readonly type: "UpdateProjectSettings";
   readonly permissionMode?: PermissionMode;
@@ -1008,7 +1080,7 @@ export interface RecordSubscriptionPollStateCommand {
   readonly expectedCursorStateJson?: string | null;
 }
 
-export interface UpdateRepositoryVerificationSpecCommand {
+export interface UpdateRepositoryVerificationSpecCommand extends GroupDefaultUpdate {
   readonly type: "UpdateRepositoryVerificationSpec";
   readonly projectId: string;
   readonly repoId?: string;
@@ -1387,6 +1459,8 @@ export type ProposedChange =
   | DeleteSubscriptionCommand
   | UpdateGoalDocumentCommand;
 export type Command =
+  | RepoGroupCommand
+  | StartIntakeTurnCommand
   | {
       readonly type: "StartTriage";
       readonly projectId: string;
@@ -1570,6 +1644,7 @@ export type Command =
   | EvictMediaArtifactsCommand;
 
 export type ClientCommandPayload =
+  | RepoGroupCommand
   | HandoffChatToCoordinatorCommand
   | BackgroundFeedback
   | (Omit<StartChatCommand, "projectId" | "turnId" | "engine"> & {
@@ -1586,10 +1661,10 @@ export type ClientCommandPayload =
       readonly defaultBaseBranch?: string;
     })
   | RepositorySelectionCommand
-  | {
+  | (GroupCreationOptions & {
       readonly type: "CreateProject";
       readonly additionalRootPaths?: readonly string[];
-      readonly name: string;
+      readonly name?: string;
       readonly rootPath?: string;
       readonly defaultBaseBranch?: string;
       readonly defaultCoordinatorEngine?: EngineId;
@@ -1597,7 +1672,7 @@ export type ClientCommandPayload =
       readonly projectId?: string;
       readonly repoId?: string;
       readonly primaryThreadId?: string;
-    }
+    })
   | {
       readonly type: "CreateThread";
       readonly repoId?: string | null;
@@ -1879,6 +1954,8 @@ export type ClientCommandPayload =
     }
   | {
       readonly type: "UpdateRepositoryVerificationSpec";
+      readonly alsoUpdateGroupDefault?: boolean;
+      readonly expectedGroupVersion?: number;
       readonly projectId: string;
       readonly repoId?: string;
       readonly commands: readonly VerificationCommandSpec[];

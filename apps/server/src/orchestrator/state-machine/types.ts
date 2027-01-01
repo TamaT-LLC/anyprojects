@@ -51,6 +51,8 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  readonly checkpointPaths?: readonly string[];
+  readonly intakeBodies?: ReadonlyMap<string, string>;
   /** 計画ノードの経路選択に使う、呼び出し側が取得済みの時点情報。 */
   readonly routingAvailability?: RoutingAvailability | undefined;
   readonly toolDenials?: ReadonlyMap<string, ToolFailureAttribution> | undefined;
@@ -97,6 +99,23 @@ export interface SubscriptionDedupeState {
 }
 
 export interface OrchestratorState {
+  readonly checkpointPaths: Readonly<Record<string, { ref: string; paths: readonly string[] }>>;
+  readonly repoGroups: Readonly<Record<string, import("@anyprojects/contracts").RepoGroup>>;
+  readonly repoGroupRepositories: Readonly<
+    Record<string, import("@anyprojects/contracts").RepoGroupRepository>
+  >;
+  readonly repoGroupContextDocs: Readonly<
+    Record<string, import("@anyprojects/contracts").RepoGroupContextDoc>
+  >;
+  readonly repoGroupContextEntries: Readonly<
+    Record<string, import("@anyprojects/contracts").RepoGroupContextEntry>
+  >;
+  readonly groupDispatchReceipts: Readonly<
+    Record<string, import("@anyprojects/contracts").RepoGroupDispatchReceipt>
+  >;
+  readonly projectIntakeReceipts: Readonly<
+    Record<string, import("@anyprojects/contracts").ProjectIntakeReceipt>
+  >;
   readonly projects: Readonly<Record<string, Project>>;
   readonly repositories: Readonly<Record<string, ProjectRepository>>;
   readonly detachedRepositories: Readonly<Record<string, ProjectRepository>>;

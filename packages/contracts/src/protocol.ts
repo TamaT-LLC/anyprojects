@@ -69,7 +69,20 @@ import type { SpaceArenaSummary, SpaceFolderLockEntry, SpaceRepositorySummary } 
 import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
+export interface GroupProjection {
+  readonly repoGroups?: Readonly<
+    Record<
+      string,
+      import("./domain.js").RepoGroup | Pick<import("./domain.js").RepoGroup, "id" | "name">
+    >
+  >;
+  readonly repoGroupRepositories?: Readonly<
+    Record<string, import("./domain.js").RepoGroupRepository>
+  >;
+  readonly projectIntakes?: Readonly<Record<string, import("./domain.js").ProjectIntakeCard>>;
+}
 export type ProjectionOp =
+  | ({ readonly op: "repoGroups.changed" } & GroupProjection)
   | { readonly op: "message.modelUpdated"; readonly id: string; readonly model: string }
   | { readonly op: "privilegedCommand.upserted"; readonly command: PrivilegedCommandSummary }
   | { readonly op: "message.started"; readonly item: MessageItem }
@@ -234,7 +247,7 @@ export interface ThreadTimelinePagination {
   readonly hasMoreUserMessages?: boolean;
 }
 
-export interface WorkspaceProjectionSnapshot {
+export interface WorkspaceProjectionSnapshot extends GroupProjection {
   readonly privilegedCommands?: readonly PrivilegedCommandSummary[];
   readonly privilegedCommandsSupported?: boolean;
   /** ローカル画面にだけ返す、Git なしの作業先の親ディレクトリ。 */
@@ -572,18 +585,20 @@ export type ServerFrame =
     }
   | {
       readonly t: "command.ack";
+      readonly deliveries?: import("./domain.js").RepoGroupDispatchReceipt["deliveries"];
       readonly commandId: string;
       readonly seq: number;
       readonly ok: true;
     }
   | {
       readonly t: "command.error";
+      readonly details?: Readonly<Record<string, unknown>>;
       readonly closeBlockers?: readonly string[];
       readonly commandId: string;
       readonly code: string;
       readonly message: string;
     }
-  | {
+  | (GroupProjection & {
       readonly t: "threadSummaries";
       readonly repositorySummaries?: readonly SpaceRepositorySummary[];
       readonly arenaSummaries?: readonly SpaceArenaSummary[];
@@ -591,7 +606,7 @@ export type ServerFrame =
       readonly projects?: readonly Project[];
       /** 指定時は projects、summaries、libraryItems をまとめて置き換える。 */
       readonly libraryItems?: readonly LibraryItem[];
-    }
+    })
   | {
       /** Daemon-wide event broadcast; independent of project `seq` gap detection. */
       readonly t: "system";

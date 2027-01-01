@@ -83,6 +83,16 @@ import {
   decideTrashPastArenas,
   decideUpdateProjectSettings,
 } from "./state-machine/decide-projects.js";
+import {
+  assertGroupAdoption,
+  checkGroupOverlap,
+  decideGroup,
+  decideGroupedProject,
+  decideGroupLibrary,
+  decideStartIntake,
+  reverifyGroupConflict,
+  withGroupDefaults,
+} from "./state-machine/decide-repo-groups.js";
 import { decideRecordReviewVerdict } from "./state-machine/decide-reviews.js";
 import {
   decideAppendContextEntry,
@@ -146,6 +156,7 @@ import {
 } from "./state-machine/decide-worktrees.js";
 import {
   launchReadyPlanNodes,
+  launchReadyPlansForProject,
   maybeFinalizePlan,
   takeOverPendingRepair,
 } from "./state-machine/plan-execution.js";
@@ -261,7 +272,7 @@ export function decide(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
-  const result = settleThreadDelivery(
+  let result = settleThreadDelivery(
     state,
     finalizeTurnAttention(state, decideCommand(state, command, ctx)),
     ctx,
@@ -269,6 +280,56 @@ export function decide(
   if (command.type === "SendPrompt" && !result.events.some((e) => e.eventType === "TurnRequested"))
     return result;
   if (!result.events.length) return result;
+  // 兄弟が空けた枠は別 Project の待機ノードでも利用できる。
+  const group = state.projects[command.projectId]?.repoGroupId;
+  const expanded = result.events.find(
+    (e) =>
+      e.eventType === "RepoGroupUpdated" &&
+      e.payload.group.maxConcurrentWorkers >
+        (state.repoGroups[e.payload.group.id]?.maxConcurrentWorkers ?? Infinity),
+  );
+  const releasedGroup =
+    expanded?.eventType === "RepoGroupUpdated"
+      ? expanded.payload.group.id
+      : group &&
+          result.events.some(
+            (e) =>
+              e.eventType === "TurnCompleted" ||
+              e.eventType === "TurnFailed" ||
+              e.eventType === "TurnInterrupted" ||
+              e.eventType === "WorkerFinished",
+          )
+        ? group
+        : null;
+  if (releasedGroup) {
+    const events: DomainEvent[] = [];
+    const outboxEffects: OutboxEffect[] = [];
+    let nextState = result.nextState;
+    for (const p of Object.values(nextState.projects)) {
+      if (
+        p.repoGroupId !== releasedGroup ||
+        isHidden(p) ||
+        (!expanded && p.id === command.projectId)
+      )
+        continue;
+      if (
+        Object.values(nextState.decisions).some(
+          (d) =>
+            d.projectId === p.id &&
+            d.status === "pending" &&
+            d.reason === "group_checkpoint_conflict",
+        )
+      )
+        continue;
+      nextState = launchReadyPlansForProject(nextState, ctx, p.id, events, outboxEffects);
+    }
+    if (events.length)
+      result = {
+        nextState,
+        events: [...result.events, ...events],
+        outboxEffects: [...result.outboxEffects, ...outboxEffects],
+      };
+  }
   switch (command.type) {
     case "CompleteTurn":
       return pruneDeliveredPrWatches(result, command.turnId, ctx);
@@ -311,7 +372,23 @@ function decideCommand(
     command.threadId === `triage:${command.projectId}`
   ) {
     return finishTriage(decideCommand, state, ctx, command.projectId, command.turnId, "", true);
-  } else if (command.type === "ManageLibraryItem") return decideLibraryChange(state, command, ctx);
+  } else if (command.type === "ManageLibraryItem")
+    return command.target.kind === "repo_group"
+      ? decideGroupLibrary(state, command, ctx)
+      : decideLibraryChange(state, command, ctx);
+  if (
+    (command.type === "CreateProject" && command.projectId === "@global") ||
+    (command.type === "MoveChat" &&
+      command.destination.kind === "new" &&
+      command.destination.projectId === "@global")
+  )
+    throw new OrchestratorError("INVALID_STATE", "Reserved project ID");
+  if (
+    command.type === "CreateProject" &&
+    (command.repoGroupId !== undefined || command.initialIntake !== undefined)
+  )
+    return decideGroupedProject(state, command, ctx, decide);
+  if (command.type === "EnqueueProjectIntake") return decideGroup(state, command, ctx);
   // 完全削除が予約した Outbox の完了記録は、非表示になった後も受け付ける。
   if (command.type === "RecordWorktreeRemoved")
     return decideRecordWorktreeRemoved(state, command, ctx);
@@ -353,6 +430,15 @@ function decideCommand(
       return decideStartChat(state, command, ctx);
     case "MoveChat":
       return decideMoveChat(state, command, ctx);
+
+    case "CreateRepoGroup":
+    case "UpdateRepoGroup":
+    case "AssignProjectRepoGroup":
+    case "CloseProject":
+    case "CreateRepoGroupFromProject":
+      return decideGroup(state, command, ctx);
+    case "StartIntakeTurn":
+      return decideStartIntake(state, command, ctx);
     case "CreateProject":
       return decideCreateProject(state, command, ctx, decide);
     case "AttachRepository":
@@ -367,7 +453,46 @@ function decideCommand(
     case "SwitchEngine":
       return decideSwitchEngine(state, command, ctx);
     case "SendPrompt": {
-      const result = decideSendPrompt(state, command, ctx);
+      if (
+        (command.triggerKind === "inbox" || command.triggerKind === "subscription") &&
+        state.threads[command.threadId]?.role === "coordinator" &&
+        (Object.values(state.projectIntakeReceipts).some(
+          (i) => i.coordinatorThreadId === command.threadId && !i.deliveredTurnId,
+        ) ||
+          (state.projects[command.projectId]?.repoGroupId &&
+            Object.values(state.decisions).some(
+              (d) => d.projectId === command.projectId && d.status === "pending",
+            )))
+      )
+        throw new OrchestratorError("THREAD_BUSY", "人間の入力を優先します");
+      let result = decideSendPrompt(state, command, ctx);
+      if (
+        command.deliverInboxItemIds?.length &&
+        result.events.some((e) => e.eventType === "TurnRequested")
+      ) {
+        const itemIds = command.deliverInboxItemIds.filter(
+          (id) =>
+            state.inboxItems[id]?.kind !== "user_message" &&
+            state.inboxItems[id]?.trustLevel === "trusted",
+        );
+        const delivery = {
+          type: "DeliverInboxBatch",
+          projectId: command.projectId,
+          threadId: command.threadId,
+          turnId: command.turnId,
+          itemIds,
+        } as const;
+        const delivered = decideDeliverInboxBatch(result.nextState, delivery, ctx);
+        result = finalizeDecision(
+          state,
+          [
+            ...result.events,
+            ...delivered.events,
+            ...workRequestEvents(delivered.nextState, delivery, ctx),
+          ],
+          result.outboxEffects,
+        );
+      }
       if (
         !result.events.some(
           (e) => e.eventType === "TurnRequested" && e.payload.turn.triggerKind === "user",
@@ -440,7 +565,7 @@ function decideCommand(
     case "RecordBackgroundTurnFeedback":
       return decideTurnAttention(state, command, ctx);
     case "CompleteTurn":
-      return decideCompleteTurn(state, command, ctx);
+      return checkGroupOverlap(state, command, ctx, decideCompleteTurn(state, command, ctx));
     case "FailTurn":
       return decideFailTurn(state, command, ctx);
     case "ExpirePendingPermissions":
@@ -486,8 +611,16 @@ function decideCommand(
     case "FinishTriage":
       return decideFinishTriage(state, command, ctx, decideCommand);
     case "DeliverInboxBatch":
+      if (command.itemIds.some((id) => state.inboxItems[id]?.kind === "user_message"))
+        throw new OrchestratorError("INVALID_STATE", "Intake requires a dedicated turn");
       return decideDeliverInboxBatch(state, command, ctx);
     case "RequeueInboxBatch":
+      if (
+        Object.values(state.projectIntakeReceipts).some(
+          (i) => i.deliveredTurnId === command.deliveredTurnId,
+        )
+      )
+        throw new OrchestratorError("INVALID_STATE", "Delivered intake cannot be requeued");
       return decideRequeueInboxBatch(state, command, ctx);
     case "RecordCoordinatorViolation":
       return decideRecordCoordinatorViolation(state, command, ctx);
@@ -499,6 +632,7 @@ function decideCommand(
       return decideStartArena(state, command, ctx);
     case "AdoptArenaWinner":
     case "FinalizeArenaAdoption":
+      assertGroupAdoption(state, command.projectId, [command.winnerThreadId]);
       return decideArenaAdoption(state, command, ctx);
     case "DiscardArena":
       return decideDiscardArena(state, command, ctx);
@@ -519,7 +653,12 @@ function decideCommand(
     case "DismissFailover":
       return decideDismissFailover(state, command, ctx);
     case "UpdateProjectSettings":
-      return decideUpdateProjectSettings(state, command, ctx);
+      return withGroupDefaults(
+        state,
+        command,
+        ctx,
+        decideUpdateProjectSettings(state, command, ctx),
+      );
     case "BatchResolvePermissions":
       return decideBatchResolvePermissions(state, command, ctx);
     case "CreateSubscription":
@@ -533,11 +672,23 @@ function decideCommand(
     case "RecordSubscriptionPollState":
       return decideRecordSubscriptionPollState(state, command, ctx);
     case "UpdateRepositoryVerificationSpec":
-      return decideUpdateRepositoryVerificationSpec(state, command, ctx);
+      return withGroupDefaults(
+        state,
+        command,
+        ctx,
+        decideUpdateRepositoryVerificationSpec(state, command, ctx),
+      );
     case "RunVerification":
       return decideRunVerification(state, command, ctx);
     case "ResolveDecision":
-      return decideResolveDecision(state, command, ctx, decide, decideCommand);
+      if (state.decisions[command.decisionId]?.kind === "adopt")
+        assertGroupAdoption(state, command.projectId, []);
+      return reverifyGroupConflict(
+        state,
+        command.decisionId,
+        ctx,
+        decideResolveDecision(state, command, ctx, decide, decideCommand),
+      );
     case "ObserveRepositoryBase":
       return decideObserveRepositoryBase(state, command, ctx);
     case "RecordVerificationStarted":
@@ -620,6 +771,7 @@ function decideCommand(
     case "EscalateDecision":
       return decideEscalateDecision(state, command, ctx);
     case "RunIntegrationTrain":
+      assertGroupAdoption(state, command.projectId, command.threadIds);
       return decideRunIntegrationTrain(state, command, ctx);
     case "RunWorkspaceVerification":
       return decideRunWorkspaceVerification(state, command, ctx);

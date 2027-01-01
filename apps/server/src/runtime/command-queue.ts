@@ -24,13 +24,18 @@ import {
   isHidden,
   isPermissionMode,
 } from "@anyprojects/contracts";
-import { ulid } from "ulid";
+import { monotonicFactory } from "ulid";
 import { AttachmentStore } from "../attachments.js";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
+import { readIntakeBodies } from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
 import { normalizeBranchName } from "../git/worktree.js";
 import { HtmlArtifactStore } from "../html-artifacts.js";
+import {
+  assertGroupAdoption,
+  checkRepeatedDispatch,
+} from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
   decide,
   findPrimaryCoordinatorThread,
@@ -166,6 +171,25 @@ function doesReceiptMatchReservedCommand(
   return receipt.commandType === command.type;
 }
 
+// グループ起票の ID は配送記録の照合後に決まる。購読側には確定した ID を通知する。
+function resolvedGroupCommand(
+  command: Command,
+  state: OrchestratorState,
+  events: readonly DomainEvent[] = [],
+): Command {
+  if (command.type !== "CreateProject" || !command.repoGroupId) return command;
+  const created = events.find((e) => e.eventType === "ProjectCreated");
+  const receipt = command.initialIntake
+    ? state.groupDispatchReceipts[command.initialIntake.dispatchId]?.deliveries[0]
+    : undefined;
+  return {
+    ...command,
+    projectId: created?.payload.project.id ?? receipt?.projectId ?? command.projectId,
+    primaryThreadId:
+      created?.payload.primaryThread.id ?? receipt?.coordinatorThreadId ?? command.primaryThreadId,
+  };
+}
+
 export interface CommandQueueOptions {
   readonly mainDb: MainDb;
   readonly eventSink: EventSink;
@@ -278,16 +302,31 @@ export function normalizeClientCommand(
     case "MoveChat":
     case "TrashPastArenas":
     case "TrashArchivedWorkers":
+    case "CreateRepoGroup":
+    case "UpdateRepoGroup":
+    case "AssignProjectRepoGroup":
+    case "EnqueueProjectIntake":
+    case "CloseProject":
+    case "CreateRepoGroupFromProject":
     case "ManageLibraryItem":
       return payload;
     case "CreateProject": {
       return {
         type: "CreateProject",
+        ...(payload.repoGroupId !== undefined ? { repoGroupId: payload.repoGroupId } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
+        ...(payload.initialIntake !== undefined ? { initialIntake: payload.initialIntake } : {}),
+        ...(payload.permissionMode !== undefined ? { permissionMode: payload.permissionMode } : {}),
+        ...(payload.sharedWriteGroupRepoIds !== undefined
+          ? { sharedWriteGroupRepoIds: payload.sharedWriteGroupRepoIds }
+          : {}),
         primaryKind: options?.primaryKind ?? "git",
         ...(options?.additionalRepositories?.length
           ? { additionalRepositories: options.additionalRepositories }
           : {}),
-        projectId: payload.projectId ?? nextId(),
+        projectId: payload.projectId ?? (payload.repoGroupId ? "" : nextId()),
         ...(payload.rootPath?.trim()
           ? {
               repoId: payload.repoId ?? nextId(),
@@ -295,8 +334,8 @@ export function normalizeClientCommand(
               ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
             }
           : {}),
-        primaryThreadId: payload.primaryThreadId ?? nextId(),
-        name: payload.name,
+        primaryThreadId: payload.primaryThreadId ?? (payload.repoGroupId ? "" : nextId()),
+        name: payload.name ?? "",
         defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
         defaultCoordinatorEngine: payload.defaultCoordinatorEngine ?? "claude",
         defaultWorkerEngine: payload.defaultWorkerEngine ?? "codex",
@@ -776,6 +815,10 @@ export function normalizeClientCommand(
       }
       return {
         type: "UpdateProjectSettings",
+        ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
         ...(payload.engineAccountOverrides !== undefined
           ? { engineAccountOverrides: payload.engineAccountOverrides }
           : {}),
@@ -818,6 +861,10 @@ export function normalizeClientCommand(
     case "UpdateRepositoryVerificationSpec": {
       return {
         type: "UpdateRepositoryVerificationSpec",
+        ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
         projectId: payload.projectId,
         ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         commands: payload.commands,
@@ -999,7 +1046,7 @@ export class CommandQueue {
     this.mainDb = options.mainDb;
     this.eventSink = options.eventSink;
     this.now = options.now ?? (() => Date.now());
-    this.nextId = options.nextId ?? (() => ulid());
+    this.nextId = options.nextId ?? monotonicFactory();
     this.getInflightMessagesForTurn = options.getInflightMessagesForTurn;
     migrateChatThreads(this.mainDb.writer, this.eventSink);
     this.state = this.mainDb.readOrchestratorState();
@@ -1682,6 +1729,13 @@ export class CommandQueue {
         case "IntegrationTrainUpdated":
         case "WorkspaceVerificationRecorded":
         case "MediaArtifactsRecorded":
+        case "RepoGroupCreated":
+        case "RepoGroupUpdated":
+        case "RepoGroupDispatchAccepted":
+        case "RepoGroupContextUpdated":
+        case "ProjectIntakeEnqueued":
+        case "ProjectGroupAssigned":
+        case "ProjectClosed":
         case "MediaArtifactsEvicted":
           break;
         default: {
@@ -1941,6 +1995,12 @@ export class CommandQueue {
     }
     for (const item of this.privilegedLocks(state)) {
       if (command.projectId !== item.projectId) continue;
+      if (
+        command.type === "CloseProject" ||
+        command.type === "AssignProjectRepoGroup" ||
+        command.type === "CreateRepoGroupFromProject"
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
       const { threadId } = item;
       if (
         command.type === "SetFolderSharedWrite" ||
@@ -1952,7 +2012,7 @@ export class CommandQueue {
           (command.target.kind === "project" ||
             (command.target.kind === "arena"
               ? state.threads[threadId]?.arenaGroupId === command.target.arenaGroupId
-              : command.target.threadId === threadId))) ||
+              : "threadId" in command.target && command.target.threadId === threadId))) ||
         ((command.type === "MoveChat" || command.type === "RecordWorktreeRemoved") &&
           command.threadId === threadId) ||
         (command.type === "RecordWorktreeCreated" && command.worktree.threadId === threadId) ||
@@ -1961,6 +2021,15 @@ export class CommandQueue {
         throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
     }
 
+    if (
+      (command.type === "CloseProject" ||
+        command.type === "AssignProjectRepoGroup" ||
+        command.type === "CreateRepoGroupFromProject") &&
+      (this.activeProjectOperations.has(command.projectId) ||
+        this.hasAdoptingThreadInProject(command.projectId, state) ||
+        this.mainDb.hasPendingProjectWork(command.projectId))
+    )
+      throw new OrchestratorError("INVALID_STATE", "PROJECT_BUSY", { blockers: { operations: 1 } });
     if (
       command.type === "ManageLibraryItem" &&
       command.target?.kind === "project" &&
@@ -2031,6 +2100,7 @@ export class CommandQueue {
     winnerThreadId: string,
   ): Promise<() => void> {
     const run = (): (() => void) => {
+      assertGroupAdoption(this.state, projectId, [winnerThreadId]);
       const arena = this.state.arenas[arenaGroupId];
       if (!arena || arena.projectId !== projectId) {
         throw new OrchestratorError(
@@ -2108,6 +2178,8 @@ export class CommandQueue {
   ): Promise<{ readonly release: () => void }> {
     const run = (): { readonly release: () => void } => {
       const decision = this.state.decisions[decisionId];
+      if (decision?.kind === "adopt")
+        assertGroupAdoption(this.state, projectId, decision.threadId ? [decision.threadId] : []);
       const matchesProject =
         decision !== undefined &&
         (projectId === CHAT_SCOPE ? decision.projectId === null : decision.projectId === projectId);
@@ -2259,7 +2331,38 @@ export class CommandQueue {
     }
   }
 
+  private checkpointReader?: (
+    repoPath: string,
+    base: string,
+    ref: string,
+  ) => Promise<readonly string[]>;
+  setCheckpointReader(
+    reader: (repoPath: string, base: string, ref: string) => Promise<readonly string[]>,
+  ) {
+    this.checkpointReader = reader;
+  }
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
+    // Git の参照はキューの外で解決し、確定時に最新の兄弟チェックポイント集合と照合する。
+    const cmd = input.command;
+    if (
+      this.checkpointReader &&
+      cmd.type === "CompleteTurn" &&
+      cmd.endCheckpointRef &&
+      this.state.projects[cmd.projectId]?.repoGroupId
+    ) {
+      const wt = this.state.worktrees[cmd.threadId];
+      const repo = wt && this.state.repositories[wt.repoId];
+      if (wt && repo && this.state.threads[cmd.threadId]?.role === "worker")
+        return this.checkpointReader(repo.rootPath, wt.baseCommit, cmd.endCheckpointRef).then(
+          (paths) => this.enqueuePrepared(input, paths),
+        );
+    }
+    return this.enqueuePrepared(input);
+  }
+  private enqueuePrepared(
+    input: EnqueueCommandInput,
+    checkpointPaths?: readonly string[],
+  ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {
         throw new CommandQueueError(
@@ -2272,6 +2375,7 @@ export class CommandQueue {
       this.assertCommandIdAvailable(commandId, input.command);
       const existingReceipt = this.mainDb.getCommandReceipt(commandId);
       if (existingReceipt) {
+        checkRepeatedDispatch(this.state, input.command);
         if (!doesReceiptMatchReservedCommand(input.command, existingReceipt, this.state)) {
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -2280,7 +2384,7 @@ export class CommandQueue {
         }
         return {
           commandId,
-          command: input.command,
+          command: resolvedGroupCommand(input.command, this.state),
           source: input.source,
           duplicate: true,
           prevSeq: existingReceipt.resultSeq,
@@ -2334,6 +2438,16 @@ export class CommandQueue {
           moveEvents = moved.events;
         }
         const decision = decide(base, this.validatePrompt(decisionCommand), {
+          ...(checkpointPaths ? { checkpointPaths } : {}),
+          ...(decisionCommand.type === "StartIntakeTurn"
+            ? {
+                intakeBodies: readIntakeBodies(
+                  this.mainDb.writer,
+                  decisionCommand.projectId,
+                  decisionCommand.threadId,
+                ),
+              }
+            : {}),
           now: ts,
           commandId,
           nextId: this.nextId,
@@ -2355,7 +2469,10 @@ export class CommandQueue {
       };
       // 採番、イベント保存、スキーマと下書きの更新を同一トランザクションに閉じる。
       const { decision, commitRes } =
-        move || (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
+        move ||
+        decisionCommand.type === "CloseProject" ||
+        decisionCommand.type === "StartIntakeTurn" ||
+        (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 
@@ -2368,7 +2485,7 @@ export class CommandQueue {
 
       const result: ExecutedCommandResult = {
         commandId,
-        command: input.command,
+        command: resolvedGroupCommand(input.command, this.state, decision.events),
         source: input.source,
         duplicate: commitRes.duplicate,
         prevSeq: commitRes.prevSeq,
@@ -2446,7 +2563,10 @@ export class CommandQueue {
       const committed = this.eventSink.commit({
         commandId,
         commandType: decisionCommand.type,
-        projectId: decisionCommand.projectId,
+        projectId:
+          decisionCommand.type === "CreateProject" && decisionCommand.repoGroupId
+            ? "@global"
+            : decisionCommand.projectId,
         events: decision.events,
         outboxEffects: decision.outboxEffects,
         now: ts,
@@ -2500,6 +2620,7 @@ export class CommandQueue {
           },
         );
         this.assertCommandIdAvailable(commandId, duplicateCommand);
+        checkRepeatedDispatch(this.state, duplicateCommand);
         if (!doesReceiptMatchReservedCommand(duplicateCommand, existingReceipt, this.state)) {
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -2508,7 +2629,7 @@ export class CommandQueue {
         }
         return {
           commandId,
-          command: duplicateCommand,
+          command: resolvedGroupCommand(duplicateCommand, this.state),
           source: "external",
           duplicate: true,
           prevSeq: existingReceipt.resultSeq,
@@ -2550,16 +2671,23 @@ export class CommandQueue {
             }
           : command;
 
-      const decision = decide(this.state, this.validatePrompt(decisionCommand), {
-        surface: this.surfaceFor(decisionCommand),
-        toolDenials: this.toolDenialsFor(decisionCommand),
-        routingAvailability: this.routingAvailabilityFor(decisionCommand),
-        now: ts,
-        commandId,
-        nextId: this.nextId,
-      });
+      const execute = () => {
+        const decision = decide(this.state, this.validatePrompt(decisionCommand), {
+          surface: this.surfaceFor(decisionCommand),
+          toolDenials: this.toolDenialsFor(decisionCommand),
+          routingAvailability: this.routingAvailabilityFor(decisionCommand),
+          now: ts,
+          commandId,
+          nextId: this.nextId,
+        });
 
-      const commitRes = this.commitDecisionWithHooks(commandId, decisionCommand, decision, ts);
+        const commitRes = this.commitDecisionWithHooks(commandId, decisionCommand, decision, ts);
+        return { decision, commitRes };
+      };
+      const { decision, commitRes } =
+        command.type === "CloseProject"
+          ? this.mainDb.writer.transaction(execute).immediate()
+          : execute();
 
       const previousThreads = this.state.threads;
       if (!commitRes.duplicate) {
@@ -2570,7 +2698,7 @@ export class CommandQueue {
 
       const result: ExecutedCommandResult = {
         commandId,
-        command,
+        command: resolvedGroupCommand(command, this.state, decision.events),
         source: "external",
         duplicate: commitRes.duplicate,
         prevSeq: commitRes.prevSeq,

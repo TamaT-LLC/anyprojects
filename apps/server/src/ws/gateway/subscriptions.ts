@@ -1,3 +1,10 @@
+import type {
+  GroupProjection,
+  Project,
+  ProjectIntakeCard,
+  ProjectionOp,
+} from "@anyprojects/contracts";
+import type { OrchestratorState } from "../../orchestrator/state-machine.js";
 import { secretOwner } from "./auth.js";
 import {
   broadcastLocks,
@@ -96,7 +103,10 @@ export function handleSubscribe(
     targetProjectId !== "" &&
     (prevProjectId === targetProjectId || (frame.lastSeq !== undefined && sameEpoch));
 
-  if (sameEpoch && sameProject && frame.lastSeq !== undefined) {
+  const hasGroupData =
+    Object.keys(currentState.repoGroups ?? {}).length > 0 ||
+    Object.keys(currentState.projectIntakeReceipts ?? {}).length > 0;
+  if (sameEpoch && sameProject && frame.lastSeq !== undefined && (!hasGroupData || wasSubscribed)) {
     const latestSeq = gateway.mainDb.readLatestSeq(targetProjectId);
     const catchUpDeltas = findCatchUpDeltas(gateway, targetProjectId, frame.lastSeq, latestSeq);
 
@@ -108,7 +118,12 @@ export function handleSubscribe(
           t: "delta",
           prevSeq: delta.prevSeq,
           seq: delta.seq,
-          ops: delta.ops,
+          ops: scopedOps(
+            currentState,
+            client.authContext?.mode === "remote" && client.authContext.scope === "supervisor",
+            targetProjectId,
+            delta.ops,
+          ),
         });
       }
       client.lastSentSeq = latestSeq;
@@ -149,7 +164,21 @@ export function handleSubscribe(
       replayReadiness(gateway, client);
       broadcastLocks(gateway, new Set([client]), false);
       if (!isPureLiveThreadsUpdate) {
-        gateway.hooks.sendFrame(client.ws, sidebarFrame(gateway));
+        const sidebar = sidebarFrame(gateway);
+        const supervisor =
+          client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
+        gateway.hooks.sendFrame(
+          client.ws,
+          hasGroupData
+            ? {
+                ...sidebar,
+                ...groupProjection(currentState, supervisor, targetProjectId),
+                ...(supervisor && sidebar.projects
+                  ? { projects: sidebar.projects.map((p) => supervisorProject(currentState, p)) }
+                  : {}),
+              }
+            : sidebar,
+        );
       }
       return;
     }
@@ -424,8 +453,31 @@ export function buildSerializedSnapshotFrame(
   } else {
     extras = gateway.snapshotExtrasProvider?.call(gateway.owner) ?? {};
   }
+  const supervisor = authContext.mode === "remote" && authContext.scope === "supervisor";
+  const live = gateway.commandQueue.getState();
+  const groups = groupProjection(live, supervisor, projectId);
+  const coord = supervisor
+    ? Object.values(baseSnap.state.threads).find(
+        (t) => t.projectId === projectId && t.role === "coordinator",
+      )
+    : null;
   const state: WorkspaceProjectionSnapshot = {
     ...baseSnap.state,
+    ...groups,
+    ...(supervisor
+      ? {
+          projects: Object.fromEntries(
+            Object.values(baseSnap.state.projects).map((p) => [p.id, supervisorProject(live, p)]),
+          ),
+          repositories: Object.fromEntries(
+            Object.values(baseSnap.state.repositories).map((r) => [
+              r.id,
+              { ...r, groupRepoId: null },
+            ]),
+          ),
+          ...(coord ? { inboxPendingCount: countNotifications(live, coord.id) } : {}),
+        }
+      : {}),
     privilegedCommandsSupported:
       !!gateway.privileged?.supported && !gateway.safeMode.active && !!secretOwner(gateway, client),
     ...(isLocal && gateway.localProjectsPath !== undefined && gateway.localChatsPath !== undefined
@@ -489,4 +541,147 @@ export function buildSerializedSnapshotFrame(
     streamingLengths: baseSnap.streamingLengths,
     json,
   };
+}
+
+export function groupProjection(
+  state: OrchestratorState,
+  supervisor: boolean,
+  scope: string,
+): GroupProjection {
+  const groups = Object.values(state.repoGroups ?? {});
+  if (supervisor) {
+    const visible = new Set(
+      Object.values(state.projects)
+        .filter((p) => !isHidden(p))
+        .map((p) => p.repoGroupId),
+    );
+    return {
+      repoGroups: Object.fromEntries(
+        groups
+          .filter((g) => visible.has(g.id) && !isHidden(g))
+          .map(({ id, name }) => [id, { id, name }]),
+      ),
+    };
+  }
+  const projectIntakes: Record<string, ProjectIntakeCard> = {};
+  const receipts = Object.values(state.projectIntakeReceipts ?? {});
+  if (receipts.length) {
+    const replies = new Map<string, { text: string; ordinal: number }>();
+    const pending = new Set(
+      Object.values(state.decisions)
+        .filter((d) => d.status === "pending")
+        .map((d) => d.projectId),
+    );
+    // 配送後の会話で紐づいた依頼も、起点のターンから追跡する。
+    type Request = OrchestratorState["workRequests"][string];
+    const requests = new Map<string, Set<Request>>();
+    const link = (turnId: string | null | undefined, request: Request | undefined) => {
+      if (!turnId || !request) return;
+      const list = requests.get(turnId) ?? new Set<Request>();
+      list.add(request);
+      requests.set(turnId, list);
+    };
+    for (const request of Object.values(state.workRequests)) {
+      link(request.originTurnId, request);
+      link(request.latestCoordinatorTurnId, request);
+    }
+    const latest = new Map<string, string>();
+    for (const item of Object.values(state.promptIntakes)) {
+      const id = item.workRequestId ?? item.targetWorkRequestId;
+      if (id) link(item.turnId, state.workRequests[id]);
+      const previous = state.promptIntakes[latest.get(item.projectId) ?? ""];
+      if (!previous || previous.createdAt <= item.createdAt)
+        latest.set(item.projectId, item.userMessageId);
+    }
+    if (scope !== "@global")
+      for (const m of Object.values(state.messages)) {
+        if (m.role !== "assistant" || m.status !== "complete" || !m.turnId || !m.text) continue;
+        if ((replies.get(m.turnId)?.ordinal ?? -1) < (m.ordinal ?? 0))
+          replies.set(m.turnId, { text: m.text, ordinal: m.ordinal ?? 0 });
+      }
+    for (const {
+      id,
+      dispatchId,
+      projectId,
+      coordinatorThreadId,
+      createdAt,
+      deliveredTurnId,
+    } of receipts) {
+      if (isHidden(state.projects[projectId])) continue;
+      const turn = deliveredTurnId ? state.turns[deliveredTurnId] : null;
+      const linked = turn
+        ? [...(requests.get(turn.id) ?? [])].filter((r) => r.projectId === projectId)
+        : [];
+      const open = linked.filter((r) => !r.closure);
+      const waiting =
+        open.some((r) => r.waits.some((w) => w.kind === "await_reply")) ||
+        (pending.has(projectId) &&
+          (open.length > 0 ||
+            turn?.status !== "completed" ||
+            (!linked.length &&
+              state.promptIntakes[latest.get(projectId) ?? ""]?.turnId === deliveredTurnId)));
+      const status = !deliveredTurnId
+        ? "pending"
+        : !turn
+          ? "interrupted"
+          : turn.status === "failed" || turn.status === "interrupted"
+            ? turn.status
+            : waiting
+              ? "waiting_on_user"
+              : turn.status === "completed" && !open.length
+                ? "completed"
+                : "running";
+      const reply = linked.find((r) => r.latestReportTurnId)?.latestReportTurnId ?? deliveredTurnId;
+      const excerpt = reply ? replies.get(reply)?.text.slice(0, 240) : undefined;
+      projectIntakes[id] = {
+        id,
+        dispatchId,
+        projectId,
+        coordinatorThreadId,
+        createdAt,
+        deliveredTurnId,
+        status,
+        ...(excerpt ? { excerpt } : {}),
+      };
+    }
+  }
+  return {
+    repoGroups: state.repoGroups ?? {},
+    repoGroupRepositories: state.repoGroupRepositories ?? {},
+    projectIntakes,
+  };
+}
+export function supervisorProject(state: OrchestratorState, p: Project) {
+  return p.repoGroupId &&
+    (isHidden(p) || !state.repoGroups[p.repoGroupId] || isHidden(state.repoGroups[p.repoGroupId]))
+    ? { ...p, repoGroupId: null }
+    : p;
+}
+export function scopedOps(
+  state: OrchestratorState,
+  supervisor: boolean,
+  scope: string,
+  ops: readonly ProjectionOp[],
+): readonly ProjectionOp[] {
+  if (!supervisor) return ops;
+  return ops.map((op) => {
+    if (op.op === "repoGroups.changed")
+      return { op: op.op, ...groupProjection(state, true, scope) };
+    if (op.op === "inbox.summaryUpdated")
+      return { ...op, pendingCount: countNotifications(state, op.threadId) };
+    if (op.op === "project.upserted")
+      return {
+        ...op,
+        project: supervisorProject(state, op.project),
+        ...(op.repository ? { repository: { ...op.repository, groupRepoId: null } } : {}),
+      };
+    if (op.op === "repositories.changed")
+      return { ...op, repositories: op.repositories.map((r) => ({ ...r, groupRepoId: null })) };
+    return op;
+  });
+}
+function countNotifications(state: OrchestratorState, threadId: string) {
+  return Object.values(state.inboxItems).filter(
+    (i) => i.threadId === threadId && i.status === "pending" && i.kind !== "user_message",
+  ).length;
 }

@@ -147,7 +147,7 @@ it("v26移行後も全Projectを投影し、ロックの不可視IDとパスを�
   const h = await harness();
   const sockets: WebSocket[] = [];
   try {
-    expect(h.mainDb.writer.pragma("user_version", { simple: true })).toBe(29);
+    expect(h.mainDb.writer.pragma("user_version", { simple: true })).toBe(30);
     for (const headers of [h.headers, h.remote("supervisor")]) {
       const ws = new WebSocket(h.baseWsUrl, { headers });
       sockets.push(ws);

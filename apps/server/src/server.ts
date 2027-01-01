@@ -1544,6 +1544,7 @@ export async function startAnyProjectsServer(
         if (!safeMode.active) {
           const pending = mainDb.listPendingV21Wakeups();
           inboxScheduler.resumeMigratedInboxes(pending);
+          inboxScheduler.resumePendingIntakeInboxes();
           eventSink.trackEvaluatedV21Wakeups(pending);
         }
 

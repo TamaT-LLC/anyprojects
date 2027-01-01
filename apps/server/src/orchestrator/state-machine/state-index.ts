@@ -373,6 +373,13 @@ export function isArrayIndexKey(key: string): boolean {
 export function createEmptyOrchestratorState(): OrchestratorState {
   const state: OrchestratorState = {
     projects: {},
+    checkpointPaths: {},
+    repoGroups: {},
+    repoGroupRepositories: {},
+    repoGroupContextDocs: {},
+    repoGroupContextEntries: {},
+    groupDispatchReceipts: {},
+    projectIntakeReceipts: {},
     repositories: {},
     detachedRepositories: {},
     threads: {},

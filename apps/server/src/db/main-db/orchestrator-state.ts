@@ -1,4 +1,14 @@
 import type {
+  ProjectIntakeReceipt,
+  RepoGroup,
+  RepoGroupContextDoc,
+  RepoGroupContextEntry,
+  RepoGroupDispatchReceipt,
+  RepoGroupRepository,
+} from "@anyprojects/contracts";
+import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
+
+import type {
   OrchestratorState,
   PendingFailoverHandover,
 } from "../../orchestrator/state-machine.js";
@@ -563,8 +573,32 @@ export function readOrchestratorStateImpl(
     }
   }
 
+  const checkpointPaths: Record<string, { ref: string; paths: readonly string[] }> = {};
+  const refs = Object.values(threads)
+    .filter(
+      (t) =>
+        t.latestCheckpointRef &&
+        t.role === "worker" &&
+        t.status !== "archived" &&
+        projects[t.projectId]?.repoGroupId,
+    )
+    .map((t) => t.latestCheckpointRef);
+  if (refs.length)
+    for (const row of db
+      .prepareRead(
+        `SELECT e.payload_json FROM event_log e JOIN turns t ON e.aggregate_id=t.id WHERE e.event_type='TurnCompleted' AND t.end_checkpoint_ref IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(refs)) as { payload_json: string }[]) {
+      const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
+        row.payload_json,
+      );
+      if (p.checkpointPaths && p.endCheckpointRef)
+        checkpointPaths[p.threadId] = { ref: p.endCheckpointRef, paths: p.checkpointPaths };
+    }
   return {
     projects,
+    ...readGroupState(db),
+    checkpointPaths,
     repositories,
     detachedRepositories,
     threads,
@@ -607,4 +641,100 @@ export function readOrchestratorStateImpl(
     workspaceVerificationRuns,
     mediaArtifacts,
   };
+}
+export function readGroupState(db: DbReader) {
+  const repoGroups: Record<string, RepoGroup> = {};
+  for (const row of db.prepareRead("SELECT * FROM repo_groups").all() as (RawProjectRow & {
+    version: number;
+    coordinator_thread_id: string | null;
+  })[]) {
+    const {
+      autoFailoverEnabled,
+      maxAutonomousTurns,
+      requireIndependentReview,
+      autoRepairEnabled,
+      maxRepairAttempts,
+      ...defaults
+    } = mapProject(row);
+    repoGroups[row.id] = {
+      ...defaults,
+      version: row.version,
+      coordinatorThreadId: row.coordinator_thread_id,
+    };
+  }
+  const repoGroupRepositories: Record<string, RepoGroupRepository> = {};
+  for (const row of db.prepareRead("SELECT * FROM repo_group_repositories").all() as (RawRepoRow & {
+    repo_group_id: string;
+    verification_spec_json: string | null;
+  })[]) {
+    const { projectId, ...repo } = mapRepo(row);
+    repoGroupRepositories[row.id] = {
+      ...repo,
+      repoGroupId: row.repo_group_id,
+      ...(row.verification_spec_json
+        ? { verificationSpec: JSON.parse(row.verification_spec_json) }
+        : {}),
+    };
+  }
+  const repoGroupContextDocs: Record<string, RepoGroupContextDoc> = {};
+  for (const { sectionsJson, ...doc } of db
+    .prepareRead(
+      `SELECT repo_group_id repoGroupId,doc_name docName, version,last_rewrite_version lastRewriteVersion,sections_json sectionsJson,updated_at updatedAt FROM repo_group_context_docs`,
+    )
+    .all() as (Omit<RepoGroupContextDoc, "sections"> & { sectionsJson: string })[]) {
+    repoGroupContextDocs[`${doc.repoGroupId}:${doc.docName}`] = {
+      ...doc,
+      sections: JSON.parse(sectionsJson),
+    };
+  }
+  const repoGroupContextEntries: Record<string, RepoGroupContextEntry> = {};
+  for (const e of db
+    .prepareRead(
+      `SELECT id,repo_group_id repoGroupId,doc_name docName, author_role authorRole,source_project_id sourceProjectId,source_thread_id sourceThreadId,title,body,status,retired_reason retiredReason,absorbed_into absorbedInto,version_added versionAdded,retired_at_version retiredAtVersion,created_at createdAt FROM repo_group_context_entries`,
+    )
+    .all() as RepoGroupContextEntry[])
+    repoGroupContextEntries[e.id] = e;
+  const projectIntakeReceipts: Record<string, ProjectIntakeReceipt> = {};
+  for (const i of db
+    .prepareRead(
+      `SELECT id,dispatch_id dispatchId,project_id projectId,coordinator_thread_id coordinatorThreadId,wire_body_sha256 wireBodySha256,created_at createdAt,delivered_turn_id deliveredTurnId,origin_kind originKind,origin_message_id originMessageId FROM project_intakes`,
+    )
+    .all() as ProjectIntakeReceipt[])
+    projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = i;
+  const groupDispatchReceipts: Record<string, RepoGroupDispatchReceipt> = {};
+  for (const row of db
+    .prepareRead(
+      "SELECT payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
+    )
+    .all() as { payload_json: string }[]) {
+    const { receipt }: { receipt: RepoGroupDispatchReceipt } = JSON.parse(row.payload_json);
+    groupDispatchReceipts[receipt.dispatchId] = receipt;
+  }
+  return {
+    repoGroups,
+    repoGroupRepositories,
+    repoGroupContextDocs,
+    repoGroupContextEntries,
+    projectIntakeReceipts,
+    groupDispatchReceipts,
+  };
+}
+
+export function readIntakeBodies(
+  db: import("better-sqlite3").Database,
+  projectId: string,
+  threadId: string,
+) {
+  const bodies = new Map<string, string>();
+  let size = 0;
+  for (const { id, body } of db
+    .prepare(
+      "SELECT id,body_text body FROM project_intakes WHERE project_id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL ORDER BY created_at,id",
+    )
+    .iterate(projectId, threadId) as Iterable<{ id: string; body: string }>) {
+    size += body.length + (size ? 2 : 0);
+    if (size > MAX_PROJECT_INTAKE_TEXT_LENGTH) break;
+    bodies.set(id, body);
+  }
+  return bodies;
 }

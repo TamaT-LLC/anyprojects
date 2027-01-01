@@ -1029,6 +1029,13 @@ export const REVIEW_COLUMNS_SQL = `SELECT COUNT(*) FROM pragma_table_info('execu
   HAVING COUNT(*) = 5 AND EXISTS (SELECT 1 FROM pragma_table_info('execution_plans') WHERE name = 'hold')`;
 
 export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
+ (SELECT COUNT(*) FROM sqlite_master WHERE name IN (
+ 'repo_groups','repo_group_repositories','repo_group_context_docs','repo_group_context_entries','project_intakes',
+ 'idx_group_primary_repo','idx_group_context_version','idx_project_intakes_project_created','idx_project_intakes_fifo',
+ 'idx_projects_group','idx_project_repositories_group_repo','project_intakes_require_id_insert','project_intakes_require_id_update')) +
+ (SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='repo_group_id') +
+ (SELECT COUNT(*) FROM pragma_table_info('project_repositories') WHERE name='group_repo_id') +
+ (SELECT COUNT(*) FROM pragma_table_info('project_intakes') WHERE name IN ('origin_kind','origin_message_id')) +
  (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('avatar_assets','avatar_slots')) +
                  (SELECT COUNT(*) FROM pragma_table_info('shared_context_entries') WHERE name IN ('status','retired_reason','absorbed_into','retired_at_version')) +
                  (SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('attachments_json','model') AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_attachments')) +
@@ -1076,3 +1083,103 @@ export const REQUIRED_SCHEMA_COUNT_SQL = `SELECT
                  (SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions' AND sql LIKE '%kind IN (''permission'', ''question'') AND thread_id IS NOT NULL%'
                   ) THEN 1 ELSE 0 END) AS cnt`;
+
+export const REPO_GROUP_SQL = `CREATE TABLE IF NOT EXISTS repo_groups (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  library_status TEXT NOT NULL DEFAULT 'active'
+    CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0,
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 4 CHECK (max_concurrent_workers >= 1),
+  permission_mode TEXT NOT NULL DEFAULT 'standard'
+    CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
+  default_coordinator_engine TEXT NOT NULL,
+  default_worker_engine TEXT NOT NULL,
+  routing_preset TEXT NOT NULL DEFAULT 'balanced'
+    CHECK (routing_preset IN ('balanced','speed','quality')),
+  slot_profile_overrides_json TEXT,
+  slot_route_overrides_json TEXT,
+  engine_account_overrides_json TEXT,
+  worktree_setup_script TEXT,
+  worktree_copy_paths TEXT NOT NULL DEFAULT '[]',
+  coordinator_thread_id TEXT UNIQUE REFERENCES threads(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_group_repositories (
+  id TEXT PRIMARY KEY NOT NULL,
+  repo_group_id TEXT NOT NULL REFERENCES repo_groups(id),
+  root_path TEXT NOT NULL,
+  checkout_identity TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('git','folder')),
+  default_base_branch TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0,1)),
+  shared_write INTEGER NOT NULL DEFAULT 0 CHECK (shared_write IN (0,1)),
+  verification_spec_json TEXT,
+  UNIQUE (repo_group_id, root_path)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_group_primary_repo
+  ON repo_group_repositories(repo_group_id) WHERE is_primary = 1;
+
+CREATE TABLE IF NOT EXISTS repo_group_context_docs (
+  repo_group_id TEXT NOT NULL REFERENCES repo_groups(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('architecture','discoveries')),
+  version INTEGER NOT NULL DEFAULT 1,
+  last_rewrite_version INTEGER NOT NULL DEFAULT 0,
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (repo_group_id, doc_name)
+);
+
+CREATE TABLE IF NOT EXISTS repo_group_context_entries (
+  id TEXT PRIMARY KEY NOT NULL,
+  repo_group_id TEXT NOT NULL,
+  doc_name TEXT NOT NULL,
+  author_role TEXT NOT NULL,
+  source_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+  retired_reason TEXT,
+  absorbed_into TEXT,
+  version_added INTEGER NOT NULL,
+  retired_at_version INTEGER,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (repo_group_id, doc_name)
+    REFERENCES repo_group_context_docs(repo_group_id, doc_name)
+);
+CREATE INDEX IF NOT EXISTS idx_group_context_version
+  ON repo_group_context_entries(repo_group_id, doc_name, version_added, created_at);
+
+CREATE TABLE IF NOT EXISTS project_intakes (
+  id TEXT PRIMARY KEY,
+  dispatch_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  coordinator_thread_id TEXT NOT NULL REFERENCES threads(id),
+  wire_body_sha256 TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  delivered_turn_id TEXT REFERENCES turns(id),
+  origin_kind TEXT CHECK (origin_kind IN ('human_direct','group_coordinator')),
+  origin_message_id TEXT,
+  UNIQUE (dispatch_id, project_id)
+);
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_insert
+  BEFORE INSERT ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_update
+  BEFORE UPDATE OF id ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
+CREATE INDEX IF NOT EXISTS idx_project_intakes_project_created
+  ON project_intakes(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
+  ON project_intakes(project_id, created_at, id) WHERE delivered_turn_id IS NULL;
+`;

@@ -1,0 +1,1154 @@
+import {
+  type Command,
+  type CreateProjectCommand,
+  chatTitle,
+  type DomainEvent,
+  GLOBAL_SCOPE,
+  getGithubPrOneShotWatch,
+  isHidden,
+  isPermissionMode,
+  isReservedScope,
+  LIBRARY_NAME_MAX_LENGTH,
+  MAX_INITIAL_REPOSITORIES,
+  MAX_PROJECT_INTAKE_TEXT_LENGTH,
+  type ManageLibraryItemCommand,
+  type Project,
+  type ProjectRepository,
+  type RepoGroup,
+  type RepoGroupCommand,
+  type RepoGroupDispatchReceipt,
+  type RepoGroupRepository,
+  type RepositoryVerificationSpec,
+  sha256Hex,
+  type VerificationSpecHashInput,
+} from "@anyprojects/contracts";
+import { OrchestratorError } from "../errors.js";
+import {
+  buildEscalateQuestionDecision,
+  emitInvalidateDecision,
+  emitUpsertDecisionEvent,
+  getRepoVerificationSpec,
+  isVerificationRunInflight,
+  resolveThreadTrustLevel,
+} from "../evidence.js";
+import { workRequestEvents } from "../work-requests.js";
+import { isWorkerThreadAdopted } from "./adoption.js";
+import { applyEventsToState, finalizeDecision } from "./apply-events.js";
+import { decideDeliverInboxBatch } from "./decide-inbox.js";
+import { decideCreateProject, decideUpdateProjectSettings } from "./decide-projects.js";
+import { decideSendPrompt } from "./decide-threads-and-prompts.js";
+import {
+  decideRunVerification,
+  decideUpdateRepositoryVerificationSpec,
+} from "./decide-verification.js";
+import {
+  countGroupWorkers,
+  findPrimaryCoordinatorThread,
+  makeThreadStatusEvent,
+  validateRepository,
+} from "./state-helpers.js";
+import { createEmptyOrchestratorState, getStateIndex } from "./state-index.js";
+import { countPendingInboxForThread } from "./subscriptions.js";
+import {
+  type DecisionContext as Context,
+  type DecisionResult,
+  ENGINE_PRIORITY_ORDER,
+  type OrchestratorState as State,
+} from "./types.js";
+
+function invalid(reason: string, details: Record<string, unknown> = {}): never {
+  throw new OrchestratorError("INVALID_STATE", reason, { reason, ...details });
+}
+function checkVersion(version: number, expected: number | undefined) {
+  if (version !== expected)
+    throw new OrchestratorError("VERSION_CONFLICT", "設定が変更されました。再読み込みしてください");
+}
+function validId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !!value.trim() &&
+    value.length <= 256 &&
+    !Object.hasOwn(Object.prototype, value) &&
+    !isReservedScope(value)
+  );
+}
+function base(ctx: Context, projectId: string, aggregateId = projectId) {
+  return {
+    projectId,
+    aggregateId,
+    aggregateKind: "project",
+    repoId: null,
+    eventId: ctx.nextId(),
+    commandId: ctx.commandId,
+    eventVersion: 1,
+    createdAt: ctx.now,
+  } as const;
+}
+function activeGroup(state: State, id: string, version?: number) {
+  const group = state.repoGroups[id];
+  if (!validId(id) || !group || isHidden(group)) invalid("INACTIVE_GROUP");
+  if (version !== undefined) checkVersion(group.version, version);
+  return group;
+}
+function groupRepositories(state: State, id: string) {
+  return Object.values(state.repoGroupRepositories).filter((r) => r.repoGroupId === id);
+}
+function verificationInput(s: RepositoryVerificationSpec): VerificationSpecHashInput {
+  return {
+    commands: s.commands,
+    surfaceGlobs: s.surfaceGlobs,
+    testGlobs: s.testGlobs,
+    ...(s.artifactGlobs ? { artifactGlobs: s.artifactGlobs } : {}),
+  };
+}
+function defaults(p: Project | RepoGroup) {
+  const {
+    maxConcurrentWorkers,
+    permissionMode,
+    routingPreset,
+    defaultCoordinatorEngine,
+    defaultWorkerEngine,
+    worktreeCopyPaths,
+    worktreeSetupScript,
+    slotProfileOverrides,
+    slotRouteOverrides,
+    engineAccountOverrides,
+  } = p;
+  return {
+    maxConcurrentWorkers,
+    permissionMode: permissionMode ?? "standard",
+    routingPreset: routingPreset ?? "balanced",
+    defaultCoordinatorEngine,
+    defaultWorkerEngine,
+    worktreeSetupScript,
+    worktreeCopyPaths: worktreeCopyPaths ?? [],
+    ...(slotProfileOverrides ? { slotProfileOverrides } : {}),
+    ...(slotRouteOverrides ? { slotRouteOverrides } : {}),
+    ...(engineAccountOverrides ? { engineAccountOverrides } : {}),
+  };
+}
+
+function groupEvent(
+  state: State,
+  ctx: Context,
+  group: RepoGroup,
+  repositories = groupRepositories(state, group.id),
+): DomainEvent {
+  if (
+    !validId(group.id) ||
+    typeof group.name !== "string" ||
+    !group.name.trim() ||
+    group.name.length > LIBRARY_NAME_MAX_LENGTH ||
+    !ENGINE_PRIORITY_ORDER.includes(group.defaultCoordinatorEngine) ||
+    !ENGINE_PRIORITY_ORDER.includes(group.defaultWorkerEngine)
+  )
+    invalid("INVALID_GROUP");
+  const oldLimit = state.repoGroups[group.id]?.maxConcurrentWorkers;
+  if (typeof group.worktreeSetupScript !== "string" && group.worktreeSetupScript !== null)
+    invalid("INVALID_SETUP_SCRIPT");
+  if (
+    countGroupWorkers(
+      state,
+      group.id,
+      undefined,
+      oldLimit !== undefined && oldLimit > group.maxConcurrentWorkers,
+    ) > group.maxConcurrentWorkers
+  )
+    invalid("GROUP_CAPACITY_IN_USE");
+  if (
+    !Array.isArray(repositories) ||
+    repositories.length > MAX_INITIAL_REPOSITORIES ||
+    new Set(repositories.map((r) => r.id)).size !== repositories.length ||
+    new Set(repositories.map((r) => r.rootPath)).size !== repositories.length ||
+    repositories.filter((r) => r.isPrimary).length !== (repositories.length ? 1 : 0)
+  )
+    invalid("INVALID_GROUP_REPOSITORIES");
+  const normalized: RepoGroupRepository[] = [];
+  for (const repo of repositories) {
+    const prior = state.repoGroupRepositories[repo.id];
+    if (
+      !validId(repo.id) ||
+      (prior && (prior.repoGroupId !== group.id || prior.rootPath !== repo.rootPath)) ||
+      typeof repo.isPrimary !== "boolean" ||
+      !["git", "folder"].includes(repo.kind ?? "git") ||
+      typeof repo.rootPath !== "string" ||
+      typeof repo.defaultBaseBranch !== "string" ||
+      (repo.sharedWrite !== undefined && typeof repo.sharedWrite !== "boolean")
+    )
+      invalid("INVALID_GROUP_REPOSITORY");
+    const { id, rootPath, defaultBaseBranch, isPrimary, kind = "git", checkoutIdentity } = repo;
+    const r = {
+      id,
+      rootPath,
+      defaultBaseBranch,
+      isPrimary,
+      kind,
+      ...(checkoutIdentity ? { checkoutIdentity } : {}),
+      ...(kind === "folder" && repo.sharedWrite ? { sharedWrite: true } : {}),
+    };
+    const scope = {
+      ...createEmptyOrchestratorState(),
+      projects: { [group.id]: { ...group, autoFailoverEnabled: false, maxAutonomousTurns: 0 } },
+      repositories: Object.fromEntries(
+        normalized.map((n) => [n.id, { ...n, projectId: group.id }]),
+      ),
+    };
+    validateRepository(scope, { ...r, projectId: group.id });
+    const spec = repo.verificationSpec;
+    if (spec) {
+      if (
+        kind !== "git" ||
+        !Array.isArray(spec.commands) ||
+        ![spec.surfaceGlobs, spec.testGlobs, spec.artifactGlobs ?? []].every(
+          (a) => Array.isArray(a) && a.every((v) => typeof v === "string"),
+        ) ||
+        spec.commands.some(
+          (c) =>
+            !c ||
+            typeof c.id !== "string" ||
+            typeof c.label !== "string" ||
+            typeof c.executable !== "string" ||
+            !Array.isArray(c.args) ||
+            !c.args.every((a: unknown) => typeof a === "string"),
+        )
+      )
+        invalid("INVALID_VERIFICATION_SPEC");
+      const checked = decideUpdateRepositoryVerificationSpec(
+        { ...scope, repositories: { [id]: { ...r, projectId: group.id } } },
+        { ...spec, type: "UpdateRepositoryVerificationSpec", projectId: group.id, repoId: id },
+        ctx,
+      );
+      const verified = checked.nextState.verificationSpecs[id];
+      if (!verified) invalid("INVALID_VERIFICATION_SPEC");
+      normalized.push({
+        ...r,
+        repoGroupId: group.id,
+        verificationSpec: verificationInput(verified),
+      });
+    } else normalized.push({ ...r, repoGroupId: group.id });
+  }
+  return {
+    ...base(ctx, GLOBAL_SCOPE, group.id),
+    eventType: group.version === 1 ? "RepoGroupCreated" : "RepoGroupUpdated",
+    payload: { group, repositories: normalized },
+  };
+}
+function editedDefaults(
+  ctx: Context,
+  group: RepoGroup,
+  patch: Extract<
+    Command,
+    { type: "CreateRepoGroup" | "UpdateRepoGroup" | "UpdateProjectSettings" }
+  >,
+) {
+  // Project と同じ経路・アカウントの検査を使い、起動中の Plan を含めない。
+  const project = { ...group, autoFailoverEnabled: false, maxAutonomousTurns: 0 };
+  const result = decideUpdateProjectSettings(
+    { ...createEmptyOrchestratorState(), projects: { [project.id]: project } },
+    { ...patch, type: "UpdateProjectSettings", projectId: project.id },
+    ctx,
+  );
+  const updated = result.nextState.projects[group.id];
+  if (!updated) invalid("INVALID_GROUP");
+  return {
+    ...defaults(updated),
+    id: group.id,
+    name: group.name,
+    version: group.version,
+    coordinatorThreadId: null,
+    ...(group.library ? { library: group.library } : {}),
+    createdAt: group.createdAt,
+    updatedAt: ctx.now,
+  };
+}
+export function withGroupDefaults(
+  state: State,
+  command: Extract<Command, { type: "UpdateProjectSettings" | "UpdateRepositoryVerificationSpec" }>,
+  ctx: Context,
+  result: DecisionResult,
+) {
+  if (command.type === "UpdateProjectSettings" && command.maxConcurrentWorkers !== undefined) {
+    const project = state.projects[command.projectId];
+    if (project?.repoGroupId && command.maxConcurrentWorkers < project.maxConcurrentWorkers) {
+      const reserved = Object.values(state.threads).filter(
+        (t) =>
+          t.role === "worker" &&
+          t.projectId === project.id &&
+          (t.status === "queued" ||
+            t.status === "running" ||
+            getStateIndex(state).activeTurnIdsByThread.get(t.id)?.size),
+      );
+      if (command.maxConcurrentWorkers < reserved.length) invalid("PROJECT_CAPACITY_IN_USE");
+    }
+  }
+  if (!command.alsoUpdateGroupDefault) return result;
+  const id = state.projects[command.projectId]?.repoGroupId;
+  if (!id) invalid("NOT_GROUPED");
+  const current = activeGroup(state, id);
+  checkVersion(current.version, command.expectedGroupVersion);
+  let group = { ...current, version: current.version + 1, updatedAt: ctx.now };
+  const repos = groupRepositories(state, id);
+  if (command.type === "UpdateProjectSettings") group = editedDefaults(ctx, group, command);
+  else {
+    const event = result.events.find((e) => e.eventType === "RepositoryVerificationSpecUpdated");
+    if (!event) invalid("MISSING_SPEC");
+    const spec = event.payload.spec;
+    const index = repos.findIndex((r) => r.id === state.repositories[spec.repoId]?.groupRepoId);
+    const repo = repos[index];
+    if (!repo) invalid("NOT_GROUP_REPOSITORY");
+    if (
+      Object.values(state.executionPlans).some(
+        (p) =>
+          p.projectId === command.projectId &&
+          !["completed", "cancelled", "failed"].includes(p.status),
+      ) &&
+      state.verificationSpecs[spec.repoId]?.specHash !== spec.specHash
+    )
+      invalid("PLAN_SPEC_LOCKED");
+    repos[index] = { ...repo, verificationSpec: verificationInput(spec) };
+  }
+  return finalizeDecision(
+    state,
+    [...result.events, groupEvent(state, ctx, group, repos)],
+    result.outboxEffects,
+  );
+}
+export function decideGroupLibrary(state: State, command: ManageLibraryItemCommand, ctx: Context) {
+  const { target, action } = command;
+  if (target.kind !== "repo_group") invalid("INVALID_GROUP");
+  const g = state.repoGroups[target.repoGroupId];
+  if (!g || !validId(g.id)) invalid("INVALID_GROUP");
+  checkVersion(g.library?.version ?? 0, command.expectedVersion);
+  if (action.kind === "delete" || !["archive", "rename", "restore", "trash"].includes(action.kind))
+    invalid("INVALID_LIBRARY_ACTION");
+  const status =
+    action.kind === "archive"
+      ? "archived"
+      : action.kind === "restore"
+        ? "active"
+        : action.kind === "trash"
+          ? "trashed"
+          : (g.library?.status ?? "active");
+  const group = {
+    ...g,
+    version: g.version + 1,
+    name: action.kind === "rename" ? action.name.trim() : g.name,
+    library: { status, version: command.expectedVersion + 1, changedAt: ctx.now },
+    updatedAt: ctx.now,
+  };
+  return finalizeDecision(state, [groupEvent(state, ctx, group)], []);
+}
+
+type Target = { readonly projectId: string; readonly text: string };
+function validateText(text: string) {
+  if (typeof text !== "string" || !text.trim() || text.length > MAX_PROJECT_INTAKE_TEXT_LENGTH)
+    invalid("INVALID_INTAKE_TEXT");
+}
+function inspectDispatch(
+  state: State,
+  dispatchId: string,
+  repoGroupId: string | undefined,
+  targets: readonly Target[],
+  createText?: string,
+) {
+  if (
+    !validId(dispatchId) ||
+    !Array.isArray(targets) ||
+    (!targets.length && createText === undefined) ||
+    (repoGroupId !== undefined && !validId(repoGroupId))
+  )
+    invalid("INVALID_DISPATCH");
+  if (createText !== undefined) validateText(createText);
+  for (const t of targets) {
+    if (!validId(t?.projectId)) invalid("INVALID_INTAKE_TARGET");
+    validateText(t.text);
+  }
+  if (new Set(targets.map((t) => t.projectId)).size !== targets.length)
+    invalid("DUPLICATE_INTAKE_TARGET");
+  const request = {
+    dispatchId,
+    repoGroupId: repoGroupId ?? "",
+    route: createText !== undefined ? "create" : "existing",
+    targets: targets
+      .map((t) => ({ projectId: t.projectId, wireBodySha256: sha256Hex(t.text) }))
+      .sort((a, b) => (a.projectId < b.projectId ? -1 : 1)),
+    createBodySha256: createText !== undefined ? sha256Hex(createText) : null,
+    originKind: "human_direct",
+    originMessageId: null,
+  } as const;
+  const prior = state.groupDispatchReceipts[dispatchId];
+  if (prior) {
+    if (
+      prior.repoGroupId !== repoGroupId ||
+      prior.route !== request.route ||
+      prior.originKind !== request.originKind ||
+      prior.originMessageId !== null ||
+      prior.createBodySha256 !== request.createBodySha256 ||
+      JSON.stringify(prior.targets) !== JSON.stringify(request.targets)
+    )
+      invalid("DISPATCH_ID_CONFLICT");
+    return { request, remaining: [], duplicate: true };
+  }
+  const known = new Map(
+    Object.values(state.projectIntakeReceipts)
+      .filter((i) => i.dispatchId === dispatchId)
+      .map((i) => [i.projectId, i]),
+  );
+  if (repoGroupId && known.size) invalid("DISPATCH_ID_CONFLICT");
+  for (const target of request.targets) {
+    const prev = known.get(target.projectId);
+    if (prev && prev.wireBodySha256 !== target.wireBodySha256) invalid("DISPATCH_ID_CONFLICT");
+  }
+  const remaining = targets.filter((t) => !known.has(t.projectId));
+  return { request, remaining, duplicate: createText === undefined && !remaining.length };
+}
+// commandId の再利用でも配送内容の検証を省略しない。
+export function checkRepeatedDispatch(state: State, command: Command) {
+  if (command.type === "EnqueueProjectIntake") {
+    if (!inspectDispatch(state, command.dispatchId, command.repoGroupId, command.targets).duplicate)
+      invalid("DISPATCH_ID_CONFLICT");
+  } else if (command.type === "CreateProject" && command.initialIntake) {
+    const { dispatchId, text } = command.initialIntake;
+    if (!inspectDispatch(state, dispatchId, command.repoGroupId, [], text).duplicate)
+      invalid("DISPATCH_ID_CONFLICT");
+  }
+}
+function bodyFor(state: State, text: string) {
+  const aliases = new Set(["global", "chats", "all", "here", "system"]);
+  for (const p of Object.values(state.projects)) if (p.alias) aliases.add(p.alias.toLowerCase());
+  return text.replace(
+    /(?<!\\)(\\*)([@＠])([A-Za-z0-9_-]+)/g,
+    (match, slashes: string, at: string, token: string, offset: number) => {
+      if (!slashes && /[A-Za-z0-9]/.test(text[offset - 1] ?? "")) return match;
+      if (!aliases.has(token.toLowerCase())) return match;
+      if (slashes.length % 2 === 0) invalid("AMBIGUOUS_ALIAS_HEADER");
+      return slashes.slice(1) + at + token;
+    },
+  );
+}
+function accept(
+  state: State,
+  ctx: Context,
+  request: Omit<RepoGroupDispatchReceipt, "deliveries">,
+  targets: readonly Target[],
+) {
+  if (request.repoGroupId) activeGroup(state, request.repoGroupId);
+  const items = targets.map((t) => {
+    const p = state.projects[t.projectId];
+    const coord = findPrimaryCoordinatorThread(state, t.projectId);
+    if (
+      !p ||
+      isHidden(p) ||
+      !coord ||
+      coord.status === "archived" ||
+      isHidden(coord) ||
+      (request.repoGroupId && p.repoGroupId !== request.repoGroupId)
+    )
+      invalid("INVALID_INTAKE_TARGET");
+    return {
+      projectId: p.id,
+      coordinatorThreadId: coord.id,
+      bodyText: bodyFor(state, t.text),
+      wireBodySha256: sha256Hex(t.text),
+    };
+  });
+  const events: DomainEvent[] = [];
+  const deliveries = [];
+  for (const target of items) {
+    const { projectId, coordinatorThreadId: threadId } = target;
+    const id = ctx.nextId();
+    if (!validId(id) || state.inboxItems[id]) invalid("MISSING_INTAKE_ID");
+    const intake = {
+      ...target,
+      id,
+      dispatchId: request.dispatchId,
+      originKind: request.originKind,
+      originMessageId: request.originMessageId,
+      createdAt: ctx.now,
+      deliveredTurnId: null,
+    };
+    deliveries.push({ projectId, coordinatorThreadId: threadId, intakeId: id });
+    events.push({
+      ...base(ctx, projectId, id),
+      eventType: "ProjectIntakeEnqueued",
+      payload: { intake },
+    });
+    if (
+      state.autonomousPausedByProject[projectId] ||
+      (state.autonomousTurnsSinceUserByProject[projectId] ?? 0) > 0
+    )
+      events.push({
+        ...base(ctx, projectId),
+        eventType: "AutonomousLoopResumed",
+        payload: { threadId, consecutiveTurns: 0 },
+      });
+    events.push({
+      ...base(ctx, projectId, threadId),
+      aggregateKind: "thread",
+      eventType: "InboxItemEnqueued",
+      payload: {
+        item: {
+          id,
+          threadId,
+          projectId,
+          kind: "user_message",
+          refId: id,
+          refRev: 1,
+          trustLevel: "trusted",
+          status: "pending",
+          wakes: true,
+          deliveredTurnId: null,
+          createdSeq: 0,
+          summary: intake.bodyText.slice(0, 240),
+        },
+        supersededItemIds: [],
+        pendingCount: countPendingInboxForThread(state, threadId) + 1,
+      },
+    });
+  }
+  if (request.repoGroupId)
+    events.push({
+      ...base(ctx, GLOBAL_SCOPE, request.repoGroupId),
+      eventType: "RepoGroupDispatchAccepted",
+      payload: { receipt: { ...request, deliveries } },
+    });
+  return events;
+}
+
+export function decideGroupedProject(
+  state: State,
+  cmd: CreateProjectCommand,
+  ctx: Context,
+  decide: import("./types.js").Decide,
+) {
+  const { initialIntake: first, repoGroupId } = cmd;
+  if (
+    !repoGroupId ||
+    cmd.rootPath ||
+    cmd.additionalRepositories?.length ||
+    isReservedScope(cmd.projectId)
+  )
+    invalid("INVALID_GROUP_PROJECT");
+  if (
+    (cmd.sharedWriteGroupRepoIds !== undefined &&
+      (!Array.isArray(cmd.sharedWriteGroupRepoIds) ||
+        !cmd.sharedWriteGroupRepoIds.every(validId))) ||
+    (!first && !cmd.name?.trim())
+  )
+    invalid("INVALID_GROUP_PROJECT");
+  const dispatch = first
+    ? inspectDispatch(state, first.dispatchId, repoGroupId, [], first.text)
+    : null;
+  if (dispatch?.duplicate) return finalizeDecision(state, [], []);
+  const g = activeGroup(state, repoGroupId);
+  checkVersion(g.version, cmd.expectedGroupVersion);
+  if (first) bodyFor(state, first.text);
+  const projectId = cmd.projectId || ctx.nextId();
+  const created = decideCreateProject(
+    state,
+    {
+      ...cmd,
+      projectId,
+      primaryThreadId: cmd.primaryThreadId || ctx.nextId(),
+      name: cmd.name?.trim() || chatTitle(first?.text ?? ""),
+      defaultCoordinatorEngine: g.defaultCoordinatorEngine,
+      defaultWorkerEngine: g.defaultWorkerEngine,
+    },
+    ctx,
+    decide,
+  ).events[0];
+  if (created?.eventType !== "ProjectCreated") invalid("INVALID_GROUP_PROJECT");
+  const modes = ["standard", "auto_worktree", "auto_trusted"] as const;
+  if (cmd.permissionMode !== undefined && !isPermissionMode(cmd.permissionMode))
+    invalid("INVALID_PERMISSION_MODE");
+  const permissionMode =
+    modes[
+      Math.min(
+        modes.indexOf(g.permissionMode ?? "standard"),
+        modes.indexOf(cmd.permissionMode ?? "standard"),
+      )
+    ] ?? "standard";
+  const project = { ...created.payload.project, ...defaults(g), repoGroupId, permissionMode };
+  const repos = groupRepositories(state, g.id).sort(
+    (a, b) => Number(b.isPrimary) - Number(a.isPrimary),
+  );
+  const events: DomainEvent[] = [];
+  const copies: ProjectRepository[] = repos.map((r) => ({
+    projectId,
+    id: ctx.nextId(),
+    groupRepoId: r.id,
+    kind: r.kind ?? "git",
+    rootPath: r.rootPath,
+    isPrimary: r.isPrimary,
+    defaultBaseBranch: r.defaultBaseBranch,
+    ...(r.checkoutIdentity ? { checkoutIdentity: r.checkoutIdentity } : {}),
+    ...(r.kind === "folder" && r.sharedWrite && cmd.sharedWriteGroupRepoIds?.includes(r.id)
+      ? { sharedWrite: true }
+      : {}),
+  }));
+  const primary = copies[0] ?? null;
+  if (primary) validateRepository(state, primary);
+  events.push({
+    ...created,
+    eventVersion: primary ? 1 : 2,
+    repoId: primary?.id ?? null,
+    payload: { ...created.payload, project, repository: primary },
+  });
+  let next = applyEventsToState(state, events);
+  for (const r of copies) {
+    if (!r.isPrimary) {
+      validateRepository(next, r);
+      const attached: DomainEvent = {
+        ...base(ctx, projectId),
+        repoId: r.id,
+        eventType: "RepositoryAttached",
+        payload: { repository: r, primaryRepoId: primary?.id ?? null, resetCoordinatorIds: [] },
+      };
+      events.push(attached);
+      next = applyEventsToState(next, [attached]);
+    }
+    const spec = state.repoGroupRepositories[r.groupRepoId ?? ""]?.verificationSpec;
+    if (spec) {
+      const result = decideUpdateRepositoryVerificationSpec(
+        next,
+        { ...spec, type: "UpdateRepositoryVerificationSpec", projectId, repoId: r.id },
+        ctx,
+      );
+      events.push(...result.events);
+      next = result.nextState;
+    }
+  }
+  if (dispatch && first)
+    events.push(...accept(next, ctx, dispatch.request, [{ projectId, text: first.text }]));
+  return finalizeDecision(state, events, []);
+}
+
+function isThreadUnfinished(
+  state: State,
+  index: ReturnType<typeof getStateIndex>,
+  t: import("@anyprojects/contracts").Thread,
+) {
+  return (
+    ["running", "queued", "awaiting_permission"].includes(t.status) ||
+    Boolean(
+      state.pendingHandoverByThread[t.id] ||
+        index.activeTurnIdsByThread.get(t.id)?.size ||
+        index.pendingPermissionsByThread.get(t.id)?.size ||
+        index.pendingElicitationsByThread.get(t.id)?.size ||
+        index.pendingFailoversByThread.get(t.id)?.size,
+    )
+  );
+}
+export function decideStartIntake(
+  state: State,
+  cmd: Extract<Command, { type: "StartIntakeTurn" }>,
+  ctx: Context,
+) {
+  const { projectId, threadId } = cmd;
+  const thread = state.threads[threadId];
+  if (
+    thread?.role !== "coordinator" ||
+    thread.projectId !== projectId ||
+    thread.queuedPrompt?.phase === "ready" ||
+    isThreadUnfinished(state, getStateIndex(state), thread)
+  )
+    return finalizeDecision(state, [], []);
+  const pending = Object.values(state.projectIntakeReceipts)
+    .filter(
+      (i) => i.coordinatorThreadId === threadId && i.projectId === projectId && !i.deliveredTurnId,
+    )
+    .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+  const itemIds: string[] = [];
+  let text = "";
+  for (const i of pending) {
+    const item = state.inboxItems[i.id];
+    if (
+      item?.status !== "pending" ||
+      item.threadId !== threadId ||
+      item.kind !== "user_message" ||
+      item.trustLevel !== "trusted"
+    )
+      invalid("INTAKE_INBOX_MISMATCH");
+    const body = ctx.intakeBodies?.get(i.id);
+    if (body === undefined) break;
+
+    const joined = text ? `${text}\n\n${body}` : body;
+    if (joined.length > MAX_PROJECT_INTAKE_TEXT_LENGTH) break;
+    text = joined;
+    itemIds.push(i.id);
+  }
+  // 既存のトリアージで人間が「対応する」を選んだ回答も user_message。
+  // 配送本文と混ぜず、決定時にサーバーが作った参照と人間の回答だけを渡す。
+  if (!pending.length) {
+    const reply = Object.values(state.inboxItems)
+      .filter((i) => {
+        if (
+          i.projectId !== projectId ||
+          i.threadId !== threadId ||
+          i.status !== "pending" ||
+          i.kind !== "user_message" ||
+          i.trustLevel !== "trusted"
+        )
+          return false;
+        const d = state.decisions[i.refId];
+        return (
+          d?.projectId === projectId &&
+          d.status === "resolved" &&
+          (d.reason === "untrusted_briefing" || d.reason === "untrusted_triage")
+        );
+      })
+      .sort((a, b) => a.createdSeq - b.createdSeq)[0];
+    if (reply?.summary) {
+      itemIds.push(reply.id);
+      text = reply.summary;
+    }
+  }
+  if (!itemIds.length) return finalizeDecision(state, [], []);
+  const prompt = {
+    type: "SendPrompt",
+    projectId,
+    threadId,
+    turnId: ctx.nextId(),
+    userMessageId: ctx.nextId(),
+    text,
+    triggerKind: "user",
+    trustLevel: resolveThreadTrustLevel(state, threadId),
+  } as const;
+  const result = decideSendPrompt(state, prompt, ctx);
+  if (!result.events.some((e) => e.eventType === "TurnRequested")) invalid("INTAKE_NOT_STARTED");
+  const delivery = decideDeliverInboxBatch(
+    result.nextState,
+    {
+      type: "DeliverInboxBatch",
+      projectId,
+      threadId,
+      turnId: prompt.turnId,
+      itemIds,
+      triggerKind: "user",
+    },
+    ctx,
+  );
+  return finalizeDecision(
+    state,
+    [...result.events, ...workRequestEvents(result.nextState, prompt, ctx), ...delivery.events],
+    result.outboxEffects,
+  );
+}
+
+function blockers(state: State, projectId: string) {
+  const own = (x: { projectId: string | null }) => x.projectId === projectId;
+  const thread = (x: { threadId: string }) => state.threads[x.threadId]?.projectId === projectId;
+  const index = getStateIndex(state);
+  const ongoing = (x: { projectId: string; status: string }) =>
+    own(x) && ["queued", "running", "awaiting_approval"].includes(x.status);
+  return {
+    intakes: Object.values(state.projectIntakeReceipts).filter((i) => own(i) && !i.deliveredTurnId)
+      .length,
+    workRequests: Object.values(state.workRequests).filter((r) => own(r) && !r.closure).length,
+    threads: Object.values(state.threads).filter(
+      (t) => own(t) && (t.queuedPrompt || isThreadUnfinished(state, index, t)),
+    ).length,
+    decisions: Object.values(state.decisions).filter((d) => own(d) && d.status === "pending")
+      .length,
+    permissions: Object.values(state.permissions).filter((p) => thread(p) && p.status === "pending")
+      .length,
+    elicitations: Object.values(state.elicitations).filter(
+      (e) => thread(e) && e.status === "pending",
+    ).length,
+    verifications:
+      Object.values(state.verificationRuns).filter(
+        (r) => own(r) && isVerificationRunInflight(r.status),
+      ).length +
+      Object.values(state.workspaceVerificationRuns).filter(ongoing).length +
+      Object.values(state.integrationTrains).filter(ongoing).length,
+    prWatches: Object.values(state.subscriptions).filter(
+      (s) => own(s) && s.enabled && getGithubPrOneShotWatch(s.config),
+    ).length,
+    plans: Object.values(state.executionPlans).filter(
+      (p) => own(p) && !["completed", "cancelled", "failed"].includes(p.status),
+    ).length,
+  };
+}
+function assign(
+  state: State,
+  ctx: Context,
+  p: Project,
+  id: string | null,
+  links: Readonly<Record<string, string>> = {},
+): DomainEvent {
+  assertGroupAdoption(state, p.id, []);
+  const counts = blockers(state, p.id);
+  if (counts.threads || counts.intakes || counts.verifications || counts.plans)
+    invalid("PROJECT_BUSY", { blockers: counts });
+  const repositories = Object.values(state.repositories)
+    .filter((r) => r.projectId === p.id)
+    .map((r) => {
+      const link = links[r.id];
+      if (link !== undefined && (!id || state.repoGroupRepositories[link]?.repoGroupId !== id))
+        invalid("INVALID_REPOSITORY_LINK");
+      return { ...r, groupRepoId: link ?? null };
+    });
+  if (Object.keys(links).some((key) => !repositories.some((r) => r.id === key)))
+    invalid("INVALID_REPOSITORY_LINK");
+  return {
+    ...base(ctx, p.id),
+    eventType: "ProjectGroupAssigned",
+    payload: { project: { ...p, repoGroupId: id, updatedAt: ctx.now }, repositories },
+  };
+}
+function closeProject(
+  state: State,
+  ctx: Context,
+  p: Project,
+  cmd: Extract<RepoGroupCommand, { type: "CloseProject" }>,
+) {
+  const events: DomainEvent[] = [];
+  const id = p.id;
+  if (cmd.repoGroupId !== undefined && cmd.repoGroupId !== p.repoGroupId) invalid("GROUP_CHANGED");
+  if (cmd.expectedGroupVersion !== undefined)
+    activeGroup(state, p.repoGroupId ?? "", cmd.expectedGroupVersion);
+  const enabled = Object.values(state.subscriptions).filter((s) => s.projectId === id && s.enabled);
+  if (cmd.disableSubscriptionIds !== undefined && !Array.isArray(cmd.disableSubscriptionIds))
+    invalid("INVALID_SUBSCRIPTIONS");
+  const counts = {
+    ...blockers(state, id),
+    subscriptions: enabled.filter((s) => !cmd.disableSubscriptionIds?.includes(s.id)).length,
+  };
+  if (Object.values(counts).some(Boolean)) invalid("PROJECT_CLOSE_BLOCKED", { blockers: counts });
+  for (const sub of enabled)
+    events.push({
+      ...base(ctx, id, sub.id),
+      aggregateKind: "subscription",
+      eventType: "SubscriptionUpdated",
+      payload: { subscription: { ...sub, enabled: false, updatedAt: ctx.now } },
+    });
+  if (cmd.promotion) {
+    const g = activeGroup(state, p.repoGroupId ?? "");
+    const doc = state.repoGroupContextDocs[`${g.id}:architecture`];
+    if (!doc) invalid("MISSING_ARCHITECTURE");
+    checkVersion(doc.version, cmd.promotion.expectedDocVersion);
+    const sections = new Map(doc.sections.map((s) => [s.sectionId, s]));
+    if (!Array.isArray(cmd.promotion.sections) || !cmd.promotion.sections.length)
+      invalid("INVALID_SECTIONS");
+    for (const s of cmd.promotion.sections) {
+      if (
+        !validId(s?.sectionId) ||
+        typeof s.heading !== "string" ||
+        !s.heading.trim() ||
+        typeof s.body !== "string" ||
+        !s.body.trim()
+      )
+        invalid("INVALID_SECTION");
+      sections.set(s.sectionId, { sectionId: s.sectionId, heading: s.heading, body: s.body });
+    }
+    const after = [...sections.values()];
+    events.push({
+      ...base(ctx, GLOBAL_SCOPE, g.id),
+      eventType: "RepoGroupContextUpdated",
+      payload: {
+        doc: {
+          ...doc,
+          version: doc.version + 1,
+          lastRewriteVersion: doc.version + 1,
+          sections: after,
+          updatedAt: ctx.now,
+        },
+        entries: [],
+        curation: { sourceProjectId: id, before: doc.sections, after },
+      },
+    });
+  }
+  const archive = (item: { library?: Project["library"] }) => ({
+    status: "archived" as const,
+    version: (item.library?.version ?? 0) + 1,
+    changedAt: ctx.now,
+  });
+  for (const t of Object.values(state.threads))
+    if (t.projectId === id && t.role === "worker" && t.status !== "archived")
+      events.push(makeThreadStatusEvent(ctx, id, t.id, "archived"));
+  for (const a of Object.values(state.arenas))
+    if (a.projectId === id && !isHidden(a))
+      events.push({
+        ...base(ctx, id, a.id),
+        aggregateKind: "arena",
+        eventType: "LibraryItemChanged",
+        payload: {
+          target: { kind: "arena", arenaGroupId: a.id },
+          operation: "archive",
+          name: a.title,
+          library: archive(a),
+        },
+      });
+  const library = archive(p);
+  events.push(
+    {
+      ...base(ctx, id),
+      eventType: "LibraryItemChanged",
+      payload: { target: { kind: "project" }, operation: "archive", name: p.name, library },
+    },
+    {
+      ...base(ctx, id),
+      eventType: "ProjectClosed",
+      payload: { project: { ...p, library, updatedAt: ctx.now } },
+    },
+  );
+  return finalizeDecision(state, events, []);
+}
+export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): DecisionResult {
+  if (cmd.type === "EnqueueProjectIntake") {
+    if (
+      ("originKind" in cmd && cmd.originKind !== "human_direct") ||
+      ("originMessageId" in cmd && cmd.originMessageId !== null)
+    )
+      invalid("INVALID_DISPATCH_ORIGIN");
+    const { request, remaining } = inspectDispatch(
+      state,
+      cmd.dispatchId,
+      cmd.repoGroupId,
+      cmd.targets,
+    );
+    return finalizeDecision(
+      state,
+      remaining.length ? accept(state, ctx, request, remaining) : [],
+      [],
+    );
+  }
+  const p = state.projects[cmd.projectId];
+  if (
+    cmd.type === "CloseProject" ||
+    cmd.type === "AssignProjectRepoGroup" ||
+    cmd.type === "CreateRepoGroupFromProject"
+  ) {
+    if (!p || isHidden(p)) invalid("INVALID_PROJECT");
+    if (cmd.type === "CloseProject") return closeProject(state, ctx, p, cmd);
+    if (cmd.type === "AssignProjectRepoGroup") {
+      if (cmd.repoGroupId !== null) activeGroup(state, cmd.repoGroupId, cmd.expectedGroupVersion);
+      return finalizeDecision(
+        state,
+        [assign(state, ctx, p, cmd.repoGroupId, cmd.repositoryLinks)],
+        [],
+      );
+    }
+  }
+  const id = cmd.repoGroupId;
+  if (!validId(id)) invalid("INVALID_GROUP");
+  const old = state.repoGroups[id];
+  if (cmd.type === "UpdateRepoGroup") {
+    const current = activeGroup(state, id);
+    checkVersion(current.version, cmd.expectedVersion);
+    const updated = editedDefaults(ctx, current, cmd);
+    const group = {
+      ...updated,
+      version: current.version + 1,
+      name: cmd.name ?? current.name,
+      defaultCoordinatorEngine: cmd.defaultCoordinatorEngine ?? current.defaultCoordinatorEngine,
+      defaultWorkerEngine: cmd.defaultWorkerEngine ?? current.defaultWorkerEngine,
+    };
+    const repos = cmd.repositories?.map((r) => ({ ...r, repoGroupId: id }));
+    return finalizeDecision(state, [groupEvent(state, ctx, group, repos)], []);
+  }
+  if (old) invalid("GROUP_EXISTS");
+  const initial: RepoGroup = {
+    id,
+    version: 1,
+    name: cmd.name,
+    coordinatorThreadId: null,
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+    maxConcurrentWorkers: 4,
+    worktreeSetupScript: null,
+    defaultCoordinatorEngine: "claude",
+    defaultWorkerEngine: "codex",
+  };
+  const links: Record<string, string> = {};
+  let group: RepoGroup;
+  let repositories: RepoGroupRepository[];
+  if (cmd.type === "CreateRepoGroupFromProject") {
+    if (!p || p.repoGroupId) invalid("ALREADY_GROUPED");
+    group = { ...initial, ...defaults(p) };
+    repositories = Object.values(state.repositories)
+      .filter((r) => r.projectId === p.id)
+      .map((r) => {
+        const { projectId, groupRepoId, ...repo } = r;
+        const spec = state.verificationSpecs[r.id];
+        const repoId = ctx.nextId();
+        links[r.id] = repoId;
+        return {
+          ...repo,
+          id: repoId,
+          repoGroupId: id,
+          ...(spec ? { verificationSpec: verificationInput(spec) } : {}),
+        };
+      });
+  } else {
+    group = {
+      ...editedDefaults(ctx, initial, cmd),
+      defaultCoordinatorEngine: cmd.defaultCoordinatorEngine ?? initial.defaultCoordinatorEngine,
+      defaultWorkerEngine: cmd.defaultWorkerEngine ?? initial.defaultWorkerEngine,
+    };
+    repositories = (cmd.repositories ?? []).map((r) => ({ ...r, repoGroupId: id }));
+  }
+  const events = [groupEvent(state, ctx, group, repositories)];
+  for (const docName of ["architecture", "discoveries"] as const)
+    events.push({
+      ...base(ctx, GLOBAL_SCOPE, id),
+      eventType: "RepoGroupContextUpdated",
+      payload: {
+        doc: {
+          repoGroupId: id,
+          docName,
+          sections: [],
+          version: 1,
+          lastRewriteVersion: 0,
+          updatedAt: ctx.now,
+        },
+        entries: [],
+      },
+    });
+  if (cmd.type === "CreateRepoGroupFromProject" && p)
+    events.push(assign(applyEventsToState(state, events), ctx, p, id, links));
+  return finalizeDecision(state, events, []);
+}
+
+function normalized(path: string) {
+  return path
+    .replaceAll("\\", "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/{2,}/g, "/")
+    .replace(/\/$/, "");
+}
+export function assertGroupAdoption(state: State, projectId: string, threadIds: readonly string[]) {
+  if (!state.projects[projectId]?.repoGroupId) return;
+  if (
+    Object.values(state.decisions).some(
+      (d) =>
+        d.status === "pending" &&
+        d.projectId === projectId &&
+        d.reason === "group_checkpoint_conflict" &&
+        (!threadIds.length || !d.threadId || threadIds.includes(d.threadId)),
+    )
+  )
+    invalid("GROUP_CONFLICT_PENDING");
+}
+export function reverifyGroupConflict(
+  state: State,
+  decisionId: string,
+  ctx: Context,
+  result: DecisionResult,
+) {
+  const d = state.decisions[decisionId];
+  if (d?.reason !== "group_checkpoint_conflict" || !d.threadId) return result;
+  const next = result.nextState;
+  const worker = next.threads[d.threadId];
+  const repoId = next.worktrees[d.threadId]?.repoId ?? worker?.repoId;
+  if (
+    !worker ||
+    worker.status === "archived" ||
+    !repoId ||
+    !getRepoVerificationSpec(next, repoId) ||
+    Object.values(next.decisions).some(
+      (peer) =>
+        peer.threadId === worker.id &&
+        peer.reason === "group_checkpoint_conflict" &&
+        peer.status === "pending",
+    )
+  )
+    return result;
+  const events: DomainEvent[] = [];
+  for (const adoption of Object.values(next.decisions)) {
+    if (
+      adoption.kind === "adopt" &&
+      adoption.threadId === worker.id &&
+      adoption.status === "pending"
+    )
+      emitInvalidateDecision(ctx, adoption, "superseded", "group_checkpoint_conflict", events);
+  }
+  const verification = decideRunVerification(
+    applyEventsToState(next, events),
+    {
+      type: "RunVerification",
+      projectId: worker.projectId,
+      threadId: worker.id,
+      repoId,
+      baseTarget: "local",
+    },
+    ctx,
+  );
+  return {
+    nextState: verification.nextState,
+    events: [...result.events, ...events, ...verification.events],
+    outboxEffects: [...result.outboxEffects, ...verification.outboxEffects],
+  };
+}
+export function checkGroupOverlap(
+  state: State,
+  cmd: Extract<Command, { type: "CompleteTurn" }>,
+  ctx: Context,
+  result: DecisionResult,
+) {
+  const paths = ctx.checkpointPaths;
+  const group = state.projects[cmd.projectId]?.repoGroupId;
+  const repoId = state.worktrees[cmd.threadId]?.repoId ?? state.threads[cmd.threadId]?.repoId;
+  const repo = repoId ? state.repositories[repoId] : null;
+  if (!paths || !group || !repo || !cmd.endCheckpointRef) return result;
+  const files = new Set(paths.map(normalized));
+  const events: DomainEvent[] = result.events.map((e) =>
+    e.eventType === "TurnCompleted" && e.payload.turnId === cmd.turnId
+      ? { ...e, payload: { ...e.payload, checkpointPaths: [...files] } }
+      : e,
+  );
+  for (const [otherId, checkpoint] of Object.entries(state.checkpointPaths)) {
+    const other = state.threads[otherId];
+    if (
+      other?.role !== "worker" ||
+      other.projectId === cmd.projectId ||
+      other.status === "archived" ||
+      other.latestCheckpointRef !== checkpoint.ref ||
+      isHidden(other) ||
+      isHidden(state.projects[other.projectId]) ||
+      state.projects[other.projectId]?.repoGroupId !== group ||
+      isWorkerThreadAdopted(state, other.projectId, other)
+    )
+      continue;
+    const sibling = state.repositories[state.worktrees[otherId]?.repoId ?? other.repoId ?? ""];
+    if (
+      !sibling ||
+      (!(repo.checkoutIdentity && repo.checkoutIdentity === sibling.checkoutIdentity) &&
+        normalized(repo.rootPath) !== normalized(sibling.rootPath))
+    )
+      continue;
+    const overlap = checkpoint.paths.map(normalized).filter((p) => files.has(p));
+    if (!overlap.length) continue;
+    const key = sha256Hex(JSON.stringify([cmd.endCheckpointRef, checkpoint.ref].sort()));
+    for (const [projectId, threadId, peer] of [
+      [cmd.projectId, cmd.threadId, otherId],
+      [other.projectId, otherId, cmd.threadId],
+    ] as const) {
+      const sourceRefId = `group-conflict:${key}:${threadId}`;
+      if (Object.values(state.decisions).some((d) => d.sourceRefId === sourceRefId)) continue;
+      const summary = JSON.stringify({
+        threadId,
+        peer,
+        checkpoints: [cmd.endCheckpointRef, checkpoint.ref],
+        count: overlap.length,
+        paths: overlap.slice(0, 20),
+      });
+      const d = buildEscalateQuestionDecision({
+        ctx,
+        state,
+        projectId,
+        decisionId: ctx.nextId(),
+        sourceRefId,
+        reason: "group_checkpoint_conflict",
+        question: "兄弟 Project と変更ファイルが重複しています。調整後に再検証してください。",
+        options: [{ id: "reviewed", label: "調整済み", riskLevel: "high", action: "dismiss" }],
+        recommendedOptionId: null,
+        blockedThreadIds: [threadId],
+        blockedNodeIds: [],
+        trustLevel: resolveThreadTrustLevel(state, threadId),
+      });
+      emitUpsertDecisionEvent(ctx, { ...d, evidence: { summary } }, events);
+    }
+  }
+  return finalizeDecision(state, events, result.outboxEffects);
+}

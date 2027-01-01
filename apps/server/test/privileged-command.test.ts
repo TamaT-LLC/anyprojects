@@ -62,7 +62,7 @@ const caller = { projectId: "p", threadId: "worker" };
 const allowed = () => true;
 const canary = `  試験🌱${randomUUID()}  `;
 const hash = createHash("sha256").update(canary).digest("hex");
-it("v19 を再構築せず v29 に上げ、再起動後も 106 要素を満たす", () => {
+it("v19 を再構築せず v30 に上げ、再起動後も 123 要素を満たす", () => {
   const file = join(temp(), "main.db");
   const old = new MainDb(file);
   old.writer.exec(
@@ -76,12 +76,12 @@ it("v19 を再構築せず v29 に上げ、再起動後も 106 要素を満た�
     "review_cycle_json",
   ])
     old.writer.exec(`ALTER TABLE routing_outcomes DROP COLUMN ${column}`);
-  expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 87 });
+  expect(old.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 104 });
   old.close();
   for (let i = 0; i < 2; i++) {
     const db = new MainDb(file);
-    expect(db.writer.pragma("user_version", { simple: true })).toBe(29);
-    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 106 });
+    expect(db.writer.pragma("user_version", { simple: true })).toBe(30);
+    expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 123 });
     expect(db.writer.prepare("SELECT * FROM sentinel").get()).toEqual({ a: 1 });
     expect(
       db.writer

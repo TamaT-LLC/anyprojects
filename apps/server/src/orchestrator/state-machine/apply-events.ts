@@ -118,6 +118,70 @@ export function applyEventsToState(
   const draft = new EventDraft(state);
   for (const event of events) {
     switch (event.eventType) {
+      case "RepoGroupCreated":
+      case "RepoGroupUpdated": {
+        const { group, repositories } = event.payload;
+        draft.repoGroups = { ...draft.repoGroups, [group.id]: group };
+        const next = { ...draft.repoGroupRepositories };
+        for (const r of Object.values(next))
+          if (r.repoGroupId === group.id && !repositories.some((x) => x.id === r.id)) {
+            delete next[r.id];
+            for (const p of Object.values(draft.repositories))
+              if (p.groupRepoId === r.id)
+                draft.mutRepositories()[p.id] = { ...p, groupRepoId: null };
+            for (const p of Object.values(draft.detachedRepositories))
+              if (p.groupRepoId === r.id)
+                draft.mutDetachedRepositories()[p.id] = { ...p, groupRepoId: null };
+          }
+        for (const r of repositories) next[r.id] = r;
+        draft.repoGroupRepositories = next;
+        draft.changed = true;
+        break;
+      }
+      case "RepoGroupDispatchAccepted": {
+        const { receipt } = event.payload;
+        draft.groupDispatchReceipts = {
+          ...draft.groupDispatchReceipts,
+          [receipt.dispatchId]: receipt,
+        };
+        draft.changed = true;
+        break;
+      }
+      case "RepoGroupContextUpdated": {
+        const { doc, entries } = event.payload;
+        draft.repoGroupContextDocs = {
+          ...draft.repoGroupContextDocs,
+          [`${doc.repoGroupId}:${doc.docName}`]: doc,
+        };
+        if (entries.length)
+          draft.repoGroupContextEntries = {
+            ...draft.repoGroupContextEntries,
+            ...Object.fromEntries(entries.map((e) => [e.id, e])),
+          };
+        draft.changed = true;
+        break;
+      }
+      case "ProjectIntakeEnqueued": {
+        const { bodyText, ...intake } = event.payload.intake;
+        draft.projectIntakeReceipts = {
+          ...draft.projectIntakeReceipts,
+          [JSON.stringify([intake.projectId, intake.dispatchId])]: intake,
+        };
+        draft.changed = true;
+        break;
+      }
+      case "ProjectGroupAssigned": {
+        const { project, repositories } = event.payload;
+        draft.mutProjects()[project.id] = project;
+        for (const r of repositories) draft.mutRepositories()[r.id] = r;
+        for (const r of Object.values(draft.detachedRepositories))
+          if (r.projectId === project.id && r.groupRepoId)
+            draft.mutDetachedRepositories()[r.id] = { ...r, groupRepoId: null };
+        break;
+      }
+      case "ProjectClosed":
+        draft.mutProjects()[event.projectId] = event.payload.project;
+        break;
       case "ProjectCreated":
         applyProjectCreated(draft, event);
         break;
@@ -181,6 +245,15 @@ export function applyEventsToState(
         break;
       case "TurnCompleted":
         applyTurnCompleted(draft, event);
+        if (event.payload.checkpointPaths && event.payload.endCheckpointRef)
+          draft.checkpointPaths = {
+            ...draft.checkpointPaths,
+            [event.payload.threadId]: {
+              ref: event.payload.endCheckpointRef,
+              paths: event.payload.checkpointPaths,
+            },
+          };
+
         break;
       case "TurnFailed":
         applyTurnFailed(draft, event);
@@ -298,6 +371,14 @@ export function applyEventsToState(
         break;
       case "InboxBatchDelivered":
         applyInboxBatchDelivered(draft, event);
+        if (event.payload.itemIds.some((id) => draft.inboxItems[id]?.kind === "user_message")) {
+          const ids = new Set(event.payload.itemIds);
+          const receipts = { ...draft.projectIntakeReceipts };
+          for (const [key, item] of Object.entries(receipts))
+            if (ids.has(item.id))
+              receipts[key] = { ...item, deliveredTurnId: event.payload.turnId };
+          draft.projectIntakeReceipts = receipts;
+        }
         break;
       case "InboxBatchRequeued":
         applyInboxBatchRequeued(draft, event);

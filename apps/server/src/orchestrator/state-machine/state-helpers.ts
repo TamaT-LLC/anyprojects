@@ -513,7 +513,51 @@ export function assertFolderWriterAvailable(state: OrchestratorState, thread: Th
     );
 }
 
+// 稼働状態は TurnRequested 前の予約も含む。枠をまだ取得していない待ち行列は除く。
+export function countGroupWorkers(
+  state: OrchestratorState,
+  groupId: string,
+  excludeThreadId?: string,
+  includeQueued = false,
+) {
+  let used = 0;
+  for (const p of Object.values(state.projects))
+    if (p.repoGroupId === groupId) {
+      used += occupiedSlots(state, p.id, excludeThreadId);
+      if (includeQueued) {
+        const index = getStateIndex(state);
+        for (const id of index.threadIdsByProject.get(p.id) ?? []) {
+          const t = state.threads[id];
+          if (
+            t?.role === "worker" &&
+            t.status === "queued" &&
+            id !== excludeThreadId &&
+            !index.activeTurnIdsByThread.get(id)?.size
+          )
+            used++;
+        }
+      }
+    }
+  return used;
+}
+// Project の残り枠がグループの空き枠を超えないように使用枠へ換算する。
 export function countRunningWorkers(
+  state: OrchestratorState,
+  projectId: string,
+  excludeThreadId?: string,
+) {
+  const p = state.projects[projectId];
+  const g = p?.repoGroupId ? state.repoGroups[p.repoGroupId] : undefined;
+  const own = occupiedSlots(state, projectId, excludeThreadId);
+  if (!g || !p) return own;
+  return Math.max(
+    own,
+    p.maxConcurrentWorkers -
+      g.maxConcurrentWorkers +
+      countGroupWorkers(state, g.id, excludeThreadId),
+  );
+}
+function occupiedSlots(
   state: OrchestratorState,
   projectId: string,
   excludeThreadId?: string,
