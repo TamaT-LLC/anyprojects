@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -28,7 +29,9 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { CommandRunner } from "../src/git/pr.js";
+import { AdapterBinaryUpdater } from "../src/runtime/adapter-binary-updater.js";
 import { AntigravityMcpProfileService } from "../src/runtime/antigravity-mcp-profile.js";
+import { EngineBinaryResolver } from "../src/runtime/engine-binary-resolver.js";
 import { RehydrationFiles } from "../src/runtime/rehydration-files.js";
 import {
   DEFAULT_INTERACTIVE_IDLE_SESSION_TTL_MS,
@@ -822,6 +825,58 @@ describe("ACP セッション回収", () => {
     });
   }, 15000);
 
+  it("ターン終了直後の更新はプールから外れた対象エンジンの停止を待つ", async () => {
+    const engine = "grok";
+    const { server, prompt, generation } = await setup({ maxIdleSessions: 0 }, engine);
+    const manager = server.sessionManager;
+    const dir = realpathSync.native(makeTempDir("ap-disposal-"));
+    writeFileSync(join(dir, process.platform === "win32" ? "grok.exe" : "grok"), "grok", {
+      mode: 0o755,
+    });
+    const resolver = new EngineBinaryResolver(dir, {
+      localDirs: [dir],
+      probe: async () => "grok 2.0.21",
+    });
+    const execSelfUpdate = vi.fn(async () => {});
+    const prepare = vi.fn(() => manager.disposeIdleSessionsForEngine(engine));
+    const updater = new AdapterBinaryUpdater(resolver, {
+      verify: async () => {},
+      execSelfUpdate,
+      isEngineBusy: (id) => manager.isBinarySwapBusy(id),
+      prepareEngineForBinarySwap: prepare,
+      tryBeginBinarySwap: (id) => manager.tryBeginBinarySwap(id),
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const close = AcpSessionClient.prototype.close;
+    const spy = vi
+      .spyOn(AcpSessionClient.prototype, "close")
+      .mockImplementationOnce(async function (this: AcpSessionClient, options) {
+        await gate;
+        await close.call(this, options);
+      });
+    try {
+      await prompt("worker");
+      expect(spy).toHaveBeenCalledOnce();
+      expect(generation("worker")).toBeNull();
+      expect(manager.tryBeginBinarySwap(engine)).toBeUndefined();
+      const other = manager.tryBeginBinarySwap("antigravity");
+      expect(other).toBeDefined();
+      other?.();
+      const check = updater.checkForUpdates({ engine });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+      expect(execSelfUpdate).not.toHaveBeenCalled();
+      release();
+      await check;
+      expect(execSelfUpdate).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      spy.mockRestore();
+      await updater.shutdown();
+    }
+  });
   it("LRU 回収中の同一 Worker は旧クライアントの終了後に再開する", async () => {
     const { prompt, log } = await setup({ maxIdleSessions: 0 });
     const close = AcpSessionClient.prototype.close;

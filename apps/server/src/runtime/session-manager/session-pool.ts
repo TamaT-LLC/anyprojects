@@ -111,13 +111,18 @@ export function trackSessionDisposal(
   if (!runtime.sessions.has(threadId) || runtime.sessions.get(threadId) === handle)
     runtime.activeTurns.get(threadId)?.abortReadiness?.("session_switched");
   const previous = runtime.disposingSessionByThread.get(threadId);
-  const disposal = Promise.allSettled([previous, disposeSessionHandle(runtime, handle)]).then(
-    () => {
-      if (runtime.disposingSessionByThread.get(threadId) === disposal) {
-        runtime.disposingSessionByThread.delete(threadId);
-      }
-    },
-  );
+  const pending = runtime.disposingSessionsByEngine.get(handle.engine) ?? new Set<Promise<void>>();
+  runtime.disposingSessionsByEngine.set(handle.engine, pending);
+  const stop = disposeSessionHandle(runtime, handle).finally(() => {
+    pending.delete(stop);
+    if (!pending.size) runtime.disposingSessionsByEngine.delete(handle.engine);
+  });
+  pending.add(stop);
+  const disposal = Promise.allSettled([previous, stop]).then(() => {
+    if (runtime.disposingSessionByThread.get(threadId) === disposal) {
+      runtime.disposingSessionByThread.delete(threadId);
+    }
+  });
   runtime.disposingSessionByThread.set(threadId, disposal);
   return disposal;
 }

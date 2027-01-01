@@ -14,6 +14,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { gzipSync } from "node:zlib";
+import { EngineSpawnStagger } from "@anyprojects/acp-adapters";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   AdapterBinaryUpdater,
@@ -21,6 +22,7 @@ import {
   developerRequirement,
   smokeAdapter,
 } from "../src/runtime/adapter-binary-updater.js";
+import { probeEngineAuth } from "../src/runtime/engine-auth.js";
 import {
   EngineBinaryResolver,
   type NativeEngine,
@@ -28,6 +30,8 @@ import {
   rgPath,
   suffix,
 } from "../src/runtime/engine-binary-resolver.js";
+import { probeResolvedQuota } from "../src/runtime/engine-launch.js";
+import { createModelCatalog } from "../src/runtime/model-catalog.js";
 
 function entry(path: string, body: string, type = "0") {
   const block = Buffer.alloc(512);
@@ -371,32 +375,138 @@ it.each(["exit", "timeout", "success"])(
     }
   },
 );
-it("更新後の署名検査中にデーモンを停止しても正規版を隔離しない", async () => {
-  const { path, createResolver } = hostFixture();
-  const r = createResolver();
-  let notifyStarted!: () => void;
-  const started = new Promise<void>((resolve) => {
-    notifyStarted = resolve;
+it.each([true, false])(
+  "検証中の停止後、再起動時に署名を確認してから起動可否を決める (valid=%s)",
+  async (valid) => {
+    const { path, probe, createResolver } = hostFixture();
+    const r = createResolver();
+    let notifyStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
+    const service = new AdapterBinaryUpdater(r, {
+      execSelfUpdate: async () => {
+        writeFileSync(path, "1.6.8");
+      },
+      verify: async (_engine, file, signal) => {
+        if (readFileSync(file, "utf8") === "1.6.7") return;
+        notifyStarted();
+        await new Promise<void>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        );
+      },
+    });
+    const check = service.checkForUpdates({ engine: "antigravity" });
+    await started;
+    await service.shutdown();
+    await check;
+    expect(existsSync(join(r.root, "quarantine.json"))).toBe(false);
+    const engine = "antigravity";
+    const restarted = createResolver();
+    expect(r.host(engine).source).toBe("unresolved");
+    expect(restarted.host(engine).source).toBe("unresolved");
+    expect((await restarted.inspectBinaryStatus(engine)).version).toBeNull();
+    expect(probe).toHaveBeenCalledOnce();
+    const verify = vi.fn(async (_id: string, file: string) => {
+      expect(file).toBe(path);
+      if (!valid) throw new Error("invalid signature");
+    });
+    const recovery = new AdapterBinaryUpdater(restarted, { verify });
+    await recovery.recoverHostUpdates();
+    expect(verify).toHaveBeenCalledOnce();
+    expect(existsSync(restarted.pendingHostUpdatePath(engine))).toBe(false);
+    expect(existsSync(join(r.root, "quarantine.json"))).toBe(!valid);
+    expect((await createResolver().inspectBinaryStatus(engine)).version).toBe(
+      valid ? "1.6.8" : null,
+    );
+    expect(probe).toHaveBeenCalledTimes(valid ? 2 : 1);
+    await recovery.shutdown();
+  },
+);
+it("検証中の Grok に対するモデル・認証・利用量・版の要求は隔離後に再解決する", async () => {
+  const engine = "grok";
+  const path = join(root, process.platform === "win32" ? "grok.exe" : "grok");
+  writeFileSync(path, "grok 2.0.21", { mode: 0o755 });
+  const probe = vi.fn(async () => "grok 2.0.21");
+  const r = new EngineBinaryResolver(root, { env: {}, localDirs: [root], probe });
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const verify = vi.fn(async () => {
+    if (readFileSync(path, "utf8") === "invalid") {
+      await gate;
+      throw new Error("invalid signature");
+    }
   });
   const service = new AdapterBinaryUpdater(r, {
+    verify,
     execSelfUpdate: async () => {
-      writeFileSync(path, "1.6.8");
-    },
-    verify: async (_engine, file, signal) => {
-      if (readFileSync(file, "utf8") === "1.6.7") return;
-      notifyStarted();
-      await new Promise<void>((_, reject) =>
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
-      );
+      writeFileSync(path, "invalid");
     },
   });
-  const check = service.checkForUpdates({ engine: "antigravity" });
-  await started;
-  await service.shutdown();
-  await check;
-  expect(existsSync(join(r.root, "quarantine.json"))).toBe(false);
-  expect(r.host("antigravity").executablePath).toBe(path);
-  expect((await createResolver().inspectBinaryStatus("antigravity")).version).toBe("1.6.8");
+  const stagger = new EngineSpawnStagger({ minSpacingMs: 0, maxSpacingMs: 0 });
+  const wait = vi.spyOn(stagger, "waitTurn");
+  const context = { resolver: r, stagger, cwd: join(root, "cwd") };
+  const runCli = vi.fn(async () => ({ stdout: "", stderr: "" }));
+  const catalog = createModelCatalog(undefined, { binaryResolver: r, runCli });
+  const check = service.checkForUpdates({ engine });
+  try {
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+    expect(r.host(engine).source).toBe("unresolved");
+    const settled = vi.fn();
+    const operations = [
+      catalog(engine),
+      probeEngineAuth(engine, context),
+      probeResolvedQuota(engine, context, () => false).catch(() => null),
+      r.inspectBinaryStatus(engine),
+      r.getGenerationKey(engine),
+    ] as const;
+    for (const op of operations) void op.then(settled);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
+    expect(wait).not.toHaveBeenCalled();
+    finish();
+    const [, auth, quota, status, generation] = await Promise.all(operations);
+    expect(auth).toBe("binary_unresolved");
+    expect(quota).toBeNull();
+    expect(status.version).toBeNull();
+    expect(generation).toBe("unresolved");
+    expect(runCli).not.toHaveBeenCalled();
+    expect(wait).not.toHaveBeenCalled();
+    expect(probe).toHaveBeenCalledOnce();
+  } finally {
+    finish();
+    await check;
+    await service.shutdown();
+  }
+});
+it("既存の利用終了を待ち、新規の要求には検証済みの世代を渡す", async () => {
+  const { path, createResolver } = hostFixture();
+  const r = createResolver();
+  const engine = "antigravity";
+  const prior = await r.resolveForSession(engine);
+  const execSelfUpdate = vi.fn(async () => {
+    writeFileSync(path, "1.6.8");
+  });
+  const service = new AdapterBinaryUpdater(r, { verify: async () => {}, execSelfUpdate });
+  const check = service.checkForUpdates({ engine });
+  try {
+    await vi.waitFor(() => expect(r.host(engine).source).toBe("unresolved"));
+    prior.assertCurrent?.();
+    const next = r.getGenerationKey(engine);
+    expect(execSelfUpdate).not.toHaveBeenCalled();
+    prior.release();
+    await check;
+    expect(execSelfUpdate).toHaveBeenCalledOnce();
+    expect(await next).toBe(r.host(engine).generationKey);
+    expect(await next).not.toBe(prior.generationKey);
+    expect((await r.inspectBinaryStatus(engine)).version).toBe("1.6.8");
+  } finally {
+    prior.release();
+    await service.shutdown();
+  }
 });
 it("予約が取れない間はタイマーで署名検査を繰り返さない", async () => {
   const { createResolver } = hostFixture();

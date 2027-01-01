@@ -781,6 +781,8 @@ export async function startAnyProjectsServer(
               void engineUsageService.refresh({ engine, force: true, allowSubprocessProbe: true });
             },
           });
+          // 自動更新を無効にしていても、検証待ちの世代は初回プローブより先に確認する。
+          await adapterUpdater.recoverHostUpdates();
           // 初回の非同期プローブ中にも、同期の購読応答と進行通知には全社の状態を含める。
           const initial = {} as Record<EngineId, EngineBinaryStatus>;
           for (const engine of ALL_ENGINE_IDS) {

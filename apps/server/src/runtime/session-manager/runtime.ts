@@ -153,6 +153,7 @@ export class SessionRuntime {
       readonly promise: Promise<ExecutedCommandResult>;
     }
   >();
+  readonly disposingSessionsByEngine = new Map<EngineId, Set<Promise<void>>>();
   readonly disposingSessionByThread = new Map<string, Promise<void>>();
   readonly activeLocalArenaPromises = new Set<Promise<unknown>>();
   readonly activeExternalArenaPromises = new Set<Promise<unknown>>();

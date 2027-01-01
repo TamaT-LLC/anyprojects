@@ -331,6 +331,8 @@ export class EngineBinaryResolver {
       missing?: Map<string, bigint | undefined>;
     }
   >();
+  private readonly hostSwaps = new Map<HostEngine, Promise<void>>();
+  private readonly hostReaders = new Map<HostEngine, Set<Promise<void>>>();
   private readonly hostDigests = new Map<string, { key: string; digest: string }>();
   private quarantineLoaded = false;
   private readonly refs = new Map<string, number>();
@@ -588,10 +590,70 @@ export class EngineBinaryResolver {
     }
     return assertCurrent !== undefined;
   }
+  pendingHostUpdatePath(engine: HostEngine) {
+    return join(this.root, `pending-${engine}.json`);
+  }
+  private hasPendingHostUpdate(engine: HostEngine) {
+    try {
+      return !!lstatSync(this.pendingHostUpdatePath(engine), { throwIfNoEntry: false });
+    } catch {
+      return true;
+    }
+  }
+  // 更新処理だけが予約中の実体を検査できる。再起動で PATH の順序が変わっても
+  // 元の呼び出しパスを追跡し、別の候補の署名で検証待ちを解除しない。
+  private updateTarget(invocationPath: string): BinaryLease {
+    const cli = localCommand(invocationPath);
+    this.readQuarantine();
+    if (this.hostExcluded(cli)) throw new Error("Quarantined");
+    return {
+      source: "local_cli",
+      invocationPath,
+      executablePath: cli.target,
+      commandOverride: cli.path,
+      generationKey: cli.key,
+      assertCurrent: cli.assertCurrent,
+      envOverrides: {},
+      release() {},
+    };
+  }
+  async withHostSwap(
+    engine: HostEngine,
+    signal: AbortSignal,
+    run: (target: (invocation: string) => BinaryLease) => Promise<void>,
+  ) {
+    if (this.hostSwaps.has(engine)) throw new Error("CLI update busy");
+    let release!: () => void;
+    this.hostSwaps.set(
+      engine,
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    let cancel!: () => void;
+    const cancelled = new Promise<void>((resolve) => {
+      cancel = resolve;
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      // 新規の読み手を止めてから、既に起動中の認証・利用量・モデル取得等を待つ。
+      signal.throwIfAborted();
+      await Promise.race([Promise.all(this.hostReaders.get(engine) ?? []), cancelled]);
+      signal.throwIfAborted();
+      await run((path) => this.updateTarget(path));
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      this.installed.delete(engine);
+      this.hostSwaps.delete(engine);
+      release();
+    }
+  }
   host(engine: "antigravity" | "grok", cwd?: string): BinaryLease {
     const name = engine === "antigravity" ? "agy" : "grok";
     const dirs = this.dirs(name, cwd);
     const empty = { release() {}, envOverrides: {} };
+    if (this.hostSwaps.has(engine) || this.hasPendingHostUpdate(engine))
+      return { ...empty, source: "unresolved", generationKey: "unresolved" };
     for (const { path: dir, searchCurrent } of dirs) {
       try {
         const cmd = windows
@@ -610,7 +672,8 @@ export class EngineBinaryResolver {
         this.readQuarantine();
         const assertCurrent = () => {
           cli.assertCurrent();
-          if (this.hostExcluded(cli)) throw new Error("Stale CLI");
+          if (this.hasPendingHostUpdate(engine) || this.hostExcluded(cli))
+            throw new Error("Stale CLI");
         };
         if (this.hostExcluded(cli)) continue;
         return {
@@ -819,7 +882,24 @@ export class EngineBinaryResolver {
     engine: EngineId,
     opts: { bundledOnly?: boolean; cwd?: string } = {},
   ): Promise<BinaryLease> {
-    if (engine === "antigravity" || engine === "grok") return this.host(engine, opts.cwd);
+    if (engine === "antigravity" || engine === "grok") {
+      while (this.hostSwaps.has(engine)) await this.hostSwaps.get(engine);
+      const lease = this.host(engine, opts.cwd);
+      if (lease.source === "unresolved") return lease;
+      const readers = this.hostReaders.get(engine) ?? new Set<Promise<void>>();
+      this.hostReaders.set(engine, readers);
+      let release!: () => void;
+      const done = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      readers.add(done);
+      return {
+        ...lease,
+        release() {
+          if (readers.delete(done)) release();
+        },
+      };
+    }
     const explicit = this.env[override[engine]];
     if (explicit) {
       let key = explicit;
