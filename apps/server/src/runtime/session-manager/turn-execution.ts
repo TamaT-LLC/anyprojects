@@ -132,6 +132,7 @@ export function startTurnExecution(
     if (turnCtx.sessionHandle) turnCtx.sessionHandle.lastActiveAt = runtime.now();
     recycleChangedAccount(runtime, threadId);
     refreshIdleSessions(runtime);
+    if (!runtime.shuttingDown) runtime.onTurnSettled?.();
   });
 }
 

@@ -317,6 +317,7 @@ export function isClientFrameAllowedForAuthContext(
       return context.mode === "local"
         ? transport === undefined || transport === "local"
         : context.scope === "full" && transport === "e2ee";
+    case "requestEngineBinaryUpdate":
     case "resolveMcpReadiness":
     case "engineAuth.request":
     // Skill 名などリポジトリの内部構成を supervisor に渡さない。

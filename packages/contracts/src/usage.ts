@@ -103,7 +103,27 @@ export interface EngineAccountsState {
   readonly accounts: readonly EngineAccountProfileView[];
 }
 
+export type EngineBinarySource = "managed" | "bundled" | "local_cli" | "explicit" | "unresolved";
+export type EngineBinaryUpdateBlockReason =
+  | "externally_managed"
+  | "explicit_override"
+  | "bundled_only"
+  | "not_installed";
+
+export interface EngineBinaryStatus {
+  readonly version: string | null;
+  readonly source: EngineBinarySource;
+  readonly selfUpdateSupported: boolean;
+  readonly selfUpdateBlockedReason: EngineBinaryUpdateBlockReason | null;
+  readonly updating: boolean;
+  readonly pendingIdle: boolean;
+  readonly lastCheckedAt: number | null;
+  readonly lastUpdatedAt: number | null;
+  readonly updateError: string | null;
+}
+
 export interface EngineUsageSnapshot {
+  readonly binaries?: Readonly<Record<EngineId, EngineBinaryStatus>>;
   readonly accounts?: Readonly<Record<EngineId, EngineAccountsState>>;
   readonly authActions?: {
     readonly login: readonly EngineId[];

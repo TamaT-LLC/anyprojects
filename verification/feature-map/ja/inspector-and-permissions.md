@@ -55,9 +55,13 @@
   1. 依頼行または依頼一覧で `[data-request-swarm-progress]` を確認する。`[data-request-plan-hold]` を押し、権限待ちが優先表示されることを確認する。ほかに対応が不要な場合は、実行中に「次の区切りで停止予定」と表示される。
   2. `[data-execution-plan-card]` から同じ Plan を再開し、両方のボタンが切り替わることを確認する。証拠で Worker — Verify Streaming を選び、`[data-evidence-review-rounds]` のレビュー順を確認する。
 
+- シナリオ 5 — プロバイダーのバージョン確認と更新
+  1. プロジェクトまたは `@chats` の設定で `[data-provider-updates]` を開き、4 社の `[data-provider-card]` と `[data-provider-version]` でバージョンと導入元を確認する。
+  2. `[data-update-provider]` または `[data-update-all-providers]` を押す。更新中のボタンが無効になり、最終確認時刻が進むこと、セーフモード外で接続中の local / full だけが更新を開始できることを確認する。
+
 ### 不変条件と注意点
 
-- Bombadil の検査項目: `privilegedCommandControlsValid`、`exercisesPrivilegedCommand`、`permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
+- Bombadil の検査項目: `providerUpdateControlsValid`、`privilegedCommandControlsValid`、`exercisesPrivilegedCommand`、`permissionButtonsSymmetric`、`exercisesPermissionResolution`、`exercisesDecisionQueueAndEvidenceCard`、`nonAdoptableEvidenceDisablesAdoptAndPr`、`noNaNOrUndefinedText`、`safeModeNotUnexpectedlyActive`、`connectionConvergesToConnected`。
 - ボタンの対称性: 各承認待ちカードには必ず `"Approve"` と `"Deny"` の両方を表示する（`approveButtonCount === denyButtonCount`）。`!isConnected` のときは両方とも無効にする。
 - 連打時の冪等性: 探索中の連打で `ResolvePermission` が同一の `permissionId` に対し差分の受信前に2回送信される場合がある。スタブデーモンは処理済みの要求に同じ結果を返し、不要なエラーバナーを出さない。
 - スタブの保留上限: `harness-server.mjs` では新たな承認待ちを `MAX_PENDING_PERMISSIONS = 4` に制限し、ランダム探索中にトレイの項目を維持しながら DOM が増え続けるのを防ぐ。

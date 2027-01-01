@@ -383,6 +383,9 @@ export interface RightInspectorProps {
   readonly antigravityMcp?:
     | import("../ws-client.js").WorkspaceWsClient["antigravityMcp"]
     | undefined;
+  readonly engineBinaries?: EngineUsageSnapshot["binaries"];
+  readonly canUpdateProviders?: boolean | undefined;
+  readonly onUpdateProvider?: ((engine?: EngineId) => void) | undefined;
   readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly engineAccounts?: EngineUsageSnapshot["accounts"];
   readonly modelHistory?: ModelHistory | undefined;
@@ -1469,6 +1472,9 @@ export function RightInspector(props: RightInspectorProps) {
                     circuitNowMs={props.circuitNowMs}
                     onReconnect={props.onReconnect}
                     antigravityMcp={props.antigravityMcp}
+                    engineBinaries={props.engineBinaries}
+                    canUpdateProviders={props.canUpdateProviders}
+                    onUpdateProvider={props.onUpdateProvider}
                     engineAuth={props.engineAuth}
                     onOpenUsage={props.onOpenUsage}
                   />

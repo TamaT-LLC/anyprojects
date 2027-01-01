@@ -1792,6 +1792,27 @@ function createInitialState(origin) {
     },
     engineCircuits,
     engineUsage: {
+      binaries: Object.fromEntries(
+        [
+          ["claude", "2.1.358", "managed"],
+          ["codex", "0.180.0", "bundled"],
+          ["antigravity", "1.6.7", "local_cli"],
+          ["grok", "2.0.21", "local_cli"],
+        ].map(([id, version, source]) => [
+          id,
+          {
+            version,
+            source,
+            selfUpdateSupported: true,
+            selfUpdateBlockedReason: null,
+            updating: false,
+            pendingIdle: false,
+            lastCheckedAt: Date.now() - 3600000,
+            lastUpdatedAt: source === "managed" ? Date.now() - 86400000 : null,
+            updateError: null,
+          },
+        ]),
+      ),
       accounts: Object.fromEntries(
         Object.keys(ENGINE_LOGIN).map((engine) => [
           engine,
@@ -7114,6 +7135,44 @@ export async function startHarnessServer(options = {}) {
               },
             });
           } else safeSend(ws, { ...reply, session: login });
+          return;
+        }
+        if (frame.t === "requestEngineBinaryUpdate") {
+          const binaries = state.engineUsage.binaries;
+          const error =
+            !subscriptionsBySocket.has(ws) ||
+            (authContext.mode !== "local" && authContext.scope !== "full")
+              ? "forbidden"
+              : state.safeMode.active
+                ? "safe_mode"
+                : frame.engine !== undefined && !Object.hasOwn(binaries, frame.engine)
+                  ? "unsupported"
+                  : undefined;
+          safeSend(ws, {
+            t: "engineBinaryUpdateResult",
+            requestId: frame.requestId,
+            ok: !error,
+            error,
+          });
+          if (error) return;
+          const targets = (
+            frame.engine ? [binaries[frame.engine]] : Object.values(binaries)
+          ).filter((item) => !item.updating && item.selfUpdateSupported);
+          const publish = () =>
+            broadcastSystemEvent({
+              type: "EngineUsageUpdated",
+              usage: state.engineUsage,
+              at: Date.now(),
+            });
+          for (const item of targets) item.updating = true;
+          publish();
+          setTimeout(() => {
+            for (const item of targets) {
+              item.updating = false;
+              item.lastCheckedAt = Date.now();
+            }
+            publish();
+          }, 600).unref();
           return;
         }
         if (frame.t === "requestEngineUsage") {

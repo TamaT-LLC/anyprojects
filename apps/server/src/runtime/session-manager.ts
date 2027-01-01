@@ -838,6 +838,32 @@ export class SessionManager {
     await Promise.all(disposals);
   }
 
+  isBinarySwapBusy(engine: EngineId) {
+    if (this.runtime.authChanges.has(engine) || this.isEngineAuthBusy(engine)) return true;
+    for (const route of this.pendingPermissions.values()) {
+      if (route.sessionHandle.engine === engine) return true;
+    }
+    for (const id of this.runtime.deferredWorkerNudges.keys()) {
+      if (this.sessions.get(id)?.engine === engine) return true;
+    }
+    return false;
+  }
+
+  async disposeIdleSessionsForEngine(engine: EngineId): Promise<void> {
+    if (this.runtime.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
+    await recycleIdleSessions(this.runtime, engine);
+    // LRU / TTL 回収で sessions から外れたものも shim の停止まで待つ。
+    while (this.runtime.disposingSessionsByEngine.has(engine)) {
+      await Promise.allSettled(this.runtime.disposingSessionsByEngine.get(engine) ?? []);
+    }
+  }
+  tryBeginBinarySwap(engine: EngineId) {
+    if (this.runtime.disposingSessionsByEngine.has(engine)) return;
+    // 権限待ちや保留中の通知で回収しなかったプロセスが残る間は延期する。
+    for (const handle of this.sessions.values()) if (handle.engine === engine) return;
+    return this.tryBeginAuthChange(engine);
+  }
+
   recycleIdleSessions(engine: EngineId): Promise<void> {
     return recycleIdleSessions(this.runtime, engine);
   }

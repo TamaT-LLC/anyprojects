@@ -141,6 +141,7 @@ export interface WsGatewayOptions {
     projectId: string,
     threadId?: string,
   ) => Promise<CommandCatalog>;
+  readonly requestEngineBinaryUpdate?: (engine?: EngineId) => void;
   readonly getEngineUsageSnapshot?: () => EngineUsageSnapshot;
   readonly refreshEngineUsage?: (options: {
     readonly refresh: boolean;

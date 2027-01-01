@@ -55,9 +55,13 @@ Use the gear for `#tab-context`, `#tab-tasks`, `#tab-subs`, `#tab-settings` and 
   1. Check `[data-request-swarm-progress]` in the request strip or expanded list. Select `[data-request-plan-hold]` and check that a pending permission keeps its priority. Otherwise expect “Stopping at next boundary” while work drains.
   2. Resume the same plan from `[data-execution-plan-card]`. Check that both controls update. In Evidence, select Worker — Verify Streaming and check the ordered reviews in `[data-evidence-review-rounds]`.
 
+- Scenario 5 — Check provider versions and updates
+  1. In project or `@chats` settings, find `[data-provider-updates]`. Check the version and source for each of the four providers using `[data-provider-card]` and `[data-provider-version]`.
+  2. Use `[data-update-provider]` or `[data-update-all-providers]`. Check that busy controls are disabled, the last check time advances, and only connected local or full clients outside safe mode can start an update.
+
 ### Invariants & Gotchas
 
-- **Bombadil properties**: `privilegedCommandControlsValid`, `exercisesPrivilegedCommand`, `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
+- **Bombadil properties**: `providerUpdateControlsValid`, `privilegedCommandControlsValid`, `exercisesPrivilegedCommand`, `permissionButtonsSymmetric`, `exercisesPermissionResolution`, `exercisesDecisionQueueAndEvidenceCard`, `nonAdoptableEvidenceDisablesAdoptAndPr`, `noNaNOrUndefinedText`, `safeModeNotUnexpectedlyActive`, `connectionConvergesToConnected`.
 - **Button symmetry**: Every pending permission card must render both `"Approve"` and `"Deny"` (`approveButtonCount === denyButtonCount`). Both buttons are disabled whenever `!isConnected`.
 - **Idempotent double-click handling**: Rapid exploratory clicks can send two `ResolvePermission` commands for the same `permissionId` before the delta returns; the stub daemon acknowledges already-resolved permissions idempotently without surfacing spurious error banners.
 - **Pending cap in stub**: `harness-server.mjs` caps newly spawned pending permissions at `MAX_PENDING_PERMISSIONS = 4` so random exploration keeps the tray populated without unbounded DOM growth.

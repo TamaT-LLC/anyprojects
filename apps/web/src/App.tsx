@@ -3344,6 +3344,12 @@ function Workspace(props: {
               onOpenUsage={openUsagePopover}
               antigravityMcp={wsClient.antigravityMcp}
               modelHistory={modelHistory}
+              engineBinaries={store.state.engineUsage?.binaries}
+              canUpdateProviders={
+                !store.state.safeMode.active &&
+                (authContext().mode === "local" || authContext().scope === "full")
+              }
+              onUpdateProvider={(engine) => wsClient?.requestEngineBinaryUpdate(engine)}
               engineAuth={store.state.engineUsage?.auth}
               engineAccounts={store.state.engineUsage?.accounts}
               activity={activity()}

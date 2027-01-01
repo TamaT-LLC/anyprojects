@@ -78,6 +78,7 @@ interface SessionEventHandlers {
 export class SessionRuntime {
   readonly startupTargets = new WeakMap<AcpSessionClient, readonly Target[]>();
   readonly checkedSessions = new WeakSet<SessionHandle>();
+  readonly onTurnSettled: SessionManagerOptions["onTurnSettled"];
   readonly binaryResolver: EngineBinaryResolver | undefined;
   readonly mainDb: MainDb;
   readonly journalDb: JournalDb;
@@ -152,6 +153,7 @@ export class SessionRuntime {
       readonly promise: Promise<ExecutedCommandResult>;
     }
   >();
+  readonly disposingSessionsByEngine = new Map<EngineId, Set<Promise<void>>>();
   readonly disposingSessionByThread = new Map<string, Promise<void>>();
   readonly activeLocalArenaPromises = new Set<Promise<unknown>>();
   readonly activeExternalArenaPromises = new Set<Promise<unknown>>();
@@ -209,6 +211,7 @@ export class SessionRuntime {
       Math.floor(options.dbMaintenanceIntervalMs ?? DEFAULT_DB_MAINTENANCE_INTERVAL_MS),
     );
     this.mainDb = options.mainDb;
+    this.onTurnSettled = options.onTurnSettled;
     this.binaryResolver = options.binaryResolver;
     this.journalDb = options.journalDb;
     this.commandQueue = options.commandQueue;

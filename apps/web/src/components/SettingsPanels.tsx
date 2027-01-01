@@ -1183,6 +1183,9 @@ export function SettingsTelemetrySections(props: {
   readonly antigravityMcp?:
     | import("../ws-client.js").WorkspaceWsClient["antigravityMcp"]
     | undefined;
+  readonly engineBinaries?: EngineUsageSnapshot["binaries"];
+  readonly canUpdateProviders?: boolean | undefined;
+  readonly onUpdateProvider?: ((engine?: EngineId) => void) | undefined;
   readonly engineAuth?: EngineUsageSnapshot["auth"];
   readonly onOpenUsage?: ((anchor: HTMLElement) => void) | undefined;
 }) {
@@ -1386,6 +1389,111 @@ export function SettingsTelemetrySections(props: {
         </Card>
       </section>
 
+      <Show when={props.engineBinaries}>
+        {(binaries) => {
+          const anyUpdating = () => ALL_ENGINE_IDS.some((id) => binaries()[id].updating);
+          const lastCheck = () =>
+            Math.max(...ALL_ENGINE_IDS.map((id) => binaries()[id].lastCheckedAt ?? 0));
+          const connected = () => props.connectionStatus === "connected";
+          return (
+            <section
+              data-provider-updates="true"
+              aria-label={tr("Provider versions & updates")}
+              data-can-update={props.canUpdateProviders ? "true" : "false"}
+            >
+              <Card padding="sm">
+                <div class="grid gap-2">
+                  <strong>{tr("Provider versions & updates")}</strong>
+                  <div>
+                    {tr("Last checked ·")}{" "}
+                    {lastCheck() ? new Date(lastCheck()).toLocaleString(locale()) : tr("Never")}
+                  </div>
+                  <Button
+                    size="sm"
+                    data-update-all-providers="true"
+                    disabled={!connected() || !props.canUpdateProviders || anyUpdating()}
+                    onClick={() => props.onUpdateProvider?.()}
+                  >
+                    {anyUpdating() ? tr("Updating…") : tr("Check for provider updates")}
+                  </Button>
+                  <For each={ALL_ENGINE_IDS}>
+                    {(engine) => {
+                      const status = () => binaries()[engine];
+                      const source = () => {
+                        if (status().selfUpdateBlockedReason === "externally_managed")
+                          return tr("Externally managed");
+                        switch (status().source) {
+                          case "managed":
+                            return tr("Auto-updated");
+                          case "bundled":
+                            return tr("Bundled");
+                          case "local_cli":
+                            return tr("Local CLI");
+                          case "explicit":
+                            return tr("Custom path");
+                          case "unresolved":
+                            return null;
+                        }
+                      };
+                      return (
+                        <Card
+                          padding="sm"
+                          tone="inset"
+                          data-provider-card={engine}
+                          data-updating={status().updating ? "true" : "false"}
+                        >
+                          <div class="grid gap-1">
+                            <div class="flex flex-wrap items-center justify-between gap-1">
+                              <strong>
+                                {engine[0]?.toUpperCase()}
+                                {engine.slice(1)}
+                              </strong>
+                              <span data-provider-version={engine}>
+                                {status().version
+                                  ? `v${status().version}`
+                                  : status().source === "unresolved"
+                                    ? tr("Not installed")
+                                    : tr("Unknown")}
+                              </span>
+                            </div>
+                            <div class="flex flex-wrap items-center justify-between gap-1">
+                              <Show when={source()}>{(label) => <Badge>{label()}</Badge>}</Show>
+                              <Show when={status().updating || status().pendingIdle}>
+                                <Badge tone="accent">
+                                  {status().updating
+                                    ? tr("Updating…")
+                                    : tr("Waiting for active turn")}
+                                </Badge>
+                              </Show>
+                              <Show when={props.canUpdateProviders && status().selfUpdateSupported}>
+                                <Button
+                                  size="sm"
+                                  data-update-provider={engine}
+                                  disabled={
+                                    !connected() || status().updating || status().pendingIdle
+                                  }
+                                  onClick={() => props.onUpdateProvider?.(engine)}
+                                >
+                                  {tr("Update")}
+                                </Button>
+                              </Show>
+                            </div>
+                            <Show when={status().updateError}>
+                              <Notice tone="danger" role="alert">
+                                {tr("Provider update failed. Try again.")}
+                              </Notice>
+                            </Show>
+                          </div>
+                        </Card>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Card>
+            </section>
+          );
+        }}
+      </Show>
       {/* Engine Circuit Breakers (compact when all closed, auto-expanded when unhealthy) */}
       <section data-engine-circuit-breakers="" aria-label={tr("Engine Circuit Breakers")}>
         <Card padding="sm">

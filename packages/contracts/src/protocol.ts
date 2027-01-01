@@ -489,6 +489,12 @@ export type ServerFrame =
     }
   | { readonly t: "modelCatalog"; readonly requestId: string; readonly catalog: ModelCatalog }
   | { readonly t: "commandCatalog"; readonly requestId: string; readonly catalog: CommandCatalog }
+  | {
+      readonly t: "engineBinaryUpdateResult";
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly error?: "forbidden" | "safe_mode" | "unsupported";
+    }
   | { readonly t: "engineUsage"; readonly requestId: string; readonly usage: EngineUsageSnapshot }
   | {
       readonly t: "routingOutcomes";
@@ -694,6 +700,11 @@ export type ClientFrame =
       readonly engine: EngineId;
       readonly requestId: string;
       readonly threadId?: string;
+    }
+  | {
+      readonly t: "requestEngineBinaryUpdate";
+      readonly requestId?: string;
+      readonly engine?: EngineId;
     }
   | {
       readonly t: "requestEngineUsage";

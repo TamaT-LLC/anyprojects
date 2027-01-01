@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   chmod,
@@ -11,15 +11,22 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { AcpSessionClient } from "@anyprojects/acp-adapters";
+import { ALL_ENGINE_IDS, type EngineBinaryStatus, type EngineId } from "@anyprojects/contracts";
+import { ensurePrivateDir } from "../security/private-dir.js";
 import { extractAdapter } from "./adapter-archive.js";
 import {
   atomicJson,
+  type BinaryLease,
   compare,
   compatible,
   type EngineBinaryResolver,
+  type HostEngine,
+  type HostUpdateTarget,
+  isMissingPathError,
   type NativeEngine,
   type Pointer,
   packageBinary,
@@ -33,13 +40,14 @@ import { systemTool } from "./windows-tools.js";
 
 const run = promisify(execFile);
 const registry = "https://registry.npmjs.org";
-const teams = { claude: "Q6L2SF6YDW", codex: "2DC432GLL2" };
+const teams = {
+  claude: "Q6L2SF6YDW",
+  codex: "2DC432GLL2",
+  antigravity: "EQHXZ8M8AV",
+  grok: "5Y6N3AJ54S",
+};
 const interval = 6 * 60 * 60_000;
 
-function isMissingPathError(error: unknown) {
-  if (typeof error !== "object" || error === null || !("code" in error)) return false;
-  return error.code === "ENOENT" || error.code === "ENOTDIR";
-}
 interface Metadata {
   name: string;
   version: string;
@@ -51,7 +59,7 @@ interface Metadata {
   };
 }
 
-export function checkSignature(engine: NativeEngine, details: string) {
+export function checkSignature(engine: EngineId, details: string) {
   if (
     !details.split("\n").includes(`TeamIdentifier=${teams[engine]}`) ||
     !/^Timestamp=.+$/m.test(details) ||
@@ -60,10 +68,10 @@ export function checkSignature(engine: NativeEngine, details: string) {
   )
     throw new Error("Untrusted Developer ID signature");
 }
-export function developerRequirement(engine: NativeEngine) {
+export function developerRequirement(engine: EngineId) {
   return `=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "${teams[engine]}"`;
 }
-async function verifySignature(engine: NativeEngine, path: string, signal: AbortSignal) {
+async function verifySignature(engine: EngineId, path: string, signal: AbortSignal) {
   const opts = { signal, timeout: 30000, windowsHide: true };
   if (process.platform === "darwin") {
     await run(
@@ -118,7 +126,67 @@ export async function smokeAdapter(
     await stop();
   }
 }
+type UpdateState = Pick<
+  EngineBinaryStatus,
+  "updating" | "pendingIdle" | "lastCheckedAt" | "lastUpdatedAt" | "updateError"
+>;
+function initialState(): UpdateState {
+  return {
+    updating: false,
+    pendingIdle: false,
+    lastCheckedAt: null,
+    lastUpdatedAt: null,
+    updateError: null,
+  };
+}
+async function runSelfUpdate(
+  _engine: HostEngine,
+  path: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const detached = process.platform !== "win32";
+    const child = spawn(path, ["update"], {
+      cwd,
+      env,
+      detached,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    const abort = () => {
+      if (!child.pid) return;
+      try {
+        if (detached) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        // 終了と中断が競合した場合は close で回収する。
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    // 中断時も子の終了を待ってからエンジンの排他を解除する。
+    let failed = false;
+    child.on("error", () => {
+      failed = true;
+    });
+    child.once("close", (code) => {
+      signal.removeEventListener("abort", abort);
+      if (!failed && !signal.aborted && code === 0) resolve();
+      else reject(new Error("Provider update failed"));
+    });
+  });
+}
+
 export interface UpdaterOptions {
+  isEngineBusy?: (engine: EngineId) => boolean;
+  prepareEngineForBinarySwap?: (engine: EngineId) => Promise<void>;
+  tryBeginBinarySwap?: (engine: EngineId) => (() => void) | undefined;
+  onStatusChanged?: () => void;
+  onBinaryUpdated?: (engine: EngineId) => void;
+  execSelfUpdate?: typeof runSelfUpdate;
   startupDelayMs?: number;
   request?: typeof fetch;
   verify?: typeof verifySignature;
@@ -129,12 +197,36 @@ export class AdapterBinaryUpdater {
   private timer?: NodeJS.Timeout;
   private last = -Infinity;
   private running: Promise<void> | undefined;
-  private readonly checks = new Map<NativeEngine, Promise<void>>();
+  private readonly checks = new Map<EngineId, Promise<void>>();
+  private status: Record<EngineId, UpdateState> = {
+    claude: initialState(),
+    codex: initialState(),
+    antigravity: initialState(),
+    grok: initialState(),
+  };
+  getStatusSnapshot(): Readonly<Record<EngineId, UpdateState>> {
+    return this.status;
+  }
+  private setStatus(engine: EngineId, patch: Partial<UpdateState>) {
+    this.status = { ...this.status, [engine]: { ...this.status[engine], ...patch } };
+    this.options.onStatusChanged?.();
+  }
+  async loadVerifiedDates() {
+    await Promise.all(
+      (["claude", "codex"] as const).map(async (engine) => {
+        const current = await this.resolver.current(engine);
+        if (!current || this.status[engine].lastUpdatedAt !== null) return;
+        const at = Date.parse(current.verifiedAt);
+        if (Number.isFinite(at)) this.setStatus(engine, { lastUpdatedAt: at });
+      }),
+    );
+  }
   constructor(
     private readonly resolver: EngineBinaryResolver,
     private readonly options: UpdaterOptions = {},
   ) {}
   start() {
+    void this.loadVerifiedDates();
     const tick = () => {
       this.triggerIfStale(30 * 60_000);
       this.timer = setTimeout(tick, interval).unref();
@@ -142,10 +234,17 @@ export class AdapterBinaryUpdater {
     this.timer = setTimeout(tick, this.options.startupDelayMs ?? 15000).unref();
   }
   triggerIfStale(age: number) {
-    if (this.controller.signal.aborted || this.running || Date.now() - this.last < age) return;
+    if (
+      this.resolver.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] === "1" ||
+      this.resolver.env["ANYPROJECTS_DISABLE_PROVIDER_AUTO_UPDATE"] === "1" ||
+      this.controller.signal.aborted ||
+      this.running ||
+      Date.now() - this.last < age
+    )
+      return;
     this.last = Date.now();
     this.running = (async () => {
-      for (const engine of ["claude", "codex"] as const) {
+      for (const engine of ALL_ENGINE_IDS) {
         if (this.controller.signal.aborted) break;
         // 取得失敗時は現行スロットを維持し、次の周期で再確認する。
         await this.update(engine).catch(() => undefined);
@@ -254,12 +353,190 @@ export class AdapterBinaryUpdater {
         throw new Error("Provenance subject mismatch");
     }
   }
-  update(engine: NativeEngine) {
+  async checkForUpdates({ engine }: { engine?: EngineId } = {}) {
+    await Promise.allSettled((engine ? [engine] : ALL_ENGINE_IDS).map((id) => this.update(id)));
+  }
+  notifyEngineIdle(engine: EngineId) {
+    if (!this.status[engine].pendingIdle || this.options.isEngineBusy?.(engine)) return;
+    const prior = this.checks.get(engine);
+    if (prior) {
+      // 解放通知が一時ディレクトリの後始末と重なったら、完了後に再判定する。
+      void prior.then(
+        () => this.notifyEngineIdle(engine),
+        () => undefined,
+      );
+      return;
+    }
+    void this.checkForUpdates({ engine });
+  }
+  private defer(engine: HostEngine) {
+    if (this.controller.signal.aborted || this.status[engine].pendingIdle) return;
+    this.setStatus(engine, { pendingIdle: true, updating: false, updateError: null });
+  }
+  update(engine: EngineId): Promise<void> {
     const prior = this.checks.get(engine);
     if (prior) return prior;
-    const pending = this.install(engine).finally(() => this.checks.delete(engine));
+    if (this.controller.signal.aborted) return Promise.resolve();
+    if (
+      (engine === "antigravity" || engine === "grok") &&
+      this.options.isEngineBusy?.(engine) &&
+      this.resolver.hostWritable(this.resolver.host(engine))
+    ) {
+      this.defer(engine);
+      return Promise.resolve();
+    }
+    const pending = Promise.resolve()
+      .then(async () => {
+        if (engine === "antigravity" || engine === "grok") await this.updateHost(engine);
+        else await this.install(engine);
+      })
+      .catch((error: unknown) => {
+        this.setStatus(engine, { updateError: "update_failed" });
+        throw error;
+      })
+      .finally(() => {
+        this.checks.delete(engine);
+        if (!this.status[engine].pendingIdle)
+          this.setStatus(engine, { updating: false, lastCheckedAt: Date.now() });
+      });
     this.checks.set(engine, pending);
+    this.setStatus(engine, { updating: true, pendingIdle: false, updateError: null });
     return pending;
+  }
+  private updated(engine: EngineId, lastUpdatedAt = Date.now()) {
+    this.setStatus(engine, { lastUpdatedAt });
+    this.options.onBinaryUpdated?.(engine);
+  }
+  async recoverHostUpdates() {
+    await Promise.all(
+      (["antigravity", "grok"] as const).map(async (engine) => {
+        try {
+          await this.recoverHost(engine);
+        } catch {
+          this.setStatus(engine, { updateError: "update_failed" });
+        }
+      }),
+    );
+  }
+  private async recoverHost(engine: HostEngine) {
+    const file = this.resolver.pendingHostUpdatePath(engine);
+    const info = await lstat(file).catch((error: unknown) => {
+      if (!isMissingPathError(error)) throw error;
+    });
+    if (!info) return;
+    await ensurePrivateDir(this.resolver.root, { checkOnly: true });
+    if (!info.isFile()) throw new Error("Invalid pending update");
+    const { invocationPath, generationKey } = JSON.parse(await readFile(file, "utf8"));
+    if (
+      typeof invocationPath !== "string" ||
+      !isAbsolute(invocationPath) ||
+      typeof generationKey !== "string"
+    )
+      throw new Error("Invalid pending update");
+    await this.resolver.withHostSwap(engine, this.controller.signal, async (target) => {
+      await this.finishHostUpdate(engine, target(invocationPath), generationKey);
+    });
+  }
+  private async finishHostUpdate(
+    engine: HostEngine,
+    after: HostUpdateTarget,
+    generationKey: string,
+  ) {
+    // 検証対象が消えた場合と隔離済みの場合は再検証不要。隔離の書き込み失敗時は記録を残す。
+    if (after === "quarantined") await this.resolver.quarantinePersisted();
+    else if (after !== "missing" && after.generationKey !== generationKey)
+      await this.verifyHost(engine, after, true);
+    await rm(this.resolver.pendingHostUpdatePath(engine), { force: true });
+    return typeof after === "string" ? null : after;
+  }
+  private async verifyHost(engine: HostEngine, after: BinaryLease, replaced: boolean) {
+    if (!after.executablePath) throw new Error("Missing updated CLI");
+    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60_000)]);
+    signal.throwIfAborted();
+    try {
+      await (this.options.verify ?? verifySignature)(engine, after.executablePath, signal);
+    } catch (error) {
+      // 停止中は検証待ちを残す。隔離の永続化に失敗した場合も起動を許可しない。
+      if (replaced && !this.controller.signal.aborted) {
+        after.assertCurrent?.();
+        await this.resolver.quarantine(after);
+        await rm(this.resolver.pendingHostUpdatePath(engine));
+      }
+      throw error;
+    }
+    signal.throwIfAborted();
+    after.assertCurrent?.();
+  }
+  private async updateHost(engine: HostEngine) {
+    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(180_000)]);
+    const verify = this.options.verify ?? verifySignature;
+    signal.throwIfAborted();
+    await this.recoverHost(engine);
+    const before = this.resolver.host(engine);
+    const status = await this.resolver.inspectBinaryStatus(engine);
+    if (!status.selfUpdateSupported || !before.executablePath) return;
+    if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+    if (!status.version) throw new Error("Missing CLI version");
+    before.assertCurrent?.();
+    await verify(engine, before.executablePath, signal);
+    const cwd = await mkdtemp(join(tmpdir(), "anyprojects-provider-"));
+    let release: (() => void) | undefined;
+    try {
+      if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+      await this.options.prepareEngineForBinarySwap?.(engine);
+      if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+      release = this.options.tryBeginBinarySwap?.(engine);
+      if (this.options.tryBeginBinarySwap && !release) return this.defer(engine);
+      const invocationPath = before.invocationPath ?? before.executablePath;
+      const generationKey = before.generationKey;
+      before.assertCurrent?.();
+      await this.resolver.withHostSwap(engine, signal, async (target) => {
+        const file = this.resolver.pendingHostUpdatePath(engine);
+        await ensurePrivateDir(this.resolver.root);
+        const current = target(invocationPath);
+        if (
+          typeof current === "string" ||
+          current.generationKey !== generationKey ||
+          !this.resolver.hostWritable(current)
+        )
+          throw new Error("Stale CLI");
+        signal.throwIfAborted();
+        await atomicJson(file, { invocationPath, generationKey });
+        try {
+          signal.throwIfAborted();
+          if (!this.resolver.hostWritable(current)) throw new Error("Stale CLI");
+        } catch (error) {
+          await rm(file, { force: true });
+          throw error;
+        }
+        let failure: { error: unknown } | undefined;
+        try {
+          await (this.options.execSelfUpdate ?? runSelfUpdate)(
+            engine,
+            invocationPath,
+            cwd,
+            { ...this.resolver.env, ...before.envOverrides, CI: "1" },
+            signal,
+          );
+        } catch (error) {
+          failure = { error };
+        }
+        // 置換後の終了コードやタイムアウトに関係なく、排他解除前に新世代を検証する。
+        this.resolver.invalidateHostCache(engine);
+        const after = await this.finishHostUpdate(engine, target(invocationPath), generationKey);
+        if (!after) throw new Error("Updated CLI unavailable");
+        if (after.generationKey === generationKey) {
+          if (failure) throw failure.error;
+          await this.verifyHost(engine, after, false);
+        }
+        const version = await this.resolver.probeLeaseVersion(engine, after, cwd);
+        if (version !== status.version) this.updated(engine);
+        if (failure) throw failure.error;
+      });
+    } finally {
+      release?.();
+      await rm(cwd, { recursive: true, force: true });
+    }
   }
   private async install(engine: NativeEngine) {
     if (!this.resolver.automatic(engine)) return;
@@ -338,6 +615,7 @@ export class AdapterBinaryUpdater {
       signal.throwIfAborted();
       await atomicJson(join(dir, "current.json"), pointer);
       moved = false;
+      this.updated(engine, Date.parse(pointer.verifiedAt));
       await this.gc(engine, dir);
     } finally {
       if (moved) await rm(slot, { recursive: true, force: true });

@@ -411,6 +411,17 @@ function isServerFrame(value: unknown): value is ServerFrame {
       isCommandCatalog((value as { catalog?: unknown }).catalog)
     );
   }
+  if (t === "engineBinaryUpdateResult") {
+    const result = value as Partial<Extract<ServerFrame, { t: "engineBinaryUpdateResult" }>>;
+    return (
+      typeof result.ok === "boolean" &&
+      (result.requestId === undefined || typeof result.requestId === "string") &&
+      (result.ok ||
+        result.error === "forbidden" ||
+        result.error === "safe_mode" ||
+        result.error === "unsupported")
+    );
+  }
   if (t === "engineUsage") {
     const usage = (value as { usage?: unknown }).usage;
     return (
@@ -2806,6 +2817,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         finishCommands(parsed.requestId, parsed.catalog);
         return;
       }
+      if (parsed.t === "engineBinaryUpdateResult") {
+        if (!parsed.ok) requestEngineUsage();
+        return;
+      }
       if (parsed.t === "engineUsage") {
         store.setEngineUsage(parsed.usage);
         return;
@@ -4582,6 +4597,18 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     loadModels,
     loadCommands,
     requestEngineUsage,
+    requestEngineBinaryUpdate(engine?: EngineId) {
+      const frame: ClientFrame = {
+        t: "requestEngineBinaryUpdate",
+        requestId: ulid(),
+        ...(engine ? { engine } : {}),
+      };
+      return (
+        !store.state.safeMode.active &&
+        isClientFrameAllowedForAuthContext(frame, store.state.authContext) &&
+        sendFrame(frame)
+      );
+    },
     resolveMcpReadiness(
       threadId: string,
       turnId: string,

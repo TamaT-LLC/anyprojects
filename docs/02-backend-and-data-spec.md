@@ -62,7 +62,10 @@ Desktop はリモート表示中もローカルの制御接続と通知購読を
 #### 1.2.1 4 エンジンの CLI 自動更新
 
 * `EngineBinaryResolver` は Claude と Codex で明示指定（`CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`）と同梱限定（`ANYPROJECTS_BUNDLED_ADAPTERS_ONLY=1`）を優先する。通常は信頼できるローカル CLI・管理版・同梱版の実行結果（`--version`）を比較し、同梱版と同じメジャーの最新版を選ぶ。Claude の外部候補は 2.1.328 以上とする。Antigravity（`agy`）と Grok はホスト CLI の導入・更新を追跡する。モデル一覧は実行ファイルの世代ごとに取得する。
-* `AdapterBinaryUpdater` は起動を待たせず公式 npm のプラットフォーム別アーカイブを HTTPS で取得する。インストールスクリプトは実行しない。SHA-512、安全な展開、OS 別検証（macOS の Apple ルートに連なる Developer ID Application 署名・Team ID・署名時刻・Hardened Runtime、Windows の Authenticode、Linux の公開時の provenance 情報）、隔離した作業ディレクトリでの CLI の `--version` と同梱 ACP の `initialize` に成功してから `adapters/<engine>/current.json` を原子的に更新する。現行・直前の正常版と使用中の世代を保持する。隔離版はバージョンと SHA-256 を記録し、利用終了後の GC で実体を削除する。1 時間以上経過した作業用ディレクトリも回収する。
+* `AdapterBinaryUpdater` は起動後と 6 時間ごとに 4 社の更新を確認する。`ANYPROJECTS_DISABLE_PROVIDER_AUTO_UPDATE=1` または同梱限定で自動確認を止める。プロジェクトと `@chats` の設定では、購読済みの local / full がセーフモード外で `requestEngineBinaryUpdate` により全社または 1 社を手動更新できる。`EngineUsageSnapshot.binaries` でバージョン、導入元、更新可否、最終確認・更新時刻、保留・進行状況とパスを含まないエラーを配信する。世代ごとのバージョン検査は 30 秒間再利用する。
+* Antigravity と Grok は、呼び出し元とリンク先のファイル・親ディレクトリを利用者が管理できる場合のみ、隔離した作業ディレクトリから `agy update` / `grok update` を標準入力なしで実行する（上限 180 秒）。使用中はターン終了まで保留し、対象のアイドル ACP のみを閉じ、更新中の新規起動は待機させる。更新前後に OS 別の署名検査（macOS の Team ID は順に `EQHXZ8M8AV` / `5Y6N3AJ54S`）を行い、更新後は再解決して版を確認する。未導入・外部管理の CLI は変更しない。
+* ホスト CLI の差し替えは対象エンジンの終了処理中の ACP と既存の CLI 利用が終わるまで待つ。新規のターン・モデル取得・認証・ログイン・利用量取得・版の確認は、検証または隔離の完了後に実体を再解決する。更新コマンドの実行前に呼び出しパスと旧世代を `adapters/pending-<engine>.json` に保存する。停止で中断した場合は次回起動時に変更世代を検証し、不正な署名の世代を `quarantine.json` に隔離してから検証待ちを解除する。
+* Claude と Codex では `AdapterBinaryUpdater` は起動を待たせず公式 npm のプラットフォーム別アーカイブを HTTPS で取得する。インストールスクリプトは実行しない。SHA-512、安全な展開、OS 別検証（macOS の Apple ルートに連なる Developer ID Application 署名・Team ID・署名時刻・Hardened Runtime、Windows の Authenticode、Linux の公開時の provenance 情報）、隔離した作業ディレクトリでの CLI の `--version` と同梱 ACP の `initialize` に成功してから `adapters/<engine>/current.json` を原子的に更新する。現行・直前の正常版と使用中の世代を保持する。隔離版はバージョンと SHA-256 を記録し、利用終了後の GC で実体を削除する。1 時間以上経過した作業用ディレクトリも回収する。
 * `requested` 中のバイナリ起因の起動失敗だけを隔離対象とし、同梱版で一度だけ起動し直す。認証・クォータ・通信エラーは隔離しない。`dispatched` 以降、`session/prompt` は自動再送しない。
 
 ### 1.3 起動時リカバリの厳格な7ステップ

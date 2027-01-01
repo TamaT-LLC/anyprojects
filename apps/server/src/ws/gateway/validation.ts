@@ -560,6 +560,16 @@ export function isClientFrame(value: unknown): value is ClientFrame {
       (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
     );
   }
+  if (obj.t === "requestEngineBinaryUpdate") {
+    const { engine } = value as { engine?: unknown };
+    return (
+      (obj.requestId === undefined ||
+        (typeof obj.requestId === "string" &&
+          obj.requestId.length > 0 &&
+          obj.requestId.length <= 128)) &&
+      (engine === undefined || VALID_ENGINE_IDS.has(engine))
+    );
+  }
   if (obj.t === "requestEngineUsage") {
     const { refresh, force, engine } = value as {
       refresh?: unknown;

@@ -5,7 +5,7 @@ import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import {
   type AcpProcessSpawner,
   buildEngineSpawnSpec,
@@ -18,6 +18,7 @@ import {
   ALL_ENGINE_IDS,
   CHAT_SCOPE,
   CONTROL_SOCKET_FILE_NAME,
+  type EngineBinaryStatus,
   type EngineId,
   type EngineUsageSnapshot,
   isHidden,
@@ -411,12 +412,8 @@ export async function startAnyProjectsServer(
     !test || options.evergreenAdapters
       ? new EngineBinaryResolver(canonicalDataDir, { env, ...options.evergreenAdapters })
       : undefined;
-  const adapterUpdater =
-    binaryResolver &&
-    env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] !== "1" &&
-    (options.enableEvergreenAdapters ?? !test)
-      ? new AdapterBinaryUpdater(binaryResolver, options.evergreenAdapters)
-      : undefined;
+  let adapterUpdater: AdapterBinaryUpdater | undefined;
+  let stopBinaryRefresh = false;
   const resolverOptions = binaryResolver ? { binaryResolver } : {};
   await resolveSandboxBackend(options.osSandboxAvailableOverride);
   const controlSecret = await loadOrCreateControlSecret(canonicalDataDir);
@@ -667,8 +664,46 @@ export async function startAnyProjectsServer(
             }
           : undefined;
         if (probeContext) await ensurePrivateDir(probeContext.cwd);
+        let binaries: EngineUsageSnapshot["binaries"];
+        let refreshPending = false;
+        let refreshing = false;
+        const refreshBinaries = async () => {
+          if (stopBinaryRefresh || !binaryResolver || !adapterUpdater) return;
+          if (refreshing) {
+            refreshPending = true;
+            return;
+          }
+          refreshing = true;
+          try {
+            do {
+              refreshPending = false;
+              const updater = adapterUpdater;
+              const inspected = await Promise.all(
+                ALL_ENGINE_IDS.map(async (engine) => {
+                  const info =
+                    binaries?.[engine] && updater.getStatusSnapshot()[engine].updating
+                      ? binaries[engine]
+                      : await binaryResolver.inspectBinaryStatus(engine);
+                  return [engine, info] as const;
+                }),
+              );
+              if (stopBinaryRefresh) return;
+              // 並行したプローブの完了待ちに開始した更新を古い進捗で上書きしない。
+              const latest = updater.getStatusSnapshot();
+              const next = {} as Record<EngineId, EngineBinaryStatus>;
+              for (const [engine, info] of inspected) next[engine] = { ...info, ...latest[engine] };
+              if (!refreshPending && !isDeepStrictEqual(next, binaries)) {
+                binaries = next;
+                broadcastUsage(engineUsageService.getSnapshot());
+              }
+            } while (refreshPending);
+          } finally {
+            refreshing = false;
+          }
+        };
         const authSnapshot = (usage: EngineUsageSnapshot): EngineUsageSnapshot => ({
           ...engineAuth.snapshot(usage),
+          ...(binaries ? { binaries } : {}),
           ...(engineLogin
             ? {
                 authActions: {
@@ -678,12 +713,16 @@ export async function startAnyProjectsServer(
               }
             : {}),
         });
-        const publishUsage = (usage: EngineUsageSnapshot) => {
+        const broadcastUsage = (usage: EngineUsageSnapshot) => {
           wsGatewayRef?.broadcastSystemEvent({
             type: "EngineUsageUpdated",
             usage: authSnapshot(usage),
             at: Date.now(),
           });
+        };
+        const publishAuthChange = () => {
+          broadcastUsage(engineUsageService.getSnapshot());
+          void refreshBinaries();
         };
         const engineAuth: EngineAuthTracker = new EngineAuthTracker(
           binaryResolver?.env ?? env,
@@ -691,7 +730,7 @@ export async function startAnyProjectsServer(
             probeContext
               ? probeEngineAuth(engine, probeContext, signal)
               : Promise.resolve(undefined),
-          () => publishUsage(engineUsageService.getSnapshot()),
+          publishAuthChange,
           antigravityMcp.managedForDisplay,
           accounts,
         );
@@ -706,8 +745,58 @@ export async function startAnyProjectsServer(
                   probeResolvedQuota(engine, probeContext, () => isEngineBusy(engine)),
               }
             : {}),
-          onUpdated: publishUsage,
+          onUpdated: broadcastUsage,
         });
+        if (binaryResolver && (options.enableEvergreenAdapters ?? !test)) {
+          adapterUpdater = new AdapterBinaryUpdater(binaryResolver, {
+            ...options.evergreenAdapters,
+            isEngineBusy: (engine) => sessionManagerRef?.isBinarySwapBusy(engine) ?? false,
+            prepareEngineForBinarySwap: async (engine) =>
+              sessionManagerRef?.disposeIdleSessionsForEngine(engine),
+            tryBeginBinarySwap: (engine) => sessionManagerRef?.tryBeginBinarySwap(engine),
+            onStatusChanged: () => {
+              if (stopBinaryRefresh) return;
+              const status = adapterUpdater?.getStatusSnapshot();
+              if (!status || !binaries) return;
+              const next = { ...binaries };
+              let completed = false;
+              for (const engine of ALL_ENGINE_IDS) {
+                if (
+                  binaries[engine].updating &&
+                  !status[engine].updating &&
+                  !status[engine].pendingIdle
+                )
+                  completed = true;
+                next[engine] = { ...next[engine], ...status[engine] };
+              }
+              if (isDeepStrictEqual(next, binaries)) return;
+              binaries = next;
+              broadcastUsage(engineUsageService.getSnapshot());
+              if (completed) void refreshBinaries();
+            },
+            onBinaryUpdated: (engine) => {
+              if (stopBinaryRefresh) return;
+              catalog.invalidate(engine);
+              engineAuth.refresh(engine, true);
+              void engineUsageService.refresh({ engine, force: true, allowSubprocessProbe: true });
+            },
+          });
+          // 自動更新を無効にしていても、検証待ちの世代は初回プローブより先に確認する。
+          await adapterUpdater.recoverHostUpdates();
+          // 初回の非同期プローブ中にも、同期の購読応答と進行通知には全社の状態を含める。
+          const initial = {} as Record<EngineId, EngineBinaryStatus>;
+          for (const engine of ALL_ENGINE_IDS) {
+            initial[engine] = {
+              version: null,
+              source: "unresolved",
+              selfUpdateSupported: false,
+              selfUpdateBlockedReason: null,
+              ...adapterUpdater.getStatusSnapshot()[engine],
+            };
+          }
+          binaries = initial;
+          void refreshBinaries();
+        }
         const accountFor = (engine: EngineId, projectId?: string) =>
           accounts.effectiveId(
             engine,
@@ -761,6 +850,13 @@ export async function startAnyProjectsServer(
           antigravityMcp,
           reviewGuides,
           dataDir,
+          ...(adapterUpdater
+            ? {
+                requestEngineBinaryUpdate: (engine?: EngineId) => {
+                  void adapterUpdater?.checkForUpdates(engine ? { engine } : {});
+                },
+              }
+            : {}),
           getEngineUsageSnapshot: () => authSnapshot(engineUsageService.getSnapshot()),
           refreshEngineUsage: async ({ force, engine, allowSubprocessProbe }) => {
             const usage = engineUsageService.refresh({
@@ -768,11 +864,14 @@ export async function startAnyProjectsServer(
               ...(engine ? { engine } : {}),
               allowSubprocessProbe,
             });
-            if (allowSubprocessProbe && probeContext) engineAuth.refresh(engine, force === true);
+            if (allowSubprocessProbe && probeContext) {
+              if (force) void refreshBinaries();
+              engineAuth.refresh(engine, force === true);
+            }
             return authSnapshot(await usage);
           },
           getModelCatalog: async (engine, threadId, forceRefresh) => {
-            adapterUpdater?.triggerIfStale(30 * 60_000);
+            if (!safeMode.active) adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
             const generation = accounts.generation(engine);
             const resolveAccount = () =>
@@ -1175,6 +1274,10 @@ export async function startAnyProjectsServer(
           accounts,
           engineUsageService,
           engineAuth,
+          onTurnSettled: () => {
+            adapterUpdater?.notifyEngineIdle("antigravity");
+            adapterUpdater?.notifyEngineIdle("grok");
+          },
           canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
@@ -1255,10 +1358,17 @@ export async function startAnyProjectsServer(
                 catalog.invalidate(engine);
                 engineAuth.changeAccount(engine);
                 engineUsageService.changeAccount(engine);
-              } else publishUsage(engineUsageService.getSnapshot());
+              } else publishAuthChange();
             },
             busy: (engine) => sessionManager.isEngineAuthBusy(engine),
-            beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
+            beginChange: (engine) => {
+              const release = sessionManager.tryBeginAuthChange(engine);
+              if (!release) return;
+              return () => {
+                release();
+                adapterUpdater?.notifyEngineIdle(engine);
+              };
+            },
             running: () => daemonLifecycle.getPhase() === "running",
             recycle: (engine) => sessionManager.recycleIdleSessions(engine),
             notify: (owner, view) => wsGateway.notifyEngineLogin(owner, view),
@@ -1552,6 +1662,7 @@ export async function startAnyProjectsServer(
         engineLogin?.shutdown(),
         privilegedCommands?.shutdown(mode === "crash"),
       ]);
+      stopBinaryRefresh = true;
       await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
@@ -1587,8 +1698,10 @@ export async function startAnyProjectsServer(
 
     if (!stopPromise) {
       logLifecycle(dataDir, epoch, finalDaemonLifecycle.getStatus(), "daemon_started", "startup");
-      if (!recoveryReport.safeMode.active) finalSessionManager.sweepArchivedWorkerWorkspaces();
-      adapterUpdater?.start();
+      if (!recoveryReport.safeMode.active) {
+        finalSessionManager.sweepArchivedWorkerWorkspaces();
+        adapterUpdater?.start();
+      } else void adapterUpdater?.loadVerifiedDates();
     }
     const simulateCrashForTest = (): Promise<void> => {
       stopPromise ??= stop("crash");
@@ -1642,6 +1755,7 @@ export async function startAnyProjectsServer(
   } catch (err) {
     runtimeRefs.daemonLifecycle?.markShuttingDown();
     await runtimeRefs.daemonLifecycle?.interruptReviewGuides();
+    stopBinaryRefresh = true;
     await adapterUpdater?.shutdown();
     runtimeRefs.unwirePhase5?.();
     runtimeRefs.pushDispatcher?.close();
