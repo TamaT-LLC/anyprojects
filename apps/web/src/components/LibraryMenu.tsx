@@ -1,11 +1,13 @@
 import { CHAT_SCOPE } from "@anyprojects/contracts";
 import { Archive, FolderInput, Pencil, Trash2 } from "lucide";
-import { onCleanup, onMount, Show } from "solid-js";
+import { type JSX, onCleanup, onMount, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { Icon } from "./Icon.js";
 import { Button, Dialog, Notice } from "./ui/index.js";
 
 export function LibraryMenu(props: {
+  children?: JSX.Element;
+  group?: boolean;
   anchor: HTMLButtonElement;
   name: string;
   projectId: string;
@@ -72,7 +74,13 @@ export function LibraryMenu(props: {
       <div
         class="grid gap-1"
         role="menu"
-        aria-label={props.chat ? tr("Chat actions") : tr("Project actions")}
+        aria-label={
+          props.group
+            ? tr("Group actions")
+            : props.chat
+              ? tr("Chat actions")
+              : tr("Project actions")
+        }
       >
         <Button
           type="button"
@@ -85,6 +93,7 @@ export function LibraryMenu(props: {
           <Icon name={Pencil} size={15} />
           {tr("Rename")}
         </Button>
+        {props.children}
         <Show when={props.chat}>
           <Button
             type="button"

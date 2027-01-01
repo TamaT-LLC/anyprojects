@@ -417,7 +417,13 @@ function createInitialState(origin) {
     isPrimary: false,
     defaultBaseBranch: "",
   };
-  const second = { ...project, id: "proj-studio", name: "Release planning", createdAt: now - 1000 };
+  const second = {
+    ...project,
+    repoGroupId: "studio",
+    id: "proj-studio",
+    name: "Release planning",
+    createdAt: now - 1000,
+  };
   const secondRepo = {
     ...repository,
     id: "release",
@@ -1656,6 +1662,34 @@ function createInitialState(origin) {
   };
 
   return {
+    group: {
+      id: "studio",
+      name: "Studio",
+      version: 1,
+      maxConcurrentWorkers: 4,
+      defaultCoordinatorEngine: "claude",
+      defaultWorkerEngine: "codex",
+      routingPreset: "balanced",
+      worktreeSetupScript: null,
+      coordinatorThreadId: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+    intakes: Object.fromEntries(
+      ["waiting_on_user", "failed", "interrupted", "completed"].map((status, i) => [
+        `card${i}`,
+        {
+          id: `card${i}`,
+          projectId: second.id,
+          coordinatorThreadId: secondCoordinator.id,
+          createdAt: now + i,
+          dispatchId: `dispatch${i}`,
+          deliveredTurnId: `turn${i}`,
+          status,
+          excerpt: "Studio reply",
+        },
+      ]),
+    ),
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
     activeProjectId: DEFAULT_FIXTURE.projectId,
@@ -2824,6 +2858,17 @@ export async function startHarnessServer(options = {}) {
       seq: state.seq,
       state: {
         projectId: targetProjectId,
+        ...(authContext.scope === "supervisor"
+          ? {
+              repoGroups: !isHidden(state.projects["proj-studio"])
+                ? { studio: { id: "studio", name: state.group.name } }
+                : {},
+            }
+          : {
+              repoGroups: { studio: state.group },
+              projectIntakes: scoped(state.intakes, (i) => !isHidden(state.projects[i.projectId])),
+              groupClosedCounts: { studio: 1 },
+            }),
         projects: scoped(state.projects, (project) => !isHidden(project)),
         libraryItems,
         repositories: scoped(state.repositories, inProject),
@@ -3568,8 +3613,37 @@ export async function startHarnessServer(options = {}) {
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
+      case "EnqueueProjectIntake": {
+        const target = payload.targets[0];
+        const p = state.projects[target.projectId];
+        const coordinator = Object.values(state.threads).find(
+          (t) => t.projectId === p?.id && t.role === "coordinator",
+        );
+        if (!p || isHidden(p) || p.repoGroupId !== payload.repoGroupId || !coordinator)
+          return rejectRepository();
+        const id = payload.dispatchId;
+        state.intakes[id] = {
+          id,
+          projectId: p.id,
+          coordinatorThreadId: coordinator.id,
+          createdAt: now,
+          dispatchId: id,
+          status: "pending",
+          deliveredTurnId: null,
+        };
+        safeSend(ws, {
+          t: "threadSummaries",
+          summaries: [],
+          groupPatch: true,
+          projectIntakes: { [id]: state.intakes[id] },
+        });
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
       case "CreateProject": {
-        const name = String(payload.name ?? "").trim();
+        const name = String(payload.name ?? payload.initialIntake?.text ?? "")
+          .trim()
+          .split("\n")[0];
         const paths = [
           String(payload.rootPath ?? "").trimStart(),
           ...(payload.additionalRootPaths ?? []),
@@ -3673,6 +3747,21 @@ export async function startHarnessServer(options = {}) {
         }
         state.threads[primaryThreadId] = primaryThread;
         state.timeline[primaryThreadId] = [];
+        if (payload.initialIntake && payload.repoGroupId === state.group.id) {
+          project.repoGroupId = payload.repoGroupId;
+          const id = payload.initialIntake.dispatchId;
+          state.intakes[id] = {
+            id,
+            projectId,
+            coordinatorThreadId: primaryThreadId,
+            createdAt: now,
+            dispatchId: id,
+            status: "pending",
+            deliveredTurnId: null,
+          };
+          refreshWorkspace(ws, commandId);
+          return;
+        }
         state.activeProjectId = projectId;
         counters.projects_created += 1;
 
@@ -6874,6 +6963,49 @@ export async function startHarnessServer(options = {}) {
         const frame = JSON.parse(text);
         if (!frame || typeof frame !== "object" || typeof frame.t !== "string") {
           counters.ws_errors += 1;
+          return;
+        }
+        if (frame.t === "requestGroupDetails") {
+          if (!frame.id || authContext.scope === "supervisor") return;
+          const doc = {
+            repoGroupId: "studio",
+            version: 1,
+            lastRewriteVersion: 0,
+            sections: [],
+            updatedAt: Date.now(),
+          };
+          const p = state.projects[frame.id];
+          safeSend(ws, {
+            t: "groupDetails",
+            requestId: frame.requestId,
+            details: {
+              workers: 0,
+              architecture: { ...doc, docName: "architecture" },
+              ...(frame.discoveries ? { discoveries: { ...doc, docName: "discoveries" } } : {}),
+              ...(p
+                ? {
+                    project: {
+                      id: p.id,
+                      repoGroupId: p.repoGroupId ?? null,
+                      subscriptions: [],
+                      decisions: [],
+                      blockers: {
+                        threads: 1,
+                        intakes: 0,
+                        workRequests: 0,
+                        decisions: 0,
+                        permissions: 0,
+                        elicitations: 0,
+                        verifications: 0,
+                        plans: 0,
+                        openArenas: 0,
+                        prWatches: 0,
+                      },
+                    },
+                  }
+                : {}),
+            },
+          });
           return;
         }
         if (frame.t === "subscribe") {

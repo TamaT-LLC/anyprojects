@@ -69,7 +69,34 @@ import type { SpaceArenaSummary, SpaceFolderLockEntry, SpaceRepositorySummary } 
 import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
+export interface GroupDetails {
+  readonly architecture?: import("./domain.js").RepoGroupContextDoc;
+  readonly discoveries?: import("./domain.js").RepoGroupContextDoc;
+  readonly workers?: number;
+  readonly project?: {
+    readonly id: string;
+    readonly repoGroupId: string | null;
+    readonly blockers: Readonly<
+      Record<
+        | "intakes"
+        | "workRequests"
+        | "threads"
+        | "decisions"
+        | "permissions"
+        | "elicitations"
+        | "verifications"
+        | "prWatches"
+        | "plans"
+        | "openArenas",
+        number
+      >
+    >;
+    readonly subscriptions: readonly { id: string; name: string; updatedAt: number }[];
+    readonly decisions: readonly Pick<SharedContextEntry, "id" | "title" | "body">[];
+  };
+}
 export interface GroupProjection {
+  readonly groupClosedCounts?: Readonly<Record<string, number>>;
   /** 差分では指定したカードだけを更新し、指定したグループの台帳を入れ替える。 */
   readonly groupPatch?: true;
   readonly removedIntakeIds?: readonly string[];
@@ -453,6 +480,7 @@ export type VerificationReply =
       readonly error?: string;
     };
 export type ServerFrame =
+  | { readonly t: "groupDetails"; readonly requestId: string; readonly details: GroupDetails }
   | {
       readonly t: "space.folderLocks";
       readonly epoch: string;
@@ -669,6 +697,13 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "requestGroupDetails";
+      readonly requestId: string;
+      readonly view: "group" | "project";
+      readonly id: string | null;
+      readonly discoveries: boolean;
+    }
   | import("./antigravity-mcp.js").ResolveMcpReadiness
   | import("./antigravity-mcp.js").AntigravityMcpRequest
   | PrivilegedRequestFrame

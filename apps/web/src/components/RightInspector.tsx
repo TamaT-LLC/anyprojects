@@ -105,7 +105,7 @@ import type {
 } from "./shared-context-drafts.js";
 import type { CreateSubscriptionInput } from "./subscription-meta.js";
 import type { TaskBoardViewMode } from "./task-meta.js";
-import { Button, FieldLabel, Select } from "./ui/index.js";
+import { Button, FieldLabel, Input, Select } from "./ui/index.js";
 
 export {
   computeReminderTimestamp,
@@ -282,6 +282,7 @@ export interface RightInspectorProps {
   readonly epoch: string | null;
   readonly seq: number;
   readonly activeProject: Project | undefined;
+  readonly groupDefaults?: { checked: boolean; toggle: (checked: boolean) => void } | undefined;
   readonly localProjectsPath: string | null;
   readonly localChatsPath: string | null;
   readonly repositories: readonly ProjectRepository[];
@@ -1424,6 +1425,19 @@ export function RightInspector(props: RightInspectorProps) {
                         />
                       </label>
                       <Suspense fallback={<PanelLoadingFallback label={tr("Loading settings…")} />}>
+                        <Show when={props.groupDefaults}>
+                          {(defaults) => (
+                            <FieldLabel class="flex items-center gap-2">
+                              <Input
+                                type="checkbox"
+                                checked={defaults().checked}
+                                disabled={!canEditProjectSettings()}
+                                onChange={(e) => defaults().toggle(e.currentTarget.checked)}
+                              />
+                              {tr("Also update Group default")}
+                            </FieldLabel>
+                          )}
+                        </Show>
                         <ProjectSettingsExtraFields
                           engineAccounts={props.engineAccounts}
                           project={project()}

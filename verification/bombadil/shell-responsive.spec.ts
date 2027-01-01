@@ -1,6 +1,7 @@
 import { always, eventually } from "@antithesishq/bombadil";
 import { actions, extract, registerCustomAction, weighted } from "@antithesishq/bombadil/browser";
 import { clicks, scroll } from "@antithesishq/bombadil/browser/defaults/actions";
+import { inspectGroup } from "./group-view.ts";
 
 import { inspectSpace, spaceStep } from "./space-view.ts";
 
@@ -23,12 +24,16 @@ const shell = extract((state) => {
   const accessiblePanels =
     toggle?.getAttribute("aria-expanded") === String(leftOpen) &&
     toggle.hasAttribute("hidden") === leftOpen &&
-    doc.querySelector("[data-open-details]")?.getAttribute("aria-expanded") === String(rightOpen) &&
+    (doc.querySelector("[data-group-home]")
+      ? !rightOpen
+      : doc.querySelector("[data-open-details]")?.getAttribute("aria-expanded") ===
+        String(rightOpen)) &&
     !!doc.querySelector(".ap-backdrop") === overlay &&
     main?.hasAttribute("inert") === overlay &&
     !(compact && leftOpen && rightOpen);
   return {
     space: inspectSpace(doc),
+    group: inspectGroup(doc),
     mounted: !!doc.querySelector("#root > *"),
     hasThreePanes: !!main && !!left && !!right && doc.querySelectorAll("aside").length === 2,
     accessiblePanels,
@@ -84,8 +89,13 @@ const exploration = weighted([
 ]);
 export const workspaceActions = actions(() =>
   shell.current.space.returned
-    ? exploration.generate()
+    ? !shell.current.group.visited || shell.current.group.open
+      ? spaceStep(shell.current.group.next).generate()
+      : exploration.generate()
     : spaceStep(shell.current.space.next).generate(),
 );
 export const spaceShellAndDrawerIntegrity = always(() => shell.current.space.valid);
 export const exercisesSpaceView = eventually(() => shell.current.space.returned);
+
+export const groupDispatchIntegrity = always(() => shell.current.group.valid);
+export const exercisesGroupHome = eventually(() => shell.current.group.visited);

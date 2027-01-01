@@ -85,7 +85,7 @@ const [drafts,setDrafts]=createSignal({});
             onExitSpace:space.close
           }),
           createComponent(Show,{get when(){return space.open()},get children(){
-            return createComponent(SpaceStage,{space,get summaries(){return store.state.threadSummaries},onOpenDrawer:()=>setDrawer(true)});
+            return createComponent(SpaceStage,{space,groupName:id=>store.state.repoGroups[store.state.projects[id]?.repoGroupId]?.name,get summaries(){return store.state.threadSummaries},onOpenDrawer:()=>setDrawer(true)});
           }}),
           createComponent(Show,{get when(){return drawer()},get children(){
             const interrupted=id=>store.state.threads[id]?.role==="worker"&&store.state.threads[id]?.status==="idle"&&store.state.threadSummaries[id]?.interruptedByRestart;
@@ -237,6 +237,29 @@ function setup(runtime?: HostRuntime, mode: "2d" | "3d" | "mobile" = "2d", targe
   const approve = () => findOne(root, (n) => n.tag === "button" && getText(n) === "Approve");
   return { ...ui, resolve, by, agent, approve, decisions };
 }
+
+it("グループの変更と表示順で Space の部屋と机の割り当てを変えない", () => {
+  const { space, send, root } = setup();
+  space.enter();
+  const slots = () =>
+    space
+      .floor()
+      .rooms.map((r) => [r.projectId, r.index, ...r.commandDesk.map((a) => [a.threadId, a.slot])]);
+  const before = slots();
+  expect(before).toHaveLength(2);
+  const { projects } = snapshot("A").state;
+  send({
+    t: "threadSummaries",
+    summaries: [],
+    projects: [{ ...projects.B, repoGroupId: "g" }, projects.A],
+    repoGroups: { g: { id: "g", name: "Studio" } },
+  });
+  expect(getText(findOne(root, (n) => n.props["data-space-group"] === ""))).toBe("Studio");
+  expect(slots()).toEqual(before);
+  send({ t: "threadSummaries", summaries: [], projects: [{ ...projects.B, repoGroupId: null }] });
+  expect(collectNodes(root, (n) => n.props["data-space-group"] === "")).toHaveLength(0);
+  expect(slots()).toEqual(before);
+});
 
 it("Chat の実行中と予約済みは無効にし、所属済みなら確認なしで引き継ぐ", () => {
   const { send, by, calls } = setup();

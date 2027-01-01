@@ -18,6 +18,73 @@ export const enOverrides = {
 } as const;
 
 export const ja = {
+  Group: "グループ",
+  "Group settings": "グループ設定",
+  "Group name": "グループ名",
+  "Group actions": "グループの操作",
+  "Group actions for {p0}": "グループ「{p0}」の操作",
+  "Toggle Group {p0}": "グループ「{p0}」を開閉",
+  "New project in {p0}": "「{p0}」にプロジェクトを作成",
+  "\u2713 {p0} closed": "✓ {p0} 件完了",
+  "Create Group": "グループを作成",
+  "Create Group from this Project": "このプロジェクトからグループを作成",
+  "Change Group": "所属グループを変更",
+  "Also update Group default": "グループの既定値も更新",
+  "Rename Group": "グループ名を変更",
+  "The 30-day restore limit does not apply to Groups. Repositories and files stay on disk.":
+    "グループには30日間の復元期限はありません。リポジトリとファイルはディスクに残ります。",
+  "Move Group to trash?": "グループをゴミ箱に移しますか？",
+  "Projects and files stay in place. You can restore the Group from Trash.":
+    "プロジェクトとファイルはそのまま残ります。グループはゴミ箱から復元できます。",
+  Ungrouped: "未所属",
+  "Concurrent Worker limit": "同時に実行できる Worker 数",
+  "Copy repositories, folders and defaults into a new Group.":
+    "リポジトリとフォルダの登録情報、既定の設定を新しいグループにコピーします。",
+  "Shared Context changes with the Group. Project repositories and settings stay as they are.":
+    "所属先に合わせて Shared Context の参照先が変わります。プロジェクトのリポジトリと設定は変わりません。",
+  "Finish active work and deliver pending requests first.":
+    "実行中の作業と指示の配達が終わってから変更できます。",
+  "Group settings changed. Reopen to review.":
+    "グループ設定が変更されました。開き直して確認してください。",
+  "Pending delivery": "未配達",
+  "Waiting for your response": "回答待ち",
+  "To {p0}": "宛先　{p0}",
+  "Unavailable project": "送信できないプロジェクト",
+  "Reply directly to the Coordinator": "Coordinator に直接返信",
+  "Describe the work in one sentence": "依頼したいことを一文で入力",
+  "Dispatch target": "指示の宛先",
+  "Group assets": "グループの共有資産",
+  "Worker slots used": "使用中の Worker 枠",
+  "No repositories or folders": "リポジトリとフォルダは未登録です",
+  "Verification commands": "検証コマンド数",
+  "Load discoveries": "発見事項を読み込む",
+  "Live dispatches": "配送状況",
+  "No dispatches yet.": "まだ指示を送っていません。",
+  "Open history": "履歴を開く",
+  "Section body": "セクションの本文",
+  "This document changed. Cancel and review the latest version.":
+    "文書が更新されました。編集をキャンセルして最新版を確認してください。",
+  "Undelivered requests": "未配達の指示",
+  "Open work requests": "未完了の作業依頼",
+  "Active or queued threads": "実行中・予約中のスレッド",
+  "Pending decisions": "未決の判断",
+  "Pending permissions": "承認待ちの権限要求",
+  "Pending questions": "未回答の質問",
+  "Active verifications": "進行中の検証",
+  "Active PR watches": "監視中の PR",
+  "Active plans": "進行中の計画",
+  "Open Compare sessions": "未完了の Compare",
+  "Project closed": "プロジェクトを完了しました",
+  "Close project": "プロジェクトを完了",
+  "Closing archives this project. Clear all outstanding items first.":
+    "完了するとプロジェクトをアーカイブします。先に未処理の項目をすべて解消してください。",
+  "Disable subscription {p0}": "「{p0}」の購読を停止する",
+  "Add these decisions to Group architecture": "次の決定事項をグループのアーキテクチャに追加",
+  "Review the updated decisions and select again.":
+    "内容が更新されました。選択を解除し、差分を確認してから選び直してください。",
+  "Decisions added to Shared Context. Undo only removes this addition.":
+    "Shared Context に決定事項を追加しました。元に戻すと今回の追加だけを取り消します。",
+
   Annotate: "注釈",
   "Image feedback": "画像へのフィードバック",
   "Click to pin or drag to mark an area.": "クリックで点を、ドラッグで範囲を指定します。",

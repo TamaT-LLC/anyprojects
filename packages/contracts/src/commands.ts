@@ -184,6 +184,11 @@ export type RepoGroupCommand = { readonly projectId: string } & (
     }
   | ({
       readonly type: "UpdateRepoGroup";
+      readonly contextEdit?: {
+        readonly docName: import("./domain.js").RepoGroupContextDoc["docName"];
+        readonly expectedDocVersion: number;
+        readonly sections: readonly import("./domain.js").SharedContextSection[];
+      };
       readonly repoGroupId: string;
       readonly name?: string;
       readonly expectedVersion: number;

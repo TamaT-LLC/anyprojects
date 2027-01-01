@@ -40,6 +40,7 @@ import {
   RESUME_INTERRUPTED_TURN_PROMPT,
   type SwitchEngineInput,
 } from "./components/ChatTimeline.js";
+import { CloseProjectDialog } from "./components/CloseProjectDialog.js";
 import { chatDraftKey, type MovableChat } from "./components/chat-move.js";
 import {
   buildPullRequestDraftKey,
@@ -47,6 +48,13 @@ import {
   isPrDraftDirty,
 } from "./components/diff-draft.js";
 import type { ResolveElicitationDockInput } from "./components/ElicitationPromptDock.js";
+import { createDispatchDrafts, GroupHome } from "./components/GroupHome.js";
+import {
+  activeGroup,
+  fullGroup,
+  type GroupActions,
+  type GroupDialogTarget,
+} from "./components/group-actions.js";
 import type { ResolveDecisionFormInput } from "./components/InspectorInboxPanel.js";
 import {
   canApproveAndEnableAutoTrusted,
@@ -63,6 +71,7 @@ import { MediaUiContext } from "./components/MediaGallery.js";
 import { MobileBottomNav, type MobileNavTab } from "./components/MobileBottomNav.js";
 import { type ResumeActions, ResumeContext } from "./components/ProjectActivity.js";
 import type { IssueDeviceTokenFormInput } from "./components/RemoteAccessPanel.js";
+import { RepoGroupDialog } from "./components/RepoGroupDialog.js";
 import { type ChangeRepository, repositoryName } from "./components/RepositoryControls.js";
 import {
   type ProjectSettingsUpdateInput,
@@ -530,10 +539,36 @@ function Workspace(props: {
   const desktopHostsSnapshot = pool?.snapshot ?? legacySnapshot;
   let composerAction: ((action: "compare" | "commands") => void) | undefined;
   const panels = createWorkspacePanels();
+  const [selectedGroup, setSelectedGroup] = createSignal<string>();
+  const [groupFocus, setGroupFocus] = createSignal(0);
+  const [groupDialog, setGroupDialog] = createSignal<GroupDialogTarget>();
+  const [updateDefaults, setUpdateDefaults] = createSignal<number>();
+  const dispatchDrafts = createMemo(() => {
+    props.runtime.hostId();
+    return createDispatchDrafts();
+  });
+  const groupHome = createMemo(() => {
+    const id = selectedGroup(),
+      group = id ? store.state.repoGroups[id] : undefined;
+    return group && !(fullGroup(group) && isHidden(group)) ? id : undefined;
+  });
+  const leaveGroup = () => setSelectedGroup(undefined);
+  createEffect(
+    on(
+      props.runtime.hostId,
+      () => {
+        leaveGroup();
+        setGroupDialog(undefined);
+        setUpdateDefaults(undefined);
+      },
+      { defer: true },
+    ),
+  );
   const replies = createUnreadReplies(
     store.state,
     props.runtime.hostId,
     () =>
+      !!groupHome() ||
       !!pendingAuthGate() ||
       mobileHostsOpen() ||
       desktopHostsOpen() ||
@@ -550,6 +585,7 @@ function Workspace(props: {
   const [reviewProposals, setReviewProposals] = createSignal(false);
   const [verificationRequestId, setVerificationRequestId] = createSignal(0);
   const openPanel = (tab: RightPaneTab, proposals = false) => {
+    leaveGroup();
     setReviewProposals(proposals);
     if (tab === "verify") setVerificationRequestId((id) => id + 1);
     setRightTab(tab);
@@ -1293,6 +1329,7 @@ function Workspace(props: {
     store.selectArena(null);
   };
   const enterSpace = (focus: boolean) => {
+    leaveGroup();
     panels.closeOverlay();
     if (panels.right()) panels.close();
     const project = focus ? activeProject() : undefined;
@@ -1450,9 +1487,46 @@ function Workspace(props: {
     return res?.sent ?? false;
   };
 
+  const groupActions: GroupActions = {
+    state: store.state,
+    ready: () => isWorkspaceCurrent() && wsClient.groupsSynced() && !store.state.safeMode.active,
+    allowed: () => !isRemoteSupervisor() && store.isCommandAllowed("UpdateRepoGroup"),
+    request: wsClient.requestGroupDetails,
+    send: (command, settle) => {
+      if (groupActions.allowed() && groupActions.ready()) {
+        const result = wsClient.sendGroupCommand(command);
+        if (result.sent) {
+          pendingDraftSettlements.set(result.commandId, { kind: "library", settle });
+          return;
+        }
+      }
+      settle(tr("Unable to send. Check your connection and try again."));
+    },
+  };
+  const openGroup = (id: string, focus = false) => {
+    space.close();
+    panels.close();
+    setGroupDialog(undefined);
+    setSelectedGroup(id);
+    setGroupFocus((n) => (focus ? n + 1 : 0));
+  };
+  const settingsGroup = () => activeGroup(store.state, activeProject()?.repoGroupId);
+  createEffect(
+    on(
+      [
+        () => activeProject()?.id,
+        () => settingsGroup()?.id,
+        () => settingsGroup()?.version,
+        panels.right,
+        rightTab,
+      ],
+      () => setUpdateDefaults(undefined),
+    ),
+  );
   const handleNewChat = (projectId: string = CHAT_SCOPE) => {
     space.close();
     panels.close();
+    leaveGroup();
     store.newChat(projectId);
     setFocusThreadId(chatDraftKey(projectId));
   };
@@ -1536,12 +1610,14 @@ function Workspace(props: {
   const handleSelectProject = (projectId: string) => {
     space.close();
     panels.close();
+    leaveGroup();
     store.selectProject(projectId);
   };
 
   const handleSelectThread = (threadId: string) => {
     space.close();
     panels.closeOverlay();
+    leaveGroup();
     store.selectThread(threadId);
   };
 
@@ -1577,6 +1653,7 @@ function Workspace(props: {
   };
 
   const handleSelectProjectThread = (projectId: string, threadId: string) => {
+    leaveGroup();
     space.close();
     if (store.state.projectId !== projectId) panels.close();
     else panels.closeOverlay();
@@ -1664,6 +1741,7 @@ function Workspace(props: {
   const handleSelectArena = (arenaId: string) => {
     space.close();
     panels.close();
+    leaveGroup();
     store.selectArena(arenaId);
   };
 
@@ -1737,6 +1815,7 @@ function Workspace(props: {
     setProjectCreateError(undefined);
     const created = wsClient?.createProject(input);
     if (created?.sent) {
+      leaveGroup();
       setCreatingProject(true);
       pendingDraftSettlements.set(created.commandId, {
         kind: "project",
@@ -2255,7 +2334,10 @@ function Workspace(props: {
     });
   };
 
-  const handleUpdateProjectSettings = (input: ProjectSettingsUpdateInput) => {
+  const handleUpdateProjectSettings = (
+    input: ProjectSettingsUpdateInput,
+    groupVersion?: number,
+  ) => {
     const projectId = store.state.projectId;
     if (!projectId) {
       return;
@@ -2268,7 +2350,14 @@ function Workspace(props: {
     const commandId = ulid();
     store.trackPendingCommand({ commandId, type: "UpdateProjectSettings" });
     const res = wsClient.sendCommand(
-      { ...settings, type: "UpdateProjectSettings", projectId },
+      {
+        ...settings,
+        type: "UpdateProjectSettings",
+        projectId,
+        ...(groupVersion !== undefined
+          ? { alsoUpdateGroupDefault: true, expectedGroupVersion: groupVersion }
+          : {}),
+      },
       commandId,
     );
     if (res?.sent && input.worktreeSetupScript !== undefined) {
@@ -2292,7 +2381,9 @@ function Workspace(props: {
     if (!projectId) {
       return;
     }
+    const version = updateDefaults();
     wsClient?.updateRepositoryVerificationSpec({
+      ...(version !== undefined ? { expectedGroupVersion: version } : {}),
       projectId,
       repoId: input.repoId,
       commands: input.commands,
@@ -2570,6 +2661,7 @@ function Workspace(props: {
     }
     setMobileHostsOpen(false);
     if (tab === "chat") {
+      leaveGroup();
       if (space.open()) exitSpace();
       panels.close();
       return;
@@ -2763,7 +2855,30 @@ function Workspace(props: {
                 </LazyPanelBoundary>
               )}
             </Show>
+            <Show when={groupActions.allowed() && groupDialog()} keyed>
+              {(target) =>
+                target.kind === "close" ? (
+                  <CloseProjectDialog
+                    id={target.id}
+                    actions={groupActions}
+                    onClose={() => setGroupDialog(undefined)}
+                  />
+                ) : (
+                  <RepoGroupDialog
+                    actions={groupActions}
+                    target={target}
+                    onCreated={openGroup}
+                    onClose={() => setGroupDialog(undefined)}
+                  />
+                )
+              }
+            </Show>
             <LeftSidebar
+              groups={store.state.repoGroups}
+              groupClosedCounts={store.state.groupClosedCounts}
+              selectedGroup={groupHome()}
+              onGroupHome={openGroup}
+              onGroupDialog={groupActions.allowed() ? setGroupDialog : undefined}
               unread={replies.unread()}
               spaceActive={space.open()}
               spaceAttention={space.attention()}
@@ -2781,6 +2896,14 @@ function Workspace(props: {
               onMoveChat={requestMove}
               libraryItems={store.state.libraryItems}
               onManage={(command, settle) => {
+                if (
+                  command.type === "ManageLibraryItem" &&
+                  command.target.kind === "repo_group" &&
+                  (!groupActions.ready() || !groupActions.allowed())
+                ) {
+                  settle(tr("Waiting for sync…"));
+                  return;
+                }
                 const result = wsClient?.sendChatCommand(command);
                 if (!result?.sent) {
                   settle(tr("Unable to send. Check your connection and try again."));
@@ -2857,16 +2980,19 @@ function Workspace(props: {
               data-space-selection={space.open() ? space.selectedThreadId() : undefined}
               inert={panels.overlay()}
               aria-label={
-                space.open()
-                  ? tr("Space")
-                  : selectedArena()
-                    ? tr("Arena Split Comparison")
-                    : activeProject()
-                      ? tr("Project chat")
-                      : tr("Chat")
+                groupHome()
+                  ? tr("Group")
+                  : space.open()
+                    ? tr("Space")
+                    : selectedArena()
+                      ? tr("Arena Split Comparison")
+                      : activeProject()
+                        ? tr("Project chat")
+                        : tr("Chat")
               }
-              data-thread-id={space.open() ? undefined : selectedThread()?.id}
+              data-thread-id={groupHome() || space.open() ? undefined : selectedThread()?.id}
               data-prompt-ready={
+                !groupHome() &&
                 !space.open() &&
                 isWorkspaceCurrent() &&
                 !composerBlockedReason() &&
@@ -2878,69 +3004,92 @@ function Workspace(props: {
               data-arena-view={space.open() ? undefined : selectedArena()?.id}
               data-arena-status={space.open() ? undefined : selectedArena()?.status}
             >
-              <WorkspaceHeader
-                otherUnread={replies.others()}
-                space={space}
-                focusedProjectName={store.state.projects[space.targetProjectId() ?? ""]?.name}
-                onFocusInSpace={() => {
-                  if (space.canReturn()) {
-                    panels.closeOverlay();
-                    space.returnToSpace(() => openPanel("thread"));
-                  } else enterSpace(true);
-                }}
-                onExitSpace={exitSpace}
-                panels={panels}
-                usageSummary={usageFooterSummary()}
-                onOpenUsage={openUsagePopover}
-                projectGoal={projectContext().docs.goal?.sections[0]}
-                onOpenGoal={() => {
-                  setSelectedContextDoc("goal");
-                  openPanel("context");
-                }}
-                projectName={activeProject()?.name}
-                thread={composerThread()}
-                onNewChat={handleNewChat}
-                canEdit={canControlThread()}
-                movingChat={movingChat()}
-                handingOffChat={handingOffChat()}
-                canHandoffChat={canHandoffChat()}
-                onHandoffChat={selectedThread()?.role === "chat" ? handoffChat : undefined}
-                projects={projectsList()}
-                onMoveChat={
-                  selectedThread()?.role === "chat"
-                    ? () => {
-                        const t = selectedThread();
-                        if (t)
-                          requestMove({
-                            id: t.id,
-                            projectId: t.projectId,
-                            title: t.title,
-                            revision: t.revision,
-                          });
-                      }
-                    : undefined
-                }
-                coordinator={coordinatorThread()}
-                closedRequestCount={
-                  activity().requests.all.filter((r) => r.derivedStatus === "closed").length
-                }
-                onOpenCompletedRequests={() => setRequestDialog("closed")}
-                arenaTitle={selectedArena()?.title}
-                tab={rightTab()}
-                attention={activity().attention}
-                advisoryAttention={activity().advisoryAttention}
-                onComposerAction={
-                  canControlThread() ? (action) => composerAction?.(action) : undefined
-                }
-                blockingAttention={activity().blockingAttention}
-                connected={isConnected()}
-                onOpenPanel={openPanel}
-                onSelectThread={handleSelectThread}
-              />
+              <Show when={!groupHome()}>
+                <WorkspaceHeader
+                  otherUnread={replies.others()}
+                  space={space}
+                  focusedProjectName={store.state.projects[space.targetProjectId() ?? ""]?.name}
+                  onFocusInSpace={() => {
+                    if (space.canReturn()) {
+                      panels.closeOverlay();
+                      space.returnToSpace(() => openPanel("thread"));
+                    } else enterSpace(true);
+                  }}
+                  onExitSpace={exitSpace}
+                  panels={panels}
+                  usageSummary={usageFooterSummary()}
+                  onOpenUsage={openUsagePopover}
+                  projectGoal={projectContext().docs.goal?.sections[0]}
+                  onOpenGoal={() => {
+                    setSelectedContextDoc("goal");
+                    openPanel("context");
+                  }}
+                  projectName={activeProject()?.name}
+                  thread={composerThread()}
+                  onNewChat={handleNewChat}
+                  canEdit={canControlThread()}
+                  movingChat={movingChat()}
+                  handingOffChat={handingOffChat()}
+                  canHandoffChat={canHandoffChat()}
+                  onHandoffChat={selectedThread()?.role === "chat" ? handoffChat : undefined}
+                  projects={projectsList()}
+                  onMoveChat={
+                    selectedThread()?.role === "chat"
+                      ? () => {
+                          const t = selectedThread();
+                          if (t)
+                            requestMove({
+                              id: t.id,
+                              projectId: t.projectId,
+                              title: t.title,
+                              revision: t.revision,
+                            });
+                        }
+                      : undefined
+                  }
+                  coordinator={coordinatorThread()}
+                  closedRequestCount={
+                    activity().requests.all.filter((r) => r.derivedStatus === "closed").length
+                  }
+                  onOpenCompletedRequests={() => setRequestDialog("closed")}
+                  arenaTitle={selectedArena()?.title}
+                  tab={rightTab()}
+                  attention={activity().attention}
+                  advisoryAttention={activity().advisoryAttention}
+                  onComposerAction={
+                    canControlThread() ? (action) => composerAction?.(action) : undefined
+                  }
+                  blockingAttention={activity().blockingAttention}
+                  connected={isConnected()}
+                  onOpenPanel={openPanel}
+                  onSelectThread={handleSelectThread}
+                />
+              </Show>
               <Switch>
+                <Match when={groupHome()} keyed>
+                  {(id) => (
+                    <GroupHome
+                      id={id}
+                      actions={groupActions}
+                      drafts={dispatchDrafts()}
+                      focus={groupFocus()}
+                      unread={replies.unread()}
+                      leftOpen={panels.left()}
+                      onProjects={panels.toggleLeft}
+                      onClose={leaveGroup}
+                      onOpen={handleSelectProjectThread}
+                      onSettings={() => setGroupDialog({ kind: "edit", id })}
+                    />
+                  )}
+                </Match>
                 <Match when={space.open()}>
                   <LazyPanelBoundary>
                     <SpaceStage
+                      groupName={(id) => {
+                        const groupId = store.state.projects[id]?.repoGroupId;
+                        const g = groupId ? store.state.repoGroups[groupId] : undefined;
+                        return g && !(fullGroup(g) && isHidden(g)) ? g.name : undefined;
+                      }}
                       space={space}
                       summaries={store.state.threadSummaries}
                       drawerOpen={() => panels.right() && rightTab() === "thread"}
@@ -3236,6 +3385,15 @@ function Workspace(props: {
               </Switch>
             </main>
             <RightInspector
+              groupDefaults={
+                groupActions.allowed() && settingsGroup()
+                  ? {
+                      checked: updateDefaults() !== undefined,
+                      toggle: (checked) =>
+                        setUpdateDefaults(checked ? settingsGroup()?.version : undefined),
+                    }
+                  : undefined
+              }
               spaceActive={space.open()}
               spaceThreadDrawer={() => (
                 <LazyPanelBoundary>
@@ -3505,7 +3663,9 @@ function Workspace(props: {
               onReviewContextProposal={handleReviewContextProposal}
               onScheduleReminder={handleScheduleReminder}
               onCancelReminder={handleCancelReminder}
-              onUpdateProjectSettings={handleUpdateProjectSettings}
+              onUpdateProjectSettings={(input) =>
+                handleUpdateProjectSettings(input, updateDefaults())
+              }
               authContext={authContext()}
               subscriptions={projectSubscriptions()}
               subscriptionsById={store.state.subscriptions}

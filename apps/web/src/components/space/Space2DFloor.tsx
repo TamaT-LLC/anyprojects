@@ -62,6 +62,7 @@ export interface FloorView {
   closedShelves2d: string[];
 }
 export interface Space2DFloorProps {
+  groupName?: ((id: string) => string | undefined) | undefined;
   floor: Floor;
   initialFloor?: FloorView | null;
   bindFloor?: (read: (() => FloorView) | undefined) => void;
@@ -643,6 +644,13 @@ export function Space2DFloor(p: Space2DFloorProps) {
               </strong>
             </Button>
             <span class="flex min-w-0 flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
+              <Show when={p.groupName?.(id)}>
+                {(name) => (
+                  <Badge data-space-group="" class="max-w-24 truncate" title={name()}>
+                    {name()}
+                  </Badge>
+                )}
+              </Show>
               <Show when={counts().running}>
                 <span class="tabular-nums" style={{ color: "var(--accent-fg)" }}>
                   {tr("Running")} {counts().running}

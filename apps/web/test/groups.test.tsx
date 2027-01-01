@@ -1,0 +1,279 @@
+import { resolve } from "node:path";
+import type { ClientFrame } from "@anyprojects/contracts";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import { afterEach, beforeAll, expect, it } from "vitest";
+import type { WorkspaceStore } from "../src/store.js";
+import {
+  collectNodes,
+  findOne,
+  getText,
+  hasProp,
+  type TestNode,
+  universalRendererSource,
+} from "./universal-renderer.js";
+
+interface Harness {
+  root: TestNode;
+  store: WorkspaceStore;
+  frames: ClientFrame[];
+  update: (frame: unknown) => void;
+  details: (threads: number, version?: number) => void;
+  resync: () => void;
+  switchScope: (limited: boolean) => void;
+  setReady: (ready: boolean) => void;
+  dispose: () => void;
+}
+let mount: (panel: string) => Harness;
+let ui: Harness;
+beforeAll(async () => {
+  const renderer = "virtual:groups-renderer",
+    entry = "virtual:groups-entry";
+  const source = `
+ import {createSignal,createComponent} from "solid-js";
+ import {render,createElement} from "${renderer}";
+ import {createWorkspaceStore} from "/src/store.ts";
+ import {createWorkspaceWsClient} from "/src/ws-client.ts";
+ import {GroupHome,createDispatchDrafts} from "/src/components/GroupHome.tsx";
+ import {LeftSidebar} from "/src/components/LeftSidebar.tsx";
+ import {CloseProjectDialog} from "/src/components/CloseProjectDialog.tsx";
+ import {setLocalePreference} from "/src/i18n/index.ts";
+ export function mount(panel){
+  setLocalePreference("en");
+  const root=createElement("div"),frames=[],noop=()=>{};
+  const [ready,setReady]=createSignal(true);
+  const socket={readyState:1,close:noop,send(raw){frames.push(JSON.parse(raw))}};
+  const store=createWorkspaceStore({requestBody:noop,resubscribe:noop});
+  const ws=createWorkspaceWsClient({store,initialProjectId:"a",createSocket:()=>socket});
+  socket.onopen({});
+  const update=frame=>socket.onmessage({data:JSON.stringify(frame)});
+  const group={id:"g",name:"Studio",version:3,maxConcurrentWorkers:4};
+  const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret"};
+  const switchScope=limited=>update({t:"snapshot",epoch:"e",seq:1,state:{
+    authContext:limited?{mode:"remote",scope:"supervisor",deviceId:"x"}:{mode:"local",scope:"local"},
+    projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta"}},
+    threads:{},turns:{},timeline:{},items:{},permissions:{},repositories:{},repoGroups:{g:group},
+    groupClosedCounts:{g:3},repoGroupRepositories:{r:{id:"r",rootPath:"secret",repoGroupId:"g"}},
+    projectIntakes:{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"",createdAt:1}}
+  }});
+  switchScope(false);
+  const state=store.state;
+  const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
+    request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent)settle()}};
+  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,drafts:createDispatchDrafts(),unread:new Set(["t"]),focus:0,leftOpen:true}):
+  panel==="sidebar"?createComponent(LeftSidebar,{groups:state.repoGroups,groupClosedCounts:state.groupClosedCounts,canEdit:true,
+    projects:Object.values(state.projects),activeProjectId:"a",threads:[],threadsById:{},threadSummaries:{},arenas:[],libraryItems:[],
+    repositories:[],worktreesByThread:{},conflictsByThread:{},pendingPermissionCountByThread:{},visible:true,isConnected:true,
+    onSelectProject:()=>{throw Error("selection changed")}}):
+    createComponent(CloseProjectDialog,{id:"a",actions,onClose:noop}),root);
+  function details(threads,version=7){
+    const req=frames.findLast(f=>f.t==="requestGroupDetails");
+    update({t:"groupDetails",requestId:req.requestId,details:{architecture:{docName:"architecture",repoGroupId:"g",version,sections:[]},
+      project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt:1}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
+      blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
+  }
+  return {root,frames,setReady,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+ }`;
+  const built = await build({
+    root: resolve(import.meta.dirname, ".."),
+    configFile: false,
+    logLevel: "silent",
+    resolve: { conditions: ["browser"] },
+    plugins: [
+      {
+        name: "groups",
+        enforce: "pre",
+        resolveId(id) {
+          if (id.endsWith("/Icon.js")) return "\0icon";
+          if (id.endsWith(entry)) return "\0entry";
+          if (id === renderer) return "\0renderer";
+          return null;
+        },
+        load(id) {
+          if (id === "\0icon") return "export const Icon=()=>null";
+          if (id === "\0entry") return source;
+          if (id === "\0renderer")
+            return universalRendererSource.replace(
+              'kind: "element"',
+              'showModal(){},kind:"element"',
+            );
+          return null;
+        },
+      },
+      solidPlugin({ solid: { generate: "universal", moduleName: renderer } }),
+    ],
+    build: {
+      write: false,
+      lib: { entry, formats: ["es"], fileName: "entry" },
+      rollupOptions: { output: { inlineDynamicImports: true } },
+    },
+  });
+  const out = Array.isArray(built) ? built[0] : built;
+  const chunk = out && "output" in out ? out.output.find((o) => o.type === "chunk") : null;
+  if (chunk?.type !== "chunk") throw Error("グループ検証のビルドに失敗しました");
+  ({ mount } = await import(
+    `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
+  ));
+}, 20000);
+afterEach(() => ui?.dispose());
+const fire = (n: TestNode, name = "onClick", value = "") =>
+  (n.props[name] as (e: unknown) => void)({
+    detail: 1,
+    currentTarget: { value, checked: true },
+    key: "Enter",
+    preventDefault() {},
+  });
+const by = (prop: string, value?: string) => findOne(ui.root, (n) => hasProp(n, prop, value));
+const commands = () => ui.frames.filter((f) => f.t === "command").map((f) => f.payload);
+it("折りたたんでも別の列に移動せず選択も購読も変えない", () => {
+  ui = mount("sidebar");
+  const before = ui.frames.length;
+  const toggle = by("data-group-toggle");
+  const parent = by("data-project-node", "a").parent;
+  expect(parent).toBe(by("data-project-node", "b").parent);
+  fire(toggle);
+  expect(toggle.props["aria-expanded"]).toBe(false);
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-project-node", "a"))).toHaveLength(0);
+  fire(toggle);
+  expect(by("data-project-node", "a").props["data-active-project"]).toBe("true");
+  expect(ui.frames).toHaveLength(before);
+});
+it("作成と直通返信を分け、IME と再同期中は下書きを宛先別に保持する", () => {
+  ui = mount("home");
+  expect(by("data-dispatch-status").props["data-dispatch-status"]).toBe("waiting_on_user");
+  expect(getText(ui.root)).toContain("secret");
+  const editor = findOne(ui.root, (n) => n.tag === "textarea");
+  const select = findOne(ui.root, (n) => n.tag === "select");
+  fire(editor, "onInput", "New work");
+  fire(editor, "onCompositionStart");
+  fire(editor, "onKeyDown");
+  fire(editor, "onCompositionEnd");
+  fire(select, "onChange", "a");
+  fire(editor, "onInput", "Existing");
+  ui.setReady(false);
+  fire(editor, "onKeyDown");
+  expect(commands()).toHaveLength(0);
+  ui.setReady(true);
+  fire(select, "onChange", "");
+  expect(editor.props.value).toBe("New work");
+  fire(editor, "onKeyDown");
+  expect(commands()[0]).toMatchObject({
+    type: "CreateProject",
+    repoGroupId: "g",
+    expectedGroupVersion: 3,
+    initialIntake: { text: "New work" },
+  });
+  fire(select, "onChange", "a");
+  expect(editor.props.value).toBe("Existing");
+  const reply = findOne(by("data-dispatch-input", "reply"), (n) => n.tag === "textarea");
+  fire(reply, "onInput", "Reply");
+  fire(reply, "onKeyDown");
+  expect(commands()[1]).toMatchObject({
+    type: "EnqueueProjectIntake",
+    targets: [{ projectId: "a", text: "Reply" }],
+  });
+  expect(ui.frames.filter((f) => f.t === "subscribe")).toHaveLength(1);
+});
+it("全量の再取得中は配送カード差分だけで送信を再開しない", () => {
+  ui = mount("home");
+  const editor = findOne(ui.root, (n) => n.tag === "textarea");
+  fire(editor, "onInput", "Draft");
+  ui.resync();
+  ui.update({ t: "threadSummaries", summaries: [], groupPatch: true, projectIntakes: {} });
+  fire(editor, "onKeyDown");
+  expect(commands()).toHaveLength(0);
+  ui.switchScope(false);
+  expect(editor.props.value).toBe("Draft");
+  fire(editor, "onKeyDown");
+  expect(commands()).toHaveLength(1);
+});
+it("差分と再接続で配送を重複させず、supervisor の投影から詳細を消す", () => {
+  ui = mount("home");
+  const key = JSON.stringify(["d", "a"]);
+  const card = ui.store.state.projectIntakes[key];
+  ui.update({
+    t: "delta",
+    seq: 2,
+    prevSeq: 1,
+    ops: [
+      {
+        op: "repoGroups.changed",
+        groupPatch: true,
+        projectIntakes: { i: { ...card, status: "interrupted" } },
+      },
+    ],
+  });
+  expect(ui.store.state.projectIntakes[key]?.status).toBe("interrupted");
+  expect(by("data-dispatch-status", "interrupted")).toBeDefined();
+  ui.update({ t: "threadSummaries", summaries: [], groupPatch: true, removedIntakeIds: ["i"] });
+  expect(ui.store.state.projectIntakes[key]).toBeUndefined();
+  ui.switchScope(false);
+  expect(Object.keys(ui.store.state.projectIntakes)).toHaveLength(2);
+  ui.switchScope(true);
+  expect(ui.store.state.repoGroups.g).toEqual({ id: "g", name: "Studio" });
+  expect(ui.store.state.projectIntakes).toEqual({});
+  expect(ui.store.state.groupClosedCounts).toEqual({});
+  expect(ui.store.state.repoGroupRepositories).toEqual({});
+  expect(getText(ui.root)).not.toContain("secret");
+  expect(collectNodes(ui.root, (n) => n.tag === "textarea")).toHaveLength(0);
+});
+it("Shared Context を表示した版で保存し、discoveries は明示要求まで取得しない", () => {
+  ui = mount("home");
+  const requests = () => ui.frames.filter((f) => f.t === "requestGroupDetails" && f.id);
+  expect(requests()).toMatchObject([{ view: "group", id: "g", discoveries: false }]);
+  ui.details(0);
+  const click = (label: string) =>
+    fire(findOne(ui.root, (n) => n.tag === "button" && getText(n) === label));
+  click("Edit");
+  click("Add");
+  fire(by("aria-label", "Section heading"), "onInput", "Build");
+  fire(by("aria-label", "Section body"), "onInput", "pnpm check");
+  click("Save");
+  expect(commands()[0]).toMatchObject({
+    type: "UpdateRepoGroup",
+    repoGroupId: "g",
+    expectedVersion: 3,
+    contextEdit: {
+      docName: "architecture",
+      expectedDocVersion: 7,
+      sections: [{ heading: "Build", body: "pnpm check" }],
+    },
+  });
+  click("Load discoveries");
+  expect(requests().at(-1)).toMatchObject({ discoveries: true });
+});
+it("停止同意と阻害条件を照合し、昇格後の版でだけ逆差分を送る", () => {
+  ui = mount("close");
+  ui.details(2);
+  const confirm = by("data-close-confirm");
+  expect(confirm.props.disabled).toBeTruthy();
+  const input = () => collectNodes(ui.root, (n) => n.tag === "input");
+  fire(input()[0] as TestNode, "onChange");
+  expect(confirm.props.disabled).toBeTruthy();
+  ui.details(0);
+  fire(input()[1] as TestNode, "onChange");
+  expect(confirm.props.disabled).toBeFalsy();
+  fire(confirm);
+  expect(commands()[0]).toMatchObject({
+    type: "CloseProject",
+    disableSubscriptionIds: ["s"],
+    repoGroupId: "g",
+    expectedGroupVersion: 3,
+    promotion: { expectedDocVersion: 7, sections: [{ heading: "Rule", body: "Keep" }] },
+  });
+  fire(findOne(ui.root, (n) => n.tag === "button" && getText(n) === "Undo"));
+  expect(commands()[1]).toMatchObject({
+    type: "UpdateRepoGroup",
+    repoGroupId: "g",
+    expectedVersion: 3,
+    contextEdit: { docName: "architecture", expectedDocVersion: 8, sections: [] },
+  });
+});
+it("昇格の選択後に文書が変わったら再確認まで確定できない", () => {
+  ui = mount("close");
+  ui.details(0);
+  for (const input of collectNodes(ui.root, (n) => n.tag === "input")) fire(input, "onChange");
+  ui.details(0, 8);
+  fire(by("data-close-confirm"));
+  expect(commands()).toHaveLength(0);
+});

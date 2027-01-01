@@ -12,6 +12,7 @@ const SpaceAvatarSettingsDialog = lazy(async () => ({
 }));
 
 export function SpaceStage(props: {
+  groupName?: (id: string) => string | undefined;
   space: SpaceController;
   summaries: Record<string, ProjectThreadSummary>;
   drawerOpen?: () => boolean;
@@ -91,6 +92,7 @@ export function SpaceStage(props: {
     if (target.focusFloor !== false) el?.focus({ preventScroll: true });
   });
   const shared: Space2DFloorProps = {
+    groupName: props.groupName,
     onAttention: (step) => space.nextAttention(step),
     get initialFloor() {
       return space.floorView();

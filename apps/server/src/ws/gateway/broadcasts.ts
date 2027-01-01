@@ -23,8 +23,10 @@ import {
 import {
   changedIntakeCards,
   createSnapshotBroadcastCache,
+  groupClosedCounts,
   groupProjection,
   MAX_DELTA_REPLAY_BATCH,
+  refreshGroupViews,
   scopedOps,
   supervisorProject,
 } from "./subscriptions.js";
@@ -39,7 +41,7 @@ function isSupervisor(client: ClientSubscriptionState) {
 // サイドバーの共通 JSON を権限ごとに一度だけ作る。
 function sidebarForClients(gateway: GatewayState, result: ExecutedCommandResult) {
   const sidebar = sidebarFrame(gateway);
-  const full = JSON.stringify(sidebar);
+  const full = JSON.stringify({ ...sidebar, groupClosedCounts: groupClosedCounts(result.state) });
   let limited: string | undefined;
   return (client: ClientSubscriptionState) => {
     if (!isSupervisor(client)) return full;
@@ -216,6 +218,18 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
 }
 
 export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCommandResult): void {
+  if (result.events.length) {
+    const affected = new Set<string>();
+    for (const event of result.events) {
+      affected.add(event.projectId);
+      const group = result.state.projects[event.projectId]?.repoGroupId;
+      if (group) affected.add(group);
+    }
+    for (const client of gateway.subscribedClients) {
+      if (client.ws.readyState === WebSocket.OPEN && !isSupervisor(client))
+        refreshGroupViews(gateway, client, result.state, affected);
+    }
+  }
   // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
   if (
     result.events.some(

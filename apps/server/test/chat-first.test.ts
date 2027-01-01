@@ -61,7 +61,7 @@ import {
 } from "../src/runtime/session-manager/turn-prompt.js";
 import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
-import { groupProjection, scopedOps } from "../src/ws/gateway/subscriptions.js";
+import { groupDetails, groupProjection, scopedOps } from "../src/ws/gateway/subscriptions.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const dirs: string[] = [];
@@ -2621,6 +2621,55 @@ describe("RepoGroup の保存と配送", () => {
       close.promotion.sections,
     );
     await expect(h.send(intake("late", "遅延"))).rejects.toThrow();
+    const undo = {
+      type: "UpdateRepoGroup",
+      projectId: "@global",
+      repoGroupId: "g",
+      expectedVersion: 1,
+      contextEdit: { docName: "architecture", expectedDocVersion: 2, sections: [] },
+    } as const;
+    await h.send(undo);
+    await expect(h.send(undo)).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    expect(h.db.readOrchestratorState().repoGroupContextDocs["g:architecture"]).toMatchObject({
+      version: 3,
+      sections: [],
+    });
+    expect(h.db.readOrchestratorState().projects.a?.library?.status).toBe("archived");
+  });
+  it("グループの discoveries を要求時のみ返し、編集を版で照合する", async () => {
+    const h = open();
+    await h.send(group);
+    const edit = {
+      type: "UpdateRepoGroup",
+      projectId: "@global",
+      repoGroupId: "g",
+      expectedVersion: 1,
+      contextEdit: {
+        docName: "discoveries",
+        expectedDocVersion: 1,
+        sections: [{ sectionId: "temp", heading: "記録", body: "発見" }],
+      },
+    } as const;
+    await h.send(edit);
+    const read = (discoveries: boolean) =>
+      groupDetails(h.db.readOrchestratorState(), {
+        t: "requestGroupDetails",
+        requestId: "r",
+        id: "g",
+        view: "group",
+        discoveries,
+      });
+    expect(read(false)).not.toHaveProperty("discoveries");
+    expect(read(true).discoveries).toMatchObject({
+      version: 2,
+      sections: [{ heading: "記録", body: "発見" }],
+    });
+    await expect(h.send(edit)).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    await h.send({
+      ...edit,
+      contextEdit: { ...edit.contextEdit, expectedDocVersion: 2, sections: [] },
+    });
+    expect(read(true).discoveries?.sections).toEqual([]);
   });
 });
 
@@ -2761,7 +2810,7 @@ describe("RepoGroup の直列化と権限", () => {
       remoteAuthenticator: { authenticate: () => null, isDeviceActive: () => true },
     });
     const detach: Array<() => void> = [];
-    const subscribe = async (supervisor: boolean, lastSeq?: number) => {
+    const subscribe = async (supervisor: boolean, lastSeq?: number, details = false) => {
       const frames: ServerFrame[] = [];
       const socket = Object.assign(new EventEmitter(), {
         readyState: 1,
@@ -2792,6 +2841,19 @@ describe("RepoGroup の直列化と権限", () => {
       await vi.waitFor(() =>
         expect(frames.some((f) => f.t === "snapshot" || f.t === "delta")).toBe(true),
       );
+      if (details)
+        socket.emit(
+          "message",
+          Buffer.from(
+            JSON.stringify({
+              t: "requestGroupDetails",
+              requestId: "p",
+              view: "project",
+              id: "b",
+              discoveries: false,
+            }),
+          ),
+        );
       return frames;
     };
     return {
@@ -2802,6 +2864,24 @@ describe("RepoGroup の直列化と権限", () => {
       },
     };
   }
+
+  it("購読先を変えずに別の Project の阻害条件を更新し、supervisor には配信しない", async () => {
+    const h = await setup();
+    const ws = clients(h);
+    try {
+      const full = await ws.subscribe(false, undefined, true);
+      const limited = await ws.subscribe(true, undefined, true);
+      const counts = () =>
+        full.flatMap((f) => (f.t === "groupDetails" ? [f.details.project?.blockers.intakes] : []));
+      expect(counts()).toEqual([0]);
+      await h.send({ ...intake, targets: [{ projectId: "b", text: "確認" }] });
+      expect(counts()).toEqual([0, 1]);
+      expect(full.filter((f) => f.t === "snapshot").map((f) => f.state.projectId)).toEqual(["a"]);
+      expect(limited.some((f) => f.t === "groupDetails")).toBe(false);
+    } finally {
+      await ws.close();
+    }
+  });
 
   it("supervisor のサイドバー再配信から非表示グループの参照を除く", async () => {
     const h = await setup();

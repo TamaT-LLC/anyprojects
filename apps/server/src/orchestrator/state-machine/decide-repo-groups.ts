@@ -18,6 +18,7 @@ import {
   type ProjectRepository,
   type RepoGroup,
   type RepoGroupCommand,
+  type RepoGroupContextEntry,
   type RepoGroupDispatchReceipt,
   type RepoGroupRepository,
   type RepositoryVerificationSpec,
@@ -760,13 +761,16 @@ export function decideStartIntake(
   );
 }
 
-function blockers(state: State, projectId: string) {
+export function projectBlockers(state: State, projectId: string) {
   const own = (x: { projectId: string | null }) => x.projectId === projectId;
   const thread = (x: { threadId: string }) => state.threads[x.threadId]?.projectId === projectId;
   const index = getStateIndex(state);
   const ongoing = (x: { projectId: string; status: string }) =>
     own(x) && ["queued", "running", "awaiting_approval"].includes(x.status);
   return {
+    openArenas: Object.values(state.arenas).filter(
+      (a) => a.projectId === projectId && (a.status === "running" || a.status === "ready"),
+    ).length,
     intakes: Object.values(state.projectIntakeReceipts).filter((i) => own(i) && !i.deliveredTurnId)
       .length,
     workRequests: Object.values(state.workRequests).filter((r) => own(r) && !r.closure).length,
@@ -801,7 +805,7 @@ function assign(
   id: string | null,
   links: Readonly<Record<string, string>> = {},
 ): DomainEvent {
-  const counts = blockers(state, p.id);
+  const counts = projectBlockers(state, p.id);
   if (counts.threads || counts.intakes || counts.verifications || counts.plans)
     invalid("PROJECT_BUSY", { blockers: counts });
   const repositories = Object.values(state.repositories)
@@ -840,10 +844,7 @@ function closeProject(
   if (cmd.disableSubscriptionIds !== undefined && !Array.isArray(cmd.disableSubscriptionIds))
     invalid("INVALID_SUBSCRIPTIONS");
   const counts = {
-    ...blockers(state, id),
-    openArenas: Object.values(state.arenas).filter(
-      (a) => a.projectId === id && (a.status === "running" || a.status === "ready"),
-    ).length,
+    ...projectBlockers(state, id),
     subscriptions: enabled.filter((s) => !cmd.disableSubscriptionIds?.includes(s.id)).length,
   };
   if (Object.values(counts).some(Boolean)) invalid("PROJECT_CLOSE_BLOCKED", { blockers: counts });
@@ -972,6 +973,85 @@ export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): 
   if (cmd.type === "UpdateRepoGroup") {
     const current = activeGroup(state, id);
     checkVersion(current.version, cmd.expectedVersion);
+    if (cmd.contextEdit !== undefined) {
+      const edit = cmd.contextEdit;
+      if (
+        !edit ||
+        (edit.docName !== "architecture" && edit.docName !== "discoveries") ||
+        !Array.isArray(edit.sections)
+      )
+        invalid("INVALID_GROUP_CONTEXT");
+      const doc = state.repoGroupContextDocs[`${id}:${edit.docName}`];
+      if (!doc) invalid("MISSING_GROUP_CONTEXT");
+      checkVersion(doc.version, edit.expectedDocVersion);
+      const ids = new Set<string>();
+      const sections = edit.sections.map((s) => {
+        if (
+          !validId(s?.sectionId) ||
+          ids.has(s.sectionId) ||
+          typeof s.heading !== "string" ||
+          !s.heading.trim() ||
+          typeof s.body !== "string" ||
+          !s.body.trim()
+        )
+          invalid("INVALID_SECTION");
+        ids.add(s.sectionId);
+        return { sectionId: s.sectionId, heading: s.heading, body: s.body };
+      });
+      const entries: RepoGroupContextEntry[] = [];
+      // discoveries の既存記録は出所を残し、変更・削除したものだけを退役させる。
+      if (edit.docName === "discoveries") {
+        const active = Object.values(state.repoGroupContextEntries).filter(
+          (e) => e.repoGroupId === id && e.docName === "discoveries" && e.status !== "retired",
+        );
+        const replacements = new Map(sections.map((s) => [s.sectionId, s]));
+        for (const e of active) {
+          const next = replacements.get(e.id);
+          if (next && e.title === next.heading && e.body === next.body) replacements.delete(e.id);
+          else
+            entries.push({
+              ...e,
+              status: "retired",
+              retiredReason: next ? "superseded" : "obsolete",
+              retiredAtVersion: doc.version + 1,
+            });
+        }
+        for (const s of replacements.values())
+          entries.push({
+            id: ctx.nextId(),
+            repoGroupId: id,
+            docName: "discoveries",
+            authorRole: "user",
+            sourceProjectId: null,
+            sourceThreadId: null,
+            title: s.heading,
+            body: s.body,
+            status: "active",
+            versionAdded: doc.version + 1,
+            createdAt: ctx.now,
+          });
+      }
+      return finalizeDecision(
+        state,
+        [
+          {
+            ...base(ctx, GLOBAL_SCOPE, id),
+            eventType: "RepoGroupContextUpdated",
+            payload: {
+              doc: {
+                ...doc,
+                version: doc.version + 1,
+                lastRewriteVersion: doc.version + 1,
+                sections: edit.docName === "architecture" ? sections : [],
+                updatedAt: ctx.now,
+              },
+              entries,
+            },
+          },
+        ],
+        [],
+      );
+    }
     const updated = editedDefaults(ctx, current, cmd);
     const group = {
       ...updated,
