@@ -1,0 +1,103 @@
+---
+title: "グループからの配送と Project のクローズ / P1"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: 待機
+    lg1: 配送
+    lg2: 完了
+  }
+  class lg0 blue
+  class lg1 purple
+  class lg2 teal
+  state "Group Coordinator 待機中" as s0 {
+    s1: 待機
+    s2: 自律実行
+    s3: 待機#12539;未配達あり
+    s4: 判断待ち
+    s5: 自律実行#12539;未配達あり
+    s6: 指示を実行
+    s7: 判断待ち#12539;未配達あり
+    s8: 指示を実行#12539;未配達あり
+  }
+  state "Group Coordinator 起動中" as s9 {
+    s10: 待機
+    s11: 自律実行
+    s12: 待機#12539;未配達あり
+    s13: 判断待ち
+    s14: 自律実行#12539;未配達あり
+    s15: 指示を実行
+    s16: 判断待ち#12539;未配達あり
+    s17: 指示を実行#12539;未配達あり
+  }
+  s18: P1 クローズ済み
+  [*] --> s1
+  s1 --> s10: 人間の発話
+  s1 --> s2: 自律起動
+  s1 --> s18: クローズ
+  s1 --> s3: 直接配送
+  s10 --> s1: 取り次ぎ終了 or 取り次ぎ
+  s10 --> s3: 取り次ぎ
+  s10 --> s11: 自律起動
+  s10 --> s18: クローズ
+  s10 --> s12: 直接配送
+  s2 --> s11: 人間の発話
+  s2 --> s1: ターン完了
+  s2 --> s4: 判断を依頼
+  s2 --> s5: 直接配送
+  s3 --> s12: 人間の発話
+  s3 --> s6: 先頭を配達
+  s11 --> s2: 取り次ぎ終了 or 取り次ぎ
+  s11 --> s5: 取り次ぎ
+  s11 --> s10: ターン完了
+  s11 --> s13: 判断を依頼
+  s11 --> s14: 直接配送
+  s12 --> s3: 取り次ぎ終了 or 取り次ぎ
+  s12 --> s15: 先頭を配達
+  s4 --> s1: 判断を確定
+  s4 --> s13: 人間の発話
+  s4 --> s7: 直接配送
+  s3 --> s8: 先頭を配達
+  s5 --> s3: ターン完了
+  s5 --> s14: 人間の発話
+  s5 --> s7: 判断を依頼
+  s6 --> s1: ターン完了
+  s6 --> s15: 人間の発話
+  s6 --> s8: 直接配送
+  s13 --> s4: 取り次ぎ終了 or 取り次ぎ
+  s13 --> s10: 判断を確定
+  s13 --> s7: 取り次ぎ
+  s13 --> s16: 直接配送
+  s12 --> s17: 先頭を配達
+  s14 --> s12: ターン完了
+  s14 --> s5: 取り次ぎ終了 or 取り次ぎ
+  s14 --> s16: 判断を依頼
+  s7 --> s3: 判断を確定
+  s7 --> s16: 人間の発話
+  s15 --> s10: ターン完了
+  s15 --> s6: 取り次ぎ終了 or 取り次ぎ
+  s15 --> s8: 取り次ぎ
+  s15 --> s17: 直接配送
+  s8 --> s3: ターン完了
+  s8 --> s17: 人間の発話
+  s16 --> s12: 判断を確定
+  s16 --> s7: 取り次ぎ終了 or 取り次ぎ
+  s17 --> s12: ターン完了
+  s17 --> s8: 取り次ぎ終了
+  class s1 blue
+  class s2 blue
+  class s3 blue
+  class s4 blue
+  class s5 blue
+  class s6 blue
+  class s7 blue
+  class s8 blue
+  class s10 purple
+  class s11 purple
+  class s12 purple
+  class s13 purple
+  class s14 purple
+  class s15 purple
+  class s16 purple
+  class s17 purple
+  class s18 teal

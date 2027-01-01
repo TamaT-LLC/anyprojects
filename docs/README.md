@@ -35,4 +35,5 @@
    - 有界 `@global` ポートフォリオ投影（専用単調カーソル `global_portfolio_cursor`・サーバー側非表示除外）、4点サマリ横断ボード、`classifyGlobalDecisionActionMode` によるリスク別2段階の Global Decision Inbox、`ResolveDecision.projectId` による誤承認の遮断
    - Project `@alias` の部分一意スラッグ、案件間のテキスト混入を防ぐ行頭 `@alias` セクション分割パーサ、`_pendingNotifications` の漏洩を遮断した非割り込み `EnqueueProjectIntake` ターン境界配送
 7. [07-space-view-spec.md](./07-space-view-spec.md) — Space View 設計仕様書
-8. [モバイル版のストア申請手順](./07-mobile-store-release-guide.md)
+8. [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) — グループと Project の完了、Group Coordinator による一方向の配送
+9. [モバイル版のストア申請手順](./07-mobile-store-release-guide.md)

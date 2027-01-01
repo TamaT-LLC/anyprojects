@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "group-project-intake",
+    spec: "GroupProjectIntake.tla",
+    config: "GroupProjectIntake.cfg",
+    view: "GroupProjectIntake.view.mjs",
+  },
+  {
     name: "space-subscription-and-lock-sync",
     spec: "SpaceSubscriptionAndLockSync.tla",
     config: "SpaceSubscriptionAndLockSync.cfg",

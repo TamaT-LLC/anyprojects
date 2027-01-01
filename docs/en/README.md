@@ -35,4 +35,5 @@ This directory contains English editions of the [canonical Japanese specificatio
    - Bounded `@global` projection with monotonic `global_portfolio_cursor` and server-side exclusion of hidden items, cross-project four-point board, two-stage risk-based Global Decision Inbox via `classifyGlobalDecisionActionMode` and approval safeguards via `ResolveDecision.projectId`
    - Partially unique Project `@alias` slugs, line-initial `@alias` section parsing to isolate project text and non-interrupting `EnqueueProjectIntake` turn-boundary delivery preventing `_pendingNotifications` leaks
 7. [07-space-view-spec.md](./07-space-view-spec.md) — Space View specification
-8. [Mobile store submission guide](./07-mobile-store-release-guide.md)
+8. [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) — Groups, closable Projects and one-way dispatch by the Group Coordinator
+9. [Mobile store submission guide](./07-mobile-store-release-guide.md)

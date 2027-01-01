@@ -1,0 +1,236 @@
+# 08 グループと Project のライフサイクル
+
+[English](./en/08-group-and-project-lifecycle-spec.md) · [仕様索引](./README.md)
+
+本書は AnyProjects の設計上の契約を定める。PR-0 では仕様と形式検証を先に確定し、DB、サーバー、画面は §4 の順に導入する。
+
+## 1. 構成と不変条件
+
+### 1.1 任意の親と完了できる Project（INV-GRP-001）
+
+画面では `RepoGroup` を「グループ」（英語では Group）と呼ぶ。この任意の親が管理するのは共有資産と上限であり、独自の Goal、Task Board、実行用ワークスペースは持たない。同じ資産を使える案件だけをまとめる。たとえば同じ製品の「請求画面の更新」と「検索の高速化」は別々の Project として開始し、先に終わった方だけを閉じられる。グループをまたいで NDA 対象の資産を共有しない。
+
+**1 Project = 1 専属 Project Coordinator = 1 Goal = 1 Task Board = 1 Space の部屋 = 1 WS 購読**。Tasks、Worker、Compare、実行履歴、権限要求と Decision は Project に属する。Host が同時に購読する Project は 1 件まで。親を開いても子の購読を増やさない。`projects.repo_group_id IS NULL` は「未所属」（Ungrouped）。既存の全行をそのまま扱い、従来の作成・実行・購読・権限と並び順を変えない。既存テーブルは再構築しない。
+
+```mermaid
+flowchart TD
+  H[Human] --> G[Group Home]
+  G -->|Stage 1 + 2| Q[EnqueueProjectIntake]
+  H -->|Stage 2| C[Group Coordinator]
+  C -->|1 hop| Q
+  Q --> A[P1 Project Coordinator]
+  Q --> B[P2 Project Coordinator]
+  A --> W1[P1 Workers]
+  B --> W2[P2 Workers]
+  A -.->|Decision| H
+  B -.->|Decision| H
+  DB[(SQLite)] -->|0 tokens| G
+```
+
+### 1.2 資産の継承と固定（INV-GRP-002）
+
+| 対象 | グループの正本 | Project での扱い |
+| --- | --- | --- |
+| Git とローカルフォルダ | 接続先、種別、既定ブランチ、主リポジトリ、setup/copy スクリプトとコピー対象 | 作成時に新しい ID で `project_repositories` と実行設定に複製する。元の ID は `group_repo_id` に残す |
+| 検証 | 接続先別の既定 `VerificationSpec` | 新しい repo ID に対応する `repository_verification_specs` を作り、正規化した内容から `specHash` を確定する |
+| Routing / Account | エンジン、経路、アカウント参照の既定値 | 作成時の値を固定し、秘密値は複製しない。権限は §1.5 に従う |
+| Shared Context | `architecture` と `discoveries` | 所属中は同じ版を参照する。`goal` と `decisions` は各 Project 専用 |
+
+作成時は親の版と所属を再照合し、複製、専属 Coordinator、最初の Intake を一括確定する。後から既定を変更しても既存のスナップショットや進行中の `ExecutionPlan` の `specHash` は変えない。編集時の「グループの既定値も更新」（Also update Group default）は初期状態でオフ。オンのときだけ親の版を照合して同時更新する。進行中の Plan に紐づく仕様は上書きせず、変更には新しい版と再検証を要する。
+
+既存 Project の所属変更は実行中の処理と未配達の指示がない時に行う。パスの一致だけで資産や Context を公開しない。元のスナップショットと固有文書を保持し、親との対応を明示的に確認する。離脱時は参照を切り、古いセッションに親の文書を再注入しない。共有文書は版ごとに差分同期し、書き換え時は全置換する。`discoveries` は要求時のみ取得する。
+
+### 1.3 一文での起票と非割り込み配送（INV-GRP-003）
+
+1. Group Home で宛先を選ばずに一文を送ると、先頭の空行を除いた最初の行から表示名を自動生成し、ダイアログを挟まず Project を作る。後から改名できる。宛先を選んだ場合はその Project に届ける。再送では同じ `dispatchId` に対して同じ作成結果を返す。
+2. [06 §3.3](./06-global-home-and-portfolio-plane-spec.md) の `EnqueueProjectIntake` を使う。全宛先の所属・稼働状態・出所を検査し、`project_intakes`、`coordinator_inbox` の `user_message`、受理記録を同一トランザクションで保存する。宛先重複は `DUPLICATE_INTAKE_TARGET`、同じ ID で宛先・本文・出所が異なる場合は `DISPATCH_ID_CONFLICT`。再送で燃料を補充しない。
+3. `SendPrompt` や `CancelTurn` は呼ばない。実行中の自律ターンはそのまま完了させる。`_pendingNotifications`、通常の会話、自律 Inbox に本文も要約も混ぜない。待機中の Coordinator がターン境界で `created_at ASC, id ASC` の先頭から配達する。同時刻の ID は受理順で採番する。
+4. `StartIntakeTurn` で専用ターン、ユーザーの全文、Inbox 配達済み記録と `delivered_turn_id` を原子的に確定する。区切りを含め 32,768 文字以内の FIFO 先頭部分だけを取り出し、残りを次の境界まで保つ。単体で上限を超す入力は受理前に拒否する。再起動時は未配達分を再評価し、配達後に中断したターンは自動再送しない。
+
+ライブ配送カードは SQLite の状態を 0 トークンで投影する。受理後に配達先ターンが未確定なら未配達とする。配達後は紐づくターンと作業を追跡し、人間の判断待ちを通常の進捗より優先して表示する。対象の作業が終わって初めて完了とする。基本経路は `pending → running → waiting_on_user → completed`。判断が不要なら待機を省き、回答後は実行に戻れる。未読の返信抜粋と Project Coordinator 直通の返信欄を表示する。失敗・中断を成功扱いせず、対象の履歴に案内する。
+
+### 1.4 一方向の Group Coordinator（INV-GRP-004）
+
+[06 §1.2 と §6.3](./06-global-home-and-portfolio-plane-spec.md) の `INV-PRI-001` の適用範囲を明確にする。NDA の異なるグループを見渡す `@global` は常に 0 トークン。Stage 2 で人間が単一のグループを選び、明示的に発話した時だけ、そのグループ専用の Group Coordinator を起動できる。通常の一文起票やカード返信では起動しない。
+
+- 取り次ぎは Group Coordinator から Project Coordinator への最大 1 ホップ。Group Coordinator に `spawn_worker`、Arena 起動、コード変更を許すツールを渡さない。実装は必ず Project に帰属する。
+- 完了、質問、権限要求、Decision、Subscription、クローズから Group Coordinator を起こす経路は 0 本。Project から人間に直接提示する。カードの描画や既読化で LLM は起動しない。
+- Project の自律ターン燃料をリセットできるのは人間起点のターンと、そのターン中に受理した新規配送だけ。サーバーが起点を検証し、受理時に宛先ごとに一度だけ補充する。後続の配達、Inbox、Subscription、再接続では補充しない。
+
+分割時は共通の前置き、宛先に該当するユーザー原文の範囲、担当境界の見出しを必須とする。たとえば「担当は X。Y と Z は別の Project に配送済み」と記す。サーバーが UTF-16 のオフセットを検証して人間の元のメッセージから該当範囲を切り出し、他の Project の作業は担当名だけを示す。共有を明示していない他案件の本文は含めない。曖昧な範囲や重複は人間に確認し、全件の検証後に一括確定する。
+
+### 1.5 信頼とリモート権限（INV-GRP-005）
+
+| 経路 | 許可条件と拒否時の動作 |
+| --- | --- |
+| Group Coordinator の台帳参照 | 同じグループの有効な Project に限り、状態の列挙値、件数、人間が確定した安全なタイトルだけを返す。外部由来・出所不明のタイトルは伏せる。抜粋、質問、ログ、パス、自由記述を返さない |
+| 配送 MCP | `trustLevel === "trusted"`、台帳の出所も trusted、現在の人間発話との紐付け、同一グループの有効な宛先をすべて要求する。欠落または `untrusted` なら `forbidden`。受信側の粘着 `untrusted` は維持する |
+| 作成・所属変更・設定・配送・クローズ・昇格 | `local` または `full` に限る。`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。サーバーがコマンド受付と確定の両方で検査する |
+| `supervisor` の表示 | 親子ともに `active` の Project に付随するグループの最小メタデータだけを返す。初期表示、差分、再接続のすべてで `archived` / `trashed` を件数やタイトルからも除く |
+| 権限の継承 | グループの上限と Project の要求の共通部分に限る。未承認フォルダの `sharedWrite` は無効。ロールによる拒否を優先し、特権操作は毎回人間が個別承認する。`untrusted` に自動承認を与えない |
+
+外部通知を含む Project の原文を、兄弟への信頼済み指示に転用してはならない。人間向け投影と MCP の入力を分離し、`untrusted` 由来の Shared Context 提案は人間の精査を経るまで共有しない。
+
+### 1.6 Worker 予算、競合と完了（INV-GRP-006）
+
+同一グループの全 Project について、稼働中と起動予約済みの Worker を重複なく数える。Compare の候補と再試行も含め、追加分との合計が `maxConcurrentWorkers` 以下のときだけ枠を確保する。Project 側の上限も守る。予約と集計は同じ直列化区間で行い、終了または起動失敗時に一度だけ解放する。上限超過時は待機し、使用数未満への設定変更は拒否する。
+
+同じグループの異なる Project が同じ物理リポジトリを変更した場合、作成時に複製した ID ではなく正規のリポジトリ識別子で照合する。固定チェックポイント間の正規化済み変更パス集合に共通要素が 1 件でもあれば、双方の自動採用・自動リベースを止め、対象と根拠を示す競合 Decision を人間に渡す。解決後は最新の基準で再検証する。
+
+**クローズの確定手順**
+
+1. 未配達 Intake、未完了の `WorkRequest`、稼働中またはキューに残るスレッド（予約プロンプトを含む）、未決 Decision・権限要求、未完了の検証、PR 監視がすべて 0 件であることを確認する。残っていれば種類と件数を表示する。
+2. 継続中の Subscription は停止対象として明示し、停止に同意しない場合は閉じない。任意で Project の `decisions` からグループの `architecture` へ昇格する差分を提案する。人間が 1 クリックで採用した時だけ対象セクションを CAS 更新する。Undo も適用後の版を照合する。
+3. コマンドキューで配送・起動・クローズを直列化し、同じ書き込みトランザクション内で所属、版、全阻害条件を再検査する。新着が先なら閉じず、クローズが先なら新着を拒否する。版の競合時は変更をロールバックして再表示する。
+4. Subscription を無効化し、選択した昇格と Project・終了済み Worker・Arena のアーカイブを一括確定する。遅れて届いた起動通知も有効状態を再確認する。履歴とグループ資産を保持し、兄弟は稼働を続ける。
+
+## 2. SQLite スキーマと無停止移行（DB v30）
+
+### 2.1 追加テーブル
+
+v29 からの移行では外部キーを有効にし、以下の DDL、§2.2 の列追加と索引、版更新を同一トランザクションで実行する。時刻は Unix ミリ秒、ID は既存と同じ文字列とする。
+
+```sql
+CREATE TABLE IF NOT EXISTS repo_groups (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  library_status TEXT NOT NULL DEFAULT 'active'
+    CHECK (library_status IN ('active','archived','trashed')),
+  library_changed_at INTEGER NOT NULL DEFAULT 0,
+  library_version INTEGER NOT NULL DEFAULT 0,
+  max_concurrent_workers INTEGER NOT NULL DEFAULT 4 CHECK (max_concurrent_workers >= 1),
+  permission_mode TEXT NOT NULL DEFAULT 'standard'
+    CHECK (permission_mode IN ('standard','auto_worktree','auto_trusted')),
+  default_coordinator_engine TEXT NOT NULL,
+  default_worker_engine TEXT NOT NULL,
+  routing_preset TEXT NOT NULL DEFAULT 'balanced'
+    CHECK (routing_preset IN ('balanced','speed','quality')),
+  slot_profile_overrides_json TEXT,
+  slot_route_overrides_json TEXT,
+  engine_account_overrides_json TEXT,
+  worktree_setup_script TEXT,
+  worktree_copy_paths TEXT NOT NULL DEFAULT '[]',
+  coordinator_thread_id TEXT UNIQUE REFERENCES threads(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_group_repositories (
+  id TEXT PRIMARY KEY NOT NULL,
+  repo_group_id TEXT NOT NULL REFERENCES repo_groups(id),
+  root_path TEXT NOT NULL,
+  checkout_identity TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('git','folder')),
+  default_base_branch TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0,1)),
+  shared_write INTEGER NOT NULL DEFAULT 0 CHECK (shared_write IN (0,1)),
+  verification_spec_json TEXT,
+  UNIQUE (repo_group_id, root_path)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_group_primary_repo
+  ON repo_group_repositories(repo_group_id) WHERE is_primary = 1;
+
+CREATE TABLE IF NOT EXISTS repo_group_context_docs (
+  repo_group_id TEXT NOT NULL REFERENCES repo_groups(id),
+  doc_name TEXT NOT NULL CHECK (doc_name IN ('architecture','discoveries')),
+  version INTEGER NOT NULL DEFAULT 1,
+  last_rewrite_version INTEGER NOT NULL DEFAULT 0,
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (repo_group_id, doc_name)
+);
+
+CREATE TABLE IF NOT EXISTS repo_group_context_entries (
+  id TEXT PRIMARY KEY NOT NULL,
+  repo_group_id TEXT NOT NULL,
+  doc_name TEXT NOT NULL,
+  author_role TEXT NOT NULL,
+  source_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  source_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+  version_added INTEGER NOT NULL,
+  retired_at_version INTEGER,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (repo_group_id, doc_name)
+    REFERENCES repo_group_context_docs(repo_group_id, doc_name)
+);
+CREATE INDEX IF NOT EXISTS idx_group_context_version
+  ON repo_group_context_entries(repo_group_id, doc_name, version_added, created_at);
+
+CREATE TABLE IF NOT EXISTS project_intakes (
+  id TEXT PRIMARY KEY NOT NULL,
+  dispatch_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  coordinator_thread_id TEXT NOT NULL REFERENCES threads(id),
+  wire_body_sha256 TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  delivered_turn_id TEXT REFERENCES turns(id),
+  origin_kind TEXT CHECK (origin_kind IN ('human_direct','group_coordinator')),
+  origin_message_id TEXT,
+  UNIQUE (dispatch_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_project_intakes_project_created
+  ON project_intakes(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
+  ON project_intakes(project_id, created_at, id) WHERE delivered_turn_id IS NULL;
+```
+
+### 2.2 既存テーブルと再実行
+
+`ensureColumnsIdempotent` で列の存在を調べ、不足分だけを追加する。[06 §3](./06-global-home-and-portfolio-plane-spec.md) の形の `project_intakes` が先に存在する場合も、出所列を同じ手順で補う。
+
+```ts
+ensureColumnsIdempotent(db, "projects", [
+  ["repo_group_id", "TEXT REFERENCES repo_groups(id) ON DELETE SET NULL"],
+]);
+ensureColumnsIdempotent(db, "project_repositories", [
+  ["group_repo_id", "TEXT REFERENCES repo_group_repositories(id) ON DELETE SET NULL"],
+]);
+ensureColumnsIdempotent(db, "project_intakes", [
+  ["origin_kind", "TEXT CHECK (origin_kind IN ('human_direct','group_coordinator'))"],
+  ["origin_message_id", "TEXT"],
+]);
+```
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_projects_group ON projects(repo_group_id);
+CREATE INDEX IF NOT EXISTS idx_project_repositories_group_repo
+  ON project_repositories(group_repo_id);
+PRAGMA user_version = 30;
+```
+
+既存行の追加列はすべて NULL。全行の書き戻し、テーブル再構築、同期 VACUUM を行わない。新規 DB と再実行後の列・索引・外部キーを照合し、失敗時は版も含めて戻す。親の設定や台帳を編集するたびに `repo_groups.version` を進める。接続先があれば主リポジトリは必ず 1 件とする。JSON は確定前に既存の契約で検証する。setup/copy のコマンドはセットアップスクリプトに、コピー対象の許可リストは `worktree_copy_paths` に保存する。実行前にサーバーがコピー元とコピー先の権限を再確認する。
+
+- `group_repo_id` は出所の参照。親子の所属一致をサーバーで確認する。親の接続先を削除しても子の実行設定と検証仕様を消さない。グループのアーカイブだけで子を自動的に未所属にしない。
+- グループの Context の版は Project 文書の版とは独立して照合する。昇格時の差分と Undo 用の逆差分をキュレーション記録に保存する。
+- Stage 1 から `origin_kind` と `origin_message_id` を NULL 許容で確保する。直接入力は `human_direct`、メッセージが未作成なら ID は NULL。Stage 2 の `group_coordinator` には元の人間のメッセージ ID を必須とし、同一グループ・起動中のターンとの対応を受理時に検証する。NULL を信頼や燃料補充の根拠にしない。出所はサーバーが記録する。
+- `coordinator_thread_id` は `project_intakes` では宛先、`repo_groups` では Stage 2 専用スレッドを指す。後者は Stage 1 で NULL。既存の `threads` 制約に合わせ、Stage 2 では保存上 `role='chat'`、`project_id IS NULL`、`read_only=1` とし、親との一意な紐付けで識別する。通常の `@chats`、移動、汎用 Chat の権限経路から除外し、専用の MCP 許可リストだけを使う。Stage 2 で DDL の変更は不要。
+
+## 3. 画面と操作
+
+### 3.1 LeftSidebar と Group Home
+
+幅 252px の LeftSidebar に折りたためるグループ見出しを置く。見出し名で Group Home を開き、開閉ボタンは `aria-expanded` を更新する。Project 行の字下げは未所属と同じに保つ。折りたたんでも選択、購読、実行を変えない。
+
+Group Home には一文入力、既存の宛先選択、ライブ配送カードを置く。カードのキーは `(dispatchId, projectId)`。再接続時は同じカードを更新する。許可された人間だけに対象 Project の最新の未読返信を短く表示し、本文は Project で開く。抜粋は `@global` に送らない。返信は宛先を固定した新規 Intake とし、Group Coordinator を経ずに 1 ホップで届く。クローズ済みの宛先には送信させない。
+
+### 3.2 Space View とモバイル
+
+[07 §2・§4](./07-space-view-spec.md) に従い、部屋の名札にグループのバッジを添える。所属・表示順・折りたたみはスロット計算の入力に加えない。残る Project ID と机の番号を先に確保し、新規 ID にだけ空き番号を割り当てる。`INV-SPC-001` に従い、決裁は Host、Project、Thread、購読世代を照合したドロワーで行う。フロアには決裁ボタンを置かない。
+
+モバイルでは一覧からグループを選び、1 列のカードで宛先と状態を確認する。返信欄の直上に宛先を残し、IME 変換中には送信しない。再同期中は送信を止め、下書きを宛先別に保持する。`supervisor` には §1.5 のメタデータだけを表示し、入力欄や変更操作を出さない。
+
+## 4. 段階導入と検証
+
+| 段階 | 変更範囲 | 受け入れ条件 |
+| --- | --- | --- |
+| PR-0 | 本仕様、TLA+、Lean 4 | 生成差分ゼロ。検査条件を崩した負例が失敗する |
+| Stage 1 / PR-1 | DB v30、グループ化、継承作成、配送、予算、競合 Decision、クローズのサーバー処理 | 移行の再実行、再送、再起動、同時到着、予約の競合、権限拒否と未所属の互換性を検査する |
+| Stage 1 / PR-2 | サイドバー、Group Home、Space、モバイル、グループの Shared Context、完了と昇格 UI | CAS と Undo、直通返信、再接続、表示制限を確認する。日英 × 3 画面幅で Bombadil を実行する |
+| Stage 2 / PR-3 | 任意の Group Coordinator と Project 編成 MCP | 発話の起点、担当範囲の分割、ツール制限、逆方向の起動が 0 件であることを検査する |
+
+[GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、起動、燃料とクローズを有限範囲で検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算と競合判定を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。
