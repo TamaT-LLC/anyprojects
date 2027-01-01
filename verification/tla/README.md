@@ -123,9 +123,11 @@ Checks late P1 → P2 → P1 snapshots, one subscription, catalog retention, dec
 
 In [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md), the model uses two reusable intake IDs shared by P1 and P2 and one autonomous turn of fuel per Project. The chart focuses on P1. TLC checks both, including direct input and human-triggered single and split dispatch.
 
-`SYMMETRY IdSymmetry` merges only states that differ by renaming the two intake IDs. It preserves FIFO order and distinguishes P1 from P2.
+`ASSUME Cardinality(Ids) = 2` fixes the two slots for split delivery. The value 0 denotes no active intake. `SYMMETRY IdSymmetry` merges only states that differ by renaming the two intake IDs. It preserves FIFO order and distinguishes P1 from P2.
 
 - `OpenDecisionAllowsIntake` checks that an idle Coordinator can take a queued reply with a Decision open. The Decision still blocks `BackgroundWake` and `CommitClose`.
+- `NoAutoWakeDuringOpenDecisionOrPendingIntake` checks entry into an autonomous turn against the prior state. The Coordinator must have been idle with no open Decision or pending intake. An arrival during a running turn leaves it uninterrupted.
+- `IntakePreservesOpenDecision` checks that starting delivery preserves `workOpen`. Receiving a reply cannot itself resolve a Decision.
 - `NoAutoTurnPreemption` checks that appends preserve turns and only an idle recipient can take the head ID.
 - `OneWayNoCoordinatorPingPong` limits Group Coordinator wakeups to `HumanGroupPrompt`. `AutonomousFuelResetOnlyOnHumanOrigin` requires a fresh human-origin intake for a fuel increase.
 - `CloseRequiresQuiescenceAndDrainedIntakes` and `CloseCommitGuard` check idle, empty and unblocked states before and after commit and prohibit reopening. Only two closed Projects with an idle parent allow `Done`.

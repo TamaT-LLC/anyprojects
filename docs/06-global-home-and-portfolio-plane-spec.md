@@ -177,6 +177,8 @@ Global Composer に入力されたテキストは、LLM を一切使わず `@any
 
 確定された配送要求は `SendPrompt` を一切使わず、新規コマンド `EnqueueProjectIntake` で処理する。
 
+v30 では宛先別の照合に先立ち、配送経路を確認する。グループ経由では Project の作成や各宛先の処理より先に [08 §1.3](./08-group-and-project-lifecycle-spec.md) に従って `dispatchId` 単位で配送全体を照合する。Global Home では以下の宛先別の規則を維持する。両経路をまたぐ同一 ID の再利用は `DISPATCH_ID_CONFLICT` とする。
+
 ```mermaid
 sequenceDiagram
   participant U as User (Global Home, full/local)

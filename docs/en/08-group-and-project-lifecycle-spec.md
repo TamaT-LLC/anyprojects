@@ -44,14 +44,28 @@ Change membership of an existing Project only with no active operations or undel
 
 ### 1.3 One-sentence creation and non-interrupting delivery (INV-GRP-003)
 
-1. Send a sentence from Group Home without selecting a target. Derive an editable title from the first nonempty line and create the Project without a dialog. Selecting a target addresses that Project instead. Retries with the same `dispatchId` return the original creation result.
-2. Use `EnqueueProjectIntake` from [06 §3.3](./06-global-home-and-portfolio-plane-spec.md). Validate membership, active status and provenance for every target. Commit `project_intakes`, the `user_message` entry in `coordinator_inbox` and the receipt in one transaction. Return `DUPLICATE_INTAKE_TARGET` for duplicate recipients and `DISPATCH_ID_CONFLICT` for changed recipients, text or provenance under the same ID. Retries never refill fuel.
+1. In Group Home, a sentence without a target requests a new Project. Selecting a Project addresses it directly. Check the whole dispatch as described below before allocating an ID. Only on first acceptance derive an editable title from the first nonempty line and create the Project without a dialog.
+2. For a new dispatch, verify membership, active status, Coordinator and provenance for every target. Follow [06 §3.3](./06-global-home-and-portfolio-plane-spec.md) for per-recipient checks and `EnqueueProjectIntake`. Commit the Group receipt, any Project creation, `project_intakes`, `user_message` entries in `coordinator_inbox` and any fuel reset in one transaction.
 3. Never invoke `SendPrompt` or `CancelTurn`. Let an active autonomous turn finish. Keep text and summaries out of `_pendingNotifications`, normal conversations and autonomous Inbox delivery. At a turn boundary the idle Coordinator consumes the head in `created_at ASC, id ASC` order. Allocate equal-timestamp IDs in acceptance order.
 4. In `StartIntakeTurn`, atomically commit the dedicated turn, full user message, Inbox delivery and `delivered_turn_id`. Consume only a FIFO prefix fitting 32,768 characters including separators. Retain the rest until the next boundary. Reject oversized individual inputs before acceptance. On restart reconsider undelivered rows and never automatically resend an interrupted turn after delivery.
 
 An open Decision blocks autonomous wakeups and closure. At an idle turn boundary the Project Coordinator can still receive a human intake, including a card reply. Delivery alone never resolves a Decision or grants permission.
 
 Live Dispatch Cards project SQLite state at zero tokens. An accepted row without a delivery turn is pending. Once delivered, follow the linked turn and its work, showing requests for human input before ordinary progress. Mark completion only after the corresponding work finishes. The usual path is `pending → running → waiting_on_user → completed`. Skip waiting when no decision is needed and allow execution to resume after a reply. Show an unread reply excerpt and an input addressed directly to the Project Coordinator. Show failures and interruptions distinctly and link to the target history.
+
+#### Group dispatch receipts
+
+Serialize both routes by `dispatchId` within the Host. After authorization (§1.5) and input validation, reject duplicate recipients with `DUPLICATE_INTAKE_TARGET`. Before allocating a Project ID, resolving aliases or checking any `(dispatchId, projectId)` pair, the pure `decide()` compares the following request fields against the Group receipt keyed solely by `dispatchId`, even if `commandId` changes.
+
+| Receipt field | Value on first acceptance |
+| --- | --- |
+| Group and mode | Original `repoGroupId` and `create` or `existing` |
+| Requested targets and text | For `create`, an empty target set and the prompt hash. For `existing`, pairs of Project ID and body hash sorted by Project ID. Hash the exact wire text before unescaping with SHA-256 as in 06 §3.3 |
+| Provenance | Server-verified `originKind` and `originMessageId`, including NULL where allowed |
+| Result | The created Project and Coordinator IDs for `create`, plus the accepted Project and Intake IDs for every delivery. Keep generated IDs separate from the request |
+
+- An exact match returns the stored result without creating a Project, emitting new events, queuing work or refilling fuel. A change to any request field rejects the whole batch with `INVALID_STATE` and `details.reason = "DISPATCH_ID_CONFLICT"`. Never deliver just the added recipients. The same conflict applies when switching between Group dispatch and Global Home under one ID. A recipient receipt without a Group receipt belongs to the Global Home route.
+- On first acceptance record one versioned `RepoGroupDispatchAccepted` event with the ID and receipt above in `event_log` (§2.3). Omit raw text. Before accepting commands after restart, replay these events into `OrchestratorState.groupDispatchReceipts` alongside the recipient receipts from 06. Preserve the original Group and result through membership changes. A crash before commit leaves no receipt or effects. A lost acknowledgement after commit returns the recorded result on retry.
 
 ### 1.4 One-way Group Coordinator (INV-GRP-004)
 
@@ -95,6 +109,13 @@ When different Projects in the same Group modify one physical repository, compar
 ### 2.1 New tables
 
 Enable foreign keys for the migration from v29. Run the DDL below, the additions and indexes in §2.2 and the version update in one transaction. Use Unix milliseconds and the existing string ID format.
+
+Before any v30 DDL or version change, run the following checks in that write transaction, including a direct upgrade from v29 that never ran 06 §4.1.
+
+- Run `SELECT 1 FROM projects WHERE id = '@global'` across all library states. On a match, roll back, raise `Phase10MigrationError` with recovery instructions and stop daemon startup. Never silently rename or reuse the Project. After migration every Project creation path, including Group creation of a child, must reject `GLOBAL_SCOPE` (`@global`) and `CHAT_SCOPE` (`@chats`) with `INVALID_STATE` before emitting events.
+- If `project_intakes` already exists, run `SELECT 1 FROM project_intakes WHERE id IS NULL LIMIT 1`. On a match, abort startup and roll back with recovery instructions. Never invent replacement IDs.
+
+Keep `id TEXT PRIMARY KEY` on `project_intakes` as in 06 §4.1. This rowid table allows NULL in that declaration. Validate a non-NULL ID before every write and install the same insert and update triggers below on both migration paths.
 
 ```sql
 CREATE TABLE IF NOT EXISTS repo_groups (
@@ -169,7 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_group_context_version
   ON repo_group_context_entries(repo_group_id, doc_name, version_added, created_at);
 
 CREATE TABLE IF NOT EXISTS project_intakes (
-  id TEXT PRIMARY KEY NOT NULL,
+  id TEXT PRIMARY KEY,
   dispatch_id TEXT NOT NULL,
   project_id TEXT NOT NULL REFERENCES projects(id),
   coordinator_thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -181,6 +202,16 @@ CREATE TABLE IF NOT EXISTS project_intakes (
   origin_message_id TEXT,
   UNIQUE (dispatch_id, project_id)
 );
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_insert
+  BEFORE INSERT ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_update
+  BEFORE UPDATE OF id ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
 CREATE INDEX IF NOT EXISTS idx_project_intakes_project_created
   ON project_intakes(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
@@ -211,7 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_project_repositories_group_repo
 PRAGMA user_version = 30;
 ```
 
-All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuilds and synchronous VACUUM. Compare columns, indexes and foreign keys on fresh and repeated migrations. Roll back the version on failure too. Advance `repo_groups.version` on every settings or catalog edit. Require exactly one primary when roots exist. Validate JSON against existing contracts before commit. Store setup/copy commands in the setup script and the copy allowlist in `worktree_copy_paths`. The server rechecks source and destination access before execution.
+All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuilds and synchronous VACUUM. Compare all fields of `PRAGMA table_info(project_intakes)` (including `notnull` and `pk`), indexes, foreign keys and triggers across fresh creation, direct v29 upgrade, upgrade from 06 §4.1 and repeats of each. Roll back the version on failure too. Advance `repo_groups.version` on every settings or catalog edit. Require exactly one primary when roots exist. Validate JSON against existing contracts before commit. Store setup/copy commands in the setup script and the copy allowlist in `worktree_copy_paths`. The server rechecks source and destination access before execution.
 
 - `group_repo_id` records provenance. The server checks matching membership. Removing a parent root preserves child execution settings and verification specs. Archiving a Group alone does not detach children.
 - Compare Group Context revisions independently of Project document revisions. Store the promotion diff and its inverse with the curation record for Undo.
@@ -224,7 +255,7 @@ All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuild
 
 | Domain events | Value of `event_log.project_id` |
 | --- | --- |
-| `RepoGroupCreated`, `RepoGroupUpdated`, `RepoGroupContextUpdated` | `'@global'` (`GLOBAL_SCOPE`). Identify the Group in the payload |
+| `RepoGroupCreated`, `RepoGroupUpdated`, `RepoGroupContextUpdated`, `RepoGroupDispatchAccepted` | `'@global'` (`GLOBAL_SCOPE`). Identify the Group in the payload |
 | `ProjectGroupAssigned`, `ProjectIntakeEnqueued`, `ProjectClosed` | The target Project ID. Emit one intake event per recipient for split dispatch |
 
 Attribution to `@global` never authorizes broadcasting raw payloads. Apply the visibility rules in §1.5 and the subscription boundaries in §1.1 before sending a projection.
@@ -251,5 +282,11 @@ On mobile select a Group from the list and check target and status in a single c
 | Stage 1 / PR-1 | DB v30, grouping, inherited creation, dispatch, budget, conflict Decisions and server-side closure | Test repeated migration, retries, restart, concurrent arrivals, competing reservations, authorization failures and Ungrouped compatibility |
 | Stage 1 / PR-2 | Sidebar, Group Home, Space, mobile, Group Shared Context, closure and promotion UI | Verify CAS and Undo, direct replies, reconnects and visibility. Run Bombadil in both languages at three widths |
 | Stage 2 / PR-3 | Optional Group Coordinator and Project orchestration MCP | Check prompt origin, scope slicing, tool restrictions and zero reverse wakeups |
+
+**PR-1 regression cases**
+
+- After accepting `D → [P1]`, retry `D → [P1, P2]`. Test removal in a separate case starting with both targets. Both changes must return `DISPATCH_ID_CONFLICT` without writing any new Intake. Reordering unchanged pairs alone must return the original result.
+- Lose the acknowledgement for a targetless creation, restart and retry the same `dispatchId` with a new `commandId`. Require the original IDs, exactly one Project, Coordinator, Intake and Inbox entry, and no second fuel reset.
+- Verify that an existing `@global` Project or a pre-existing NULL intake ID stops migration without advancing the version. After successful migration, reject reserved Project IDs and both insertion and update of NULL intake IDs.
 
 [GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, wakeups, fuel and closure for two Projects. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget and conflict predicates. Later PRs test SQL atomicity, real authentication and UI behavior.

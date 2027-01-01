@@ -191,6 +191,8 @@ Use only the pure `@anyprojects/contracts` function `parseGlobalAliasDispatch(ra
 
 Use `EnqueueProjectIntake` exclusively for confirmed dispatches. Never route them through `SendPrompt`.
 
+In v30, check the dispatch route before matching individual receipts. For Group dispatch, apply [08 §1.3](./08-group-and-project-lifecycle-spec.md) to the entire `dispatchId` before creating a Project or processing any recipient. Global Home keeps the per-recipient rules below. Reusing an ID across the two routes is a `DISPATCH_ID_CONFLICT`.
+
 ```mermaid
 sequenceDiagram
   participant U as User (Global Home, full/local)

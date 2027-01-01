@@ -123,9 +123,11 @@ P1 → P2 → P1 の遅延受信、単一購読、カタログ保持、決裁、
 
 [仕様 08](../../docs/08-group-and-project-lifecycle-spec.md) の P1 と P2 が再利用可能な Intake ID を 2 個共有し、各 Project は自律ターン 1 回分の燃料を持つ。図は P1 に絞り、検査は両方を対象とする。直接入力と人間起点の単独・同時配送を扱う。
 
-`SYMMETRY IdSymmetry` は 2 個の Intake ID の名前だけが異なる状態をまとめる。FIFO の順序と P1・P2 の区別は保つ。
+`ASSUME Cardinality(Ids) = 2` で分割配送に使う ID を 2 個に固定し、実行中の Intake がない場合は 0 で表す。`SYMMETRY IdSymmetry` は 2 個の Intake ID の名前だけが異なる状態をまとめる。FIFO の順序と P1・P2 の区別は保つ。
 
 - `OpenDecisionAllowsIntake` は、未決の Decision があっても待機中の Coordinator が返信を取り出せることを検査する。判断待ちの間は `BackgroundWake` と `CommitClose` を引き続き禁止する。
+- `NoAutoWakeDuringOpenDecisionOrPendingIntake` は、自律ターンに入る直前に Coordinator が待機中で、未決の Decision も未配達の Intake もないことを検査する。実行中に届いた Intake でターンは中断しない。
+- `IntakePreservesOpenDecision` は配達開始の前後で `workOpen` が変わらないことを検査する。返信の受け取りだけでは Decision は解決しない。
 - `NoAutoTurnPreemption` は追記時のターン維持と、待機中に限った先頭 ID の取り出しを検査する。
 - `OneWayNoCoordinatorPingPong` は Group Coordinator の起動を `HumanGroupPrompt` に限定する。`AutonomousFuelResetOnlyOnHumanOrigin` は燃料の増加に新規の人間起点 Intake を要求する。
 - `CloseRequiresQuiescenceAndDrainedIntakes` と `CloseCommitGuard` は確定前後の待機・空キュー・阻害条件なしと、閉じた後の再開禁止を検査する。`Done` は両案件が閉じ、親が待機中の時だけ許す。

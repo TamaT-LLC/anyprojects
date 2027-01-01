@@ -44,14 +44,28 @@ flowchart TD
 
 ### 1.3 一文での起票と非割り込み配送（INV-GRP-003）
 
-1. Group Home で宛先を選ばずに一文を送ると、先頭の空行を除いた最初の行から表示名を自動生成し、ダイアログを挟まず Project を作る。後から改名できる。宛先を選んだ場合はその Project に届ける。再送では同じ `dispatchId` に対して同じ作成結果を返す。
-2. [06 §3.3](./06-global-home-and-portfolio-plane-spec.md) の `EnqueueProjectIntake` を使う。全宛先の所属・稼働状態・出所を検査し、`project_intakes`、`coordinator_inbox` の `user_message`、受理記録を同一トランザクションで保存する。宛先重複は `DUPLICATE_INTAKE_TARGET`、同じ ID で宛先・本文・出所が異なる場合は `DISPATCH_ID_CONFLICT`。再送で燃料を補充しない。
+1. Group Home で宛先を選ばずに一文を送ると新規起票を依頼できる。宛先を選ぶとその Project に届ける。ID の採番前に以下の手順で配送全体を照合する。新規起票の初回受理時だけ、先頭の空行を除いた最初の行から変更可能な表示名を付け、ダイアログを挟まず Project を作る。
+2. 新規配送では全宛先の所属・稼働状態・Coordinator・出所を検査し、[06 §3.3](./06-global-home-and-portfolio-plane-spec.md) の宛先別の検査と `EnqueueProjectIntake` を適用する。グループの受理記録、必要な Project 作成、`project_intakes`、`coordinator_inbox` の `user_message`、必要な燃料補充を同一トランザクションで確定する。
 3. `SendPrompt` や `CancelTurn` は呼ばない。実行中の自律ターンはそのまま完了させる。`_pendingNotifications`、通常の会話、自律 Inbox に本文も要約も混ぜない。待機中の Coordinator がターン境界で `created_at ASC, id ASC` の先頭から配達する。同時刻の ID は受理順で採番する。
 4. `StartIntakeTurn` で専用ターン、ユーザーの全文、Inbox 配達済み記録と `delivered_turn_id` を原子的に確定する。区切りを含め 32,768 文字以内の FIFO 先頭部分だけを取り出し、残りを次の境界まで保つ。単体で上限を超す入力は受理前に拒否する。再起動時は未配達分を再評価し、配達後に中断したターンは自動再送しない。
 
 未決の Decision がある間は自律起動とクローズを禁止する。Project Coordinator が待機状態に戻ったターン境界では、カードからの返信を含む人間の Intake を配達できる。配達だけで Decision を解決したり権限を付与したりしない。
 
 ライブ配送カードは SQLite の状態を 0 トークンで投影する。受理後に配達先ターンが未確定なら未配達とする。配達後は紐づくターンと作業を追跡し、人間の判断待ちを通常の進捗より優先して表示する。対象の作業が終わって初めて完了とする。基本経路は `pending → running → waiting_on_user → completed`。判断が不要なら待機を省き、回答後は実行に戻れる。未読の返信抜粋と Project Coordinator 直通の返信欄を表示する。失敗・中断を成功扱いせず、対象の履歴に案内する。
+
+#### グループ配送の受理記録
+
+同じ Host 内で両経路の処理を `dispatchId` ごとに直列化する。認可（§1.5）と入力検査を行い、重複宛先は `DUPLICATE_INTAKE_TARGET` で拒否する。Project ID の採番、エイリアスの解決、`(dispatchId, projectId)` ごとの照合より先に、純粋関数 `decide()` が `dispatchId` だけをキーにグループの受理記録を引く。`commandId` が変わっても以下の依頼内容を照合する。
+
+| 記録項目 | 初回受理時の値 |
+| --- | --- |
+| グループと種別 | 元の `repoGroupId` と、新規起票 `create` または既存宛先 `existing` |
+| 指定宛先と本文 | `create` は空の宛先集合と入力文のハッシュ。`existing` は Project ID と本文ハッシュの組を Project ID 順に並べる。06 §3.3 と同じくエスケープ解除前の送信文字列をそのまま SHA-256 でハッシュ化する |
+| 出所 | サーバーが確認した `originKind` と `originMessageId`。許容される NULL も区別する |
+| 結果 | `create` で作成した Project と Coordinator の ID、および各配送先の Project ID と Intake ID。採番結果は依頼内容と分けて記録する |
+
+- 依頼内容が一致すれば保存した結果を返す。Project の作成、イベント発行、キュー投入、燃料補充は繰り返さない。1 項目でも異なれば `INVALID_STATE`（`details.reason = "DISPATCH_ID_CONFLICT"`）で全件を拒否し、追加宛先だけに配送することもない。同じ ID でグループ配送と Global Home を切り替えた場合も同じ競合とする。宛先別の記録だけが存在する ID は Global Home 経由として扱う。
+- 初回受理時に ID と上表の値を含む版付きイベント `RepoGroupDispatchAccepted` を `event_log`（§2.3）に 1 件記録する。本文は含めない。再起動時はコマンド受付前にこのイベントを再生し、06 の宛先別の記録とともに `OrchestratorState.groupDispatchReceipts` を復元する。所属が変わっても元のグループと結果を保持する。確定前の異常終了では記録も副作用も残らず、確定後に応答を失った場合は再送時に記録済みの結果を返す。
 
 ### 1.4 一方向の Group Coordinator（INV-GRP-004）
 
@@ -95,6 +109,13 @@ flowchart TD
 ### 2.1 追加テーブル
 
 v29 からの移行では外部キーを有効にし、以下の DDL、§2.2 の列追加と索引、版更新を同一トランザクションで実行する。時刻は Unix ミリ秒、ID は既存と同じ文字列とする。
+
+06 §4.1 を経由せず v29 から直接移行する場合も、書き込みトランザクションの冒頭で、v30 の DDL や版更新より先に次の検査を行う。
+
+- アーカイブやゴミ箱を含む全行に対して `SELECT 1 FROM projects WHERE id = '@global'` を実行する。該当行があればロールバックし、復旧手順を添えた `Phase10MigrationError` でデーモンの起動を停止する。既存 Project の ID を自動で変更・転用しない。移行後はグループからの起票を含むすべての Project 作成経路で、イベント発行前に `GLOBAL_SCOPE`（`@global`）と `CHAT_SCOPE`（`@chats`）を `INVALID_STATE` で拒否する。
+- `project_intakes` が既に存在する場合は `SELECT 1 FROM project_intakes WHERE id IS NULL LIMIT 1` を実行する。該当行があればロールバックし、復旧手順を示して起動を停止する。代替 ID は採番しない。
+
+`project_intakes` の ID 列は 06 §4.1 と同じ `id TEXT PRIMARY KEY` に揃える。通常の rowid テーブルではこの宣言だけで NULL を排除できない。すべての書き込みで ID が NULL でないことを事前に検査し、両経路で以下の挿入・更新トリガーを共通に設ける。
 
 ```sql
 CREATE TABLE IF NOT EXISTS repo_groups (
@@ -169,7 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_group_context_version
   ON repo_group_context_entries(repo_group_id, doc_name, version_added, created_at);
 
 CREATE TABLE IF NOT EXISTS project_intakes (
-  id TEXT PRIMARY KEY NOT NULL,
+  id TEXT PRIMARY KEY,
   dispatch_id TEXT NOT NULL,
   project_id TEXT NOT NULL REFERENCES projects(id),
   coordinator_thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -181,6 +202,16 @@ CREATE TABLE IF NOT EXISTS project_intakes (
   origin_message_id TEXT,
   UNIQUE (dispatch_id, project_id)
 );
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_insert
+  BEFORE INSERT ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
+CREATE TRIGGER IF NOT EXISTS project_intakes_require_id_update
+  BEFORE UPDATE OF id ON project_intakes WHEN NEW.id IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'MISSING_INTAKE_ID');
+END;
 CREATE INDEX IF NOT EXISTS idx_project_intakes_project_created
   ON project_intakes(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
@@ -211,7 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_project_repositories_group_repo
 PRAGMA user_version = 30;
 ```
 
-既存行の追加列はすべて NULL。全行の書き戻し、テーブル再構築、同期 VACUUM を行わない。新規 DB と再実行後の列・索引・外部キーを照合し、失敗時は版も含めて戻す。親の設定や台帳を編集するたびに `repo_groups.version` を進める。接続先があれば主リポジトリは必ず 1 件とする。JSON は確定前に既存の契約で検証する。setup/copy のコマンドはセットアップスクリプトに、コピー対象の許可リストは `worktree_copy_paths` に保存する。実行前にサーバーがコピー元とコピー先の権限を再確認する。
+既存行の追加列はすべて NULL。全行の書き戻し、テーブル再構築、同期 VACUUM を行わない。新規作成、v29 からの直接移行、06 §4.1 からの移行と各再実行で、`PRAGMA table_info(project_intakes)` の全項目（`notnull` と `pk` を含む）、索引、外部キー、トリガーを照合する。失敗時は版も含めて戻す。親の設定や台帳を編集するたびに `repo_groups.version` を進める。接続先があれば主リポジトリは必ず 1 件とする。JSON は確定前に既存の契約で検証する。setup/copy のコマンドはセットアップスクリプトに、コピー対象の許可リストは `worktree_copy_paths` に保存する。実行前にサーバーがコピー元とコピー先の権限を再確認する。
 
 - `group_repo_id` は出所の参照。親子の所属一致をサーバーで確認する。親の接続先を削除しても子の実行設定と検証仕様を消さない。グループのアーカイブだけで子を自動的に未所属にしない。
 - グループの Context の版は Project 文書の版とは独立して照合する。昇格時の差分と Undo 用の逆差分をキュレーション記録に保存する。
@@ -224,7 +255,7 @@ PRAGMA user_version = 30;
 
 | ドメインイベント | `event_log.project_id` の値 |
 | --- | --- |
-| `RepoGroupCreated`、`RepoGroupUpdated`、`RepoGroupContextUpdated` | `'@global'`（`GLOBAL_SCOPE`）。対象グループはペイロードで識別する |
+| `RepoGroupCreated`、`RepoGroupUpdated`、`RepoGroupContextUpdated`、`RepoGroupDispatchAccepted` | `'@global'`（`GLOBAL_SCOPE`）。対象グループはペイロードで識別する |
 | `ProjectGroupAssigned`、`ProjectIntakeEnqueued`、`ProjectClosed` | 対象の Project ID。分割配送では宛先ごとに Intake イベントを記録する |
 
 `@global` に帰属してもペイロードをそのまま一斉配信しない。§1.5 の閲覧制限と §1.1 の購読範囲を適用してから投影を配信する。
@@ -251,5 +282,11 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 | Stage 1 / PR-1 | DB v30、グループ化、継承作成、配送、予算、競合 Decision、クローズのサーバー処理 | 移行の再実行、再送、再起動、同時到着、予約の競合、権限拒否と未所属の互換性を検査する |
 | Stage 1 / PR-2 | サイドバー、Group Home、Space、モバイル、グループの Shared Context、完了と昇格 UI | CAS と Undo、直通返信、再接続、表示制限を確認する。日英 × 3 画面幅で Bombadil を実行する |
 | Stage 2 / PR-3 | 任意の Group Coordinator と Project 編成 MCP | 発話の起点、担当範囲の分割、ツール制限、逆方向の起動が 0 件であることを検査する |
+
+**PR-1 の回帰検査**
+
+- `D → [P1]` の受理後に `D → [P1, P2]` を再送する。別のケースでは最初に 2 件を受理してから宛先を減らす。どちらも新規 Intake を書き込まず `DISPATCH_ID_CONFLICT` を返す。宛先と本文の組の順序だけを変えた場合は元の結果を返す。
+- 宛先未指定の起票で応答を失い、再起動後に同じ `dispatchId` と新しい `commandId` で再送する。元の ID が返り、Project、Coordinator、Intake、Inbox 項目が各 1 件のまま、燃料の再補充もないことを確認する。
+- 既存 Project の `@global` 衝突や既存 Intake の NULL ID で版を進めず移行を中止する。移行成功後も予約 ID による Project 作成と、Intake ID が NULL になる挿入・更新を拒否する。
 
 [GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、起動、燃料とクローズを有限範囲で検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算と競合判定を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。

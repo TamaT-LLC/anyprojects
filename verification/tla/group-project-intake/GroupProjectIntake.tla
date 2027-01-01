@@ -1,10 +1,13 @@
 -------------------------- MODULE GroupProjectIntake --------------------------
-EXTENDS Naturals, Sequences, TLC
+EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* docs/08 §1.3–1.6. Two reusable IDs across both queues and running intakes.
 \* One unit of fuel exposes both the exhausted and replenished boundary.
 Projects == {"P1", "P2"}
 CONSTANT Ids
+ASSUME Cardinality(Ids) = 2
+ASSUME 0 \notin Ids
+
 \* ID の名前だけを入れ替える。キューの順序と Project の区別は保つ。
 IdSymmetry == Permutations(Ids)
 Batches == {{"P1"}, {"P2"}, Projects}
@@ -150,6 +153,22 @@ NoAutoTurnPreemption ==
         (turn'[p] = "running_intake" /\ turn[p] /= "running_intake") =>
          /\ turn[p] = "idle" /\ turn'[p] = "running_intake"
          /\ q /= <<>> /\ current'[p] = Head(q) /\ intakeQueue'[p] = Tail(q))
+  ]_vars
+
+\* 既に走っている自律ターンは続けられる。新しい起動だけを検査する。
+NoAutoWakeDuringOpenDecisionOrPendingIntake ==
+  [][\A p \in Projects :
+    (turn[p] /= "running_auto" /\ turn'[p] = "running_auto") =>
+      /\ turn[p] = "idle"
+      /\ ~workOpen[p]
+      /\ intakeQueue[p] = <<>>
+  ]_vars
+
+\* 返信を配達しても、判断を確定するまでは未決のままにする。
+IntakePreservesOpenDecision ==
+  [][\A p \in Projects :
+    (turn[p] /= "running_intake" /\ turn'[p] = "running_intake") =>
+      workOpen'[p] = workOpen[p]
   ]_vars
 
 CloseCommitGuard ==
