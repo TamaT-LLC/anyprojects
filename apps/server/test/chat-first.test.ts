@@ -3141,11 +3141,11 @@ describe("RepoGroup の直列化と権限", () => {
     type: (typeof branches)[number],
     sourceThreadId = "a-worker",
     resolvedCommit?: string,
+    childId = type === "StartArena" ? "candidate" : "a-work",
   ) {
     const q = h.queue;
     const parentRef = q.getState().threads[sourceThreadId]?.latestCheckpointRef;
     if (!parentRef) throw new Error("親のチェックポイントなし");
-    const childId = type === "StartArena" ? "candidate" : "a-work";
     if (type === "ForkThread") {
       await q.enqueue({
         source: "runtime",
@@ -3202,6 +3202,7 @@ describe("RepoGroup の直列化と権限", () => {
           },
         });
         expect(q.getState().threads[sourceId]?.readOnly).toBe(true);
+        expect(q.getState().threads[sourceId]?.requiresDetachedWorktree).not.toBe(true);
       }
       await checkpoint(h, "a", "source", sourceId);
       const { childId, parentRef } = await branchFromThread(h, type, sourceId);
@@ -3426,65 +3427,183 @@ describe("RepoGroup の直列化と権限", () => {
     },
   );
 
+  async function detachedBtw(h: Harness) {
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "BtwRequested",
+        projectId: "a",
+        coordinatorThreadId: "a-main",
+        fromThreadId: "a-worker",
+        workerThreadId: "snapshot",
+        chipId: "snapshot-chip",
+        initialTurnId: "snapshot-turn",
+        initialUserMessageId: "snapshot-msg",
+        text: "変更を調査",
+        readOnly: true,
+      },
+    });
+    expect(h.queue.getState().threads.snapshot).toMatchObject({
+      readOnly: true,
+      requiresDetachedWorktree: true,
+      latestCheckpointRef: h.queue.getState().threads["a-worker"]?.latestCheckpointRef,
+    });
+  }
+
+  it.each(["shared.ts", "a.ts"])(
+    "実 Worktree で %s の変更を読取専用 /btw 経由で継承し、親と /btw のアーカイブ後も正味の差分で判定する",
+    async (path) => {
+      const { h, q, checkout, capture } = await gitCheckpointHarness(path);
+      const parent = await capture("a", "a-worker", "parent");
+      await detachedBtw(h);
+      const detached = await checkout("a", "snapshot", parent.refName);
+      expect(detached.branchName).toBeNull();
+      expect(detached.baseCommit).toBe(parent.commitSha);
+      const snapshot = await capture("a", "snapshot", "snapshot");
+      await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["a-worker"] });
+      await capture("b", "b-worker", "sibling");
+      expect(conflicts(h)).toEqual([]);
+      for (const state of [q.getState(), q.reloadStateFromDb()]) {
+        expect(state.checkpointPathsByRef[parent.refName]).toBeUndefined();
+        expect(state.checkpointPathsByRef[snapshot.refName]).toEqual({ paths: [path] });
+      }
+      const { childId, parentRef } = await branchFromThread(h, "ForkThread", "snapshot");
+      expect(parentRef).toBe(snapshot.refName);
+      const child = await checkout("a", childId, parentRef);
+      expect(readFileSync(join(child.worktreePath, path), "utf8")).toBe("a");
+      await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["snapshot"] });
+      expect(q.reloadStateFromDb().checkpointPathsByRef[parentRef]).toEqual({ paths: [path] });
+      if (path === "shared.ts") {
+        expect(
+          conflicts(h)
+            .map((d) => d.threadId)
+            .sort(),
+        ).toEqual([childId, "b-worker"]);
+        for (const d of conflicts(h)) expect(d.evidence?.summary).toContain(path);
+        await expectAdoptionBlocked(h, childId);
+      } else {
+        expect(conflicts(h)).toEqual([]);
+      }
+      await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: [childId] });
+      expect(q.getState().checkpointPathsByRef[parentRef]).toBeUndefined();
+      expect(conflicts(h)).toEqual([]);
+    },
+  );
+
+  it.each(branches)(
+    "%s は解放済みの読取専用スナップショットの差分を分岐元の参照から復元する",
+    async (type) => {
+      const h = await setup(4);
+      const q = h.queue;
+      q.setCheckpointReader(async (_root, _base, ref) =>
+        ref.endsWith("/sibling") ? ["b.ts"] : ["a.ts"],
+      );
+      for (const id of ["a", "b"]) await createWorker(h, id);
+      await checkpoint(h, "a", "parent");
+      await detachedBtw(h);
+      await checkpoint(h, "a", "review", "snapshot");
+      await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["a-worker", "snapshot"] });
+      expect(q.reloadStateFromDb().checkpointPathsByRef).toEqual({});
+      await checkpoint(h, "b", "sibling");
+      const { childId, parentRef } = await branchFromThread(h, type, "snapshot");
+      expect(q.getState().checkpointPathsByRef[parentRef]).toEqual({ paths: ["a.ts"] });
+      expect(conflicts(h)).toEqual([]);
+      await checkpoint(h, "b", "overlap");
+      await expectAdoptionBlocked(h, childId);
+    },
+  );
+
+  it("差分未記録の読取専用スナップショットからの分岐は保留し、同じ参照を繰り返し検索しない", async () => {
+    const h = await setup(5);
+    const q = h.queue;
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    await checkpoint(h, "a", "parent");
+    await detachedBtw(h);
+    await checkpoint(h, "a", "unrecorded", "snapshot");
+    await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["a-worker"] });
+    q.setCheckpointReader(async () => ["other.ts"]);
+    await checkpoint(h, "b", "sibling");
+    expect(conflicts(h)).toEqual([]);
+    const prepare = vi.spyOn(h.db.reader, "prepare");
+    try {
+      for (const type of ["ForkThread", "BtwRequested"] as const) {
+        const { childId } = await branchFromThread(h, type, "snapshot", undefined, type);
+        await expectAdoptionBlocked(h, childId);
+      }
+      expect(
+        prepare.mock.calls.filter(([sql]) => sql.includes("t.end_checkpoint_ref IN")),
+      ).toHaveLength(1);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  async function gitCheckpointHarness(parentPath = "shared.ts") {
+    const rootPath = realpathSync(mkdtempSync(join(tmpdir(), "anyp-checkpoint-")));
+    dirs.push(rootPath);
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: rootPath,
+        env: createIsolatedGitEnv(),
+        encoding: "utf8",
+      }).trim();
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.invalid");
+    writeFileSync(join(rootPath, "shared.ts"), "base");
+    git("add", "shared.ts");
+    git("commit", "-m", "base");
+    const h = await setup(4, ["a", "b"], rootPath);
+    const q = h.queue;
+    const worktrees = new GitWorktreeService();
+    const captures = new GitCheckpointService(worktrees.semaphores);
+    q.setCheckpointReader(
+      (path, base, ref) => worktrees.getChangedFilesCached(path, base, ref),
+      (path, ref) => worktrees.resolveCommit(path, ref),
+    );
+    async function checkout(projectId: string, threadId: string, fromCommit?: string) {
+      const options = {
+        repoPath: rootPath,
+        repoId: groupRepo(h, projectId),
+        worktreesRoot: join(h.dir, "worktrees"),
+        projectId,
+        threadId,
+        baseBranch: "main",
+        ...(fromCommit ? { fromCommit } : {}),
+      };
+      const worktree = q.getState().threads[threadId]?.requiresDetachedWorktree
+        ? await worktrees.createDetachedReadOnlyWorktree(options)
+        : await worktrees.createWorktree({ ...options, slug: threadId });
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "RecordWorktreeCreated", projectId, worktree },
+      });
+      return worktree;
+    }
+    async function capture(projectId: string, threadId: string, name: string) {
+      const wt = q.getState().worktrees[threadId];
+      if (!wt) throw new Error("Worktree なし");
+      const cp = await captures.createCheckpoint({
+        repoId: wt.repoId,
+        worktreePath: wt.worktreePath,
+        threadId,
+        turnId: q.getActiveTurnForThread(threadId)?.id ?? `turn-${name}`,
+      });
+      await checkpoint(h, projectId, name, threadId, cp.refName);
+      return cp;
+    }
+    for (const id of ["a", "b"]) {
+      await createWorker(h, id);
+      const wt = await checkout(id, `${id}-worker`);
+      writeFileSync(join(wt.worktreePath, id === "a" ? parentPath : "shared.ts"), id);
+    }
+    return { h, q, rootPath, git, checkout, capture };
+  }
+
   it.each(["ForkThread", "StartArena"] as const)(
     "%s の実 Worktree で親の変更を基準ブランチから追跡し、子が取り消すと競合が解消する",
     async (type) => {
-      const rootPath = realpathSync(mkdtempSync(join(tmpdir(), "anyp-checkpoint-")));
-      dirs.push(rootPath);
-      const git = (...args: string[]) =>
-        execFileSync("git", args, {
-          cwd: rootPath,
-          env: createIsolatedGitEnv(),
-          encoding: "utf8",
-        }).trim();
-      git("init", "-b", "main");
-      git("config", "user.name", "Test");
-      git("config", "user.email", "test@example.invalid");
-      writeFileSync(join(rootPath, "shared.ts"), "base");
-      git("add", "shared.ts");
-      git("commit", "-m", "base");
-      const h = await setup(4, ["a", "b"], rootPath);
-      const q = h.queue;
-      const worktrees = new GitWorktreeService();
-      const captures = new GitCheckpointService(worktrees.semaphores);
-      q.setCheckpointReader(
-        (path, base, ref) => worktrees.getChangedFilesCached(path, base, ref),
-        (path, ref) => worktrees.resolveCommit(path, ref),
-      );
-      async function checkout(projectId: string, threadId: string, fromCommit?: string) {
-        const worktree = await worktrees.createWorktree({
-          repoPath: rootPath,
-          repoId: groupRepo(h, projectId),
-          worktreesRoot: join(h.dir, "worktrees"),
-          projectId,
-          threadId,
-          slug: threadId,
-          baseBranch: "main",
-          ...(fromCommit ? { fromCommit } : {}),
-        });
-        await q.enqueue({
-          source: "runtime",
-          command: { type: "RecordWorktreeCreated", projectId, worktree },
-        });
-        return worktree;
-      }
-      async function capture(projectId: string, threadId: string, name: string) {
-        const wt = q.getState().worktrees[threadId];
-        if (!wt) throw new Error("Worktree なし");
-        const cp = await captures.createCheckpoint({
-          repoId: wt.repoId,
-          worktreePath: wt.worktreePath,
-          threadId,
-          turnId: q.getActiveTurnForThread(threadId)?.id ?? `turn-${name}`,
-        });
-        await checkpoint(h, projectId, name, threadId, cp.refName);
-        return cp;
-      }
-      for (const id of ["a", "b"]) {
-        await createWorker(h, id);
-        const wt = await checkout(id, `${id}-worker`);
-        writeFileSync(join(wt.worktreePath, "shared.ts"), id);
-      }
+      const { h, q, rootPath, git, checkout, capture } = await gitCheckpointHarness();
       const parent = await capture("a", "a-worker", "parent");
       // 実際の Compare は Git で解決済みの SHA を渡す。Worktree の固定値と元の参照を両方確認する。
       const { sourceThreadId, childId, parentRef } = await branchFromThread(
@@ -3535,7 +3654,7 @@ describe("RepoGroup の直列化と権限", () => {
     },
   );
 
-  it("review スロットが基点を参照しても差分を取得せず、兄弟に確認を要求しない", async () => {
+  it("review の基点 OID を除外し、切り離した Worktree の差分は書き込み可能な子でのみ照合する", async () => {
     const h = await setup(3);
     const read = vi.fn(async () => ["same.ts"]);
     h.queue.setCheckpointReader(read);
@@ -3577,11 +3696,17 @@ describe("RepoGroup の直列化と権限", () => {
     h.queue.reloadStateFromDb();
     expect(h.queue.getState().threads.audit).toMatchObject({
       readOnly: true,
+      requiresDetachedWorktree: true,
       latestCheckpointRef: baseCommit,
     });
     await createWorker(h, "b");
     await checkpoint(h, "b", "ref-b");
     expect(conflicts(h)).toEqual([]);
+    await checkpoint(h, "a", "review", "audit");
+    expect(conflicts(h)).toEqual([]);
+    const { childId, parentRef } = await branchFromThread(h, "StartArena", "audit");
+    expect(h.queue.reloadStateFromDb().checkpointPathsByRef[parentRef]?.paths).toEqual(["same.ts"]);
+    await expectAdoptionBlocked(h, childId);
   });
 
   it("三つの兄弟の重複を双方から再計算し、一部の解消後も残る相手を保持する", async () => {

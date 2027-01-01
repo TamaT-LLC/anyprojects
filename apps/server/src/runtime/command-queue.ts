@@ -43,7 +43,8 @@ import {
   checkRepeatedDispatch,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
-  activeWorkerCheckpointRef,
+  canCarryWorkerChanges,
+  retainedCheckpointRef,
   writableCheckpointRef,
 } from "../orchestrator/state-machine/state-index.js";
 import {
@@ -62,6 +63,7 @@ import {
 import { workRequestChanges } from "../orchestrator/work-request-view.js";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const MAX_CHECKPOINT_HISTORY_MISSES = 256;
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
 
@@ -1053,6 +1055,7 @@ export class CommandQueue {
   private readonly activeWorkerIds = new Set<string>();
   private readonly remindedThreadIds = new Set<string>();
   private readonly latestTurnByThread = new Map<string, Turn>();
+  private readonly checkpointHistoryMisses = new Set<string>();
 
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
@@ -1443,6 +1446,7 @@ export class CommandQueue {
   }
 
   private rebuildIndexes(): void {
+    this.checkpointHistoryMisses.clear();
     this.activeTurnsById.clear();
     this.deliveredInboxByTurn.clear();
     this.pendingPermissionIds.clear();
@@ -1587,6 +1591,8 @@ export class CommandQueue {
         case "TurnCompleted":
         case "TurnFailed":
         case "TurnInterrupted": {
+          if (event.eventType === "TurnCompleted" && event.payload.endCheckpointRef)
+            this.checkpointHistoryMisses.delete(event.payload.endCheckpointRef);
           const turn = nextState.turns[event.payload.turnId];
           if (turn) {
             this.recordTurnInLatestIndex(turn);
@@ -2400,11 +2406,16 @@ export class CommandQueue {
       return this.arenaCheckpoint(cmd).then((ref) =>
         this.enqueuePrepared(input, ref ? { arenaCheckpointRef: ref } : undefined),
       );
-    if (this.checkpointReader && cmd.type === "CompleteTurn" && cmd.endCheckpointRef && group) {
+    if (
+      this.checkpointReader &&
+      cmd.type === "CompleteTurn" &&
+      cmd.endCheckpointRef?.startsWith(`${CHECKPOINT_REF_PREFIX}/`) &&
+      group
+    ) {
       const wt = this.state.worktrees[cmd.threadId];
       const repo = wt && this.state.repositories[wt.repoId];
       const thread = this.state.threads[cmd.threadId];
-      if (wt && repo && thread?.role === "worker" && !thread.readOnly) {
+      if (wt && repo && thread && canCarryWorkerChanges(thread)) {
         const read = this.checkpointReader;
         const ref = cmd.endCheckpointRef;
         const resolve = this.resolveCommit;
@@ -2417,7 +2428,8 @@ export class CommandQueue {
               resolve && baseTarget ? await resolve(repo.rootPath, baseTarget) : baseTarget;
             if (
               !base &&
-              (thread.origin === "fork" ||
+              (thread.requiresDetachedWorktree ||
+                thread.origin === "fork" ||
                 thread.origin === "arena" ||
                 (thread.origin === "btw" && btwStartedFromCheckpoint(this.mainDb.reader, thread)))
             )
@@ -2447,25 +2459,46 @@ export class CommandQueue {
       refs = new Set();
       for (const id of getOrchestratorStateIndex(state).threadIdsByProject.get(cmd.projectId) ??
         []) {
-        const ref = activeWorkerCheckpointRef(state, state.threads[id]);
+        const ref = retainedCheckpointRef(state, state.threads[id]);
         if (ref) refs.add(ref);
       }
     } else {
       let ref: string | null | undefined;
-      if (cmd.type === "ForkThread" || (cmd.type === "BtwRequested" && !cmd.readOnly))
-        ref = cmd.fromCommit;
+      if (cmd.type === "ForkThread")
+        ref =
+          cmd.fromCommit ??
+          (cmd.fromSeq === undefined
+            ? state.threads[cmd.sourceThreadId]?.latestCheckpointRef
+            : undefined);
+      else if (cmd.type === "BtwRequested" && (!cmd.readOnly || cmd.fromThreadId))
+        ref =
+          cmd.fromCommit ??
+          (cmd.fromThreadId ? state.threads[cmd.fromThreadId]?.latestCheckpointRef : undefined);
       else if (cmd.type === "StartArena") {
         if (cmd.dedupKey && this.findArenaByDedupKey(cmd.projectId, cmd.dedupKey)) return state;
         ref = arenaRef ?? cmd.baseCommit;
       }
-      if (!ref || state.checkpointPathsByRef[ref] || !writableCheckpointRef(state, ref))
-        return state;
+      if (!ref || !writableCheckpointRef(state, ref)) return state;
       refs = new Set([ref]);
     }
+    // 手動・quota など差分のない参照も、繰り返し分岐するたびに再検索しない。
+    for (const ref of refs) {
+      if (state.checkpointPathsByRef[ref] || this.checkpointHistoryMisses.has(ref))
+        refs.delete(ref);
+    }
+    if (!refs.size) return state;
     const restored = readCheckpointPaths(
       { prepareRead: (sql) => this.mainDb.reader.prepare(sql) },
       refs,
     );
+    for (const ref of refs) {
+      if (restored[ref]) continue;
+      this.checkpointHistoryMisses.add(ref);
+      if (this.checkpointHistoryMisses.size > MAX_CHECKPOINT_HISTORY_MISSES) {
+        const oldest = this.checkpointHistoryMisses.values().next().value;
+        if (oldest !== undefined) this.checkpointHistoryMisses.delete(oldest);
+      }
+    }
     return Object.keys(restored).length
       ? { ...state, checkpointPathsByRef: { ...state.checkpointPathsByRef, ...restored } }
       : state;

@@ -7,7 +7,7 @@ import type {
   RepoGroupRepository,
 } from "@anyprojects/contracts";
 import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
-import { activeWorkerCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
+import { retainedCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
 import type {
   OrchestratorState,
   PendingFailoverHandover,
@@ -574,7 +574,7 @@ export function readOrchestratorStateImpl(
   }
 
   // 分岐元がアーカイブ済みでも、今使われている参照の差分を復元する。
-  const refs = activeWorkerCheckpointRefs({ projects, threads });
+  const refs = retainedCheckpointRefs({ projects, threads });
   const checkpointPathsByRef = readCheckpointPaths(db, refs);
   return {
     projects,

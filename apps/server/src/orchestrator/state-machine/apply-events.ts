@@ -102,7 +102,7 @@ import {
   applyWorktreeRemoved,
 } from "./apply-events-work.js";
 import { EventDraft } from "./event-draft.js";
-import { activeWorkerCheckpointRef, activeWorkerCheckpointRefs } from "./state-index.js";
+import { retainedCheckpointRef, retainedCheckpointRefs } from "./state-index.js";
 import type { DecisionResult, OrchestratorState } from "./types.js";
 
 /**
@@ -265,7 +265,7 @@ export function applyEventsToState(
         if (
           event.payload.checkpointPaths &&
           endCheckpointRef &&
-          activeWorkerCheckpointRef(draft, draft.threads[threadId]) === endCheckpointRef
+          retainedCheckpointRef(draft, draft.threads[threadId]) === endCheckpointRef
         ) {
           paths ??= { ...state.checkpointPathsByRef };
           paths[endCheckpointRef] = {
@@ -529,7 +529,7 @@ export function applyEventsToState(
   if (pruneCheckpoints) {
     let active: Set<string> | undefined;
     for (const ref in paths ?? state.checkpointPathsByRef) {
-      active ??= activeWorkerCheckpointRefs(draft);
+      active ??= retainedCheckpointRefs(draft);
       if (!active.has(ref)) {
         paths ??= { ...state.checkpointPathsByRef };
         delete paths[ref];

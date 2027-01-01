@@ -1214,9 +1214,8 @@ export function checkGroupOverlap(
       if (worker?.role === "worker" && !worker.readOnly) changed.add(worker.id);
     }
   }
-  if (!changed.size && !archived) return result;
-
-  if (cmd.type === "CompleteTurn" && changed.has(cmd.threadId) && ctx.checkpointPaths) {
+  // 読取専用スナップショットの差分も、後から分岐する子のためにイベントに残す。
+  if (cmd.type === "CompleteTurn" && cmd.endCheckpointRef && ctx.checkpointPaths) {
     const files = [...new Set(ctx.checkpointPaths.map(normalized))];
     const recorded = result.events.map((e) =>
       e.eventType === "TurnCompleted" && e.payload.threadId === cmd.threadId
@@ -1232,6 +1231,7 @@ export function checkGroupOverlap(
     );
     result = finalizeDecision(state, recorded, result.outboxEffects);
   }
+  if (!changed.size && !archived) return result;
 
   // アーカイブや重複解消で相手を失った確認も、同一トランザクションで失効させる。
   const next = result.nextState;

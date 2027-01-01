@@ -5,34 +5,38 @@ import type { OrchestratorState } from "./types.js";
 const checkpointPrefix = "refs/anyprojects/checkpoints/";
 type CheckpointState = Pick<OrchestratorState, "threads" | "projects">;
 
-// 分岐元がアーカイブされても、その参照を使う子の差分は有効。
-// 読取専用と確認できた所有者だけを除外し、不明な所有者の参照は照合に残す。
+// 読取専用でも、切り離した Worktree には分岐元の未採用の変更が含まれ得る。
+export function canCarryWorkerChanges(thread: Thread) {
+  return thread.role === "worker" && (!thread.readOnly || thread.requiresDetachedWorktree === true);
+}
+
+// アーカイブ済みの親も参照元になり得る。所有者が不明な場合も照合に残す。
 export function writableCheckpointRef(state: CheckpointState, ref: string | null | undefined) {
   if (!ref?.startsWith(checkpointPrefix)) return;
   const end = ref.indexOf("/", checkpointPrefix.length);
   const ownerId = end < 0 ? "" : ref.slice(checkpointPrefix.length, end);
   const owner = Object.hasOwn(state.threads, ownerId) ? state.threads[ownerId] : undefined;
-  if (owner && (owner.role !== "worker" || owner.readOnly)) return;
+  if (owner && !canCarryWorkerChanges(owner)) return;
   return ref;
 }
 
-export function activeWorkerCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
-  if (
-    thread?.role !== "worker" ||
-    thread.readOnly ||
-    thread.status === "archived" ||
-    isHidden(thread)
-  )
+export function retainedCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
+  if (!thread || !canCarryWorkerChanges(thread) || thread.status === "archived" || isHidden(thread))
     return;
   return writableCheckpointRef(state, thread.latestCheckpointRef);
 }
 
-export function activeWorkerCheckpointRefs(state: CheckpointState) {
+// 参照を保持する読取専用 Worker 自身は競合の当事者にしない。
+export function activeWorkerCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
+  return thread?.readOnly ? undefined : retainedCheckpointRef(state, thread);
+}
+
+export function retainedCheckpointRefs(state: CheckpointState) {
   const refs = new Set<string>();
   for (const id in state.threads) {
     const thread = state.threads[id];
     if (!thread || isHidden(state.projects[thread.projectId])) continue;
-    const ref = activeWorkerCheckpointRef(state, thread);
+    const ref = retainedCheckpointRef(state, thread);
     if (ref) refs.add(ref);
   }
   return refs;
