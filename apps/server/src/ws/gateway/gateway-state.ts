@@ -171,6 +171,7 @@ export class GatewayState {
   readonly antigravityMcp: AntigravityMcpProfileService | undefined;
   readonly getModelCatalog: WsGatewayOptions["getModelCatalog"];
   readonly getCommandCatalog: WsGatewayOptions["getCommandCatalog"];
+  readonly requestEngineBinaryUpdate: WsGatewayOptions["requestEngineBinaryUpdate"];
   readonly getEngineUsageSnapshot: WsGatewayOptions["getEngineUsageSnapshot"];
   readonly refreshEngineUsage: WsGatewayOptions["refreshEngineUsage"];
   readonly pickNativeDirectoriesHandler: NativeDirectoryPicker;
@@ -251,6 +252,7 @@ export class GatewayState {
     }
     this.getModelCatalog = options.getModelCatalog;
     this.getCommandCatalog = options.getCommandCatalog;
+    this.requestEngineBinaryUpdate = options.requestEngineBinaryUpdate;
     this.getEngineUsageSnapshot = options.getEngineUsageSnapshot;
     this.refreshEngineUsage = options.refreshEngineUsage;
     this.pickNativeDirectoriesHandler =

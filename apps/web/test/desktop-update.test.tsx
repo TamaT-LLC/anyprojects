@@ -1,5 +1,10 @@
 import { resolve } from "node:path";
-import type { DesktopUpdateStatus, UiLocale } from "@anyprojects/contracts";
+import type {
+  DesktopUpdateStatus,
+  EngineId,
+  EngineUsageSnapshot,
+  UiLocale,
+} from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -15,6 +20,12 @@ import {
 let mount: (
   update: DesktopUpdateStatus,
   language: UiLocale,
+  providers?: {
+    engineBinaries: EngineUsageSnapshot["binaries"];
+    canUpdateProviders: boolean;
+    connectionStatus: "connected" | "disconnected";
+    onUpdateProvider: (engine?: EngineId) => void;
+  },
 ) => { root: TestNode; dispose: () => void; setUpdate: (update: DesktopUpdateStatus) => void };
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -48,11 +59,11 @@ beforeAll(async () => {
           import {SystemStatusBar} from "/src/components/SystemStatusBar.tsx";
           import {SettingsTelemetrySections} from "/src/components/SettingsPanels.tsx";
           import {setLocalePreference} from "/src/i18n/index.ts";
-          export function mount(initial, language) {
+          export function mount(initial, language, providers) {
             setLocalePreference(language);
             const root=createElement("main");
             const [update,setUpdate]=createSignal(initial);
-            const props={get desktopUpdate(){return update()},connectionStatus:"connected",engineCircuits:{},autonomousTurnsSinceUser:0};
+            const props={get desktopUpdate(){return update()},connectionStatus:"connected",engineCircuits:{},autonomousTurnsSinceUser:0,...providers};
             const dispose=render(()=>[createComponent(SystemStatusBar,props),createComponent(SettingsTelemetrySections,props)],root);
             return {root,setUpdate,dispose};
           }`;
@@ -85,6 +96,98 @@ function setup(update: DesktopUpdateStatus, language: UiLocale = "en") {
   };
 }
 
+it.each(["ja", "en"] as const)(
+  "プロバイダーの版・導入元・個別と一括の操作を表示する (%s)",
+  (language) => {
+    const status = {
+      version: "2.1.358",
+      source: "managed",
+      selfUpdateSupported: true,
+      selfUpdateBlockedReason: null,
+      updating: false,
+      pendingIdle: false,
+      lastCheckedAt: null,
+      lastUpdatedAt: null,
+      updateError: null,
+    } as const;
+    const onUpdateProvider = vi.fn();
+    const { root, dispose: cleanup } = mount(available, language, {
+      connectionStatus: "connected",
+      canUpdateProviders: true,
+      onUpdateProvider,
+      engineBinaries: {
+        claude: status,
+        codex: { ...status, source: "bundled", version: "0.180.0" },
+        antigravity: {
+          ...status,
+          source: "local_cli",
+          version: "1.6.7",
+          selfUpdateSupported: false,
+          selfUpdateBlockedReason: "externally_managed",
+        },
+        grok: {
+          ...status,
+          source: "unresolved",
+          version: null,
+          selfUpdateSupported: false,
+          selfUpdateBlockedReason: "not_installed",
+        },
+      },
+    });
+    dispose = cleanup;
+    const section = findOne(root, (n) => hasProp(n, "data-provider-updates", "true"));
+    expect(collectNodes(section, (n) => hasProp(n, "data-provider-card"))).toHaveLength(4);
+    expect(collectNodes(section, (n) => hasProp(n, "data-update-provider"))).toHaveLength(2);
+    expect(getText(findOne(section, (n) => hasProp(n, "data-provider-version", "claude")))).toBe(
+      "v2.1.358",
+    );
+    expect(getText(section)).toContain(language === "ja" ? "外部管理" : "Externally managed");
+    expect(getText(section)).toContain(language === "ja" ? "未導入" : "Not installed");
+    const one = findOne(section, (n) => hasProp(n, "data-update-provider", "codex"));
+    const all = findOne(section, (n) => hasProp(n, "data-update-all-providers"));
+    expect(all.props["disabled"]).toBeFalsy();
+    (one.props["onClick"] as () => void)();
+    (all.props["onClick"] as () => void)();
+    expect(onUpdateProvider.mock.calls).toEqual([["codex"], []]);
+  },
+);
+it.each(["updating", "offline", "forbidden"] as const)("更新ボタンを無効化する (%s)", (mode) => {
+  const status = {
+    version: "2.1.358",
+    source: "managed",
+    selfUpdateSupported: true,
+    selfUpdateBlockedReason: null,
+    updating: mode === "updating",
+    pendingIdle: false,
+    lastCheckedAt: null,
+    lastUpdatedAt: null,
+    updateError: null,
+  } as const;
+  const { root, dispose: cleanup } = mount(available, "ja", {
+    connectionStatus: mode === "offline" ? "disconnected" : "connected",
+    canUpdateProviders: mode !== "forbidden",
+    onUpdateProvider: vi.fn(),
+    engineBinaries: {
+      claude: status,
+      codex: { ...status, updating: false, updateError: "update_failed" },
+      antigravity: status,
+      grok: { ...status, updating: false, pendingIdle: true },
+    },
+  });
+  dispose = cleanup;
+  const section = findOne(root, (n) => hasProp(n, "data-provider-updates"));
+  expect(findOne(section, (n) => hasProp(n, "data-update-all-providers")).props["disabled"]).toBe(
+    true,
+  );
+  expect(getText(section)).toContain("ターン終了待ち");
+  expect(getText(section)).toContain("更新に失敗しました");
+  if (mode === "forbidden")
+    expect(collectNodes(section, (n) => hasProp(n, "data-update-provider"))).toHaveLength(0);
+  else
+    expect(
+      findOne(section, (n) => hasProp(n, "data-update-provider", "claude")).props["disabled"],
+    ).toBe(true);
+});
 it("延期理由を表示し、解消したら消す", () => {
   const { settings, setUpdate } = setup({ ...available, deferredReason: "unsaved_drafts" }, "ja");
   expect(getText(settings)).toContain("未保存の下書きがあります");

@@ -15,7 +15,11 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCliUsageCommand, resolveWindowsCommand } from "@anyprojects/acp-adapters";
-import { type EngineId, isUnsafeWindowsPath } from "@anyprojects/contracts";
+import {
+  type EngineBinaryStatus,
+  type EngineId,
+  isUnsafeWindowsPath,
+} from "@anyprojects/contracts";
 import { ensurePrivateDir } from "../security/private-dir.js";
 
 export type NativeEngine = "claude" | "codex";
@@ -91,6 +95,21 @@ export function semver(text: string) {
     throw new Error("Invalid CLI version");
   return parts;
 }
+export type HostEngine = "antigravity" | "grok";
+export type BinaryInspection = Pick<
+  EngineBinaryStatus,
+  "version" | "source" | "selfUpdateSupported" | "selfUpdateBlockedReason"
+>;
+
+export function parseEngineCliVersion(engine: EngineId, rawOutput: string): string {
+  if (engine === "claude" || engine === "codex") return semver(rawOutput);
+  const pattern =
+    engine === "antigravity"
+      ? /^(?:agy )?(\d+\.\d+\.\d+)$/
+      : /^grok (\d+\.\d+\.\d+)(?: \([^()\r\n]+\))?(?: \[unified\])?$/;
+  return semver(pattern.exec(rawOutput.trim())?.[1] ?? "");
+}
+
 export function compare(a: string, b: string) {
   const left = a.split(".").map(Number),
     right = b.split(".").map(Number);
@@ -231,7 +250,22 @@ async function nativeHeader(path: string) {
   }
 }
 
+function writableByUser(file: string, env: NodeJS.ProcessEnv) {
+  const info = statSync(file);
+  if (windows) {
+    for (const key of ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"]) {
+      const root = env[key] ?? process.env[key];
+      if (root && (inside(file, root) || inside(realpathSync(file), comparisonPath(root))))
+        return false;
+    }
+  } else if (info.uid !== process.getuid?.()) return false;
+  accessSync(file, constants.W_OK);
+  return true;
+}
+
 export interface BinaryLease {
+  invocationPath?: string;
+  version?: string;
   source: "explicit" | "bundled" | "managed" | "local_cli" | "unresolved";
   envOverrides: NodeJS.ProcessEnv;
   commandOverride?: string;
@@ -278,6 +312,7 @@ export class EngineBinaryResolver {
       missing?: Map<string, bigint | undefined>;
     }
   >();
+  private readonly rejectedHostGeneration = new Map<HostEngine, string>();
   private readonly refs = new Map<string, number>();
   private readonly versions = new Map<
     string,
@@ -536,9 +571,11 @@ export class EngineBinaryResolver {
               !cmd.args.length ||
               resolveWindowsCommand(name, { PATH: dir })?.args[0] === cmd.args[0]),
         );
+        if (this.rejectedHostGeneration.get(engine) === cli.key) continue;
         return {
           ...empty,
           source: "local_cli",
+          invocationPath: cmd.args[0] ?? cmd.command,
           executablePath: cli.target,
           commandOverride: cmd.args.length ? cmd.command : cli.path,
           commandArgs: cmd.args.length ? [cli.target] : [],
@@ -554,6 +591,81 @@ export class EngineBinaryResolver {
       }
     }
     return { ...empty, source: "unresolved", generationKey: "unresolved" };
+  }
+  rejectHostGeneration(engine: HostEngine, lease: BinaryLease) {
+    this.rejectedHostGeneration.set(engine, lease.generationKey);
+    this.invalidateHostCache(engine);
+  }
+  invalidateHostCache(engine?: HostEngine) {
+    if (engine) this.installed.delete(engine);
+    else this.installed.clear();
+    for (const key of this.versions.keys()) {
+      if (key.startsWith(engine ? `host:${engine}:` : "host:")) this.versions.delete(key);
+    }
+  }
+  hostWritable(lease: BinaryLease): boolean {
+    const target = lease.executablePath;
+    const invocation = lease.invocationPath ?? lease.commandOverride ?? target;
+    if (!target || !invocation || lease.commandArgs?.length) return false;
+    try {
+      lease.assertCurrent?.();
+      const paths = new Set([dirname(invocation), dirname(target), target]);
+      if (!lstatSync(invocation).isSymbolicLink()) paths.add(invocation);
+      return [...paths].every((file) => writableByUser(file, this.env));
+    } catch {
+      return false;
+    }
+  }
+  async probeLeaseVersion(engine: EngineId, lease: BinaryLease, cwd: string) {
+    const path = lease.executablePath;
+    if (!path) throw new Error("Missing CLI");
+    const key = `${lease.source === "explicit" ? "explicit" : "host"}:${engine}:${lease.generationKey}`;
+    lease.assertCurrent?.();
+    let cached = this.versions.get(key);
+    if (!cached || cached.until <= Date.now()) {
+      for (const [k, v] of this.versions) if (v.until <= Date.now()) this.versions.delete(k);
+      cached = {
+        until: Date.now() + 30000,
+        value: this.probeVersion(path, cwd, engine).then((version) => ({
+          version,
+          hash: undefined,
+        })),
+      };
+      this.versions.set(key, cached);
+    }
+    const { version } = await cached.value;
+    lease.assertCurrent?.();
+    return version;
+  }
+  async inspectBinaryStatus(engine: EngineId): Promise<BinaryInspection> {
+    const native = engine === "claude" || engine === "codex";
+    let reason: BinaryInspection["selfUpdateBlockedReason"] = native
+      ? this.automatic(engine)
+        ? null
+        : this.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] === "1"
+          ? "bundled_only"
+          : "explicit_override"
+      : "not_installed";
+    let lease: BinaryLease | undefined;
+    let version: string | null = null;
+    try {
+      lease = await this.resolveForSession(engine);
+      const path = lease.executablePath;
+      if (path && lease.source !== "unresolved") {
+        if (!native) reason = this.hostWritable(lease) ? null : "externally_managed";
+        version = lease.version ?? (await this.probeLeaseVersion(engine, lease, homedir()));
+      }
+    } catch {
+      // バージョン取得失敗でも導入元と更新可否を返す。
+    } finally {
+      lease?.release();
+    }
+    return {
+      version,
+      source: lease?.source ?? "unresolved",
+      selfUpdateSupported: reason === null,
+      selfUpdateBlockedReason: reason,
+    };
   }
   private async candidate(
     file: string | ReturnType<typeof localCommand>,
@@ -597,15 +709,16 @@ export class EngineBinaryResolver {
     return { key, path, source, version, ...(local ? { assertCurrent: local.assertCurrent } : {}) };
   }
   // 昇格前はキャッシュを経由せず、隔離した cwd で実行可否も検査する。
-  async probeVersion(path: string, cwd: string) {
-    if (this.options.probe) return semver(await this.options.probe(path, cwd));
+  async probeVersion(path: string, cwd: string, engine: EngineId = "claude") {
+    if (this.options.probe)
+      return parseEngineCliVersion(engine, await this.options.probe(path, cwd));
     const { stdout } = await execCliUsageCommand(path, ["--version"], {
       cwd,
       ...(windows ? { envOverrides: { NoDefaultCurrentDirectoryInExePath: "1" } } : {}),
       timeoutMs: 3000,
       maxBuffer: 4096,
     });
-    return semver(stdout);
+    return parseEngineCliVersion(engine, stdout);
   }
   // ネイティブの optional dependency がない場合も JS アダプターは利用できる。
   async baseline(engine: NativeEngine) {
@@ -684,6 +797,7 @@ export class EngineBinaryResolver {
           envOverrides: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {},
           executablePath: bundled.path,
           generationKey: bundled.key,
+          version: bundled.version,
           release() {},
         }
       : {
@@ -746,6 +860,7 @@ export class EngineBinaryResolver {
         envOverrides,
         executablePath: best.path,
         generationKey: best.key,
+        version: best.version,
         ...(best.assertCurrent ? { assertCurrent: best.assertCurrent } : {}),
         release: held ? release : () => {},
       };

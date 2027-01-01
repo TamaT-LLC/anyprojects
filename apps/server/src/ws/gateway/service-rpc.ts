@@ -83,6 +83,30 @@ export async function handleModelCatalog(
   }
 }
 
+export function handleEngineBinaryUpdate(
+  gateway: GatewayState,
+  client: ClientSubscriptionState,
+  { requestId, engine }: Extract<ClientFrame, { t: "requestEngineBinaryUpdate" }>,
+) {
+  const allowed =
+    client.subscribed &&
+    (client.authContext.mode === "local" || client.authContext.scope === "full");
+  const error = !allowed
+    ? "forbidden"
+    : gateway.safeMode.active
+      ? "safe_mode"
+      : !gateway.requestEngineBinaryUpdate
+        ? "unsupported"
+        : undefined;
+  if (!error) gateway.requestEngineBinaryUpdate?.call(gateway.owner, engine);
+  gateway.hooks.sendFrame(client.ws, {
+    t: "engineBinaryUpdateResult",
+    ...(requestId ? { requestId } : {}),
+    ok: !error,
+    ...(error ? { error } : {}),
+  });
+}
+
 export async function handleEngineUsage(
   gateway: GatewayState,
   client: ClientSubscriptionState,

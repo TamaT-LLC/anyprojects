@@ -147,6 +147,17 @@ it.each(["claude", "codex"] as const)(
     const first = await resolver.resolveForSession(engine);
     const second = await resolver.resolveForSession(engine);
     expect(first.source).toBe("managed");
+    expect(await resolver.inspectBinaryStatus(engine)).toMatchObject({
+      source: "managed",
+      selfUpdateSupported: true,
+    });
+    const restored = new AdapterBinaryUpdater(resolver);
+    await restored.loadVerifiedDates();
+    expect(restored.getStatusSnapshot()[engine].lastUpdatedAt).toEqual(expect.any(Number));
+    expect(restored.getStatusSnapshot()[engine].lastUpdatedAt).toBe(
+      updater.getStatusSnapshot()[engine].lastUpdatedAt,
+    );
+    await restored.shutdown();
     const path = first.executablePath ?? "";
     if (engine === "codex")
       expect(first.envOverrides.PATH?.split(delimiter)[0]).toBe(dirname(rgPath(path) ?? ""));
@@ -209,6 +220,167 @@ it("ACP initialize の応答を検証して子プロセスを閉じる", async (
     if (protocolVersion === 1) await result;
     else await expect(result).rejects.toThrow("Invalid ACP");
   }
+});
+it.each(["antigravity", "grok"] as const)(
+  "%s の更新はターン終了後に一度だけ実行し、前後で署名を検査する",
+  async (engine) => {
+    const path = join(
+      root,
+      (engine === "grok" ? "grok" : "agy") + (process.platform === "win32" ? ".exe" : ""),
+    );
+    writeFileSync(path, engine === "grok" ? "grok 2.0.21" : "1.6.7", { mode: 0o755 });
+    const r = new EngineBinaryResolver(root, {
+      env: {},
+      localDirs: [root],
+      probe: async (file) => readFileSync(file, "utf8"),
+    });
+    let busy = true;
+    const order: string[] = [];
+    const changed = vi.fn();
+    let staging = "";
+    const release = vi.fn();
+    const service = new AdapterBinaryUpdater(r, {
+      isEngineBusy: () => busy,
+      prepareEngineForBinarySwap: async (id) => {
+        order.push(`close-${id}`);
+      },
+      tryBeginBinarySwap: () => release,
+      verify: async (id, file) => {
+        expect(file).toBe(path);
+        order.push(`verify-${id}`);
+      },
+      execSelfUpdate: async (id, file, cwd, env, signal) => {
+        expect(file).toBe(path);
+        expect(env["CI"]).toBe("1");
+        expect(signal.aborted).toBe(false);
+        staging = cwd;
+        expect(existsSync(cwd)).toBe(true);
+        order.push(`update-${id}`);
+        writeFileSync(file, id === "grok" ? "grok 2.0.22" : "1.6.8");
+      },
+      onBinaryUpdated: changed,
+    });
+    try {
+      await service.checkForUpdates({ engine });
+      expect(service.getStatusSnapshot()[engine]).toMatchObject({
+        pendingIdle: true,
+        updating: false,
+      });
+      expect(order).toEqual([]);
+      busy = false;
+      service.notifyEngineIdle(engine);
+      service.notifyEngineIdle(engine);
+      expect(service.getStatusSnapshot()[engine].updating).toBe(true);
+      await vi.waitFor(() => expect(service.getStatusSnapshot()[engine].updating).toBe(false));
+      expect(order).toEqual([
+        `verify-${engine}`,
+        `close-${engine}`,
+        `update-${engine}`,
+        `verify-${engine}`,
+      ]);
+      expect(release).toHaveBeenCalledOnce();
+      expect(existsSync(staging)).toBe(false);
+      expect(changed).toHaveBeenCalledWith(engine);
+      expect(service.getStatusSnapshot()[engine]).toMatchObject({
+        pendingIdle: false,
+        lastCheckedAt: expect.any(Number),
+        lastUpdatedAt: expect.any(Number),
+        updateError: null,
+      });
+      expect((await r.inspectBinaryStatus(engine)).version).toBe(
+        engine === "grok" ? "2.0.22" : "1.6.8",
+      );
+      await service.checkForUpdates({ engine });
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      await service.shutdown();
+    }
+  },
+);
+it.each(["before", "after", "exec"])("ホスト更新失敗時に秘密を出さない (%s)", async (phase) => {
+  const path = join(root, process.platform === "win32" ? "agy.exe" : "agy");
+  writeFileSync(path, "1.6.7", { mode: 0o755 });
+  const r = new EngineBinaryResolver(root, {
+    env: {},
+    localDirs: [root],
+    probe: async () => "1.6.7",
+  });
+  const changed = vi.fn();
+  const fail = () => {
+    throw new Error(`${path} token=secret`);
+  };
+  const execSelfUpdate = vi.fn(async () => {
+    if (phase === "exec") fail();
+    writeFileSync(path, "unverified");
+  });
+  const service = new AdapterBinaryUpdater(r, {
+    verify: async () => {
+      if (phase === "before" || (phase === "after" && execSelfUpdate.mock.calls.length)) fail();
+    },
+    execSelfUpdate,
+    onBinaryUpdated: changed,
+  });
+  await service.checkForUpdates({ engine: "antigravity" });
+  expect(execSelfUpdate).toHaveBeenCalledTimes(phase === "before" ? 0 : 1);
+  expect(service.getStatusSnapshot().antigravity).toMatchObject({
+    updateError: "update_failed",
+    updating: false,
+    lastUpdatedAt: null,
+  });
+  if (phase === "after") expect(r.host("antigravity").source).toBe("unresolved");
+  expect(changed).not.toHaveBeenCalled();
+  await service.shutdown();
+});
+it.each([
+  ["grok", "5Y6N3AJ54S"],
+  ["antigravity", "EQHXZ8M8AV"],
+] as const)("%s の署名に正しい Team と runtime を要求する", (engine, team) => {
+  const details = `TeamIdentifier=${team}\nTimestamp=now\nflags=0x10000(runtime)`;
+  checkSignature(engine, details);
+  expect(developerRequirement(engine)).toContain(team);
+  expect(() => checkSignature(engine, details.replace(team, "wrong"))).toThrow();
+  expect(() => checkSignature(engine, details.replace("runtime", "other"))).toThrow();
+});
+it("自動更新の停止設定は手動確認を妨げず、未導入なら実行しない", async () => {
+  for (const flag of [
+    "ANYPROJECTS_BUNDLED_ADAPTERS_ONLY",
+    "ANYPROJECTS_DISABLE_PROVIDER_AUTO_UPDATE",
+  ]) {
+    resolver.env[flag] = "1";
+    const execSelfUpdate = vi.fn(async () => {});
+    const service = new AdapterBinaryUpdater(resolver, { execSelfUpdate });
+    service.triggerIfStale(0);
+    expect(service.getStatusSnapshot().claude.updating).toBe(false);
+    await service.checkForUpdates({ engine: "grok" });
+    expect(service.getStatusSnapshot().grok).toMatchObject({
+      lastCheckedAt: expect.any(Number),
+      updateError: null,
+      pendingIdle: false,
+    });
+    expect(execSelfUpdate).not.toHaveBeenCalled();
+    await service.shutdown();
+    delete resolver.env[flag];
+  }
+});
+it("アイドルセッション解放中に新たなターンが始まれば再度延期する", async () => {
+  writeFileSync(join(root, process.platform === "win32" ? "agy.exe" : "agy"), "1.6.7", {
+    mode: 0o755,
+  });
+  const r = new EngineBinaryResolver(root, { localDirs: [root], probe: async () => "1.6.7" });
+  let busy = false;
+  const execSelfUpdate = vi.fn(async () => {});
+  const service = new AdapterBinaryUpdater(r, {
+    execSelfUpdate,
+    verify: async () => {},
+    isEngineBusy: () => busy,
+    prepareEngineForBinarySwap: async () => {
+      busy = true;
+    },
+  });
+  await service.checkForUpdates({ engine: "antigravity" });
+  expect(service.getStatusSnapshot().antigravity.pendingIdle).toBe(true);
+  expect(execSelfUpdate).not.toHaveBeenCalled();
+  await service.shutdown();
 });
 it("停止で実行中の取得を中断し、重複チェックを抑止する", async () => {
   const request = vi.fn<typeof fetch>(

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -13,11 +14,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import type { EngineBinaryStatus, ServerFrame } from "@anyprojects/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import {
   atomicJson,
   EngineBinaryResolver,
   packageBinary,
+  parseEngineCliVersion,
   type ResolverOptions,
   sha256,
 } from "../src/runtime/engine-binary-resolver.js";
@@ -52,6 +56,150 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+it.each([
+  ["claude", "2.1.358 (Claude Code)", "2.1.358"],
+  ["codex", "codex-cli 0.180.0", "0.180.0"],
+  ["antigravity", "agy 1.6.7", "1.6.7"],
+  ["antigravity", "1.6.7", "1.6.7"],
+  ["grok", "grok 2.0.21 (87734434fd21, public 1.0.112) [unified]", "2.0.21"],
+] as const)("%s の CLI 版を抽出し、不正な出力を拒否する", (engine, output, version) => {
+  expect(parseEngineCliVersion(engine, output)).toBe(version);
+  expect(() => parseEngineCliVersion(engine, `${output}\nother`)).toThrow();
+  expect(() => parseEngineCliVersion(engine, output.replace(version, "01.2.3"))).toThrow();
+});
+it("同梱限定・明示指定・未導入を区別する", async () => {
+  const r = new EngineBinaryResolver(dir, options());
+  expect(await r.inspectBinaryStatus("grok")).toMatchObject({
+    source: "unresolved",
+    version: null,
+    selfUpdateSupported: false,
+    selfUpdateBlockedReason: "not_installed",
+  });
+  r.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] = "1";
+  expect(await r.inspectBinaryStatus("claude")).toEqual({
+    source: "bundled",
+    version: "2.1.328",
+    selfUpdateSupported: false,
+    selfUpdateBlockedReason: "bundled_only",
+  });
+  delete r.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"];
+  r.env["CLAUDE_CODE_EXECUTABLE"] = base;
+  expect(await r.inspectBinaryStatus("claude")).toMatchObject({
+    source: "explicit",
+    version: "2.1.328",
+    selfUpdateBlockedReason: "explicit_override",
+  });
+});
+it("ホストの世代別に版取得を共有し、明示破棄後は再検査する", async () => {
+  native("agy", "1.6.7");
+  const probe = vi.fn(options().probe);
+  const r = new EngineBinaryResolver(dir, { ...options(), probe });
+  const read = () => r.inspectBinaryStatus("antigravity");
+  const [status] = await Promise.all([read(), read()]);
+  expect(status).toEqual({
+    source: "local_cli",
+    version: "1.6.7",
+    selfUpdateSupported: true,
+    selfUpdateBlockedReason: null,
+  });
+  expect(probe).toHaveBeenCalledTimes(1);
+  r.invalidateHostCache("antigravity");
+  await read();
+  expect(probe).toHaveBeenCalledTimes(2);
+});
+it.skipIf(windows || process.getuid?.() === 0)(
+  "リンク元・実体の親と実体の書き込み不可を外部管理として扱う",
+  async () => {
+    const target = native("agent", "grok 2.0.21");
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { mode: 0o700 });
+    symlinkSync(target, join(bin, "grok"));
+    const r = new EngineBinaryResolver(dir, { ...options(), localDirs: [bin] });
+    expect((await r.inspectBinaryStatus("grok")).selfUpdateSupported).toBe(true);
+    for (const path of [target, dir, bin]) {
+      chmodSync(path, 0o555);
+      try {
+        expect(await r.inspectBinaryStatus("grok")).toMatchObject({
+          version: "2.0.21",
+          selfUpdateSupported: false,
+          selfUpdateBlockedReason: "externally_managed",
+        });
+      } finally {
+        chmodSync(path, 0o700);
+      }
+    }
+  },
+);
+it("手動更新の開始と完了を利用量イベントと応答に反映する", async () => {
+  native("agy", "1.6.7");
+  const execSelfUpdate = vi.fn(async () => {});
+  const server = await startAnyProjectsServer({
+    port: 0,
+    dataDir: join(dir, "data"),
+    scanThreadMarkersOnStartup: false,
+    enableEvergreenAdapters: true,
+    evergreenAdapters: {
+      ...options(),
+      env: { ANYPROJECTS_DISABLE_PROVIDER_AUTO_UPDATE: "1" },
+      verify: async () => {},
+      execSelfUpdate,
+    },
+  });
+  const ws = new WebSocket(server.wsUrl);
+  const events: EngineBinaryStatus[] = [];
+  const frames: ServerFrame[] = [];
+  ws.on("message", (raw) => {
+    const frame: ServerFrame = JSON.parse(raw.toString());
+    frames.push(frame);
+    if (
+      frame.t === "system" &&
+      frame.event.type === "EngineUsageUpdated" &&
+      frame.event.usage.binaries
+    )
+      events.push(frame.event.usage.binaries.antigravity);
+  });
+  try {
+    await once(ws, "open");
+    ws.send(JSON.stringify({ t: "subscribe", projectId: "", liveThreads: [] }));
+    await vi.waitFor(() =>
+      expect(
+        frames.some(
+          (f) =>
+            f.t === "snapshot" && f.state.engineUsage?.binaries?.antigravity.version === "1.6.7",
+        ) || events.some((e) => e.version === "1.6.7"),
+      ).toBe(true),
+    );
+    expect(frames.find((f) => f.t === "snapshot")).toMatchObject({
+      state: { engineUsage: { binaries: { claude: {}, codex: {}, antigravity: {}, grok: {} } } },
+    });
+    ws.send(JSON.stringify({ t: "requestEngineBinaryUpdate", engine: "antigravity" }));
+    await vi.waitFor(() =>
+      expect(events.at(-1)).toMatchObject({
+        updating: false,
+        updateError: null,
+        lastCheckedAt: expect.any(Number),
+      }),
+    );
+    expect(events.some((e) => e.updating)).toBe(true);
+    expect(execSelfUpdate).toHaveBeenCalledOnce();
+    ws.send(JSON.stringify({ t: "requestEngineUsage", requestId: "read" }));
+    await vi.waitFor(() =>
+      expect(frames.find((f) => f.t === "engineUsage")).toMatchObject({
+        usage: {
+          binaries: {
+            antigravity: { version: "1.6.7", updating: false },
+            grok: { source: "unresolved" },
+            claude: { source: "bundled" },
+            codex: { source: "bundled" },
+          },
+        },
+      }),
+    );
+  } finally {
+    ws.close();
+    await server.shutdown();
+  }
 });
 it.each(["探索", "stat", "版取得"])(
   "同梱版の%sに失敗しても既知の範囲内でローカル版を選択する",

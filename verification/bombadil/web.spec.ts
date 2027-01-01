@@ -36,6 +36,7 @@ type PageSnapshot = {
   readonly filedChatMatches: boolean;
   readonly firstChatStep: ReturnType<typeof firstChatStep>;
   readonly chatRowsUnique: boolean;
+  readonly providerUpdatesValid: boolean;
   readonly libraryActionsValid: boolean;
   readonly accessiblePanels: boolean;
   readonly canCloseDetails: boolean;
@@ -187,6 +188,32 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     new Set(chatIds).size === chatIds.length &&
     !doc.querySelector('section:is([aria-label="Workers"],[aria-label="Worker"]) [data-chat-item]');
 
+  const providerUpdatesValid = Array.from(
+    doc.querySelectorAll('[data-provider-updates="true"]'),
+  ).every((section) => {
+    const allowed = section.getAttribute("data-can-update") === "true";
+    const all = section.querySelector<HTMLButtonElement>("button[data-update-all-providers]");
+    const busy = !!section.querySelector('[data-provider-card][data-updating="true"]');
+    return (
+      !!all &&
+      all.disabled === (!allowed || !isConnected || busy) &&
+      ["claude", "codex", "antigravity", "grok"].every((engine) => {
+        const card = section.querySelector(`[data-provider-card="${engine}"]`);
+        const version = card?.querySelector(`[data-provider-version="${engine}"]`)?.textContent;
+        const button = card?.querySelector<HTMLButtonElement>(
+          `button[data-update-provider="${engine}"]`,
+        );
+        return (
+          !!version &&
+          /^v\d+\.\d+\.\d+$/.test(version) &&
+          (allowed
+            ? !!button &&
+              button.disabled === (!isConnected || card?.getAttribute("data-updating") === "true")
+            : !button)
+        );
+      })
+    );
+  });
   const libraryActionsValid =
     !doc.querySelector('section:is([aria-label="Workers"],[aria-label="Worker"]) .ap-chat-menu') &&
     Array.from(doc.querySelectorAll("dialog[open]")).every((dialog) => {
@@ -786,6 +813,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
       filedChatMatches,
     }),
     chatRowsUnique,
+    providerUpdatesValid,
     libraryActionsValid,
     accessiblePanels,
     canCloseDetails,
@@ -2110,6 +2138,7 @@ export const streamingTurnConverges = always(
 export const chatsAreUniqueAndSeparateFromWorkers = always(
   () => pageSnapshot.current.chatRowsUnique,
 );
+export const providerUpdateControlsValid = always(() => pageSnapshot.current.providerUpdatesValid);
 export const libraryActionsAreSafe = always(() => pageSnapshot.current.libraryActionsValid);
 export const exercisesUnfiledChat = eventually(
   () =>

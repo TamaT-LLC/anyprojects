@@ -160,6 +160,7 @@ export interface BtwLaunchMeta {
 }
 
 export interface SessionManagerOptions {
+  readonly onTurnSettled?: () => void;
   readonly antigravityMcp?: AntigravityMcpProfileService;
   readonly binaryResolver?: EngineBinaryResolver;
   readonly mainDb: MainDb;

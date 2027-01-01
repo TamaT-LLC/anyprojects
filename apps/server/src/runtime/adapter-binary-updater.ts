@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   chmod,
@@ -11,15 +11,18 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { AcpSessionClient } from "@anyprojects/acp-adapters";
+import { ALL_ENGINE_IDS, type EngineBinaryStatus, type EngineId } from "@anyprojects/contracts";
 import { extractAdapter } from "./adapter-archive.js";
 import {
   atomicJson,
   compare,
   compatible,
   type EngineBinaryResolver,
+  type HostEngine,
   type NativeEngine,
   type Pointer,
   packageBinary,
@@ -33,7 +36,12 @@ import { systemTool } from "./windows-tools.js";
 
 const run = promisify(execFile);
 const registry = "https://registry.npmjs.org";
-const teams = { claude: "Q6L2SF6YDW", codex: "2DC432GLL2" };
+const teams = {
+  claude: "Q6L2SF6YDW",
+  codex: "2DC432GLL2",
+  antigravity: "EQHXZ8M8AV",
+  grok: "5Y6N3AJ54S",
+};
 const interval = 6 * 60 * 60_000;
 
 function isMissingPathError(error: unknown) {
@@ -51,7 +59,7 @@ interface Metadata {
   };
 }
 
-export function checkSignature(engine: NativeEngine, details: string) {
+export function checkSignature(engine: EngineId, details: string) {
   if (
     !details.split("\n").includes(`TeamIdentifier=${teams[engine]}`) ||
     !/^Timestamp=.+$/m.test(details) ||
@@ -60,10 +68,10 @@ export function checkSignature(engine: NativeEngine, details: string) {
   )
     throw new Error("Untrusted Developer ID signature");
 }
-export function developerRequirement(engine: NativeEngine) {
+export function developerRequirement(engine: EngineId) {
   return `=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "${teams[engine]}"`;
 }
-async function verifySignature(engine: NativeEngine, path: string, signal: AbortSignal) {
+async function verifySignature(engine: EngineId, path: string, signal: AbortSignal) {
   const opts = { signal, timeout: 30000, windowsHide: true };
   if (process.platform === "darwin") {
     await run(
@@ -118,7 +126,55 @@ export async function smokeAdapter(
     await stop();
   }
 }
+type UpdateState = Pick<
+  EngineBinaryStatus,
+  "updating" | "pendingIdle" | "lastCheckedAt" | "lastUpdatedAt" | "updateError"
+>;
+function initialState(): UpdateState {
+  return {
+    updating: false,
+    pendingIdle: false,
+    lastCheckedAt: null,
+    lastUpdatedAt: null,
+    updateError: null,
+  };
+}
+async function runSelfUpdate(
+  _engine: HostEngine,
+  path: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(path, ["update"], {
+      cwd,
+      env,
+      signal,
+      timeout: 180_000,
+      windowsHide: true,
+      stdio: "ignore",
+      killSignal: "SIGKILL",
+    });
+    // 中断時も子の終了を待ってからエンジンの排他を解除する。
+    let failed = false;
+    child.on("error", () => {
+      failed = true;
+    });
+    child.once("close", (code) => {
+      if (!failed && code === 0) resolve();
+      else reject(new Error("Provider update failed"));
+    });
+  });
+}
+
 export interface UpdaterOptions {
+  isEngineBusy?: (engine: EngineId) => boolean;
+  prepareEngineForBinarySwap?: (engine: EngineId) => Promise<void>;
+  tryBeginBinarySwap?: (engine: EngineId) => (() => void) | undefined;
+  onStatusChanged?: () => void;
+  onBinaryUpdated?: (engine: EngineId) => void;
+  execSelfUpdate?: typeof runSelfUpdate;
   startupDelayMs?: number;
   request?: typeof fetch;
   verify?: typeof verifySignature;
@@ -129,12 +185,37 @@ export class AdapterBinaryUpdater {
   private timer?: NodeJS.Timeout;
   private last = -Infinity;
   private running: Promise<void> | undefined;
-  private readonly checks = new Map<NativeEngine, Promise<void>>();
+  private readonly checks = new Map<EngineId, Promise<void>>();
+  private readonly idleTimers = new Map<EngineId, NodeJS.Timeout>();
+  private status: Record<EngineId, UpdateState> = {
+    claude: initialState(),
+    codex: initialState(),
+    antigravity: initialState(),
+    grok: initialState(),
+  };
+  getStatusSnapshot(): Readonly<Record<EngineId, UpdateState>> {
+    return this.status;
+  }
+  private setStatus(engine: EngineId, patch: Partial<UpdateState>) {
+    this.status = { ...this.status, [engine]: { ...this.status[engine], ...patch } };
+    this.options.onStatusChanged?.();
+  }
+  async loadVerifiedDates() {
+    await Promise.all(
+      (["claude", "codex"] as const).map(async (engine) => {
+        const current = await this.resolver.current(engine);
+        if (!current || this.status[engine].lastUpdatedAt !== null) return;
+        const at = Date.parse(current.verifiedAt);
+        if (Number.isFinite(at)) this.setStatus(engine, { lastUpdatedAt: at });
+      }),
+    );
+  }
   constructor(
     private readonly resolver: EngineBinaryResolver,
     private readonly options: UpdaterOptions = {},
   ) {}
   start() {
+    void this.loadVerifiedDates();
     const tick = () => {
       this.triggerIfStale(30 * 60_000);
       this.timer = setTimeout(tick, interval).unref();
@@ -142,10 +223,17 @@ export class AdapterBinaryUpdater {
     this.timer = setTimeout(tick, this.options.startupDelayMs ?? 15000).unref();
   }
   triggerIfStale(age: number) {
-    if (this.controller.signal.aborted || this.running || Date.now() - this.last < age) return;
+    if (
+      this.resolver.env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] === "1" ||
+      this.resolver.env["ANYPROJECTS_DISABLE_PROVIDER_AUTO_UPDATE"] === "1" ||
+      this.controller.signal.aborted ||
+      this.running ||
+      Date.now() - this.last < age
+    )
+      return;
     this.last = Date.now();
     this.running = (async () => {
-      for (const engine of ["claude", "codex"] as const) {
+      for (const engine of ALL_ENGINE_IDS) {
         if (this.controller.signal.aborted) break;
         // 取得失敗時は現行スロットを維持し、次の周期で再確認する。
         await this.update(engine).catch(() => undefined);
@@ -157,6 +245,8 @@ export class AdapterBinaryUpdater {
   async shutdown() {
     clearTimeout(this.timer);
     this.controller.abort();
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
     await Promise.allSettled([this.running, ...this.checks.values()]);
   }
   private async *download(url: string, max: number, signal: AbortSignal) {
@@ -254,12 +344,107 @@ export class AdapterBinaryUpdater {
         throw new Error("Provenance subject mismatch");
     }
   }
-  update(engine: NativeEngine) {
+  async checkForUpdates({ engine }: { engine?: EngineId } = {}) {
+    await Promise.allSettled((engine ? [engine] : ALL_ENGINE_IDS).map((id) => this.update(id)));
+  }
+  notifyEngineIdle(engine: EngineId) {
+    if (!this.status[engine].pendingIdle || this.options.isEngineBusy?.(engine)) return;
+    void this.checkForUpdates({ engine });
+  }
+  private defer(engine: HostEngine) {
+    if (this.controller.signal.aborted) return;
+    this.setStatus(engine, { pendingIdle: true });
+    // 認証変更やターン終了通知との競合でも保留を取りこぼさない。
+    const retry = () => {
+      if (!this.status[engine].pendingIdle || this.controller.signal.aborted) return;
+      if (this.options.isEngineBusy?.(engine))
+        this.idleTimers.set(engine, setTimeout(retry, 5000).unref());
+      else this.notifyEngineIdle(engine);
+    };
+    this.idleTimers.set(engine, setTimeout(retry, 5000).unref());
+  }
+  update(engine: EngineId): Promise<void> {
     const prior = this.checks.get(engine);
     if (prior) return prior;
-    const pending = this.install(engine).finally(() => this.checks.delete(engine));
+    if (this.controller.signal.aborted) return Promise.resolve();
+    clearTimeout(this.idleTimers.get(engine));
+    this.idleTimers.delete(engine);
+    const pending = Promise.resolve()
+      .then(async () => {
+        if (engine === "antigravity" || engine === "grok") await this.updateHost(engine);
+        else await this.install(engine);
+      })
+      .catch((error: unknown) => {
+        this.setStatus(engine, { updateError: "update_failed" });
+        throw error;
+      })
+      .finally(() => {
+        this.checks.delete(engine);
+        this.setStatus(engine, {
+          updating: false,
+          ...(this.status[engine].pendingIdle ? {} : { lastCheckedAt: Date.now() }),
+        });
+      });
     this.checks.set(engine, pending);
+    this.setStatus(engine, { updating: true, pendingIdle: false, updateError: null });
     return pending;
+  }
+  private updated(engine: EngineId, lastUpdatedAt = Date.now()) {
+    this.setStatus(engine, { lastUpdatedAt });
+    this.options.onBinaryUpdated?.(engine);
+  }
+  private async updateHost(engine: HostEngine) {
+    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(180_000)]);
+    const verify = this.options.verify ?? verifySignature;
+    signal.throwIfAborted();
+    const before = this.resolver.host(engine);
+    const status = await this.resolver.inspectBinaryStatus(engine);
+    if (!status.selfUpdateSupported || !before.executablePath) return;
+    if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+    if (!status.version) throw new Error("Missing CLI version");
+    before.assertCurrent?.();
+    await verify(engine, before.executablePath, signal);
+    const cwd = await mkdtemp(join(tmpdir(), "anyprojects-provider-"));
+    let release: (() => void) | undefined;
+    try {
+      if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+      await this.options.prepareEngineForBinarySwap?.(engine);
+      if (this.options.isEngineBusy?.(engine)) return this.defer(engine);
+      release = this.options.tryBeginBinarySwap?.(engine);
+      if (this.options.tryBeginBinarySwap && !release) return this.defer(engine);
+      signal.throwIfAborted();
+      if (
+        !this.resolver.hostWritable(before) ||
+        this.resolver.host(engine).generationKey !== before.generationKey
+      )
+        throw new Error("Stale CLI");
+      try {
+        await (this.options.execSelfUpdate ?? runSelfUpdate)(
+          engine,
+          before.invocationPath ?? before.executablePath,
+          cwd,
+          { ...this.resolver.env, ...before.envOverrides, CI: "1" },
+          signal,
+        );
+      } finally {
+        this.resolver.invalidateHostCache(engine);
+      }
+      const after = this.resolver.host(engine);
+      if (!after.executablePath) throw new Error("Missing updated CLI");
+      try {
+        await verify(engine, after.executablePath, signal);
+      } catch (error) {
+        // 失敗後の利用量通知や新規ターンが未検証の新世代を起動しないようにする。
+        if (after.generationKey !== before.generationKey)
+          this.resolver.rejectHostGeneration(engine, after);
+        throw error;
+      }
+      const version = await this.resolver.probeLeaseVersion(engine, after, cwd);
+      if (version !== status.version) this.updated(engine);
+    } finally {
+      release?.();
+      await rm(cwd, { recursive: true, force: true });
+    }
   }
   private async install(engine: NativeEngine) {
     if (!this.resolver.automatic(engine)) return;
@@ -338,6 +523,7 @@ export class AdapterBinaryUpdater {
       signal.throwIfAborted();
       await atomicJson(join(dir, "current.json"), pointer);
       moved = false;
+      this.updated(engine, Date.parse(pointer.verifiedAt));
       await this.gc(engine, dir);
     } finally {
       if (moved) await rm(slot, { recursive: true, force: true });

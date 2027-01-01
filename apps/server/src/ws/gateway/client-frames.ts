@@ -32,6 +32,7 @@ import {
 import {
   handleCommandCatalog,
   handleEngineAuth,
+  handleEngineBinaryUpdate,
   handleEngineUsage,
   handleModelCatalog,
   handlePrivileged,
@@ -125,6 +126,8 @@ export function handleClientRawMessage(
         ok: false,
         failure: "forbidden",
       });
+    } else if (parsed.t === "requestEngineBinaryUpdate") {
+      handleEngineBinaryUpdate(gateway, client, parsed);
     } else if (parsed.t === "engineAuth.request") {
       gateway.hooks.sendFrame(client.ws, {
         t: "engineAuth.result",
@@ -237,6 +240,9 @@ export function handleClientRawMessage(
     case "requestCommandCatalog":
       void handleCommandCatalog(gateway, client, parsed);
       break;
+    case "requestEngineBinaryUpdate":
+      handleEngineBinaryUpdate(gateway, client, parsed);
+      return;
     case "requestEngineUsage":
       void handleEngineUsage(gateway, client, parsed);
       break;

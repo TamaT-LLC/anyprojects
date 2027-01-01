@@ -18,6 +18,7 @@ import {
   ALL_ENGINE_IDS,
   CHAT_SCOPE,
   CONTROL_SOCKET_FILE_NAME,
+  type EngineBinaryStatus,
   type EngineId,
   type EngineUsageSnapshot,
   isHidden,
@@ -411,12 +412,8 @@ export async function startAnyProjectsServer(
     !test || options.evergreenAdapters
       ? new EngineBinaryResolver(canonicalDataDir, { env, ...options.evergreenAdapters })
       : undefined;
-  const adapterUpdater =
-    binaryResolver &&
-    env["ANYPROJECTS_BUNDLED_ADAPTERS_ONLY"] !== "1" &&
-    (options.enableEvergreenAdapters ?? !test)
-      ? new AdapterBinaryUpdater(binaryResolver, options.evergreenAdapters)
-      : undefined;
+  let adapterUpdater: AdapterBinaryUpdater | undefined;
+  let stopBinaryRefresh = false;
   const resolverOptions = binaryResolver ? { binaryResolver } : {};
   await resolveSandboxBackend(options.osSandboxAvailableOverride);
   const controlSecret = await loadOrCreateControlSecret(canonicalDataDir);
@@ -667,8 +664,43 @@ export async function startAnyProjectsServer(
             }
           : undefined;
         if (probeContext) await ensurePrivateDir(probeContext.cwd);
+        let binaries: EngineUsageSnapshot["binaries"];
+        let refreshPending = false;
+        let refreshing = false;
+        const refreshBinaries = async () => {
+          if (stopBinaryRefresh || !binaryResolver || !adapterUpdater) return;
+          if (refreshing) {
+            refreshPending = true;
+            return;
+          }
+          refreshing = true;
+          try {
+            do {
+              refreshPending = false;
+              const next = {} as Record<EngineId, EngineBinaryStatus>;
+              const updater = adapterUpdater;
+              await Promise.all(
+                ALL_ENGINE_IDS.map(async (engine) => {
+                  const info =
+                    binaries?.[engine] && updater.getStatusSnapshot()[engine].updating
+                      ? binaries[engine]
+                      : await binaryResolver.inspectBinaryStatus(engine);
+                  next[engine] = { ...info, ...updater.getStatusSnapshot()[engine] };
+                }),
+              );
+              if (stopBinaryRefresh) return;
+              if (!refreshPending) {
+                binaries = next;
+                broadcastUsage(engineUsageService.getSnapshot());
+              }
+            } while (refreshPending);
+          } finally {
+            refreshing = false;
+          }
+        };
         const authSnapshot = (usage: EngineUsageSnapshot): EngineUsageSnapshot => ({
           ...engineAuth.snapshot(usage),
+          ...(binaries ? { binaries } : {}),
           ...(engineLogin
             ? {
                 authActions: {
@@ -678,12 +710,16 @@ export async function startAnyProjectsServer(
               }
             : {}),
         });
-        const publishUsage = (usage: EngineUsageSnapshot) => {
+        const broadcastUsage = (usage: EngineUsageSnapshot) => {
           wsGatewayRef?.broadcastSystemEvent({
             type: "EngineUsageUpdated",
             usage: authSnapshot(usage),
             at: Date.now(),
           });
+        };
+        const publishUsage = (usage: EngineUsageSnapshot) => {
+          broadcastUsage(usage);
+          void refreshBinaries();
         };
         const engineAuth: EngineAuthTracker = new EngineAuthTracker(
           binaryResolver?.env ?? env,
@@ -708,6 +744,46 @@ export async function startAnyProjectsServer(
             : {}),
           onUpdated: publishUsage,
         });
+        if (binaryResolver && (options.enableEvergreenAdapters ?? !test)) {
+          adapterUpdater = new AdapterBinaryUpdater(binaryResolver, {
+            ...options.evergreenAdapters,
+            isEngineBusy,
+            prepareEngineForBinarySwap: async (engine) =>
+              sessionManagerRef?.disposeIdleSessionsForEngine(engine),
+            tryBeginBinarySwap: (engine) => sessionManagerRef?.tryBeginBinarySwap(engine),
+            onStatusChanged: () => {
+              if (stopBinaryRefresh) return;
+              const status = adapterUpdater?.getStatusSnapshot();
+              if (status && binaries) {
+                const next = { ...binaries };
+                for (const engine of ALL_ENGINE_IDS)
+                  next[engine] = { ...next[engine], ...status[engine] };
+                binaries = next;
+                broadcastUsage(engineUsageService.getSnapshot());
+              }
+              void refreshBinaries();
+            },
+            onBinaryUpdated: (engine) => {
+              if (stopBinaryRefresh) return;
+              catalog.invalidate(engine);
+              engineAuth.refresh(engine, true);
+              void engineUsageService.refresh({ engine, force: true, allowSubprocessProbe: true });
+            },
+          });
+          // 初回の非同期プローブ中にも、同期の購読応答と進行通知には全社の状態を含める。
+          const initial = {} as Record<EngineId, EngineBinaryStatus>;
+          for (const engine of ALL_ENGINE_IDS) {
+            initial[engine] = {
+              version: null,
+              source: "unresolved",
+              selfUpdateSupported: false,
+              selfUpdateBlockedReason: null,
+              ...adapterUpdater.getStatusSnapshot()[engine],
+            };
+          }
+          binaries = initial;
+          void refreshBinaries();
+        }
         const accountFor = (engine: EngineId, projectId?: string) =>
           accounts.effectiveId(
             engine,
@@ -761,6 +837,13 @@ export async function startAnyProjectsServer(
           antigravityMcp,
           reviewGuides,
           dataDir,
+          ...(adapterUpdater
+            ? {
+                requestEngineBinaryUpdate: (engine?: EngineId) => {
+                  void adapterUpdater?.checkForUpdates(engine ? { engine } : {});
+                },
+              }
+            : {}),
           getEngineUsageSnapshot: () => authSnapshot(engineUsageService.getSnapshot()),
           refreshEngineUsage: async ({ force, engine, allowSubprocessProbe }) => {
             const usage = engineUsageService.refresh({
@@ -772,7 +855,7 @@ export async function startAnyProjectsServer(
             return authSnapshot(await usage);
           },
           getModelCatalog: async (engine, threadId, forceRefresh) => {
-            adapterUpdater?.triggerIfStale(30 * 60_000);
+            if (!safeMode.active) adapterUpdater?.triggerIfStale(30 * 60_000);
             const lease = await binaryResolver?.resolveForSession(engine);
             const generation = accounts.generation(engine);
             const resolveAccount = () =>
@@ -1175,6 +1258,10 @@ export async function startAnyProjectsServer(
           accounts,
           engineUsageService,
           engineAuth,
+          onTurnSettled: () => {
+            adapterUpdater?.notifyEngineIdle("antigravity");
+            adapterUpdater?.notifyEngineIdle("grok");
+          },
           canAcceptNewTurns: () => daemonLifecycle.canAcceptNewTurns(),
           ...(udsMcpServer !== null ? { udsMcpServer } : {}),
           ...(options.worktreesRoot !== undefined ? { worktreesRoot: options.worktreesRoot } : {}),
@@ -1552,6 +1639,7 @@ export async function startAnyProjectsServer(
         engineLogin?.shutdown(),
         privilegedCommands?.shutdown(mode === "crash"),
       ]);
+      stopBinaryRefresh = true;
       await adapterUpdater?.shutdown();
       await finalSubscriptionRunner.stop();
       finalReminderScheduler.close();
@@ -1587,8 +1675,10 @@ export async function startAnyProjectsServer(
 
     if (!stopPromise) {
       logLifecycle(dataDir, epoch, finalDaemonLifecycle.getStatus(), "daemon_started", "startup");
-      if (!recoveryReport.safeMode.active) finalSessionManager.sweepArchivedWorkerWorkspaces();
-      adapterUpdater?.start();
+      if (!recoveryReport.safeMode.active) {
+        finalSessionManager.sweepArchivedWorkerWorkspaces();
+        adapterUpdater?.start();
+      } else void adapterUpdater?.loadVerifiedDates();
     }
     const simulateCrashForTest = (): Promise<void> => {
       stopPromise ??= stop("crash");
@@ -1642,6 +1732,7 @@ export async function startAnyProjectsServer(
   } catch (err) {
     runtimeRefs.daemonLifecycle?.markShuttingDown();
     await runtimeRefs.daemonLifecycle?.interruptReviewGuides();
+    stopBinaryRefresh = true;
     await adapterUpdater?.shutdown();
     runtimeRefs.unwirePhase5?.();
     runtimeRefs.pushDispatcher?.close();

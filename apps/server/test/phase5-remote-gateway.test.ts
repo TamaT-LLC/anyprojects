@@ -177,7 +177,7 @@ interface Harness {
 const harnesses: Harness[] = [];
 const tempDirs: string[] = [];
 
-async function createHarness(): Promise<Harness> {
+async function createHarness(requestEngineBinaryUpdate?: () => void): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "ap-remote-gw-"));
   tempDirs.push(dir);
 
@@ -203,6 +203,7 @@ async function createHarness(): Promise<Harness> {
 
   const gateway = new WsGateway({
     epoch: "epoch-p5",
+    ...(requestEngineBinaryUpdate ? { requestEngineBinaryUpdate } : {}),
     mainDb,
     commandQueue,
     port: 0,
@@ -320,6 +321,39 @@ afterEach(async () => {
     }
   }
 });
+
+it.each(["local", "full", "supervisor"] as const)(
+  "プロバイダー更新は購読済みの local / full のみ許可する (%s)",
+  async (scope) => {
+    const update = vi.fn();
+    const h = await createHarness(update);
+    const client = await TestWsClient.connect(
+      scope === "local"
+        ? h.wsUrl
+        : `${h.baseWsUrl}?token=${h.pairing.issueToken({ deviceName: scope, scope }).token}`,
+    );
+    h.clients.push(client);
+    const request = async (requestId: string) => {
+      client.send({ t: "requestEngineBinaryUpdate", requestId, engine: "grok" });
+      return client.waitFor((f) => f.t === "engineBinaryUpdateResult" && f.requestId === requestId);
+    };
+    expect(await request("early")).toMatchObject({ ok: false, error: "forbidden" });
+    client.send({ t: "subscribe", projectId: "", liveThreads: [] });
+    await client.waitFor((f) => f.t === "snapshot");
+    h.gateway.setSafeMode({ active: true });
+    expect(await request("safe")).toMatchObject({
+      ok: false,
+      error: scope === "supervisor" ? "forbidden" : "safe_mode",
+    });
+    expect(update).not.toHaveBeenCalled();
+    h.gateway.setSafeMode({ active: false });
+    expect(await request("ready")).toMatchObject(
+      scope === "supervisor" ? { ok: false, error: "forbidden" } : { ok: true },
+    );
+    expect(update).toHaveBeenCalledTimes(scope === "supervisor" ? 0 : 1);
+    if (scope !== "supervisor") expect(update).toHaveBeenCalledWith("grok");
+  },
+);
 
 describe("クライアントとデーモンの世代差", () => {
   const future = {

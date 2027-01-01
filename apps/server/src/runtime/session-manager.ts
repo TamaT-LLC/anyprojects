@@ -838,6 +838,16 @@ export class SessionManager {
     await Promise.all(disposals);
   }
 
+  async disposeIdleSessionsForEngine(engine: EngineId): Promise<void> {
+    if (this.runtime.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
+    await recycleIdleSessions(this.runtime, engine);
+  }
+  tryBeginBinarySwap(engine: EngineId) {
+    // 権限待ちや保留中の通知で回収しなかったプロセスが残る間は延期する。
+    for (const handle of this.sessions.values()) if (handle.engine === engine) return;
+    return this.tryBeginAuthChange(engine);
+  }
+
   recycleIdleSessions(engine: EngineId): Promise<void> {
     return recycleIdleSessions(this.runtime, engine);
   }
