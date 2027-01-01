@@ -36,6 +36,12 @@ const LEAN_RELEASE_ASSETS = {
 
 const PRIMARY_TARGETS = [
   {
+    id: "group-isolation",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.groupIsolationAndDispatch_invariants",
+    view: "GroupIsolationAndDispatch.view.mjs",
+  },
+  {
     id: "space-safety",
     file: "SpaceSafetyInvariants.lean",
     theorem: "SpaceSafety.spaceSafety_invariants",
@@ -80,6 +86,31 @@ const PRIMARY_TARGETS = [
 ];
 
 const AUXILIARY_AUDIT_TARGETS = [
+  {
+    id: "aux-group-dispatch",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.untrusted_never_dispatches_across_projects",
+  },
+  {
+    id: "aux-group-supervisor",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.supervisor_cannot_mutate_or_dispatch_group",
+  },
+  {
+    id: "aux-group-titles",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.coordinator_redacts_untrusted_titles",
+  },
+  {
+    id: "aux-group-inheritance",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.inherited_permissions_never_exceed_group_or_grant_privilege",
+  },
+  {
+    id: "aux-group-workers",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.group_worker_budget_and_sibling_conflict_safety",
+  },
   {
     id: "aux-space-0",
     file: "SpaceSafetyInvariants.lean",
@@ -1015,7 +1046,7 @@ async function main() {
   const leanToolchain = await resolveLeanBinary(env);
 
   // Bound concurrent Lean 4 compiler invocations so CI runners with modest RAM (e.g. 16 GiB)
-  // do not OOM when auditing 6 primary + 23 auxiliary targets.
+  // do not OOM when auditing primary and auxiliary targets.
   const cpuCount =
     typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
   const envConcurrency = Number.parseInt(process.env.VERIFY_LEAN_CONCURRENCY ?? "", 10);

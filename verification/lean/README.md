@@ -135,6 +135,21 @@ SpaceSafety.spaceSafety_invariants combines six lemmas on URIs, bounds and human
 - `SpaceSafety.render_loop_zero_fps_when_hidden_or_idle`
 - `SpaceSafety.spaceSafety_invariants`
 
+### 8. [`GroupIsolationAndDispatch.lean`](./GroupIsolationAndDispatch.lean) ([`out/group-isolation/`](./out/group-isolation/report.md))
+
+The `GroupIsolation` namespace covers [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md) §1.4–1.6 with a primary theorem and five individual audits.
+
+| Theorem | Guarantee |
+| --- | --- |
+| `groupIsolationAndDispatch_invariants` | Conjunction of the five properties below |
+| `untrusted_never_dispatches_across_projects` | Reject dispatch if either the turn or the ledger is untrusted |
+| `supervisor_cannot_mutate_or_dispatch_group` | Reject creation, membership changes, settings, dispatch, closure and promotion and expose rows only for active parents and children |
+| `coordinator_redacts_untrusted_titles` | The Group Coordinator ledger exposes a title exactly when it is trusted and both the selected Group and its Project are active. External and unknown origins count as untrusted |
+| `inherited_permissions_never_exceed_group_or_grant_privilege` | Inheritance cannot widen permissions, share writes on unapproved folders or auto-approve privileged or untrusted operations |
+| `group_worker_budget_and_sibling_conflict_safety` | Bound total active and reserved Workers across arbitrary siblings and require a human decision for intersecting paths in the same repository |
+
+PR-0 assumes authenticated inputs, canonical repositories and paths, and serialized reservations covering every Project. Later implementation tests must check real authentication, text provenance and locking.
+
 ## Audit Architecture (`verify-lean.mjs`)
 
 1. **Serialize the first run.** Finish the first `statechart` target before starting the others so they cannot race on `mise install`. Run the remaining targets and the Lean environment audit in parallel.

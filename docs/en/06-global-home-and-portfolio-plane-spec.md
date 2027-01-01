@@ -43,6 +43,7 @@ Retain all six invariants in [AGENTS.md](../../AGENTS.md) and `INV-EVD`, `INV-DE
 
 * **`INV-PRI-001` — Zero-token aggregation and direct project access**
   Render Global Home solely from SQLite projections. Never start a higher-level LLM or require project LLM turns to report completion. Preserve direct `User <-> Project Coordinator` conversations and the existing responsibilities and boundaries of unfiled `@chats` (`CHAT_SCOPE = "@chats"`), including conversation folder editing and `MoveChat`.
+  The scope of `INV-PRI-001` is unchanged across NDA boundaries. `@global` always costs zero tokens. Only within one `RepoGroup` may a human invoke the optional Group Coordinator for a single forward hop. No Project wakes it. See [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) §1.4.
 * **`INV-PRI-002` — Bounded projections and server-side exclusions**
   WebSocket snapshots and deltas for `GLOBAL_SCOPE = "@global"` must never include conversation bodies, tool histories, instruction prompts, shared documents or stream chunks from any project. Exclude `messages`, `tool_calls`, `timeline`, `shared_context` bodies, `ExecutionPlanNode.prompt`, `Decision.evidence.planPatch.addNodes[].prompt`, `ArenaGroup.prompt`, `CronSubscriptionConfig.prompt`, `SubscriptionRecord.cursorStateJson` and `stream`. For decisions other than `context_proposal`, allow only bounded `evidence.summary` (at most 500 characters) and `options[].consequenceSummary` as decision text. The server must restrict portfolio and decision summaries to projects and threads with `library_status = 'active'`, plus active `chat` threads referenced by returned decisions. Exclude `archived` and `trashed` projects and threads from `projects`, `threads`, `threadSummaries` and `decisions`. For `supervisor` force `libraryItems` to `[]` in **every** `buildSerializedSnapshotFrame` and `threadSummaries` sidebar frame across `@global`, `@chats` and individual `projectId` subscriptions, including `Open in Project`. Never send closed or archived project names to supervisors. The sole exception for hidden library entries is the local or `full` Archive/Trash management drawer.
 * **`INV-PRI-003` — Risk tiers and project binding**
@@ -189,6 +190,8 @@ Use only the pure `@anyprojects/contracts` function `parseGlobalAliasDispatch(ra
 ### 3.3 Non-interrupting delivery at turn boundaries (`EnqueueProjectIntake`)
 
 Use `EnqueueProjectIntake` exclusively for confirmed dispatches. Never route them through `SendPrompt`.
+
+In v30, check the dispatch route before matching individual receipts. For Group dispatch, apply [08 §1.3](./08-group-and-project-lifecycle-spec.md) to the entire `dispatchId` before creating a Project or processing any recipient. Global Home keeps the per-recipient rules below. Reusing an ID across the two routes is a `DISPATCH_ID_CONFLICT`.
 
 ```mermaid
 sequenceDiagram
@@ -463,6 +466,8 @@ On `{ t: "subscribe", projectId: "@global", epoch?, lastSeq?, liveThreads: [] }`
 | **4-Layer Verification** | [verification/tla/](../../verification/tla/README.md), [verification/lean/](../../verification/lean/README.md), [verification/bombadil/web.spec.ts](../../verification/bombadil/web.spec.ts), [verification/feature-map/](../../verification/feature-map/README.md) | Add `GlobalIntakeDispatch.tla`, `GlobalPortfolioSafety.lean` and Bombadil checks for Global Home and both decision tiers. |
 
 ### 6.3 Why Phase 10B is deferred and when to reconsider a stateless span extraction router
+
+Stage 2 in [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) leaves Phase 10B deferred. Its Group Coordinator uses a human-selected Group and the same non-interrupting delivery contract. See §2 there for the v30 extension to the §4.1 intake schema.
 
 **Phase 10A deliberately excludes LLM-based destination inference.** Draft Phase 10B as a separate specification only if real usage shows persistent difficulty routing unaddressed natural-language input, especially mobile dictation, despite `@alias` and chips. The suggested threshold is `>= 20%` of Global Composer sends requiring manual splitting or destination reselection in environments with `>= 4` active projects. Any future proposal must meet all three conditions.
 
