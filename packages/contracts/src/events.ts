@@ -74,6 +74,29 @@ export interface DomainEventBase<TType extends string, TPayload> {
   readonly payload: TPayload;
 }
 
+type GroupEvents = {
+  RepoGroupCreated: {
+    group: import("./domain.js").RepoGroup;
+    repositories: readonly import("./domain.js").RepoGroupRepository[];
+  };
+  RepoGroupUpdated: GroupEvents["RepoGroupCreated"];
+  RepoGroupDispatchAccepted: { receipt: import("./domain.js").RepoGroupDispatchReceipt };
+  RepoGroupContextUpdated: {
+    doc: import("./domain.js").RepoGroupContextDoc;
+    entries: readonly import("./domain.js").RepoGroupContextEntry[];
+    curation?: {
+      sourceProjectId: string;
+      before: readonly import("./domain.js").SharedContextSection[];
+      after: readonly import("./domain.js").SharedContextSection[];
+    };
+  };
+  ProjectGroupAssigned: { project: Project; repositories: readonly ProjectRepository[] };
+  ProjectIntakeEnqueued: { intake: import("./domain.js").ProjectIntake };
+  ProjectClosed: { project: Project };
+};
+export type RepoGroupEvent = {
+  [K in keyof GroupEvents]: DomainEventBase<K, GroupEvents[K]>;
+}[keyof GroupEvents];
 export type ProjectCreatedEvent = DomainEventBase<
   "ProjectCreated",
   {
@@ -103,7 +126,7 @@ export type LibraryItemChangedEvent = DomainEventBase<
   "LibraryItemChanged",
   {
     readonly operation: LibraryAction["kind"];
-    readonly target: LibraryTarget;
+    readonly target: Exclude<LibraryTarget, { kind: "repo_group" }>;
     readonly library: LibraryState;
     readonly name: string;
   }
@@ -167,6 +190,8 @@ export type TurnRequestedEvent = DomainEventBase<
   "TurnRequested",
   {
     readonly turn: Turn;
+    /** 受理時に燃料を補充済みの配送。実行上の triggerKind は user。 */
+    readonly intakeDelivery?: true;
     readonly userMessage?: MessageItem;
     readonly surfaceSubmission?: Pick<
       import("./surface.js").SurfaceSubmission,
@@ -197,6 +222,8 @@ export type TurnStreamingEvent = DomainEventBase<
 export type TurnCompletedEvent = DomainEventBase<
   "TurnCompleted",
   TurnAttention & {
+    readonly checkpointPaths?: readonly string[];
+    readonly checkpointDiffUnreadable?: boolean;
     readonly turnId: string;
     readonly threadId: string;
     readonly endCheckpointRef: string | null;
@@ -999,6 +1026,7 @@ export type DomainEvent =
       { turnId: string; threadId: string; attention: TurnAttention }
     >
   | PrivilegedCommandEvent
+  | RepoGroupEvent
   | ProjectCreatedEvent
   | RepositoryChangedEvent
   | ProjectSettingsUpdatedEvent

@@ -162,6 +162,10 @@ export class SessionManager {
 
     if (options.udsMcpServer) this.setUdsMcpServer(options.udsMcpServer);
 
+    this.runtime.commandQueue.setCheckpointServices(
+      this.runtime.gitCheckpoint,
+      this.runtime.gitWorktree,
+    );
     this.unsubscribeQueue = this.runtime.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
     });
@@ -954,6 +958,11 @@ export class SessionManager {
     }
 
     for (const event of result.events) {
+      if (event.eventType === "RepoGroupUpdated") {
+        for (const project of Object.values(result.state.projects))
+          if (project.repoGroupId === event.payload.group.id)
+            void tryPromoteQueuedWorkers(this.runtime, project.id);
+      }
       if (event.eventType === "ProjectSettingsUpdated") {
         for (const threadId of this.sessions.keys()) {
           if (result.state.threads[threadId]?.projectId === event.projectId)
@@ -962,12 +971,13 @@ export class SessionManager {
       }
       if (
         event.eventType === "ChatMoved" ||
+        event.eventType === "ProjectGroupAssigned" ||
         (event.eventType === "LibraryItemChanged" && isHidden(event.payload))
       ) {
         const ids =
           event.eventType === "ChatMoved"
             ? [event.payload.threadId]
-            : event.payload.target.kind === "project"
+            : event.eventType === "ProjectGroupAssigned" || event.payload.target.kind === "project"
               ? this.runtime.commandQueue.getThreadIdsForProject(event.projectId)
               : event.payload.target.kind === "arena"
                 ? event.payload.operation === "delete"
@@ -1416,6 +1426,12 @@ export class SessionManager {
   }
 
   private tryPromoteQueuedWorkers(projectId: string): Promise<void> {
+    const state = this.runtime.commandQueue.getState();
+    const group = state.projects[projectId]?.repoGroupId;
+    if (group)
+      for (const p of Object.values(state.projects))
+        if (p.id !== projectId && p.repoGroupId === group && !isHidden(p))
+          void tryPromoteQueuedWorkers(this.runtime, p.id);
     return tryPromoteQueuedWorkers(this.runtime, projectId);
   }
 

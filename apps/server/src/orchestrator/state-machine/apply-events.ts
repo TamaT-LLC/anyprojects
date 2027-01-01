@@ -102,6 +102,7 @@ import {
   applyWorktreeRemoved,
 } from "./apply-events-work.js";
 import { EventDraft } from "./event-draft.js";
+import { retainedCheckpointRef, retainedCheckpointRefs } from "./state-index.js";
 import type { DecisionResult, OrchestratorState } from "./types.js";
 
 /**
@@ -116,8 +117,74 @@ export function applyEventsToState(
     return state;
   }
   const draft = new EventDraft(state);
+  let pruneCheckpoints = false;
+  let paths: Record<string, OrchestratorState["checkpointPathsByRef"][string]> | undefined;
   for (const event of events) {
     switch (event.eventType) {
+      case "RepoGroupCreated":
+      case "RepoGroupUpdated": {
+        const { group, repositories } = event.payload;
+        draft.repoGroups = { ...draft.repoGroups, [group.id]: group };
+        const next = { ...draft.repoGroupRepositories };
+        for (const r of Object.values(next))
+          if (r.repoGroupId === group.id && !repositories.some((x) => x.id === r.id)) {
+            delete next[r.id];
+            for (const p of Object.values(draft.repositories))
+              if (p.groupRepoId === r.id)
+                draft.mutRepositories()[p.id] = { ...p, groupRepoId: null };
+            for (const p of Object.values(draft.detachedRepositories))
+              if (p.groupRepoId === r.id)
+                draft.mutDetachedRepositories()[p.id] = { ...p, groupRepoId: null };
+          }
+        for (const r of repositories) next[r.id] = r;
+        draft.repoGroupRepositories = next;
+        draft.changed = true;
+        break;
+      }
+      case "RepoGroupDispatchAccepted": {
+        const { receipt } = event.payload;
+        draft.groupDispatchReceipts = {
+          ...draft.groupDispatchReceipts,
+          [receipt.dispatchId]: receipt,
+        };
+        draft.changed = true;
+        break;
+      }
+      case "RepoGroupContextUpdated": {
+        const { doc, entries } = event.payload;
+        draft.repoGroupContextDocs = {
+          ...draft.repoGroupContextDocs,
+          [`${doc.repoGroupId}:${doc.docName}`]: doc,
+        };
+        if (entries.length)
+          draft.repoGroupContextEntries = {
+            ...draft.repoGroupContextEntries,
+            ...Object.fromEntries(entries.map((e) => [e.id, e])),
+          };
+        draft.changed = true;
+        break;
+      }
+      case "ProjectIntakeEnqueued": {
+        const { bodyText, ...intake } = event.payload.intake;
+        const key = JSON.stringify([intake.projectId, intake.dispatchId]);
+        draft.projectIntakeReceipts = { ...draft.projectIntakeReceipts, [key]: intake };
+        draft.idx?.intakeKeysByProject.add(intake.projectId, key);
+        draft.changed = true;
+        break;
+      }
+      case "ProjectGroupAssigned": {
+        const { project, repositories } = event.payload;
+        draft.mutProjects()[project.id] = project;
+        for (const r of repositories) draft.mutRepositories()[r.id] = r;
+        for (const r of Object.values(draft.detachedRepositories))
+          if (r.projectId === project.id && r.groupRepoId)
+            draft.mutDetachedRepositories()[r.id] = { ...r, groupRepoId: null };
+        break;
+      }
+      case "ProjectClosed":
+        pruneCheckpoints = true;
+        draft.mutProjects()[event.projectId] = event.payload.project;
+        break;
       case "ProjectCreated":
         applyProjectCreated(draft, event);
         break;
@@ -128,6 +195,7 @@ export function applyEventsToState(
         applyRepositoryChange(draft, event);
         break;
       case "LibraryItemChanged":
+        pruneCheckpoints ||= event.payload.library.status !== "active";
         applyLibraryItemChanged(draft, event);
         break;
       case "ChatLeft":
@@ -163,11 +231,15 @@ export function applyEventsToState(
         applyThreadEngineSwitched(draft, event);
         break;
       case "ThreadStatusChanged":
+        pruneCheckpoints ||= event.payload.status === "archived";
         applyThreadStatusChanged(draft, event);
         break;
-      case "TurnRequested":
+      case "TurnRequested": {
+        const previous = draft.autonomousTurnsSinceUserByProject[event.projectId] ?? 0;
         applyTurnRequested(draft, event);
+        if (event.payload.intakeDelivery) draft.mutAutonomousTurns()[event.projectId] = previous;
         break;
+      }
       case "TurnDispatched":
         applyTurnDispatched(draft, event);
         break;
@@ -180,11 +252,29 @@ export function applyEventsToState(
         applyTurnAttention(draft, event);
         break;
       case "TurnCompleted":
+      case "TurnFailed": {
+        const { threadId, endCheckpointRef } = event.payload;
+        const previous = draft.threads[threadId]?.latestCheckpointRef;
+        if (endCheckpointRef && previous && (paths ?? state.checkpointPathsByRef)[previous])
+          pruneCheckpoints = true;
+        if (event.eventType === "TurnFailed") {
+          applyTurnFailed(draft, event);
+          break;
+        }
         applyTurnCompleted(draft, event);
+        if (
+          event.payload.checkpointPaths &&
+          endCheckpointRef &&
+          retainedCheckpointRef(draft, draft.threads[threadId]) === endCheckpointRef
+        ) {
+          paths ??= { ...state.checkpointPathsByRef };
+          paths[endCheckpointRef] = {
+            paths: event.payload.checkpointPaths,
+            ...(event.payload.checkpointDiffUnreadable ? { unreadable: true } : {}),
+          };
+        }
         break;
-      case "TurnFailed":
-        applyTurnFailed(draft, event);
-        break;
+      }
       case "TurnInterrupted":
         applyTurnInterrupted(draft, event);
         break;
@@ -194,9 +284,13 @@ export function applyEventsToState(
       case "MessageModelResolved":
         applyMessageModelResolved(draft, event);
         break;
-      case "MessageCompleted":
+      case "MessageCompleted": {
         applyMessageCompleted(draft, event);
+        const item = draft.messages[event.payload.messageId];
+        if (item?.role === "assistant" && draft.threads[item.threadId]?.role === "coordinator")
+          draft.idx?.assistantRepliesByTurn.add(item.turnId, item.id);
         break;
+      }
       case "MessageInterrupted":
         applyMessageInterrupted(draft, event);
         break;
@@ -298,6 +392,14 @@ export function applyEventsToState(
         break;
       case "InboxBatchDelivered":
         applyInboxBatchDelivered(draft, event);
+        if (event.payload.itemIds.some((id) => draft.inboxItems[id]?.kind === "user_message")) {
+          const ids = new Set(event.payload.itemIds);
+          const receipts = { ...draft.projectIntakeReceipts };
+          for (const [key, item] of Object.entries(receipts))
+            if (ids.has(item.id))
+              receipts[key] = { ...item, deliveredTurnId: event.payload.turnId };
+          draft.projectIntakeReceipts = receipts;
+        }
         break;
       case "InboxBatchRequeued":
         applyInboxBatchRequeued(draft, event);
@@ -359,6 +461,7 @@ export function applyEventsToState(
         applyRepositoryBaseAdvanced(draft, event);
         break;
       case "ManualCheckpointCaptured":
+        pruneCheckpoints = true;
         applyManualCheckpointCaptured(draft, event);
         break;
       case "VerificationQueued":
@@ -422,6 +525,18 @@ export function applyEventsToState(
       }
     }
   }
+  // バッチ完了時に全利用者を確認し、親と複数の子が共有する参照を途中で捨てない。
+  if (pruneCheckpoints) {
+    let active: Set<string> | undefined;
+    for (const ref in paths ?? state.checkpointPathsByRef) {
+      active ??= retainedCheckpointRefs(draft);
+      if (!active.has(ref)) {
+        paths ??= { ...state.checkpointPathsByRef };
+        delete paths[ref];
+      }
+    }
+  }
+  if (paths) draft.checkpointPathsByRef = paths;
   return draft.finish();
 }
 

@@ -45,6 +45,13 @@ import type {
  */
 export class EventDraft {
   changed = false;
+  checkpointPathsByRef: OrchestratorState["checkpointPathsByRef"];
+  repoGroups: OrchestratorState["repoGroups"];
+  repoGroupRepositories: OrchestratorState["repoGroupRepositories"];
+  repoGroupContextDocs: OrchestratorState["repoGroupContextDocs"];
+  repoGroupContextEntries: OrchestratorState["repoGroupContextEntries"];
+  groupDispatchReceipts: OrchestratorState["groupDispatchReceipts"];
+  projectIntakeReceipts: OrchestratorState["projectIntakeReceipts"];
   projects: OrchestratorState["projects"];
   private projectsCloned = false;
   repositories: OrchestratorState["repositories"];
@@ -126,6 +133,13 @@ export class EventDraft {
   readonly idx: IndexDraft | null;
   constructor(private readonly state: OrchestratorState) {
     this.projects = state.projects;
+    this.checkpointPathsByRef = state.checkpointPathsByRef;
+    this.repoGroups = state.repoGroups;
+    this.repoGroupRepositories = state.repoGroupRepositories;
+    this.repoGroupContextDocs = state.repoGroupContextDocs;
+    this.repoGroupContextEntries = state.repoGroupContextEntries;
+    this.groupDispatchReceipts = state.groupDispatchReceipts;
+    this.projectIntakeReceipts = state.projectIntakeReceipts;
     this.repositories = state.repositories;
     this.detachedRepositories = state.detachedRepositories;
     this.threads = state.threads;
@@ -663,6 +677,13 @@ export class EventDraft {
 
     const nextState: OrchestratorState = {
       projects: this.projects,
+      checkpointPathsByRef: this.checkpointPathsByRef,
+      repoGroups: this.repoGroups,
+      repoGroupRepositories: this.repoGroupRepositories,
+      repoGroupContextDocs: this.repoGroupContextDocs,
+      repoGroupContextEntries: this.repoGroupContextEntries,
+      groupDispatchReceipts: this.groupDispatchReceipts,
+      projectIntakeReceipts: this.projectIntakeReceipts,
       repositories: this.repositories,
       detachedRepositories: this.detachedRepositories,
       threads: this.threads,

@@ -273,7 +273,8 @@ export function readAutonomousStateMapWithCoords(
           turn?.threadId &&
           (activeCoordThreads.has(turn.threadId) || turn.threadId === triageThreadId)
         ) {
-          if (turn.triggerKind === "user") {
+          // 配送時は受理後の消費回数と停止状態を維持する。
+          if (turn.triggerKind === "user" && parsed["intakeDelivery"] !== true) {
             if (!pausedDecided) {
               paused = false;
               pausedDecided = true;

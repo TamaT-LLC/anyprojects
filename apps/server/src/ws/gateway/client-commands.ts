@@ -3,7 +3,7 @@ import { runWithConcurrency } from "../../git/checkpoint.js";
 import { assertSafeSegment, resolveProjectFolderOrRepository } from "../../git/worktree.js";
 import { OrchestratorError } from "../../orchestrator/state-machine.js";
 import { CommandQueueError, type ExecutedCommandResult } from "../../runtime/command-queue.js";
-import { hiddenThread, resolveActiveRemoteContext } from "./auth.js";
+import { fullDevice, hiddenThread, resolveActiveRemoteContext } from "./auth.js";
 import { getHandoffReceipt, handoffChat } from "./chat-handoff.js";
 import { updateClientSubscription } from "./client-index.js";
 import type { ClientSubscriptionState } from "./client-state.js";
@@ -79,9 +79,66 @@ export async function handleClientCommand(
       payload.userMessageId === undefined
     )
       payload = { ...payload, userMessageId: randomUUID() };
-    validateClientCommandPayloadFields(payload);
+
+    const groupTarget =
+      payload.type === "ManageLibraryItem" && payload.target?.kind === "repo_group";
+    const groupMutation =
+      groupTarget ||
+      [
+        "CreateRepoGroup",
+        "CreateRepoGroupFromProject",
+        "UpdateRepoGroup",
+        "AssignProjectRepoGroup",
+        "EnqueueProjectIntake",
+        "CloseProject",
+      ].includes(payload.type) ||
+      (payload.type === "CreateProject" && payload.repoGroupId !== undefined) ||
+      ("alsoUpdateGroupDefault" in payload && payload.alsoUpdateGroupDefault === true);
+    const authorizeGroup = () => {
+      const auth = client.authContext;
+      if (
+        groupMutation &&
+        auth.mode === "remote" &&
+        (auth.scope !== "full" || !fullDevice(gateway, auth.deviceId))
+      )
+        throw new CommandQueueError(
+          REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+          "グループ操作には full 権限が必要です",
+        );
+    };
+    if (groupMutation) authorizeGroup();
+    if (groupTarget && payload.type === "ManageLibraryItem") {
+      if (payload.target.kind !== "repo_group" || !payload.target.repoGroupId)
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid group target");
+      validateClientCommandPayloadFields({ ...payload, target: { kind: "project" } });
+    } else validateClientCommandPayloadFields(payload);
     if (
-      payload.type === "UpdateProjectSettings" &&
+      (payload.type === "CreateRepoGroup" || payload.type === "UpdateRepoGroup") &&
+      payload.repositories !== undefined
+    ) {
+      if (
+        !Array.isArray(payload.repositories) ||
+        payload.repositories.length > MAX_INITIAL_REPOSITORIES
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "Invalid group repositories");
+      const repositories = [];
+      for (const repo of payload.repositories) {
+        const resolved = await resolveProjectFolderOrRepository(
+          repo.rootPath,
+          repo.defaultBaseBranch ?? "main",
+          [],
+          { disallowedRoots: gateway.disallowedRoots },
+        );
+        if (resolved.kind !== (repo.kind ?? "git"))
+          throw new CommandQueueError("INVALID_COMMAND", "Repository kind mismatch");
+        repositories.push({ ...repo, ...resolved });
+      }
+      payload = { ...payload, repositories };
+    }
+    if (
+      (payload.type === "UpdateProjectSettings" ||
+        payload.type === "CreateRepoGroup" ||
+        payload.type === "UpdateRepoGroup") &&
       payload.engineAccountOverrides &&
       !gateway.mainDb.getCommandReceipt(commandId)
     ) {
@@ -158,6 +215,8 @@ export async function handleClientCommand(
     // Git 操作や購読の手動実行など、キューに入る前に副作用を伴う経路も拒否する。
     if (
       payload.type !== "ManageLibraryItem" &&
+      payload.type !== "EnqueueProjectIntake" &&
+      !(payload.type === "CreateProject" && payload.initialIntake) &&
       (("projectId" in payload &&
         payload.projectId &&
         isHidden(gateway.commandQueue.getState().projects[payload.projectId])) ||
@@ -243,7 +302,12 @@ export async function handleClientCommand(
       }
     }
     // Ensure client is auto-subscribed to newly created project before delta fires
-    if (payload.type === "CreateProject" && client.projectId === "" && payload.projectId) {
+    if (
+      payload.type === "CreateProject" &&
+      !payload.repoGroupId &&
+      client.projectId === "" &&
+      payload.projectId
+    ) {
       const nextThreads = new Set(client.liveThreads);
       if (payload.primaryThreadId) {
         nextThreads.add(payload.primaryThreadId);
@@ -317,6 +381,11 @@ export async function handleClientCommand(
       result = await gateway.hooks.executeAdoptArenaWinner(commandId, payload);
     } else if (payload.type === "DiscardArena") {
       result = await gateway.hooks.executeDiscardArena(commandId, payload);
+    } else if (payload.type === "UpdateRepositoryVerificationSpec" && groupMutation) {
+      const cmd = payload;
+      result = await gateway.commandQueue.withProjectOperation(cmd.projectId, () =>
+        gateway.commandQueue.enqueueClientCommand(commandId, cmd, authorizeGroup),
+      );
     } else if (payload.type === "UpdateRepositoryVerificationSpec") {
       result = gateway.updateRepositoryVerificationSpecHandler
         ? await gateway.updateRepositoryVerificationSpecHandler.call(
@@ -361,16 +430,26 @@ export async function handleClientCommand(
       result = await gateway.commandQueue.enqueueClientCommand(
         commandId,
         payload,
-        undefined,
+        groupMutation ? authorizeGroup : undefined,
         checkoutIdentity,
         additionalRepositories,
         primaryKind,
       );
     }
+    const dispatchId =
+      payload.type === "CreateProject"
+        ? payload.initialIntake?.dispatchId
+        : payload.type === "EnqueueProjectIntake"
+          ? payload.dispatchId
+          : undefined;
+    const deliveries = dispatchId
+      ? result.state.groupDispatchReceipts[dispatchId]?.deliveries
+      : undefined;
     gateway.hooks.sendFrame(client.ws, {
       t: "command.ack",
       commandId,
       seq: result.seq,
+      ...(deliveries ? { deliveries } : {}),
       ok: true,
     });
   } catch (err) {
@@ -384,6 +463,11 @@ export async function handleClientCommand(
       commandId,
       code,
       message,
+      ...(err instanceof OrchestratorError &&
+      err.details &&
+      ("reason" in err.details || "blockers" in err.details)
+        ? { details: err.details }
+        : {}),
       ...(err instanceof OrchestratorError && Array.isArray(err.details?.["closeBlockers"])
         ? { closeBlockers: err.details["closeBlockers"] }
         : {}),

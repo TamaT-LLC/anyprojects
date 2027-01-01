@@ -277,6 +277,8 @@ export function mergeEngineAccountOverrides(
 }
 
 export interface Project {
+  readonly repoGroupId?: string | null;
+  readonly alias?: string | null;
   /** 未指定はホストに追従し、"default" は CLI の既定プロファイルに固定する。 */
   readonly engineAccountOverrides?: EngineAccountOverrides;
   readonly permissionMode?: PermissionMode;
@@ -385,6 +387,7 @@ export function projectRootConflict(
 }
 
 export interface ProjectRepository {
+  readonly groupRepoId?: string | null;
   readonly sharedWrite?: boolean;
   readonly kind?: ProjectRepositoryKind;
   /** 登録時の実体の識別子。未記録の旧データは自動で再接続しない。 */
@@ -1122,4 +1125,88 @@ export interface FailoverSuggestion {
   readonly trustLevel?: TrustLevel;
   readonly createdAt: number;
   readonly resolvedAt: number | null;
+}
+
+export interface RepoGroup
+  extends Pick<
+    Project,
+    | "id"
+    | "name"
+    | "library"
+    | "maxConcurrentWorkers"
+    | "permissionMode"
+    | "defaultCoordinatorEngine"
+    | "defaultWorkerEngine"
+    | "routingPreset"
+    | "slotProfileOverrides"
+    | "slotRouteOverrides"
+    | "engineAccountOverrides"
+    | "worktreeSetupScript"
+    | "worktreeCopyPaths"
+    | "createdAt"
+    | "updatedAt"
+  > {
+  readonly version: number;
+  readonly coordinatorThreadId: string | null;
+}
+export interface RepoGroupRepository extends Omit<ProjectRepository, "projectId" | "groupRepoId"> {
+  readonly repoGroupId: string;
+  readonly verificationSpec?: import("./evidence.js").VerificationSpecHashInput;
+}
+export interface RepoGroupContextDoc {
+  readonly repoGroupId: string;
+  readonly docName: "architecture" | "discoveries";
+  readonly version: number;
+  readonly lastRewriteVersion: number;
+  readonly sections: readonly SharedContextSection[];
+  readonly updatedAt: number;
+}
+export interface RepoGroupContextEntry extends Omit<SharedContextEntry, "docName" | "projectId"> {
+  readonly repoGroupId: string;
+  readonly docName: RepoGroupContextDoc["docName"];
+  readonly sourceProjectId: string | null;
+}
+export const MAX_GLOBAL_INTAKE_TARGETS = 8;
+export const MAX_PROJECT_INTAKE_TEXT_LENGTH = 32768;
+export type ProjectIntakeOriginKind = "human_direct" | "group_coordinator";
+export interface ProjectIntake {
+  readonly id: string;
+  readonly dispatchId: string;
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly wireBodySha256: string;
+  readonly bodyText: string;
+  readonly originKind: ProjectIntakeOriginKind | null;
+  readonly originMessageId: string | null;
+  readonly createdAt: number;
+  readonly deliveredTurnId: string | null;
+}
+export type ProjectIntakeReceipt = Omit<ProjectIntake, "bodyText">;
+export interface RepoGroupDispatchReceipt {
+  readonly dispatchId: string;
+  readonly repoGroupId: string;
+  readonly route: "create" | "existing";
+  readonly targets: readonly { readonly projectId: string; readonly wireBodySha256: string }[];
+  readonly createBodySha256: string | null;
+  readonly originKind: ProjectIntakeOriginKind;
+  readonly originMessageId: string | null;
+  readonly deliveries: readonly {
+    readonly projectId: string;
+    readonly coordinatorThreadId: string;
+    readonly intakeId: string;
+  }[];
+}
+export interface ProjectIntakeCard
+  extends Pick<
+    ProjectIntake,
+    "id" | "dispatchId" | "projectId" | "coordinatorThreadId" | "createdAt" | "deliveredTurnId"
+  > {
+  readonly status:
+    | "pending"
+    | "running"
+    | "waiting_on_user"
+    | "completed"
+    | "failed"
+    | "interrupted";
+  readonly excerpt?: string;
 }

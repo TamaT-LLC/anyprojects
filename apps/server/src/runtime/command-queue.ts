@@ -24,14 +24,32 @@ import {
   isHidden,
   isPermissionMode,
 } from "@anyprojects/contracts";
-import { ulid } from "ulid";
+import { monotonicFactory } from "ulid";
 import { AttachmentStore } from "../attachments.js";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
+import {
+  btwStartedFromCheckpoint,
+  readCheckpointPaths,
+  readIntakeBodies,
+} from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
-import { normalizeBranchName } from "../git/worktree.js";
+import type { GitCheckpointService } from "../git/checkpoint.js";
+import { CHECKPOINT_REF_PREFIX } from "../git/checkpoint.js";
+import { HEX_COMMIT_SHA_RE } from "../git/worktree/refs-and-paths.js";
+import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import { HtmlArtifactStore } from "../html-artifacts.js";
 import {
+  assertGroupAdoption,
+  checkRepeatedDispatch,
+} from "../orchestrator/state-machine/decide-repo-groups.js";
+import {
+  canCarryWorkerChanges,
+  retainedCheckpointRef,
+  writableCheckpointRef,
+} from "../orchestrator/state-machine/state-index.js";
+import {
+  type DecisionContext,
   decide,
   findPrimaryCoordinatorThread,
   getOrchestratorStateIndex,
@@ -46,6 +64,7 @@ import {
 import { workRequestChanges } from "../orchestrator/work-request-view.js";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const MAX_CHECKPOINT_HISTORY_MISSES = 256;
 
 export type CommandSource = "external" | "runtime" | "recovery" | "shutdown";
 
@@ -76,6 +95,7 @@ export interface ExecutedCommandResult {
   readonly events: readonly DomainEvent[];
   readonly outboxEffects: readonly OutboxEffect[];
   readonly ops: readonly ProjectionOp[];
+  readonly previousState?: OrchestratorState;
   readonly previousThreads?: OrchestratorState["threads"];
   readonly state: OrchestratorState;
 }
@@ -164,6 +184,25 @@ function doesReceiptMatchReservedCommand(
     return false;
   }
   return receipt.commandType === command.type;
+}
+
+// グループ起票の ID は配送記録の照合後に決まる。購読側には確定した ID を通知する。
+function resolvedGroupCommand(
+  command: Command,
+  state: OrchestratorState,
+  events: readonly DomainEvent[] = [],
+): Command {
+  if (command.type !== "CreateProject" || !command.repoGroupId) return command;
+  const created = events.find((e) => e.eventType === "ProjectCreated");
+  const receipt = command.initialIntake
+    ? state.groupDispatchReceipts[command.initialIntake.dispatchId]?.deliveries[0]
+    : undefined;
+  return {
+    ...command,
+    projectId: created?.payload.project.id ?? receipt?.projectId ?? command.projectId,
+    primaryThreadId:
+      created?.payload.primaryThread.id ?? receipt?.coordinatorThreadId ?? command.primaryThreadId,
+  };
 }
 
 export interface CommandQueueOptions {
@@ -278,16 +317,31 @@ export function normalizeClientCommand(
     case "MoveChat":
     case "TrashPastArenas":
     case "TrashArchivedWorkers":
+    case "CreateRepoGroup":
+    case "UpdateRepoGroup":
+    case "AssignProjectRepoGroup":
+    case "EnqueueProjectIntake":
+    case "CloseProject":
+    case "CreateRepoGroupFromProject":
     case "ManageLibraryItem":
       return payload;
     case "CreateProject": {
       return {
         type: "CreateProject",
+        ...(payload.repoGroupId !== undefined ? { repoGroupId: payload.repoGroupId } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
+        ...(payload.initialIntake !== undefined ? { initialIntake: payload.initialIntake } : {}),
+        ...(payload.permissionMode !== undefined ? { permissionMode: payload.permissionMode } : {}),
+        ...(payload.sharedWriteGroupRepoIds !== undefined
+          ? { sharedWriteGroupRepoIds: payload.sharedWriteGroupRepoIds }
+          : {}),
         primaryKind: options?.primaryKind ?? "git",
         ...(options?.additionalRepositories?.length
           ? { additionalRepositories: options.additionalRepositories }
           : {}),
-        projectId: payload.projectId ?? nextId(),
+        projectId: payload.projectId ?? (payload.repoGroupId ? "" : nextId()),
         ...(payload.rootPath?.trim()
           ? {
               repoId: payload.repoId ?? nextId(),
@@ -295,8 +349,8 @@ export function normalizeClientCommand(
               ...(options?.checkoutIdentity ? { checkoutIdentity: options.checkoutIdentity } : {}),
             }
           : {}),
-        primaryThreadId: payload.primaryThreadId ?? nextId(),
-        name: payload.name,
+        primaryThreadId: payload.primaryThreadId ?? (payload.repoGroupId ? "" : nextId()),
+        name: payload.name ?? "",
         defaultBaseBranch: payload.defaultBaseBranch?.trim() || "main",
         defaultCoordinatorEngine: payload.defaultCoordinatorEngine ?? "claude",
         defaultWorkerEngine: payload.defaultWorkerEngine ?? "codex",
@@ -776,6 +830,10 @@ export function normalizeClientCommand(
       }
       return {
         type: "UpdateProjectSettings",
+        ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
         ...(payload.engineAccountOverrides !== undefined
           ? { engineAccountOverrides: payload.engineAccountOverrides }
           : {}),
@@ -818,6 +876,10 @@ export function normalizeClientCommand(
     case "UpdateRepositoryVerificationSpec": {
       return {
         type: "UpdateRepositoryVerificationSpec",
+        ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedGroupVersion !== undefined
+          ? { expectedGroupVersion: payload.expectedGroupVersion }
+          : {}),
         projectId: payload.projectId,
         ...(payload.repoId !== undefined ? { repoId: payload.repoId } : {}),
         commands: payload.commands,
@@ -994,12 +1056,13 @@ export class CommandQueue {
   private readonly activeWorkerIds = new Set<string>();
   private readonly remindedThreadIds = new Set<string>();
   private readonly latestTurnByThread = new Map<string, Turn>();
+  private readonly checkpointHistoryMisses = new Set<string>();
 
   constructor(options: CommandQueueOptions) {
     this.mainDb = options.mainDb;
     this.eventSink = options.eventSink;
     this.now = options.now ?? (() => Date.now());
-    this.nextId = options.nextId ?? (() => ulid());
+    this.nextId = options.nextId ?? monotonicFactory();
     this.getInflightMessagesForTurn = options.getInflightMessagesForTurn;
     migrateChatThreads(this.mainDb.writer, this.eventSink);
     this.state = this.mainDb.readOrchestratorState();
@@ -1384,6 +1447,7 @@ export class CommandQueue {
   }
 
   private rebuildIndexes(): void {
+    this.checkpointHistoryMisses.clear();
     this.activeTurnsById.clear();
     this.deliveredInboxByTurn.clear();
     this.pendingPermissionIds.clear();
@@ -1528,6 +1592,8 @@ export class CommandQueue {
         case "TurnCompleted":
         case "TurnFailed":
         case "TurnInterrupted": {
+          if (event.eventType === "TurnCompleted" && event.payload.endCheckpointRef)
+            this.checkpointHistoryMisses.delete(event.payload.endCheckpointRef);
           const turn = nextState.turns[event.payload.turnId];
           if (turn) {
             this.recordTurnInLatestIndex(turn);
@@ -1682,6 +1748,13 @@ export class CommandQueue {
         case "IntegrationTrainUpdated":
         case "WorkspaceVerificationRecorded":
         case "MediaArtifactsRecorded":
+        case "RepoGroupCreated":
+        case "RepoGroupUpdated":
+        case "RepoGroupDispatchAccepted":
+        case "RepoGroupContextUpdated":
+        case "ProjectIntakeEnqueued":
+        case "ProjectGroupAssigned":
+        case "ProjectClosed":
         case "MediaArtifactsEvicted":
           break;
         default: {
@@ -1941,6 +2014,12 @@ export class CommandQueue {
     }
     for (const item of this.privilegedLocks(state)) {
       if (command.projectId !== item.projectId) continue;
+      if (
+        command.type === "CloseProject" ||
+        command.type === "AssignProjectRepoGroup" ||
+        command.type === "CreateRepoGroupFromProject"
+      )
+        throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
       const { threadId } = item;
       if (
         command.type === "SetFolderSharedWrite" ||
@@ -1952,7 +2031,7 @@ export class CommandQueue {
           (command.target.kind === "project" ||
             (command.target.kind === "arena"
               ? state.threads[threadId]?.arenaGroupId === command.target.arenaGroupId
-              : command.target.threadId === threadId))) ||
+              : "threadId" in command.target && command.target.threadId === threadId))) ||
         ((command.type === "MoveChat" || command.type === "RecordWorktreeRemoved") &&
           command.threadId === threadId) ||
         (command.type === "RecordWorktreeCreated" && command.worktree.threadId === threadId) ||
@@ -1961,6 +2040,15 @@ export class CommandQueue {
         throw new OrchestratorError("THREAD_BUSY", "Privileged operation in progress.");
     }
 
+    if (
+      (command.type === "CloseProject" ||
+        command.type === "AssignProjectRepoGroup" ||
+        command.type === "CreateRepoGroupFromProject") &&
+      (this.activeProjectOperations.has(command.projectId) ||
+        this.hasAdoptingThreadInProject(command.projectId, state) ||
+        this.mainDb.hasPendingProjectWork(command.projectId))
+    )
+      throw new OrchestratorError("INVALID_STATE", "PROJECT_BUSY", { blockers: { operations: 1 } });
     if (
       command.type === "ManageLibraryItem" &&
       command.target?.kind === "project" &&
@@ -2031,6 +2119,7 @@ export class CommandQueue {
     winnerThreadId: string,
   ): Promise<() => void> {
     const run = (): (() => void) => {
+      assertGroupAdoption(this.state, projectId, [winnerThreadId]);
       const arena = this.state.arenas[arenaGroupId];
       if (!arena || arena.projectId !== projectId) {
         throw new OrchestratorError(
@@ -2108,6 +2197,8 @@ export class CommandQueue {
   ): Promise<{ readonly release: () => void }> {
     const run = (): { readonly release: () => void } => {
       const decision = this.state.decisions[decisionId];
+      if (decision?.kind === "adopt")
+        assertGroupAdoption(this.state, projectId, decision.threadId ? [decision.threadId] : []);
       const matchesProject =
         decision !== undefined &&
         (projectId === CHAT_SCOPE ? decision.projectId === null : decision.projectId === projectId);
@@ -2259,7 +2350,180 @@ export class CommandQueue {
     }
   }
 
+  private checkpointReader?: (
+    path: string,
+    base: string,
+    ref: string,
+  ) => Promise<readonly string[]>;
+  private resolveCommit: GitWorktreeService["resolveCommit"] | undefined;
+  setCheckpointServices(checkpoints: GitCheckpointService, worktrees: GitWorktreeService) {
+    // 競合判定にはリネーム元も必要なので、--no-renames の差分を使う。
+    this.setCheckpointReader(
+      (path, base, ref) => checkpoints.listChangedFiles(path, base, ref),
+      (path, ref) => worktrees.resolveCommit(path, ref),
+    );
+  }
+
+  setCheckpointReader(
+    reader: NonNullable<CommandQueue["checkpointReader"]>,
+    resolveCommit?: GitWorktreeService["resolveCommit"],
+  ) {
+    this.checkpointReader = reader;
+    this.resolveCommit = resolveCommit;
+  }
+
+  // Compare は作業用に SHA を固定する。作成元のチェックポイントと同じと確認できたときだけ
+  // 候補にその参照も引き継ぐ。別ブランチや別リポジトリの基点は対象にしない。
+  private async arenaCheckpoint(cmd: Extract<Command, { type: "StartArena" }>) {
+    const source = this.state.threads[cmd.sourceThreadId];
+    const repo = cmd.repoId && this.state.repositories[cmd.repoId];
+    if (
+      !this.resolveCommit ||
+      !repo ||
+      source?.projectId !== cmd.projectId ||
+      repo.projectId !== cmd.projectId ||
+      source.repoId !== repo.id
+    )
+      return;
+    const refs = new Set([source.latestCheckpointRef]);
+    if (cmd.sourceSeq < this.mainDb.readLatestSeq(cmd.projectId))
+      refs.add(
+        this.mainDb.resolveThreadCheckpointAtSeq(cmd.projectId, source.id, cmd.sourceSeq, repo.id),
+      );
+    let unresolved = false;
+    for (const ref of refs) {
+      if (!ref?.startsWith(`${CHECKPOINT_REF_PREFIX}/`)) continue;
+      const sha = await this.resolveCommit(repo.rootPath, ref);
+      if (sha === cmd.baseCommit) return ref;
+      if (!sha) unresolved = true;
+    }
+    // SHA 固定後に参照が消えた場合、通常の基点であることを確認できなければ開始しない。
+    if (
+      unresolved &&
+      (await this.resolveCommit(
+        repo.rootPath,
+        cmd.baseRemoteRef || cmd.baseBranch || repo.defaultBaseBranch,
+      )) !== cmd.baseCommit
+    )
+      throw new CommandQueueError(
+        "INVALID_STATE",
+        "Cannot verify the source checkpoint for Compare",
+      );
+  }
+
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
+    // Git の参照はキューの外で解決し、確定時に最新の兄弟チェックポイント集合と照合する。
+    const cmd = input.command;
+    const group = this.state.projects[cmd.projectId]?.repoGroupId;
+    if (group && cmd.type === "StartArena" && HEX_COMMIT_SHA_RE.test(cmd.baseCommit))
+      return this.arenaCheckpoint(cmd).then((ref) =>
+        this.enqueuePrepared(input, ref ? { arenaCheckpointRef: ref } : undefined),
+      );
+    if (
+      this.checkpointReader &&
+      cmd.type === "CompleteTurn" &&
+      cmd.endCheckpointRef?.startsWith(`${CHECKPOINT_REF_PREFIX}/`) &&
+      group
+    ) {
+      const wt = this.state.worktrees[cmd.threadId];
+      const repo = wt && this.state.repositories[wt.repoId];
+      const thread = this.state.threads[cmd.threadId];
+      if (wt && repo && thread && canCarryWorkerChanges(thread)) {
+        const read = this.checkpointReader;
+        const ref = cmd.endCheckpointRef;
+        const resolve = this.resolveCommit;
+        const baseTarget = wt.baseRemoteRef || wt.baseBranch;
+        // 同期例外と Promise の失敗を同じく扱う。確定処理自体の失敗は再試行しない。
+        return Promise.resolve()
+          .then(async () => {
+            // 分岐時の baseCommit は親の変更を含むため、基準ブランチの代替にできない。
+            const base =
+              resolve && baseTarget ? await resolve(repo.rootPath, baseTarget) : baseTarget;
+            if (
+              !base &&
+              (thread.requiresDetachedWorktree ||
+                thread.origin === "fork" ||
+                thread.origin === "arena" ||
+                (thread.origin === "btw" && btwStartedFromCheckpoint(this.mainDb.reader, thread)))
+            )
+              throw new Error("Cannot resolve base branch for inherited checkpoint");
+            // git diff --no-renames A...B で共通祖先からの変更を旧名・新名ともに照合する。
+            return read(repo.rootPath, base || wt.baseCommit, ref);
+          })
+          .then(
+            (paths) => this.enqueuePrepared(input, { checkpointPaths: paths }),
+            () =>
+              this.enqueuePrepared(input, { checkpointPaths: [], checkpointDiffUnreadable: true }),
+          );
+      }
+    }
+    return this.enqueuePrepared(input);
+  }
+
+  // 過去のターンからの分岐や Project の復元では、解放済みの差分が再び必要になる。
+  private withCheckpointHistory(state: OrchestratorState, cmd: Command, arenaRef?: string) {
+    if (!state.projects[cmd.projectId]?.repoGroupId) return state;
+    let refs: Set<string>;
+    if (
+      cmd.type === "ManageLibraryItem" &&
+      cmd.target.kind === "project" &&
+      cmd.action.kind === "restore"
+    ) {
+      refs = new Set();
+      for (const id of getOrchestratorStateIndex(state).threadIdsByProject.get(cmd.projectId) ??
+        []) {
+        const ref = retainedCheckpointRef(state, state.threads[id]);
+        if (ref) refs.add(ref);
+      }
+    } else {
+      let ref: string | null | undefined;
+      if (cmd.type === "ForkThread")
+        ref =
+          cmd.fromCommit ??
+          (cmd.fromSeq === undefined
+            ? state.threads[cmd.sourceThreadId]?.latestCheckpointRef
+            : undefined);
+      else if (cmd.type === "BtwRequested" && (!cmd.readOnly || cmd.fromThreadId))
+        ref =
+          cmd.fromCommit ??
+          (cmd.fromThreadId ? state.threads[cmd.fromThreadId]?.latestCheckpointRef : undefined);
+      else if (cmd.type === "StartArena") {
+        if (cmd.dedupKey && this.findArenaByDedupKey(cmd.projectId, cmd.dedupKey)) return state;
+        ref = arenaRef ?? cmd.baseCommit;
+      }
+      if (!ref || !writableCheckpointRef(state, ref)) return state;
+      refs = new Set([ref]);
+    }
+    // 手動・quota など差分のない参照も、繰り返し分岐するたびに再検索しない。
+    for (const ref of refs) {
+      if (state.checkpointPathsByRef[ref] || this.checkpointHistoryMisses.has(ref))
+        refs.delete(ref);
+    }
+    if (!refs.size) return state;
+    const restored = readCheckpointPaths(
+      { prepareRead: (sql) => this.mainDb.reader.prepare(sql) },
+      refs,
+    );
+    for (const ref of refs) {
+      if (restored[ref]) continue;
+      this.checkpointHistoryMisses.add(ref);
+      if (this.checkpointHistoryMisses.size > MAX_CHECKPOINT_HISTORY_MISSES) {
+        const oldest = this.checkpointHistoryMisses.values().next().value;
+        if (oldest !== undefined) this.checkpointHistoryMisses.delete(oldest);
+      }
+    }
+    return Object.keys(restored).length
+      ? { ...state, checkpointPathsByRef: { ...state.checkpointPathsByRef, ...restored } }
+      : state;
+  }
+
+  private enqueuePrepared(
+    input: EnqueueCommandInput,
+    checkpoint?: Pick<
+      DecisionContext,
+      "checkpointPaths" | "checkpointDiffUnreadable" | "arenaCheckpointRef"
+    >,
+  ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {
         throw new CommandQueueError(
@@ -2272,6 +2536,7 @@ export class CommandQueue {
       this.assertCommandIdAvailable(commandId, input.command);
       const existingReceipt = this.mainDb.getCommandReceipt(commandId);
       if (existingReceipt) {
+        checkRepeatedDispatch(this.state, input.command);
         if (!doesReceiptMatchReservedCommand(input.command, existingReceipt, this.state)) {
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -2280,7 +2545,7 @@ export class CommandQueue {
         }
         return {
           commandId,
-          command: input.command,
+          command: resolvedGroupCommand(input.command, this.state),
           source: input.source,
           duplicate: true,
           prevSeq: existingReceipt.resultSeq,
@@ -2333,7 +2598,18 @@ export class CommandQueue {
             throw new OrchestratorError("ALREADY_EXISTS", "Move command ID already used");
           moveEvents = moved.events;
         }
+        base = this.withCheckpointHistory(base, decisionCommand, checkpoint?.arenaCheckpointRef);
         const decision = decide(base, this.validatePrompt(decisionCommand), {
+          ...checkpoint,
+          ...(decisionCommand.type === "StartIntakeTurn"
+            ? {
+                intakeBodies: readIntakeBodies(
+                  this.mainDb.writer,
+                  decisionCommand.projectId,
+                  decisionCommand.threadId,
+                ),
+              }
+            : {}),
           now: ts,
           commandId,
           nextId: this.nextId,
@@ -2355,11 +2631,14 @@ export class CommandQueue {
       };
       // 採番、イベント保存、スキーマと下書きの更新を同一トランザクションに閉じる。
       const { decision, commitRes } =
-        move || (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
+        move ||
+        decisionCommand.type === "CloseProject" ||
+        decisionCommand.type === "StartIntakeTurn" ||
+        (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 
-      const previousThreads = this.state.threads;
+      const previousState = this.state;
       if (!commitRes.duplicate) {
         const prevState = this.state;
         this.state = decision.nextState;
@@ -2368,7 +2647,7 @@ export class CommandQueue {
 
       const result: ExecutedCommandResult = {
         commandId,
-        command: input.command,
+        command: resolvedGroupCommand(input.command, this.state, decision.events),
         source: input.source,
         duplicate: commitRes.duplicate,
         prevSeq: commitRes.prevSeq,
@@ -2376,7 +2655,8 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
-        previousThreads,
+        previousState,
+        previousThreads: previousState.threads,
         state: this.state,
       };
 
@@ -2446,7 +2726,10 @@ export class CommandQueue {
       const committed = this.eventSink.commit({
         commandId,
         commandType: decisionCommand.type,
-        projectId: decisionCommand.projectId,
+        projectId:
+          decisionCommand.type === "CreateProject" && decisionCommand.repoGroupId
+            ? "@global"
+            : decisionCommand.projectId,
         events: decision.events,
         outboxEffects: decision.outboxEffects,
         now: ts,
@@ -2500,6 +2783,7 @@ export class CommandQueue {
           },
         );
         this.assertCommandIdAvailable(commandId, duplicateCommand);
+        checkRepeatedDispatch(this.state, duplicateCommand);
         if (!doesReceiptMatchReservedCommand(duplicateCommand, existingReceipt, this.state)) {
           throw new OrchestratorError(
             "INVALID_STATE",
@@ -2508,7 +2792,7 @@ export class CommandQueue {
         }
         return {
           commandId,
-          command: duplicateCommand,
+          command: resolvedGroupCommand(duplicateCommand, this.state),
           source: "external",
           duplicate: true,
           prevSeq: existingReceipt.resultSeq,
@@ -2550,18 +2834,26 @@ export class CommandQueue {
             }
           : command;
 
-      const decision = decide(this.state, this.validatePrompt(decisionCommand), {
-        surface: this.surfaceFor(decisionCommand),
-        toolDenials: this.toolDenialsFor(decisionCommand),
-        routingAvailability: this.routingAvailabilityFor(decisionCommand),
-        now: ts,
-        commandId,
-        nextId: this.nextId,
-      });
+      const execute = () => {
+        const base = this.withCheckpointHistory(this.state, decisionCommand);
+        const decision = decide(base, this.validatePrompt(decisionCommand), {
+          surface: this.surfaceFor(decisionCommand),
+          toolDenials: this.toolDenialsFor(decisionCommand),
+          routingAvailability: this.routingAvailabilityFor(decisionCommand),
+          now: ts,
+          commandId,
+          nextId: this.nextId,
+        });
 
-      const commitRes = this.commitDecisionWithHooks(commandId, decisionCommand, decision, ts);
+        const commitRes = this.commitDecisionWithHooks(commandId, decisionCommand, decision, ts);
+        return { decision, commitRes };
+      };
+      const { decision, commitRes } =
+        command.type === "CloseProject"
+          ? this.mainDb.writer.transaction(execute).immediate()
+          : execute();
 
-      const previousThreads = this.state.threads;
+      const previousState = this.state;
       if (!commitRes.duplicate) {
         const prevState = this.state;
         this.state = decision.nextState;
@@ -2570,7 +2862,7 @@ export class CommandQueue {
 
       const result: ExecutedCommandResult = {
         commandId,
-        command,
+        command: resolvedGroupCommand(command, this.state, decision.events),
         source: "external",
         duplicate: commitRes.duplicate,
         prevSeq: commitRes.prevSeq,
@@ -2578,7 +2870,8 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
-        previousThreads,
+        previousState,
+        previousThreads: previousState.threads,
         state: this.state,
       };
 

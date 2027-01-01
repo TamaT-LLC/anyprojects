@@ -1,3 +1,4 @@
+import type { RepoGroupEvent } from "@anyprojects/contracts";
 import {
   type ArenaGroup,
   type BtwChipItem,
@@ -1394,6 +1395,15 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     ops: ProjectionOp[],
   ): void {
     switch (event.eventType) {
+      case "RepoGroupCreated":
+      case "RepoGroupUpdated":
+      case "RepoGroupDispatchAccepted":
+      case "RepoGroupContextUpdated":
+      case "ProjectIntakeEnqueued":
+      case "ProjectGroupAssigned":
+      case "ProjectClosed":
+        persistGroupEvent(this.db.writer, event);
+        break;
       case "ProjectCreated": {
         const { project, repository, primaryThread } = event.payload;
         this.stmtInsertProject.run(
@@ -1428,6 +1438,14 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             repository.isPrimary ? 1 : 0,
           );
         this.insertThreadRow(primaryThread);
+        if (project.repoGroupId)
+          this.db.writer
+            .prepare("UPDATE projects SET repo_group_id=? WHERE id=?")
+            .run(project.repoGroupId, project.id);
+        if (repository?.groupRepoId)
+          this.db.writer
+            .prepare("UPDATE project_repositories SET group_repo_id=?,shared_write=? WHERE id=?")
+            .run(repository.groupRepoId, repository.sharedWrite ? 1 : 0, repository.id);
         ops.push(
           { op: "project.upserted", project, ...(repository ? { repository } : {}) },
           { op: "thread.upserted", thread: primaryThread },
@@ -1451,6 +1469,10 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           );
           if (result.changes !== 1)
             throw new Error("Repository checkout no longer matches its registration");
+          if (repository.groupRepoId)
+            this.db.writer
+              .prepare("UPDATE project_repositories SET group_repo_id=?,shared_write=? WHERE id=?")
+              .run(repository.groupRepoId, repository.sharedWrite ? 1 : 0, repository.id);
         } else if (event.eventType === "RepositoryDetached") {
           this.stmtDetachRepo.run(repository.id);
         } else if (event.eventType === "FolderSharedWriteChanged") {
@@ -2469,6 +2491,11 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
         const { threadId, turnId, itemIds, pendingCount } = event.payload;
         for (const id of itemIds) {
           this.stmtDeliverInboxItem.run(turnId, id);
+          this.db.writer
+            .prepare(
+              "UPDATE project_intakes SET delivered_turn_id=? WHERE id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL",
+            )
+            .run(turnId, id, threadId);
         }
         if (this.evaluatedV21Wakeups.has(event.projectId)) {
           this.db.clearV21WakeupIfDrained(event.projectId);
@@ -3300,5 +3327,140 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       artifact.availability,
       artifact.createdAt,
     );
+  }
+}
+export function persistGroupEvent(db: Database.Database, event: RepoGroupEvent) {
+  switch (event.eventType) {
+    case "RepoGroupDispatchAccepted":
+      return; // 正本は @global のイベント
+    case "RepoGroupCreated":
+    case "RepoGroupUpdated": {
+      const { group: g, repositories } = event.payload;
+      const result = db
+        .prepare(`INSERT INTO repo_groups(id,name,version,library_status,library_changed_at,library_version,max_concurrent_workers,permission_mode,default_coordinator_engine,default_worker_engine,routing_preset,slot_profile_overrides_json,slot_route_overrides_json,engine_account_overrides_json,worktree_setup_script,worktree_copy_paths,created_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,library_status=excluded.library_status,library_changed_at=excluded.library_changed_at,library_version=excluded.library_version,max_concurrent_workers=excluded.max_concurrent_workers,permission_mode=excluded.permission_mode,default_coordinator_engine=excluded.default_coordinator_engine,default_worker_engine=excluded.default_worker_engine,routing_preset=excluded.routing_preset,slot_profile_overrides_json=excluded.slot_profile_overrides_json,slot_route_overrides_json=excluded.slot_route_overrides_json,engine_account_overrides_json=excluded.engine_account_overrides_json,worktree_setup_script=excluded.worktree_setup_script,worktree_copy_paths=excluded.worktree_copy_paths,updated_at=excluded.updated_at WHERE version=excluded.version-1`)
+        .run(
+          g.id,
+          g.name,
+          g.version,
+          g.library?.status ?? "active",
+          g.library?.changedAt ?? 0,
+          g.library?.version ?? 0,
+          g.maxConcurrentWorkers,
+          g.permissionMode ?? "standard",
+          g.defaultCoordinatorEngine,
+          g.defaultWorkerEngine,
+          g.routingPreset ?? "balanced",
+          JSON.stringify(g.slotProfileOverrides) ?? null,
+          JSON.stringify(g.slotRouteOverrides) ?? null,
+          JSON.stringify(g.engineAccountOverrides) ?? null,
+          g.worktreeSetupScript,
+          JSON.stringify(g.worktreeCopyPaths ?? []),
+          g.createdAt,
+          g.updatedAt,
+        );
+      if (!result.changes) throw new Error("Group version conflict");
+      db.prepare(
+        "DELETE FROM repo_group_repositories WHERE repo_group_id=? AND id NOT IN (SELECT value FROM json_each(?))",
+      ).run(g.id, JSON.stringify(repositories.map((r) => r.id)));
+      db.prepare(
+        "UPDATE repo_group_repositories SET is_primary=0 WHERE repo_group_id=? AND is_primary=1",
+      ).run(g.id);
+      const put =
+        db.prepare(`INSERT INTO repo_group_repositories(id,repo_group_id,root_path,checkout_identity,kind,default_base_branch,is_primary,shared_write,verification_spec_json) VALUES(?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET root_path=excluded.root_path,checkout_identity=excluded.checkout_identity,kind=excluded.kind,default_base_branch=excluded.default_base_branch,is_primary=excluded.is_primary,shared_write=excluded.shared_write,verification_spec_json=excluded.verification_spec_json WHERE repo_group_id=excluded.repo_group_id`);
+      for (const r of repositories)
+        if (
+          !put.run(
+            r.id,
+            g.id,
+            r.rootPath,
+            r.checkoutIdentity ?? null,
+            r.kind ?? "git",
+            r.defaultBaseBranch,
+            +r.isPrimary,
+            r.sharedWrite ? 1 : 0,
+            JSON.stringify(r.verificationSpec) ?? null,
+          ).changes
+        )
+          throw new Error("Group repository mismatch");
+      return;
+    }
+    case "RepoGroupContextUpdated": {
+      const { doc: d, entries } = event.payload;
+      if (
+        !db
+          .prepare(`INSERT INTO repo_group_context_docs(repo_group_id,doc_name,version,last_rewrite_version,sections_json,updated_at) VALUES(?,?,?,?,?,?)
+ ON CONFLICT(repo_group_id,doc_name) DO UPDATE SET version=excluded.version,last_rewrite_version=excluded.last_rewrite_version,sections_json=excluded.sections_json,updated_at=excluded.updated_at WHERE version=excluded.version-1`)
+          .run(
+            d.repoGroupId,
+            d.docName,
+            d.version,
+            d.lastRewriteVersion,
+            JSON.stringify(d.sections),
+            d.updatedAt,
+          ).changes
+      )
+        throw new Error("Context version conflict");
+      for (const e of entries)
+        db.prepare(
+          `INSERT INTO repo_group_context_entries(id,repo_group_id,doc_name,author_role,source_project_id,source_thread_id,title,body,status,retired_reason,absorbed_into,version_added,retired_at_version,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,retired_reason=excluded.retired_reason,absorbed_into=excluded.absorbed_into,retired_at_version=excluded.retired_at_version`,
+        ).run(
+          e.id,
+          d.repoGroupId,
+          d.docName,
+          e.authorRole,
+          e.sourceProjectId,
+          e.sourceThreadId,
+          e.title,
+          e.body,
+          e.status ?? "active",
+          e.retiredReason ?? null,
+          e.absorbedInto ?? null,
+          e.versionAdded,
+          e.retiredAtVersion ?? null,
+          e.createdAt,
+        );
+      return;
+    }
+    case "ProjectGroupAssigned": {
+      const { project: p, repositories } = event.payload;
+      db.prepare("UPDATE projects SET repo_group_id=?,updated_at=? WHERE id=?").run(
+        p.repoGroupId ?? null,
+        p.updatedAt,
+        p.id,
+      );
+      db.prepare("UPDATE project_repositories SET group_repo_id=NULL WHERE project_id=?").run(p.id);
+      for (const r of repositories)
+        if (r.groupRepoId)
+          db.prepare(
+            "UPDATE project_repositories SET group_repo_id=? WHERE id=? AND project_id=?",
+          ).run(r.groupRepoId, r.id, p.id);
+      db.prepare(
+        "UPDATE engine_sessions SET status='superseded' WHERE status='active' AND thread_id IN (SELECT id FROM threads WHERE project_id=?)",
+      ).run(p.id);
+      return;
+    }
+    case "ProjectIntakeEnqueued": {
+      const { intake: i } = event.payload;
+      if (!i.id) throw new Error("MISSING_INTAKE_ID");
+      db.prepare(
+        `INSERT INTO project_intakes(id,dispatch_id,project_id,coordinator_thread_id,wire_body_sha256,body_text,created_at,origin_kind,origin_message_id) VALUES(?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        i.id,
+        i.dispatchId,
+        i.projectId,
+        i.coordinatorThreadId,
+        i.wireBodySha256,
+        i.bodyText,
+        i.createdAt,
+        i.originKind,
+        i.originMessageId,
+      );
+      return;
+    }
+    case "ProjectClosed":
+      return; // 同一コミットの LibraryItemChanged が書き込む
   }
 }

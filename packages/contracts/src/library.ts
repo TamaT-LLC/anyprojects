@@ -6,6 +6,7 @@ export interface LibraryState {
 }
 
 export type LibraryTarget =
+  | { readonly kind: "repo_group"; readonly repoGroupId: string }
   | { readonly kind: "project" }
   | { readonly kind: "arena"; readonly arenaGroupId: string }
   | { readonly kind: "worker"; readonly threadId: string }
@@ -19,7 +20,8 @@ export type LibraryAction =
   | { readonly kind: "restore" };
 
 export interface LibraryItem {
-  readonly target: LibraryTarget;
+  /** グループの表示状態は repoGroups に含める。 */
+  readonly target: Exclude<LibraryTarget, { kind: "repo_group" }>;
   readonly projectId: string;
   readonly name: string;
   readonly library: LibraryState;

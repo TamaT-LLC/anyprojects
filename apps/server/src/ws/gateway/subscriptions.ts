@@ -1,3 +1,13 @@
+import type {
+  GroupProjection,
+  Project,
+  ProjectIntakeCard,
+  ProjectionOp,
+} from "@anyprojects/contracts";
+import {
+  getOrchestratorStateIndex,
+  type OrchestratorState,
+} from "../../orchestrator/state-machine.js";
 import { secretOwner } from "./auth.js";
 import {
   broadcastLocks,
@@ -108,7 +118,12 @@ export function handleSubscribe(
           t: "delta",
           prevSeq: delta.prevSeq,
           seq: delta.seq,
-          ops: delta.ops,
+          ops: scopedOps(
+            currentState,
+            client.authContext?.mode === "remote" && client.authContext.scope === "supervisor",
+            targetProjectId,
+            delta.ops,
+          ),
         });
       }
       client.lastSentSeq = latestSeq;
@@ -149,7 +164,24 @@ export function handleSubscribe(
       replayReadiness(gateway, client);
       broadcastLocks(gateway, new Set([client]), false);
       if (!isPureLiveThreadsUpdate) {
-        gateway.hooks.sendFrame(client.ws, sidebarFrame(gateway));
+        const sidebar = sidebarFrame(gateway);
+        const hasGroupData =
+          Object.keys(currentState.repoGroups ?? {}).length > 0 ||
+          Object.keys(currentState.projectIntakeReceipts ?? {}).length > 0;
+        const supervisor =
+          client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
+        gateway.hooks.sendFrame(
+          client.ws,
+          hasGroupData
+            ? {
+                ...sidebar,
+                ...groupProjection(currentState, supervisor, targetProjectId),
+                ...(supervisor && sidebar.projects
+                  ? { projects: sidebar.projects.map((p) => supervisorProject(currentState, p)) }
+                  : {}),
+              }
+            : sidebar,
+        );
       }
       return;
     }
@@ -424,8 +456,31 @@ export function buildSerializedSnapshotFrame(
   } else {
     extras = gateway.snapshotExtrasProvider?.call(gateway.owner) ?? {};
   }
+  const supervisor = authContext.mode === "remote" && authContext.scope === "supervisor";
+  const live = gateway.commandQueue.getState();
+  const groups = groupProjection(live, supervisor, projectId);
+  const coord = supervisor
+    ? Object.values(baseSnap.state.threads).find(
+        (t) => t.projectId === projectId && t.role === "coordinator",
+      )
+    : null;
   const state: WorkspaceProjectionSnapshot = {
     ...baseSnap.state,
+    ...groups,
+    ...(supervisor
+      ? {
+          projects: Object.fromEntries(
+            Object.values(baseSnap.state.projects).map((p) => [p.id, supervisorProject(live, p)]),
+          ),
+          repositories: Object.fromEntries(
+            Object.values(baseSnap.state.repositories).map((r) => [
+              r.id,
+              { ...r, groupRepoId: null },
+            ]),
+          ),
+          ...(coord ? { inboxPendingCount: countNotifications(live, coord.id) } : {}),
+        }
+      : {}),
     privilegedCommandsSupported:
       !!gateway.privileged?.supported && !gateway.safeMode.active && !!secretOwner(gateway, client),
     ...(isLocal && gateway.localProjectsPath !== undefined && gateway.localChatsPath !== undefined
@@ -489,4 +544,239 @@ export function buildSerializedSnapshotFrame(
     streamingLengths: baseSnap.streamingLengths,
     json,
   };
+}
+
+export function groupProjection(
+  state: OrchestratorState,
+  supervisor: boolean,
+  scope: string,
+): GroupProjection {
+  if (supervisor) {
+    const groups = Object.values(state.repoGroups ?? {});
+    const visible = new Set(
+      Object.values(state.projects)
+        .filter((p) => !isHidden(p))
+        .map((p) => p.repoGroupId),
+    );
+    return {
+      repoGroups: Object.fromEntries(
+        groups
+          .filter((g) => visible.has(g.id) && !isHidden(g))
+          .map(({ id, name }) => [id, { id, name }]),
+      ),
+    };
+  }
+  return {
+    repoGroups: state.repoGroups ?? {},
+    repoGroupRepositories: state.repoGroupRepositories ?? {},
+    projectIntakes: intakeCards(state, scope),
+  };
+}
+
+function intakeCards(state: OrchestratorState, scope: string, projectId?: string) {
+  const projectIntakes: Record<string, ProjectIntakeCard> = {};
+  if (!state.projectIntakeReceipts) return projectIntakes;
+  const index = getOrchestratorStateIndex(state);
+  const keys =
+    projectId === undefined
+      ? Object.keys(state.projectIntakeReceipts)
+      : index.intakeKeysByProject.get(projectId);
+  if (!keys) return projectIntakes;
+  const receipts = Array.from(keys, (key) => state.projectIntakeReceipts[key]).filter((i) => !!i);
+  if (receipts.length) {
+    const pending = new Set(
+      Object.values(state.decisions)
+        .filter((d) => d.status === "pending")
+        .map((d) => d.projectId),
+    );
+    // 配送後の会話で紐づいた依頼も、起点のターンから追跡する。
+    type Request = OrchestratorState["workRequests"][string];
+    const requests = new Map<string, Set<Request>>();
+    const link = (turnId: string | null | undefined, request: Request | undefined) => {
+      if (!turnId || !request) return;
+      const list = requests.get(turnId) ?? new Set<Request>();
+      list.add(request);
+      requests.set(turnId, list);
+    };
+    for (const request of Object.values(state.workRequests)) {
+      if (projectId !== undefined && request.projectId !== projectId) continue;
+      link(request.originTurnId, request);
+      link(request.latestCoordinatorTurnId, request);
+    }
+    const latest = new Map<string, string>();
+    for (const item of Object.values(state.promptIntakes)) {
+      if (projectId !== undefined && item.projectId !== projectId) continue;
+      const id = item.workRequestId ?? item.targetWorkRequestId;
+      if (id) link(item.turnId, state.workRequests[id]);
+      const previous = state.promptIntakes[latest.get(item.projectId) ?? ""];
+      if (!previous || previous.createdAt <= item.createdAt)
+        latest.set(item.projectId, item.userMessageId);
+    }
+    for (const {
+      id,
+      dispatchId,
+      projectId,
+      coordinatorThreadId,
+      createdAt,
+      deliveredTurnId,
+    } of receipts) {
+      if (isHidden(state.projects[projectId])) continue;
+      const turn = deliveredTurnId ? state.turns[deliveredTurnId] : null;
+      const linked = turn
+        ? [...(requests.get(turn.id) ?? [])].filter((r) => r.projectId === projectId)
+        : [];
+      const open = linked.filter((r) => !r.closure);
+      const waiting =
+        open.some((r) => r.waits.some((w) => w.kind === "await_reply")) ||
+        (pending.has(projectId) &&
+          (open.length > 0 ||
+            turn?.status !== "completed" ||
+            (!linked.length &&
+              state.promptIntakes[latest.get(projectId) ?? ""]?.turnId === deliveredTurnId)));
+      const status = !deliveredTurnId
+        ? "pending"
+        : !turn
+          ? "interrupted"
+          : turn.status === "failed" || turn.status === "interrupted"
+            ? turn.status
+            : waiting
+              ? "waiting_on_user"
+              : turn.status === "completed" && !open.length
+                ? "completed"
+                : "running";
+      const reply = linked.find((r) => r.latestReportTurnId)?.latestReportTurnId ?? deliveredTurnId;
+      let excerpt: string | undefined;
+      if (reply && scope !== "@global") {
+        let ordinal = -1;
+        for (const mid of index.assistantRepliesByTurn.get(reply) ?? []) {
+          const m = state.messages[mid];
+          if (!m?.text || (m.ordinal ?? 0) <= ordinal) continue;
+          ordinal = m.ordinal ?? 0;
+          excerpt = m.text.slice(0, 240);
+        }
+      }
+      projectIntakes[id] = {
+        id,
+        dispatchId,
+        projectId,
+        coordinatorThreadId,
+        createdAt,
+        deliveredTurnId,
+        status,
+        ...(excerpt ? { excerpt } : {}),
+      };
+    }
+  }
+  return projectIntakes;
+}
+// 差分の候補はイベントの Project に限定する。通常会話と無関係な Worker の完了では
+// 配送台帳もメッセージ履歴も走査しない。
+export function changedIntakeCards(
+  result: import("../../runtime/command-queue.js").ExecutedCommandResult,
+) {
+  const { state, previousState } = result;
+  const changes = new Map<string, GroupProjection>();
+  if (!state.projectIntakeReceipts) return changes;
+  const candidates = new Set<string>();
+  const index = getOrchestratorStateIndex(state);
+  if (!index.intakeKeysByProject.size) return changes;
+  for (const e of result.events) {
+    const id = e.projectId;
+    if (candidates.has(id) || !index.intakeKeysByProject.has(id)) continue;
+    switch (e.eventType) {
+      case "MessageCompleted":
+        if (
+          state.messages[e.payload.messageId]?.role !== "assistant" ||
+          state.threads[e.payload.threadId]?.role !== "coordinator"
+        )
+          continue;
+        if (
+          !index.deliveredInboxByTurn.has(e.payload.turnId) &&
+          !Object.values(state.workRequests).some(
+            (r) => r.projectId === id && r.latestReportTurnId === e.payload.turnId,
+          )
+        )
+          continue;
+        break;
+      case "InboxBatchDelivered":
+      case "TurnCompleted":
+      case "TurnFailed":
+      case "TurnInterrupted":
+        if (!index.deliveredInboxByTurn.has(e.payload.turnId)) continue;
+        break;
+      case "LibraryItemChanged":
+        if (e.payload.target.kind !== "project") continue;
+        break;
+      case "ProjectIntakeEnqueued":
+      case "WorkRequestUpserted":
+      case "CoordinatorPromptIntakeUpserted":
+      case "DecisionUpserted":
+      case "DecisionResolved":
+      case "DecisionInvalidated":
+        break;
+      default:
+        continue;
+    }
+    candidates.add(id);
+  }
+  for (const projectId of candidates) {
+    const old = previousState ? intakeCards(previousState, "", projectId) : {};
+    const next = intakeCards(state, "", projectId);
+    const changed = Object.values(next).filter((card) => {
+      const prior = old[card.id];
+      return (
+        !prior ||
+        prior.status !== card.status ||
+        prior.deliveredTurnId !== card.deliveredTurnId ||
+        prior.excerpt !== card.excerpt
+      );
+    });
+    const removed = Object.keys(old).filter((id) => !next[id]);
+    if (changed.length || removed.length)
+      changes.set(projectId, {
+        groupPatch: true,
+        ...(changed.length
+          ? { projectIntakes: Object.fromEntries(changed.map((card) => [card.id, card])) }
+          : {}),
+        ...(removed.length ? { removedIntakeIds: removed } : {}),
+      });
+  }
+  return changes;
+}
+
+export function supervisorProject(state: OrchestratorState, p: Project) {
+  return p.repoGroupId &&
+    (isHidden(p) || !state.repoGroups[p.repoGroupId] || isHidden(state.repoGroups[p.repoGroupId]))
+    ? { ...p, repoGroupId: null }
+    : p;
+}
+export function scopedOps(
+  state: OrchestratorState,
+  supervisor: boolean,
+  scope: string,
+  ops: readonly ProjectionOp[],
+): readonly ProjectionOp[] {
+  if (!supervisor) return ops;
+  return ops
+    .filter((op) => op.op !== "repoGroups.changed" || !op.groupPatch)
+    .map((op) => {
+      if (op.op === "repoGroups.changed")
+        return { op: op.op, ...groupProjection(state, true, scope) };
+      if (op.op === "inbox.summaryUpdated")
+        return { ...op, pendingCount: countNotifications(state, op.threadId) };
+      if (op.op === "project.upserted")
+        return {
+          ...op,
+          project: supervisorProject(state, op.project),
+          ...(op.repository ? { repository: { ...op.repository, groupRepoId: null } } : {}),
+        };
+      if (op.op === "repositories.changed")
+        return { ...op, repositories: op.repositories.map((r) => ({ ...r, groupRepoId: null })) };
+      return op;
+    });
+}
+function countNotifications(state: OrchestratorState, threadId: string) {
+  return Object.values(state.inboxItems).filter(
+    (i) => i.threadId === threadId && i.status === "pending" && i.kind !== "user_message",
+  ).length;
 }

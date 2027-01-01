@@ -1304,7 +1304,9 @@ export class UdsMcpServer {
     if (items.length === 0) {
       return [];
     }
-    return items.filter((i) => i.trustLevel === "trusted").map(buildInboxPointer);
+    return items
+      .filter((i) => i.kind !== "user_message" && i.trustLevel === "trusted")
+      .map(buildInboxPointer);
   }
 
   private async dispatchToolCall(
@@ -3351,9 +3353,7 @@ export class UdsMcpServer {
       throw new Error(`Invalid docName "${docName}"`);
     }
 
-    const shared =
-      this.commandQueue.getState().sharedContextByProject[grant.projectId] ??
-      this.mainDb.readSharedContext(grant.projectId);
+    const shared = this.mainDb.readSharedContext(grant.projectId, docName);
     const doc = shared.docs[docName];
 
     if (docName === "goal" || docName === "architecture") {
@@ -3362,6 +3362,7 @@ export class UdsMcpServer {
         version: doc?.version ?? 0,
         overallVersion: shared.overallVersion,
         sections: doc?.sections ?? [],
+        ...(shared.group?.architecture ? { group: shared.group.architecture } : {}),
       };
     }
 
@@ -3371,6 +3372,7 @@ export class UdsMcpServer {
       version: doc?.version ?? 0,
       overallVersion: shared.overallVersion,
       entries,
+      ...(shared.group?.discoveries ? { group: shared.group.discoveries } : {}),
     };
   }
 

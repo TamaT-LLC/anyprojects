@@ -1,3 +1,4 @@
+import type { GroupProjection, ProjectIntakeCard } from "@anyprojects/contracts";
 import type { ExecutedCommandResult } from "../../runtime/command-queue.js";
 import { isClientStillAuthorized } from "./auth.js";
 import {
@@ -7,7 +8,7 @@ import {
   sidebarFrame,
   updateClientSubscription,
 } from "./client-index.js";
-import type { SnapshotBroadcastCache } from "./client-state.js";
+import type { ClientSubscriptionState, SnapshotBroadcastCache } from "./client-state.js";
 import { sendSerializedFrame } from "./delivery.js";
 import type { GatewayState } from "./gateway-state.js";
 import { evictHiddenMediaSessions } from "./media-e2ee.js";
@@ -19,10 +20,145 @@ import {
   type ProjectionOp,
   type ServerFrame,
 } from "./protocol.js";
-import { createSnapshotBroadcastCache, MAX_DELTA_REPLAY_BATCH } from "./subscriptions.js";
+import {
+  changedIntakeCards,
+  createSnapshotBroadcastCache,
+  groupProjection,
+  MAX_DELTA_REPLAY_BATCH,
+  scopedOps,
+  supervisorProject,
+} from "./subscriptions.js";
 import { flushMessageToClients, markMessageCompleted } from "./utf16-stream.js";
 
 const MAX_DELTA_HISTORY_PROJECTS = 12;
+
+function isSupervisor(client: ClientSubscriptionState) {
+  return client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
+}
+
+// サイドバーの共通 JSON を権限ごとに一度だけ作る。
+function sidebarForClients(gateway: GatewayState, result: ExecutedCommandResult) {
+  const sidebar = sidebarFrame(gateway);
+  const full = JSON.stringify(sidebar);
+  let limited: string | undefined;
+  return (client: ClientSubscriptionState) => {
+    if (!isSupervisor(client)) return full;
+    limited ??= JSON.stringify({
+      ...sidebar,
+      projects: sidebar.projects?.map((p) => supervisorProject(result.state, p)),
+    });
+    return limited;
+  };
+}
+
+// supervisor の投影が変わるのは、利用中の親の表示名または可視性が変わったときだけ。
+// 非表示になった ID は削除通知にも載せず、可視リストを置換する。
+function supervisorGroupChanges(result: ExecutedCommandResult): GroupProjection | undefined {
+  const { state, previousState } = result;
+  const ids = new Set<string>();
+  for (const e of result.events) {
+    if (e.eventType === "RepoGroupCreated" || e.eventType === "RepoGroupUpdated")
+      ids.add(e.payload.group.id);
+    if (
+      e.eventType === "ProjectCreated" ||
+      e.eventType === "ProjectGroupAssigned" ||
+      e.eventType === "ProjectClosed" ||
+      (e.eventType === "LibraryItemChanged" && e.payload.target.kind === "project")
+    ) {
+      const old = previousState?.projects[e.projectId]?.repoGroupId;
+      const next = state.projects[e.projectId]?.repoGroupId;
+      if (old) ids.add(old);
+      if (next) ids.add(next);
+    }
+  }
+  if (!ids.size) return;
+  if (!previousState) return groupProjection(state, true, "");
+  const visible = (s: typeof state, id: string) => {
+    const g = s.repoGroups[id];
+    return g &&
+      !isHidden(g) &&
+      Object.values(s.projects).some((p) => p.repoGroupId === id && !isHidden(p))
+      ? g.name
+      : undefined;
+  };
+  const repoGroups: Record<string, { id: string; name: string }> = {};
+  for (const id of ids) {
+    const name = visible(state, id);
+    if (visible(previousState, id) === name) continue;
+    if (name === undefined) return groupProjection(state, true, "");
+    repoGroups[id] = { id, name };
+  }
+  if (Object.keys(repoGroups).length) return { groupPatch: true, repoGroups };
+}
+
+function broadcastGroupChanges(
+  gateway: GatewayState,
+  result: ExecutedCommandResult,
+  opsByProject?: Map<string, ProjectionOp[]>,
+) {
+  const changes = changedIntakeCards(result);
+  const groups = result.events.filter(
+    (e) => e.eventType === "RepoGroupCreated" || e.eventType === "RepoGroupUpdated",
+  );
+  const limited = opsByProject ? undefined : supervisorGroupChanges(result);
+  if (!changes.size && !groups.length && !limited) return;
+  const metadata: GroupProjection = groups.length
+    ? {
+        groupPatch: true,
+        repoGroups: Object.fromEntries(groups.map((e) => [e.payload.group.id, e.payload.group])),
+        repoGroupRepositories: Object.fromEntries(
+          groups.flatMap((e) => e.payload.repositories.map((r) => [r.id, r])),
+        ),
+      }
+    : {};
+  if (opsByProject)
+    for (const [id, change] of changes) {
+      const list = opsByProject.get(id) ?? [];
+      list.push({ op: "repoGroups.changed", ...change });
+      opsByProject.set(id, list);
+    }
+  // 他の Project の配送カードは現在の購読 seq を進めずサイドバーへ送る。
+  const frames = new Map<string, string>();
+  for (const client of gateway.subscribedClients) {
+    if (client.ws.readyState !== WebSocket.OPEN || !isClientStillAuthorized(gateway, client))
+      continue;
+    const supervisor = isSupervisor(client);
+    if (supervisor ? !limited : !groups.length && !changes.size) continue;
+    const own = opsByProject && changes.has(client.projectId) ? client.projectId : undefined;
+    if (own && changes.size === 1 && !groups.length) continue;
+    const global = client.projectId === "@global";
+    const key = JSON.stringify([supervisor, global, own]);
+    let json = frames.get(key);
+    if (!json) {
+      const cards: Record<string, ProjectIntakeCard> = {};
+      const removed: string[] = [];
+      if (!supervisor)
+        for (const [projectId, change] of changes) {
+          if (projectId === own) continue;
+          for (const card of Object.values(change.projectIntakes ?? {})) {
+            const { excerpt, ...safe } = card;
+            cards[card.id] = global ? safe : card;
+          }
+          if (change.removedIntakeIds) removed.push(...change.removedIntakeIds);
+        }
+      const patch = supervisor
+        ? limited
+        : ({
+            ...metadata,
+            groupPatch: true,
+            ...(Object.keys(cards).length ? { projectIntakes: cards } : {}),
+            ...(removed.length ? { removedIntakeIds: removed } : {}),
+          } satisfies GroupProjection);
+      json = JSON.stringify({
+        t: "threadSummaries",
+        summaries: [],
+        ...patch,
+      } satisfies ServerFrame);
+      frames.set(key, json);
+    }
+    sendSerializedFrame(gateway, client, json);
+  }
+}
 
 function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): void {
   evictHiddenMediaSessions(gateway, result.state);
@@ -45,7 +181,7 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
     return;
   }
   const snapshotCache = createSnapshotBroadcastCache();
-  let serializedSidebar: string | null = null;
+  let serializedSidebar: ReturnType<typeof sidebarForClients> | undefined;
   for (const client of Array.from(gateway.subscribedClients)) {
     if (
       !gateway.clients.has(client.ws) ||
@@ -73,10 +209,8 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
         { snapshotCache },
       );
     } else {
-      if (serializedSidebar === null) {
-        serializedSidebar = JSON.stringify(sidebarFrame(gateway));
-      }
-      sendSerializedFrame(gateway, client, serializedSidebar);
+      serializedSidebar ??= sidebarForClients(gateway, result);
+      sendSerializedFrame(gateway, client, serializedSidebar(client));
     }
   }
 }
@@ -84,6 +218,14 @@ function refreshLibrary(gateway: GatewayState, result: ExecutedCommandResult): v
 export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCommandResult): void {
   // 移動や非表示の差分だけでは履歴を再構成できない。関係する購読を同じコミットで更新する。
   if (
+    result.events.some(
+      (e) =>
+        e.eventType === "ProjectGroupAssigned" ||
+        e.eventType === "RepoGroupUpdated" ||
+        e.eventType === "RepoGroupCreated" ||
+        e.eventType === "ProjectClosed",
+    ) ||
+    (result.command.type === "CreateProject" && result.command.repoGroupId) ||
     result.command.type === "TrashPastArenas" ||
     result.command.type === "TrashArchivedWorkers" ||
     result.command.type === "ManageLibraryItem" ||
@@ -91,6 +233,7 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     (result.command.type === "SendPrompt" && result.events.some((e) => e.eventType === "ChatMoved"))
   ) {
     broadcastLocks(gateway);
+    broadcastGroupChanges(gateway, result);
     refreshLibrary(gateway, result);
     return;
   }
@@ -257,6 +400,7 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     opsByProject.set(defaultProjectId, []);
   }
 
+  broadcastGroupChanges(gateway, result, opsByProject);
   const singleProjectSameCommand = opsByProject.size === 1 && opsByProject.has(defaultProjectId);
   const firstCommitSeq = Math.max(1, result.seq - Math.max(0, result.events.length - 1));
   let snapshotCache: SnapshotBroadcastCache | undefined;
@@ -348,7 +492,17 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
           };
           serializedDelta = JSON.stringify(deltaFrame);
         }
-        if (!sendSerializedFrame(gateway, client, serializedDelta)) {
+        const supervisor =
+          client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
+        const json = supervisor
+          ? JSON.stringify({
+              t: "delta",
+              prevSeq: projPrevSeq,
+              seq: projSeq,
+              ops: scopedOps(result.state, true, projId, projOps),
+            })
+          : serializedDelta;
+        if (!sendSerializedFrame(gateway, client, json)) {
           continue;
         }
         client.lastSentSeq = projSeq;
@@ -395,8 +549,9 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
   }
 
   if (ops.some((op) => op.op === "repositories.changed" || op.op === "arena.upserted")) {
-    const sidebar = JSON.stringify(sidebarFrame(gateway));
-    for (const client of gateway.subscribedClients) sendSerializedFrame(gateway, client, sidebar);
+    const sidebar = sidebarForClients(gateway, result);
+    for (const client of gateway.subscribedClients)
+      sendSerializedFrame(gateway, client, sidebar(client));
   }
   if (
     ops.some(
@@ -472,7 +627,20 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
       ...(projects.length ? { projects } : {}),
     } satisfies ServerFrame);
     for (const client of gateway.subscribedClients) {
-      if (client.ws.readyState === WebSocket.OPEN) sendSerializedFrame(gateway, client, serialized);
+      if (client.ws.readyState === WebSocket.OPEN) {
+        if (
+          projects.some((p) => p.repoGroupId) &&
+          client.authContext?.mode === "remote" &&
+          client.authContext.scope === "supervisor"
+        )
+          gateway.hooks.sendFrame(client.ws, {
+            t: "threadSummaries",
+            summaries,
+            projects: projects.map((p) => supervisorProject(result.state, p)),
+            ...groupProjection(result.state, true, client.projectId),
+          });
+        else sendSerializedFrame(gateway, client, serialized);
+      }
     }
   }
 }

@@ -55,6 +55,13 @@ import * as usage from "./main-db/engine-usage.js";
 import * as events from "./main-db/event-log.js";
 import * as artifacts from "./main-db/html-artifacts.js";
 import * as media from "./main-db/media.js";
+import {
+  groupContextOffset,
+  projectGroupLinks,
+  repositoryGroupLinks,
+  withGroupContext,
+  withGroupPrompt,
+} from "./main-db/orchestrator-state.js";
 import * as recovery from "./main-db/outbox-and-recovery.js";
 import { ReadTransactions } from "./main-db/read-transactions.js";
 import * as repositories from "./main-db/repositories-and-worktrees.js";
@@ -248,7 +255,11 @@ export class MainDb {
 
   /** 親が非表示なら、チャットごとの状態と期限を保ったまま親だけを一覧に出す。 */
   readSidebar(now = Date.now()) {
-    return this.reads.readSidebar(now);
+    return this.reader.transaction(() => {
+      const sidebar = this.reads.readSidebar(now);
+      projectGroupLinks(this.db, sidebar.projects);
+      return sidebar;
+    })();
   }
 
   /**
@@ -261,7 +272,17 @@ export class MainDb {
     safeMode?: SafeModeState,
     options?: ReadWorkspaceSnapshotOptions,
   ): { readonly seq: number; readonly state: WorkspaceProjectionSnapshot } {
-    return this.reads.readWorkspaceSnapshot(projectId, liveInflightText, safeMode, options);
+    return this.reader.transaction(() => {
+      const snapshot = this.reads.readWorkspaceSnapshot(
+        projectId,
+        liveInflightText,
+        safeMode,
+        options,
+      );
+      projectGroupLinks(this.db, snapshot.state.projects);
+      repositoryGroupLinks(this.db, snapshot.state.repositories, projectId);
+      return snapshot;
+    })();
   }
 
   /**
@@ -396,7 +417,23 @@ export class MainDb {
   }
 
   listRepositories(projectId?: string): ProjectRepository[] {
-    return repositories.listRepositories(this.db, projectId);
+    return this.linkedRepositories(projectId, false);
+  }
+
+  private linkedRepositories(projectId: string | undefined, activeOnly: boolean) {
+    // EventSink は未コミットの関連付けを writer から参照する。
+    const connection = projectId ? this.writer : this.reader;
+    return connection.transaction(() => {
+      const items = activeOnly
+        ? repositories.listActiveProjectRepositories(this.db)
+        : repositories.listRepositories(this.db, projectId);
+      repositoryGroupLinks(
+        projectId ? { prepareRead: this.db.prepareWrite } : this.db,
+        Object.fromEntries(items.map((r) => [r.id, r])),
+        projectId,
+      );
+      return items;
+    })();
   }
 
   visibleSpaceThreadIds(ids: readonly string[]) {
@@ -409,7 +446,7 @@ export class MainDb {
 
   /** Lists attached repositories belonging to active (non-archived, non-trashed) projects. */
   listActiveProjectRepositories(): ProjectRepository[] {
-    return repositories.listActiveProjectRepositories(this.db);
+    return this.linkedRepositories(undefined, true);
   }
 
   listThreadWorktrees(): ThreadWorktreeRow[] {
@@ -581,12 +618,16 @@ export class MainDb {
     return tasks.getTask(this.db, taskId);
   }
 
-  readSharedContext(projectId: string): SharedContextState {
-    return this.reads.readSharedContext(projectId);
+  readSharedContext(projectId: string, requested?: keyof SharedContextState["docs"]) {
+    return this.reader.transaction(() =>
+      withGroupContext(this.db, projectId, this.reads.readSharedContext(projectId), requested),
+    )();
   }
 
   readSharedContextState(projectId: string): SharedContextPromptSummary {
-    return this.reads.readSharedContextState(projectId);
+    return this.reader.transaction(() =>
+      withGroupPrompt(this.db, projectId, this.reads.readSharedContextState(projectId)),
+    )();
   }
 
   readSharedContextDelta(
@@ -594,7 +635,15 @@ export class MainDb {
     sinceVersion: number,
     throughVersion = Number.MAX_SAFE_INTEGER,
   ): string | null {
-    return context.readSharedContextDelta(this.db, projectId, sinceVersion, throughVersion);
+    return this.reader.transaction(() => {
+      const offset = groupContextOffset(this.db, projectId);
+      return context.readSharedContextDelta(
+        this.db,
+        projectId,
+        sinceVersion - offset,
+        throughVersion - offset,
+      );
+    })();
   }
 
   listAllInboxItems(): CoordinatorInboxItem[] {

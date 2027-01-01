@@ -1,4 +1,14 @@
 import type {
+  ProjectIntakeReceipt,
+  RepoGroup,
+  RepoGroupContextDoc,
+  RepoGroupContextEntry,
+  RepoGroupDispatchReceipt,
+  RepoGroupRepository,
+} from "@anyprojects/contracts";
+import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
+import { retainedCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
+import type {
   OrchestratorState,
   PendingFailoverHandover,
 } from "../../orchestrator/state-machine.js";
@@ -27,6 +37,8 @@ import type {
   RepositoryVerificationSpec,
   ReviewVerdict,
   RoutingOutcome,
+  SharedContextSection,
+  SharedContextState,
   TaskItem,
   Thread,
   ToolCallItem,
@@ -35,6 +47,7 @@ import type {
   VerificationRun,
   WorkspaceVerificationRun,
 } from "./contracts.js";
+import { DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET } from "./contracts.js";
 import { readAutonomousStateMapWithCoords } from "./coordinator-activity.js";
 import { canFastSubstringMatchJson } from "./event-log.js";
 import type { ProjectionQueries } from "./projection-queries.js";
@@ -49,6 +62,7 @@ import {
   mapToolCall,
   mapTurn,
   parseJsonRecord,
+  parseSharedContextSections,
   type RawBtwChipRow,
   type RawInboxRow,
   type RawMessageRow,
@@ -64,6 +78,7 @@ import { readAllSharedContexts } from "./shared-context.js";
 import { readSubscriptionDedupeKeyMap } from "./subscriptions.js";
 import { readWorkRequestLedger } from "./tasks-and-inbox.js";
 import { selectPreferredWorktrees } from "./thread-sql.js";
+import type { SharedContextPromptSummary } from "./types.js";
 
 export function readOrchestratorStateImpl(
   db: DbReader,
@@ -71,16 +86,18 @@ export function readOrchestratorStateImpl(
 ): OrchestratorState {
   const projects: Record<string, Project> = {};
   const projectIds: string[] = [];
-  for (const row of db.prepareRead(`SELECT * FROM projects`).all() as RawProjectRow[]) {
-    const p = mapProject(row);
+  for (const row of db.prepareRead(`SELECT * FROM projects`).all() as (RawProjectRow &
+    ProjectLink)[]) {
+    const p = { ...mapProject(row), ...projectLink(row) };
     projects[p.id] = p;
     projectIds.push(p.id);
   }
 
   const repositories: Record<string, ProjectRepository> = {};
   const detachedRepositories: Record<string, ProjectRepository> = {};
-  for (const row of db.prepareRead(`SELECT * FROM project_repositories`).all() as RawRepoRow[]) {
-    const r = mapRepo(row);
+  for (const row of db.prepareRead(`SELECT * FROM project_repositories`).all() as (RawRepoRow &
+    RepoLink)[]) {
+    const r = { ...mapRepo(row), ...(row.group_repo_id ? { groupRepoId: row.group_repo_id } : {}) };
     (row.attached ? repositories : detachedRepositories)[r.id] = r;
   }
 
@@ -563,8 +580,13 @@ export function readOrchestratorStateImpl(
     }
   }
 
+  // 分岐元がアーカイブ済みでも、今使われている参照の差分を復元する。
+  const refs = retainedCheckpointRefs({ projects, threads });
+  const checkpointPathsByRef = readCheckpointPaths(db, refs);
   return {
     projects,
+    ...readGroupState(db),
+    checkpointPathsByRef,
     repositories,
     detachedRepositories,
     threads,
@@ -607,4 +629,299 @@ export function readOrchestratorStateImpl(
     workspaceVerificationRuns,
     mediaArtifacts,
   };
+}
+
+export function readCheckpointPaths(db: DbReader, refs: ReadonlySet<string>) {
+  const paths: Record<string, OrchestratorState["checkpointPathsByRef"][string]> = {};
+  if (!refs.size) return paths;
+  const checkpoints = db.prepareRead(
+    `SELECT e.payload_json FROM event_log e JOIN turns t ON t.id=e.aggregate_id
+     WHERE e.event_type = 'TurnCompleted' AND t.end_checkpoint_ref IN (SELECT value FROM json_each(?))
+     ORDER BY e.seq`,
+  );
+  for (const row of checkpoints.iterate(JSON.stringify([...refs])) as Iterable<{
+    payload_json: string;
+  }>) {
+    const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
+      row.payload_json,
+    );
+    if (p.endCheckpointRef && refs.has(p.endCheckpointRef) && p.checkpointPaths)
+      paths[p.endCheckpointRef] = {
+        paths: p.checkpointPaths,
+        ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
+      };
+  }
+  return paths;
+}
+
+// /btw の parentThreadId は常に Coordinator。初回以降も分岐の有無は作成時の参照で判定する。
+export function btwStartedFromCheckpoint(db: import("better-sqlite3").Database, thread: Thread) {
+  const row = db
+    .prepare(
+      `SELECT json_extract(payload_json,'$.thread.latestCheckpointRef') AS ref FROM event_log
+     WHERE project_id=? AND event_type='ThreadCreated' AND aggregate_id=? LIMIT 1`,
+    )
+    .get(thread.projectId, thread.id) as { ref: string | null } | undefined;
+  return !row || !!row.ref?.startsWith("refs/anyprojects/checkpoints/");
+}
+
+type ProjectLink = { id: string; repo_group_id: string | null; alias: string | null };
+type RepoLink = { id: string; group_repo_id: string | null };
+function projectLink(row: ProjectLink) {
+  return {
+    ...(row.repo_group_id ? { repoGroupId: row.repo_group_id } : {}),
+    ...(row.alias ? { alias: row.alias } : {}),
+  };
+}
+
+// 一覧の取得と同じトランザクション内で、新規に生成した投影に所属と対応先だけを補う。
+export function projectGroupLinks(db: DbReader, projects: Readonly<Record<string, Project>>) {
+  for (const row of db
+    .prepareRead(
+      "SELECT id, repo_group_id, alias FROM projects WHERE library_status='active' AND (repo_group_id IS NOT NULL OR alias IS NOT NULL)",
+    )
+    .all() as ProjectLink[]) {
+    const p = projects[row.id];
+    if (p && Object.hasOwn(projects, row.id)) Object.assign(p, projectLink(row));
+  }
+}
+
+export function repositoryGroupLinks(
+  db: DbReader,
+  repos: Readonly<Record<string, ProjectRepository>>,
+  projectId?: string,
+) {
+  const sql =
+    "SELECT id,group_repo_id FROM project_repositories WHERE group_repo_id IS NOT NULL AND attached=1";
+  const rows = projectId
+    ? db.prepareRead(`${sql} AND project_id=?`).all(projectId)
+    : db.prepareRead(sql).all();
+  for (const row of rows as RepoLink[]) {
+    const r = repos[row.id];
+    if (r && Object.hasOwn(repos, row.id)) Object.assign(r, { groupRepoId: row.group_repo_id });
+  }
+}
+
+// 所属変更や親の書き換えを Project 固有の文書版とは別に数える。
+// 同版の別グループへの移動と離脱でも、以前に注入した版を必ず超える。
+export function groupContextOffset(db: DbReader, projectId: string): number {
+  const row = db
+    .prepareRead(`SELECT max(
+    coalesce((SELECT seq FROM event_log WHERE event_type='ProjectGroupAssigned' AND project_id=p.id ORDER BY seq DESC LIMIT 1),0),
+    CASE WHEN p.repo_group_id IS NULL THEN 0 ELSE coalesce((
+      SELECT seq FROM event_log WHERE event_type='RepoGroupContextUpdated' AND project_id='@global'
+        AND aggregate_id=p.repo_group_id AND json_extract(payload_json,'$.doc.docName')='architecture'
+      ORDER BY seq DESC LIMIT 1),0) END
+    ) AS offset FROM projects p WHERE p.id=?`)
+    .get(projectId) as { offset: number } | undefined;
+  return row?.offset ?? 0;
+}
+
+function groupDoc(db: DbReader, projectId: string, docName: RepoGroupContextDoc["docName"]) {
+  const row = db
+    .prepareRead(`SELECT d.repo_group_id repoGroupId, d.version, d.last_rewrite_version lastRewriteVersion, d.sections_json, d.updated_at updatedAt
+    FROM projects p JOIN repo_group_context_docs d ON d.repo_group_id=p.repo_group_id
+    WHERE p.id=? AND d.doc_name=?`)
+    .get(projectId, docName) as
+    | {
+        repoGroupId: string;
+        version: number;
+        lastRewriteVersion: number;
+        sections_json: string;
+        updatedAt: number;
+      }
+    | undefined;
+  if (!row) return;
+  const { sections_json, ...doc } = row;
+  return { ...doc, docName, sections: parseSharedContextSections(sections_json) };
+}
+
+// Project の同名セクションや CAS 用の版を上書きせず、親の文書を読み取り専用で添える。
+export function withGroupContext(
+  db: DbReader,
+  projectId: string,
+  local: SharedContextState,
+  requested?: keyof SharedContextState["docs"],
+): SharedContextState & {
+  readonly group?: {
+    readonly architecture?: RepoGroupContextDoc;
+    readonly discoveries?: RepoGroupContextDoc & {
+      readonly entries: readonly RepoGroupContextEntry[];
+    };
+  };
+} {
+  const architecture =
+    !requested || requested === "architecture"
+      ? groupDoc(db, projectId, "architecture")
+      : undefined;
+  const doc =
+    !requested || requested === "discoveries" ? groupDoc(db, projectId, "discoveries") : undefined;
+  if (!architecture && !doc) return local;
+  const discoveries = doc && {
+    ...doc,
+    entries: db
+      .prepareRead(`SELECT id, repo_group_id repoGroupId, doc_name docName, author_role authorRole,
+        source_project_id sourceProjectId,source_thread_id sourceThreadId,title,body,status,version_added versionAdded,created_at createdAt
+        FROM repo_group_context_entries WHERE repo_group_id=? AND doc_name='discoveries' AND status='active'
+        ORDER BY version_added,created_at,id`)
+      .all(doc.repoGroupId) as RepoGroupContextEntry[],
+  };
+  return {
+    ...local,
+    group: { ...(architecture ? { architecture } : {}), ...(discoveries ? { discoveries } : {}) },
+  };
+}
+
+function sectionText(s: SharedContextSection) {
+  return [s.heading ? `#### ${s.heading}` : "", s.body].filter(Boolean).join("\n");
+}
+
+export function withGroupPrompt(
+  db: DbReader,
+  projectId: string,
+  local: SharedContextPromptSummary,
+): SharedContextPromptSummary {
+  const offset = groupContextOffset(db, projectId);
+  if (!offset) return local;
+  // 書き換え後に追記された decisions は、従来通り差分を送る。
+  const previous = db
+    .prepareRead(`SELECT json_extract(payload_json,'$.overallVersion') AS v
+      FROM event_log WHERE event_type='SharedContextEntryAppended' AND project_id=? AND seq<=?
+      ORDER BY seq DESC LIMIT 1`)
+    .get(projectId, offset) as { v: number } | undefined;
+  const summary = {
+    ...local,
+    version: offset + local.version,
+    lastRewriteVersion: offset + Math.max(local.lastRewriteVersion, previous?.v ?? 0),
+  };
+  const doc = groupDoc(db, projectId, "architecture");
+  if (!doc?.sections.length) return summary;
+  const own = db
+    .prepareRead(
+      "SELECT sections_json FROM shared_context_docs WHERE project_id=? AND doc_name='architecture'",
+    )
+    .get(projectId) as { sections_json: string } | undefined;
+  const used = own
+    ? parseSharedContextSections(own.sections_json).reduce(
+        (n, s) => n + sectionText(s).length + 1,
+        0,
+      )
+    : 0;
+  const remaining = Math.max(0, DEFAULT_SHARED_CONTEXT_ARCH_CHAR_BUDGET - used);
+  const text = doc.sections.map(sectionText).join("\n");
+  const clipped = text.length > remaining;
+  const body = clipped
+    ? remaining
+      ? `${text.slice(0, remaining - 1).replace(/[\uD800-\uDBFF]$/u, "")}…`
+      : ""
+    : text;
+  return {
+    ...summary,
+    architectureSections: local.architectureSections + doc.sections.length,
+    snapshotText: [
+      local.snapshotText,
+      `### Group architecture v${doc.version}`,
+      body,
+      clipped ? '(… call read_shared_context({ docName: "architecture" }) for full text)' : null,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
+
+export function readGroupState(db: DbReader) {
+  const repoGroups: Record<string, RepoGroup> = {};
+  for (const row of db.prepareRead("SELECT * FROM repo_groups").all() as (RawProjectRow & {
+    version: number;
+    coordinator_thread_id: string | null;
+  })[]) {
+    const {
+      autoFailoverEnabled,
+      maxAutonomousTurns,
+      requireIndependentReview,
+      autoRepairEnabled,
+      maxRepairAttempts,
+      ...defaults
+    } = mapProject(row);
+    repoGroups[row.id] = {
+      ...defaults,
+      version: row.version,
+      coordinatorThreadId: row.coordinator_thread_id,
+    };
+  }
+  const repoGroupRepositories: Record<string, RepoGroupRepository> = {};
+  for (const row of db.prepareRead("SELECT * FROM repo_group_repositories").all() as (RawRepoRow & {
+    repo_group_id: string;
+    verification_spec_json: string | null;
+  })[]) {
+    const { projectId, ...repo } = mapRepo(row);
+    repoGroupRepositories[row.id] = {
+      ...repo,
+      repoGroupId: row.repo_group_id,
+      ...(row.verification_spec_json
+        ? { verificationSpec: JSON.parse(row.verification_spec_json) }
+        : {}),
+    };
+  }
+  const repoGroupContextDocs: Record<string, RepoGroupContextDoc> = {};
+  for (const { sectionsJson, ...doc } of db
+    .prepareRead(
+      `SELECT repo_group_id repoGroupId,doc_name docName, version,last_rewrite_version lastRewriteVersion,sections_json sectionsJson,updated_at updatedAt FROM repo_group_context_docs`,
+    )
+    .all() as (Omit<RepoGroupContextDoc, "sections"> & { sectionsJson: string })[]) {
+    repoGroupContextDocs[`${doc.repoGroupId}:${doc.docName}`] = {
+      ...doc,
+      sections: JSON.parse(sectionsJson),
+    };
+  }
+  const repoGroupContextEntries: Record<string, RepoGroupContextEntry> = {};
+  for (const e of db
+    .prepareRead(
+      `SELECT id,repo_group_id repoGroupId,doc_name docName, author_role authorRole,source_project_id sourceProjectId,source_thread_id sourceThreadId,title,body,status,retired_reason retiredReason,absorbed_into absorbedInto,version_added versionAdded,retired_at_version retiredAtVersion,created_at createdAt FROM repo_group_context_entries`,
+    )
+    .all() as RepoGroupContextEntry[])
+    repoGroupContextEntries[e.id] = e;
+  const projectIntakeReceipts: Record<string, ProjectIntakeReceipt> = {};
+  for (const i of db
+    .prepareRead(
+      `SELECT id,dispatch_id dispatchId,project_id projectId,coordinator_thread_id coordinatorThreadId,wire_body_sha256 wireBodySha256,created_at createdAt,delivered_turn_id deliveredTurnId,origin_kind originKind,origin_message_id originMessageId FROM project_intakes`,
+    )
+    .all() as ProjectIntakeReceipt[])
+    projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = i;
+  const groupDispatchReceipts: Record<string, RepoGroupDispatchReceipt> = {};
+  for (const row of db
+    .prepareRead(
+      "SELECT payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
+    )
+    .all() as { payload_json: string }[]) {
+    const { receipt }: { receipt: RepoGroupDispatchReceipt } = JSON.parse(row.payload_json);
+    groupDispatchReceipts[receipt.dispatchId] = receipt;
+  }
+  return {
+    repoGroups,
+    repoGroupRepositories,
+    repoGroupContextDocs,
+    repoGroupContextEntries,
+    projectIntakeReceipts,
+    groupDispatchReceipts,
+  };
+}
+
+export function readIntakeBodies(
+  db: import("better-sqlite3").Database,
+  projectId: string,
+  threadId: string,
+) {
+  const bodies = new Map<string, string>();
+  let size = 0;
+  for (const { id, body } of db
+    .prepare(
+      "SELECT id,body_text body FROM project_intakes WHERE project_id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL ORDER BY created_at,id",
+    )
+    .iterate(projectId, threadId) as Iterable<{ id: string; body: string }>) {
+    size += body.length + (size ? 2 : 0);
+    if (size > MAX_PROJECT_INTAKE_TEXT_LENGTH) break;
+    bodies.set(id, body);
+  }
+  return bodies;
 }

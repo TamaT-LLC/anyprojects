@@ -1,5 +1,46 @@
+import { isHidden, type Thread } from "@anyprojects/contracts";
 import { isTurnActive } from "../turn-status.js";
 import type { OrchestratorState } from "./types.js";
+
+const checkpointPrefix = "refs/anyprojects/checkpoints/";
+type CheckpointState = Pick<OrchestratorState, "threads" | "projects">;
+
+// 読取専用でも、切り離した Worktree には分岐元の未採用の変更が含まれ得る。
+export function canCarryWorkerChanges(thread: Thread) {
+  return thread.role === "worker" && (!thread.readOnly || thread.requiresDetachedWorktree === true);
+}
+
+// アーカイブ済みの親も参照元になり得る。所有者が不明な場合も照合に残す。
+export function writableCheckpointRef(state: CheckpointState, ref: string | null | undefined) {
+  if (!ref?.startsWith(checkpointPrefix)) return;
+  const end = ref.indexOf("/", checkpointPrefix.length);
+  const ownerId = end < 0 ? "" : ref.slice(checkpointPrefix.length, end);
+  const owner = Object.hasOwn(state.threads, ownerId) ? state.threads[ownerId] : undefined;
+  if (owner && !canCarryWorkerChanges(owner)) return;
+  return ref;
+}
+
+export function retainedCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
+  if (!thread || !canCarryWorkerChanges(thread) || thread.status === "archived" || isHidden(thread))
+    return;
+  return writableCheckpointRef(state, thread.latestCheckpointRef);
+}
+
+// 参照を保持する読取専用 Worker 自身は競合の当事者にしない。
+export function activeWorkerCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
+  return thread?.readOnly ? undefined : retainedCheckpointRef(state, thread);
+}
+
+export function retainedCheckpointRefs(state: CheckpointState) {
+  const refs = new Set<string>();
+  for (const id in state.threads) {
+    const thread = state.threads[id];
+    if (!thread || isHidden(state.projects[thread.projectId])) continue;
+    const ref = retainedCheckpointRef(state, thread);
+    if (ref) refs.add(ref);
+  }
+  return refs;
+}
 
 export interface OrchestratorStateIndex {
   readonly activeTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
@@ -16,6 +57,8 @@ export interface OrchestratorStateIndex {
   readonly pendingPermissionsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingElicitationsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingElicitationsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly intakeKeysByProject: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly assistantRepliesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly streamingMessagesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly runningToolCallsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingInboxByThread: ReadonlyMap<string, ReadonlySet<string>>;
@@ -56,6 +99,8 @@ function createEmptyStateIndex(): StateIndex {
     pendingPermissionsByTurn: new Map(),
     pendingElicitationsByThread: new Map(),
     pendingElicitationsByTurn: new Map(),
+    intakeKeysByProject: new Map(),
+    assistantRepliesByTurn: new Map(),
     streamingMessagesByTurn: new Map(),
     runningToolCallsByTurn: new Map(),
     pendingInboxByThread: new Map(),
@@ -83,6 +128,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const pendingPermissionsByTurn = new Map<string, Set<string>>();
   const pendingElicitationsByThread = new Map<string, Set<string>>();
   const pendingElicitationsByTurn = new Map<string, Set<string>>();
+  const intakeKeysByProject = new Map<string, Set<string>>();
+  const assistantRepliesByTurn = new Map<string, Set<string>>();
   const streamingMessagesByTurn = new Map<string, Set<string>>();
   const runningToolCallsByTurn = new Map<string, Set<string>>();
   const pendingInboxByThread = new Map<string, Set<string>>();
@@ -147,8 +194,16 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     }
   }
 
+  for (const [key, item] of Object.entries(state.projectIntakeReceipts ?? {}))
+    addToSetMap(intakeKeysByProject, item.projectId, key);
   for (const msgId in state.messages) {
     const msg = state.messages[msgId];
+    if (
+      msg?.role === "assistant" &&
+      msg.status === "complete" &&
+      state.threads[msg.threadId]?.role === "coordinator"
+    )
+      addToSetMap(assistantRepliesByTurn, msg.turnId, msg.id);
     if (msg?.status === "streaming") {
       addToSetMap(streamingMessagesByTurn, msg.turnId, msg.id);
     }
@@ -239,6 +294,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     pendingPermissionsByTurn,
     pendingElicitationsByThread,
     pendingElicitationsByTurn,
+    intakeKeysByProject,
+    assistantRepliesByTurn,
     streamingMessagesByTurn,
     runningToolCallsByTurn,
     pendingInboxByThread,
@@ -373,6 +430,13 @@ export function isArrayIndexKey(key: string): boolean {
 export function createEmptyOrchestratorState(): OrchestratorState {
   const state: OrchestratorState = {
     projects: {},
+    checkpointPathsByRef: {},
+    repoGroups: {},
+    repoGroupRepositories: {},
+    repoGroupContextDocs: {},
+    repoGroupContextEntries: {},
+    groupDispatchReceipts: {},
+    projectIntakeReceipts: {},
     repositories: {},
     detachedRepositories: {},
     threads: {},
@@ -429,6 +493,8 @@ export class IndexDraft {
   private _pendingPermissionsByTurn: SetMapDraft | null = null;
   private _pendingElicitationsByThread: SetMapDraft | null = null;
   private _pendingElicitationsByTurn: SetMapDraft | null = null;
+  private _intakeKeysByProject: SetMapDraft | null = null;
+  private _assistantRepliesByTurn: SetMapDraft | null = null;
   private _streamingMessagesByTurn: SetMapDraft | null = null;
   private _runningToolCallsByTurn: SetMapDraft | null = null;
   private _pendingInboxByThread: SetMapDraft | null = null;
@@ -548,6 +614,18 @@ export class IndexDraft {
       this._pendingElicitationsByTurn = new SetMapDraft(this.prev.pendingElicitationsByTurn);
     }
     return this._pendingElicitationsByTurn;
+  }
+
+  get intakeKeysByProject(): SetMapDraft {
+    this.dirty = true;
+    this._intakeKeysByProject ??= new SetMapDraft(this.prev.intakeKeysByProject);
+    return this._intakeKeysByProject;
+  }
+
+  get assistantRepliesByTurn(): SetMapDraft {
+    this.dirty = true;
+    this._assistantRepliesByTurn ??= new SetMapDraft(this.prev.assistantRepliesByTurn);
+    return this._assistantRepliesByTurn;
   }
 
   get streamingMessagesByTurn(): SetMapDraft {
@@ -803,6 +881,9 @@ export class IndexDraft {
       pendingElicitationsByTurn: this._pendingElicitationsByTurn
         ? this._pendingElicitationsByTurn.finish()
         : this.prev.pendingElicitationsByTurn,
+      intakeKeysByProject: this._intakeKeysByProject?.finish() ?? this.prev.intakeKeysByProject,
+      assistantRepliesByTurn:
+        this._assistantRepliesByTurn?.finish() ?? this.prev.assistantRepliesByTurn,
       streamingMessagesByTurn: this._streamingMessagesByTurn
         ? this._streamingMessagesByTurn.finish()
         : this.prev.streamingMessagesByTurn,
