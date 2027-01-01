@@ -99,6 +99,12 @@ export function semver(text: string) {
   return parts;
 }
 export type HostEngine = "antigravity" | "grok";
+export type HostUpdateTarget = BinaryLease | "missing" | "quarantined";
+
+export function isMissingPathError(error: unknown) {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return error.code === "ENOENT" || error.code === "ENOTDIR";
+}
 export type BinaryInspection = Pick<
   EngineBinaryStatus,
   "version" | "source" | "selfUpdateSupported" | "selfUpdateBlockedReason"
@@ -536,6 +542,9 @@ export class EngineBinaryResolver {
   }
   // 導入済みなら選択した候補だけを再検証し、未導入時は探索先の変更で負のキャッシュを破棄する。
   hostInstalled(engine: "antigravity" | "grok") {
+    // ルーティングでは差し替え待ちを未導入と区別する。起動時は必ず排他解除後に再解決する。
+    if (this.hostSwaps.has(engine)) return true;
+    if (this.hasPendingHostUpdate(engine)) return this.findHost(engine).source === "local_cli";
     const pathEnv = this.env.PATH ?? this.env.Path ?? "";
     const cached = this.installed.get(engine);
     const now = Date.now();
@@ -602,10 +611,16 @@ export class EngineBinaryResolver {
   }
   // 更新処理だけが予約中の実体を検査できる。再起動で PATH の順序が変わっても
   // 元の呼び出しパスを追跡し、別の候補の署名で検証待ちを解除しない。
-  private updateTarget(invocationPath: string): BinaryLease {
-    const cli = localCommand(invocationPath);
+  private updateTarget(invocationPath: string): HostUpdateTarget {
+    let cli: ReturnType<typeof localCommand>;
+    try {
+      cli = localCommand(invocationPath);
+    } catch (error) {
+      if (isMissingPathError(error)) return "missing";
+      throw error;
+    }
     this.readQuarantine();
-    if (this.hostExcluded(cli)) throw new Error("Quarantined");
+    if (this.hostExcluded(cli)) return "quarantined";
     return {
       source: "local_cli",
       invocationPath,
@@ -620,7 +635,7 @@ export class EngineBinaryResolver {
   async withHostSwap(
     engine: HostEngine,
     signal: AbortSignal,
-    run: (target: (invocation: string) => BinaryLease) => Promise<void>,
+    run: (target: (invocation: string) => HostUpdateTarget) => Promise<void>,
   ) {
     if (this.hostSwaps.has(engine)) throw new Error("CLI update busy");
     let release!: () => void;
@@ -649,11 +664,14 @@ export class EngineBinaryResolver {
     }
   }
   host(engine: "antigravity" | "grok", cwd?: string): BinaryLease {
+    if (this.hostSwaps.has(engine) || this.hasPendingHostUpdate(engine))
+      return { release() {}, envOverrides: {}, source: "unresolved", generationKey: "unresolved" };
+    return this.findHost(engine, cwd);
+  }
+  private findHost(engine: HostEngine, cwd?: string): BinaryLease {
     const name = engine === "antigravity" ? "agy" : "grok";
     const dirs = this.dirs(name, cwd);
     const empty = { release() {}, envOverrides: {} };
-    if (this.hostSwaps.has(engine) || this.hasPendingHostUpdate(engine))
-      return { ...empty, source: "unresolved", generationKey: "unresolved" };
     for (const { path: dir, searchCurrent } of dirs) {
       try {
         const cmd = windows

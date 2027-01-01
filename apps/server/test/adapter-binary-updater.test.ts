@@ -23,6 +23,7 @@ import {
   smokeAdapter,
 } from "../src/runtime/adapter-binary-updater.js";
 import { probeEngineAuth } from "../src/runtime/engine-auth.js";
+import * as binaries from "../src/runtime/engine-binary-resolver.js";
 import {
   EngineBinaryResolver,
   type NativeEngine,
@@ -314,6 +315,132 @@ function hostFixture() {
     new EngineBinaryResolver(root, { env: {}, localDirs: [root], probe });
   return { path, probe, createResolver };
 }
+it("既存リースの解放待ちに世代が変わっても未実行の更新記録を残さない", async () => {
+  const { path, createResolver } = hostFixture();
+  const r = createResolver();
+  const engine = "antigravity";
+  const prior = await r.resolveForSession(engine);
+  const execSelfUpdate = vi.fn(async () => {});
+  const service = new AdapterBinaryUpdater(r, { verify, execSelfUpdate });
+  const check = service.update(engine);
+  try {
+    await vi.waitFor(() => expect(r.host(engine).source).toBe("unresolved"));
+    writeFileSync(path, "1.6.10");
+    prior.release();
+    await expect(check).rejects.toThrow("Stale CLI");
+    expect(execSelfUpdate).not.toHaveBeenCalled();
+    expect(existsSync(r.pendingHostUpdatePath(engine))).toBe(false);
+    expect((await r.inspectBinaryStatus(engine)).version).toBe("1.6.10");
+  } finally {
+    prior.release();
+    await service.shutdown();
+  }
+});
+it("検証待ちの保存直後に中断した場合は更新せず記録を解除する", async () => {
+  const { createResolver } = hostFixture();
+  const r = createResolver();
+  const engine = "antigravity";
+  const execSelfUpdate = vi.fn(async () => {});
+  const service = new AdapterBinaryUpdater(r, { verify, execSelfUpdate });
+  const write = binaries.atomicJson;
+  const save = vi.spyOn(binaries, "atomicJson").mockImplementationOnce(async (file, data) => {
+    await write(file, data);
+    void service.shutdown();
+  });
+  try {
+    await service.checkForUpdates({ engine });
+    expect(save).toHaveBeenCalledOnce();
+    expect(execSelfUpdate).not.toHaveBeenCalled();
+    expect(existsSync(r.pendingHostUpdatePath(engine))).toBe(false);
+    expect((await r.inspectBinaryStatus(engine)).version).toBe("1.6.7");
+  } finally {
+    save.mockRestore();
+    await service.shutdown();
+  }
+});
+it.each(["起動失敗", "削除", "隔離済み"])(
+  "更新コマンドの失敗後に処理済みの検証待ちを解除する (%s)",
+  async (outcome) => {
+    const { path, createResolver } = hostFixture();
+    const engine = "antigravity";
+    const r = createResolver();
+    if (outcome === "隔離済み") {
+      writeFileSync(path, "invalid");
+      await r.quarantine(r.host(engine));
+      writeFileSync(path, "1.6.7");
+    }
+    const service = new AdapterBinaryUpdater(r, {
+      verify,
+      execSelfUpdate: async () => {
+        if (outcome === "削除") rmSync(path);
+        if (outcome === "隔離済み") writeFileSync(path, "invalid");
+        throw new Error("update failed");
+      },
+    });
+    try {
+      await service.checkForUpdates({ engine });
+      expect(service.getStatusSnapshot()[engine].updateError).toBe("update_failed");
+      expect(verify).toHaveBeenCalledOnce();
+      expect(existsSync(r.pendingHostUpdatePath(engine))).toBe(false);
+      expect(r.hostInstalled(engine)).toBe(outcome === "起動失敗");
+      writeFileSync(path, "1.6.8", { mode: 0o755 });
+      expect((await r.inspectBinaryStatus(engine)).version).toBe("1.6.8");
+    } finally {
+      await service.shutdown();
+    }
+  },
+);
+it.each(["削除", "隔離済み"])("再起動時に検証対象が%sなら記録を解除する", async (state) => {
+  const { path, createResolver, probe } = hostFixture();
+  const engine = "antigravity";
+  const r = createResolver();
+  const { generationKey } = r.host(engine);
+  mkdirSync(r.root, { mode: 0o700 });
+  if (state === "削除") rmSync(path);
+  else {
+    writeFileSync(path, "invalid");
+    await r.quarantine(r.host(engine));
+  }
+  const marker = r.pendingHostUpdatePath(engine);
+  writeFileSync(marker, JSON.stringify({ invocationPath: path, generationKey }));
+  const restarted = createResolver();
+  const service = new AdapterBinaryUpdater(restarted, { verify });
+  try {
+    await service.recoverHostUpdates();
+    expect(existsSync(marker)).toBe(false);
+    expect(restarted.hostInstalled(engine)).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    writeFileSync(path, "1.6.8", { mode: 0o755 });
+    expect((await restarted.inspectBinaryStatus(engine)).version).toBe("1.6.8");
+  } finally {
+    await service.shutdown();
+  }
+});
+it("メモリ内だけの隔離では検証待ちを解除しない", async () => {
+  const { path, createResolver } = hostFixture();
+  const r = createResolver();
+  const engine = "antigravity";
+  const quarantine = join(r.root, "quarantine.json");
+  const service = new AdapterBinaryUpdater(r, {
+    execSelfUpdate: async () => {
+      writeFileSync(path, "invalid");
+      mkdirSync(quarantine);
+    },
+    verify: async () => {
+      if (readFileSync(path, "utf8") === "invalid") throw new Error("invalid signature");
+    },
+  });
+  try {
+    await service.checkForUpdates({ engine });
+    rmSync(quarantine, { recursive: true });
+    await service.recoverHostUpdates();
+    expect(existsSync(r.pendingHostUpdatePath(engine))).toBe(true);
+    expect(createResolver().host(engine).source).toBe("unresolved");
+  } finally {
+    await service.shutdown();
+  }
+});
 it.each(["exit", "timeout", "success"])(
   "差し替え後の署名不正を終了状態にかかわらず隔離し、再導入を許す (%s)",
   async (outcome) => {
@@ -405,6 +532,7 @@ it.each([true, false])(
     const restarted = createResolver();
     expect(r.host(engine).source).toBe("unresolved");
     expect(restarted.host(engine).source).toBe("unresolved");
+    expect(restarted.hostInstalled(engine)).toBe(true);
     expect((await restarted.inspectBinaryStatus(engine)).version).toBeNull();
     expect(probe).toHaveBeenCalledOnce();
     const verify = vi.fn(async (_id: string, file: string) => {
@@ -454,6 +582,7 @@ it("検証中の Grok に対するモデル・認証・利用量・版の要求�
   try {
     await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
     expect(r.host(engine).source).toBe("unresolved");
+    expect(r.hostInstalled(engine)).toBe(true);
     const settled = vi.fn();
     const operations = [
       catalog(engine),
@@ -473,6 +602,7 @@ it("検証中の Grok に対するモデル・認証・利用量・版の要求�
     expect(quota).toBeNull();
     expect(status.version).toBeNull();
     expect(generation).toBe("unresolved");
+    expect(r.hostInstalled(engine)).toBe(false);
     expect(runCli).not.toHaveBeenCalled();
     expect(wait).not.toHaveBeenCalled();
     expect(probe).toHaveBeenCalledOnce();
@@ -494,6 +624,7 @@ it("既存の利用終了を待ち、新規の要求には検証済みの世代�
   const check = service.checkForUpdates({ engine });
   try {
     await vi.waitFor(() => expect(r.host(engine).source).toBe("unresolved"));
+    expect(r.hostInstalled(engine)).toBe(true);
     prior.assertCurrent?.();
     const next = r.getGenerationKey(engine);
     expect(execSelfUpdate).not.toHaveBeenCalled();

@@ -25,6 +25,8 @@ import {
   compatible,
   type EngineBinaryResolver,
   type HostEngine,
+  type HostUpdateTarget,
+  isMissingPathError,
   type NativeEngine,
   type Pointer,
   packageBinary,
@@ -46,10 +48,6 @@ const teams = {
 };
 const interval = 6 * 60 * 60_000;
 
-function isMissingPathError(error: unknown) {
-  if (typeof error !== "object" || error === null || !("code" in error)) return false;
-  return error.code === "ENOENT" || error.code === "ENOTDIR";
-}
 interface Metadata {
   name: string;
   version: string;
@@ -436,10 +434,20 @@ export class AdapterBinaryUpdater {
     )
       throw new Error("Invalid pending update");
     await this.resolver.withHostSwap(engine, this.controller.signal, async (target) => {
-      const after = target(invocationPath);
-      if (after.generationKey !== generationKey) await this.verifyHost(engine, after, true);
-      await rm(file);
+      await this.finishHostUpdate(engine, target(invocationPath), generationKey);
     });
+  }
+  private async finishHostUpdate(
+    engine: HostEngine,
+    after: HostUpdateTarget,
+    generationKey: string,
+  ) {
+    // 検証対象が消えた場合と隔離済みの場合は再検証不要。隔離の書き込み失敗時は記録を残す。
+    if (after === "quarantined") await this.resolver.quarantinePersisted();
+    else if (after !== "missing" && after.generationKey !== generationKey)
+      await this.verifyHost(engine, after, true);
+    await rm(this.resolver.pendingHostUpdatePath(engine), { force: true });
+    return typeof after === "string" ? null : after;
   }
   private async verifyHost(engine: HostEngine, after: BinaryLease, replaced: boolean) {
     if (!after.executablePath) throw new Error("Missing updated CLI");
@@ -485,11 +493,22 @@ export class AdapterBinaryUpdater {
       await this.resolver.withHostSwap(engine, signal, async (target) => {
         const file = this.resolver.pendingHostUpdatePath(engine);
         await ensurePrivateDir(this.resolver.root);
-        await atomicJson(file, { invocationPath, generationKey });
         const current = target(invocationPath);
-        if (current.generationKey !== generationKey || !this.resolver.hostWritable(current))
+        if (
+          typeof current === "string" ||
+          current.generationKey !== generationKey ||
+          !this.resolver.hostWritable(current)
+        )
           throw new Error("Stale CLI");
         signal.throwIfAborted();
+        await atomicJson(file, { invocationPath, generationKey });
+        try {
+          signal.throwIfAborted();
+          if (!this.resolver.hostWritable(current)) throw new Error("Stale CLI");
+        } catch (error) {
+          await rm(file, { force: true });
+          throw error;
+        }
         let failure: { error: unknown } | undefined;
         try {
           await (this.options.execSelfUpdate ?? runSelfUpdate)(
@@ -504,11 +523,12 @@ export class AdapterBinaryUpdater {
         }
         // 置換後の終了コードやタイムアウトに関係なく、排他解除前に新世代を検証する。
         this.resolver.invalidateHostCache(engine);
-        const after = target(invocationPath);
-        const replaced = after.generationKey !== generationKey;
-        if (!failure || replaced) await this.verifyHost(engine, after, replaced);
-        await rm(file);
-        if (failure && !replaced) throw failure.error;
+        const after = await this.finishHostUpdate(engine, target(invocationPath), generationKey);
+        if (!after) throw new Error("Updated CLI unavailable");
+        if (after.generationKey === generationKey) {
+          if (failure) throw failure.error;
+          await this.verifyHost(engine, after, false);
+        }
         const version = await this.resolver.probeLeaseVersion(engine, after, cwd);
         if (version !== status.version) this.updated(engine);
         if (failure) throw failure.error;
