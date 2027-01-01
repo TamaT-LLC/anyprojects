@@ -579,6 +579,7 @@ export function readOrchestratorStateImpl(
       (t) =>
         t.latestCheckpointRef &&
         t.role === "worker" &&
+        !t.readOnly &&
         t.status !== "archived" &&
         projects[t.projectId]?.repoGroupId,
     )
@@ -592,7 +593,13 @@ export function readOrchestratorStateImpl(
       const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
         row.payload_json,
       );
-      if (p.checkpointPaths && p.endCheckpointRef)
+      const worker = threads[p.threadId];
+      if (
+        p.checkpointPaths &&
+        p.endCheckpointRef &&
+        worker?.latestCheckpointRef === p.endCheckpointRef &&
+        !worker.readOnly
+      )
         checkpointPaths[p.threadId] = {
           ref: p.endCheckpointRef,
           paths: p.checkpointPaths,

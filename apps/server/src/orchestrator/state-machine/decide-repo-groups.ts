@@ -2,6 +2,7 @@ import {
   type Command,
   type CreateProjectCommand,
   chatTitle,
+  type Decision,
   type DomainEvent,
   GLOBAL_SCOPE,
   getGithubPrOneShotWatch,
@@ -731,7 +732,7 @@ export function decideStartIntake(
         .filter((e) => e.eventType !== "AutonomousLoopResumed")
         .map((e) =>
           e.eventType === "TurnRequested"
-            ? { ...e, eventVersion: 2, payload: { ...e.payload, intakeDelivery: true } }
+            ? { ...e, payload: { ...e.payload, intakeDelivery: true } }
             : e,
         )
     : result.events;
@@ -1107,110 +1108,173 @@ export function reverifyGroupConflict(
     outboxEffects: [...result.outboxEffects, ...verification.outboxEffects],
   };
 }
+
+interface GroupCheckpoint {
+  readonly threadId: string;
+  readonly projectId: string;
+  readonly ref: string;
+  readonly checkoutIdentity: string | undefined;
+  readonly root: string;
+  readonly files: ReadonlySet<string>;
+  readonly unreadable: boolean;
+}
+
+// 初回ターン前の Fork・Compare の基点や過去の参照は除外する。
+// 現在の参照と一致する書き込み可能な Worker の記録だけを比較する。
+function groupCheckpoints(state: State, group: string) {
+  const entries = new Map<string, GroupCheckpoint>();
+  for (const [id, checkpoint] of Object.entries(state.checkpointPaths)) {
+    const thread = state.threads[id];
+    if (
+      thread?.role !== "worker" ||
+      thread.readOnly ||
+      thread.status === "archived" ||
+      thread.latestCheckpointRef !== checkpoint.ref ||
+      state.projects[thread.projectId]?.repoGroupId !== group ||
+      isHidden(thread) ||
+      isHidden(state.projects[thread.projectId]) ||
+      isWorkerThreadAdopted(state, thread.projectId, thread)
+    )
+      continue;
+    const repo = state.repositories[state.worktrees[id]?.repoId ?? thread.repoId ?? ""];
+    if (!repo) continue;
+    entries.set(id, {
+      threadId: id,
+      projectId: thread.projectId,
+      ref: checkpoint.ref,
+      checkoutIdentity: repo.checkoutIdentity,
+      root: normalized(repo.rootPath),
+      files: new Set(checkpoint.paths.map(normalized)),
+      unreadable: checkpoint.unreadable === true,
+    });
+  }
+  return entries;
+}
+
+function checkpointMatches(
+  own: GroupCheckpoint,
+  checkpoints: ReadonlyMap<string, GroupCheckpoint>,
+) {
+  const matches = [];
+  for (const other of checkpoints.values()) {
+    if (
+      other.projectId === own.projectId ||
+      (own.root !== other.root &&
+        !(own.checkoutIdentity && own.checkoutIdentity === other.checkoutIdentity))
+    )
+      continue;
+    const unreadable = own.unreadable || other.unreadable;
+    let count = 0;
+    const paths: string[] = [];
+    if (!unreadable) {
+      for (const path of own.files) {
+        if (!other.files.has(path)) continue;
+        count++;
+        if (paths.length < 20) paths.push(path);
+      }
+      if (!count) continue;
+    }
+    matches.push({
+      peer: other.threadId,
+      checkpoints: [own.ref, other.ref].sort(),
+      unreadable,
+      count: unreadable ? null : count,
+      paths,
+    });
+  }
+  return matches.sort((a, b) => (a.peer < b.peer ? -1 : a.peer > b.peer ? 1 : 0));
+}
+
 export function checkGroupOverlap(
   state: State,
-  cmd: Extract<Command, { type: "CompleteTurn" }>,
+  cmd: Command,
   ctx: Context,
   result: DecisionResult,
-) {
-  const paths = ctx.checkpointPaths;
+): DecisionResult {
   const group = state.projects[cmd.projectId]?.repoGroupId;
-  const repoId = state.worktrees[cmd.threadId]?.repoId ?? state.threads[cmd.threadId]?.repoId;
-  const repo = repoId ? state.repositories[repoId] : null;
-  if (!paths || !group || !repo || !cmd.endCheckpointRef) return result;
-  const files = new Set(paths.map(normalized));
-  const events: DomainEvent[] = result.events.map((e) =>
-    e.eventType === "TurnCompleted" && e.payload.turnId === cmd.turnId
-      ? {
-          ...e,
-          payload: {
-            ...e.payload,
-            checkpointPaths: [...files],
-            ...(ctx.checkpointDiffUnreadable ? { checkpointDiffUnreadable: true } : {}),
-          },
-        }
-      : e,
-  );
-  type Evidence = {
-    peer: string;
-    checkpoints: readonly string[];
-    unreadable: boolean;
-    count: number | null;
-    paths: readonly string[];
-  };
-  const affected = new Map<string, Evidence[]>();
-  for (const other of Object.values(state.threads)) {
-    const otherId = other.id;
-    if (
-      other?.role !== "worker" ||
-      other.projectId === cmd.projectId ||
-      other.status === "archived" ||
-      !other.latestCheckpointRef ||
-      isHidden(other) ||
-      isHidden(state.projects[other.projectId]) ||
-      state.projects[other.projectId]?.repoGroupId !== group ||
-      isWorkerThreadAdopted(state, other.projectId, other)
+  if (!group) return result;
+  const completed =
+    cmd.type === "CompleteTurn" &&
+    cmd.endCheckpointRef &&
+    state.threads[cmd.threadId]?.role === "worker" &&
+    !state.threads[cmd.threadId]?.readOnly
+      ? cmd.threadId
+      : undefined;
+  if (
+    !completed &&
+    !result.events.some(
+      (e) =>
+        e.eventType === "ProjectClosed" ||
+        (e.eventType === "ThreadStatusChanged" && e.payload.status === "archived"),
     )
-      continue;
-    const sibling = state.repositories[state.worktrees[otherId]?.repoId ?? other.repoId ?? ""];
-    if (
-      !sibling ||
-      (!(repo.checkoutIdentity && repo.checkoutIdentity === sibling.checkoutIdentity) &&
-        normalized(repo.rootPath) !== normalized(sibling.rootPath))
-    )
-      continue;
-    const checkpoint = state.checkpointPaths[otherId];
-    const unreadable =
-      !!ctx.checkpointDiffUnreadable ||
-      !checkpoint ||
-      checkpoint.ref !== other.latestCheckpointRef ||
-      !!checkpoint.unreadable;
-    const overlap = unreadable ? [] : checkpoint.paths.map(normalized).filter((p) => files.has(p));
-    if (!unreadable && !overlap.length) continue;
-    const checkpoints = [cmd.endCheckpointRef, other.latestCheckpointRef].sort();
-    for (const [threadId, peer] of [
-      [cmd.threadId, otherId],
-      [otherId, cmd.threadId],
-    ] as const) {
-      const evidence = affected.get(threadId) ?? [];
-      evidence.push({
-        peer,
-        checkpoints,
-        unreadable,
-        count: unreadable ? null : overlap.length,
-        paths: overlap.slice(0, 20),
-      });
-      affected.set(threadId, evidence);
-    }
-  }
-  // 同じ Worker と物理リポジトリには確認を一件だけ残す。複数の兄弟との重複はまとめる。
-  for (const [threadId, matches] of affected) {
-    const thread = state.threads[threadId];
-    if (!thread) continue;
-    const projectId = thread.projectId;
-    const own = state.repositories[state.worktrees[threadId]?.repoId ?? thread.repoId ?? ""];
-    if (!own) continue;
-    const identity = sha256Hex(own.checkoutIdentity || normalized(own.rootPath));
-    const prefix = `group-conflict:${identity}:`;
-    matches.sort((a, b) => (a.peer < b.peer ? -1 : 1));
-    const sourceRefId = `${prefix}${sha256Hex(JSON.stringify(matches))}:${threadId}`;
-    const prior = Object.values(state.decisions).filter(
-      (d) => d.threadId === threadId && d.reason === "group_checkpoint_conflict",
+  )
+    return result;
+
+  if (completed && ctx.checkpointPaths) {
+    const files = [...new Set(ctx.checkpointPaths.map(normalized))];
+    const recorded = result.events.map((e) =>
+      e.eventType === "TurnCompleted" && e.payload.threadId === completed
+        ? {
+            ...e,
+            payload: {
+              ...e.payload,
+              checkpointPaths: files,
+              ...(ctx.checkpointDiffUnreadable ? { checkpointDiffUnreadable: true } : {}),
+            },
+          }
+        : e,
     );
-    if (prior.some((d) => d.sourceRefId === sourceRefId)) continue;
+    result = finalizeDecision(state, recorded, result.outboxEffects);
+  }
+
+  // アーカイブや重複解消で相手を失った確認も、同一トランザクションで失効させる。
+  const next = result.nextState;
+  const pending = new Map<string, Decision[]>();
+  for (const d of Object.values(next.decisions)) {
+    if (
+      !d.threadId ||
+      !d.projectId ||
+      d.reason !== "group_checkpoint_conflict" ||
+      d.status !== "pending" ||
+      next.projects[d.projectId]?.repoGroupId !== group
+    )
+      continue;
+    const prior = pending.get(d.threadId) ?? [];
+    prior.push(d);
+    pending.set(d.threadId, prior);
+  }
+  if (!completed && !pending.size) return result;
+  const checkpoints = groupCheckpoints(next, group);
+  const affected = new Set(pending.keys());
+  const current = completed ? checkpoints.get(completed) : undefined;
+  const currentMatches = current ? checkpointMatches(current, checkpoints) : [];
+  if (current && currentMatches.length) {
+    affected.add(current.threadId);
+    for (const match of currentMatches) affected.add(match.peer);
+  }
+  const events: DomainEvent[] = [];
+  for (const threadId of affected) {
+    // 兄弟が三件以上あれば、相手側の他の重複も含めて根拠を作り直す。
+    const own = checkpoints.get(threadId);
+    const matches =
+      own === current ? currentMatches : own ? checkpointMatches(own, checkpoints) : [];
+    const sourceRefId =
+      own && matches.length
+        ? `group-conflict:${sha256Hex(own.checkoutIdentity || own.root)}:${sha256Hex(JSON.stringify(matches))}:${threadId}`
+        : undefined;
+    const prior = pending.get(threadId) ?? [];
+    const retained = prior.find((d) => d.sourceRefId === sourceRefId);
     for (const d of prior) {
-      if (
-        d.status === "pending" &&
-        (d.sourceRefId.startsWith(prefix) ||
-          /^group-conflict:[a-f0-9]{64}:[^:]+$/.test(d.sourceRefId)) &&
-        result.nextState.decisions[d.id]?.status === "pending"
-      )
+      if (d !== retained)
         emitInvalidateDecision(ctx, d, "superseded", "group_checkpoint_changed", events);
     }
+    if (!own || !sourceRefId || retained) continue;
+    const summary = JSON.stringify({ threadId, matches });
+    const projectId = own.projectId;
     const unreadable = matches.some((m) => m.unreadable);
     const d = buildEscalateQuestionDecision({
       ctx,
-      state,
+      state: next,
       projectId,
       decisionId: ctx.nextId(),
       sourceRefId,
@@ -1222,13 +1286,15 @@ export function checkGroupOverlap(
       recommendedOptionId: null,
       blockedThreadIds: [threadId],
       blockedNodeIds: [],
-      trustLevel: resolveThreadTrustLevel(state, threadId),
+      trustLevel: resolveThreadTrustLevel(next, threadId),
     });
-    emitUpsertDecisionEvent(
-      ctx,
-      { ...d, evidence: { summary: JSON.stringify({ threadId, matches }) } },
-      events,
-    );
+    emitUpsertDecisionEvent(ctx, { ...d, evidence: { summary } }, events);
   }
-  return finalizeDecision(state, events, result.outboxEffects);
+  return events.length
+    ? {
+        ...result,
+        events: [...result.events, ...events],
+        nextState: applyEventsToState(next, events),
+      }
+    : result;
 }

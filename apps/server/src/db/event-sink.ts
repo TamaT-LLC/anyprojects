@@ -57,20 +57,6 @@ function serializeSlotRouteOverrides(project: Project): string | null {
   return routes ? JSON.stringify(routes) : null;
 }
 
-// TurnRequested v2 の配送はログに起動元を記録する。自律回数の集計では
-// 通常の user 発話と区別し、実行用の turns とイベント再生では user に戻す。
-function storedPayload(event: DomainEvent) {
-  if (event.eventType === "TurnRequested" && event.payload.intakeDelivery)
-    return { ...event.payload, turn: { ...event.payload.turn, triggerKind: "intake" } };
-  return event.payload;
-}
-function readPayload(type: string, version: number, json: string): unknown {
-  const payload = JSON.parse(json);
-  if (type === "TurnRequested" && version === 2 && payload?.turn?.triggerKind === "intake")
-    return { ...payload, turn: { ...payload.turn, triggerKind: "user" }, intakeDelivery: true };
-  return payload;
-}
-
 export interface EventUpcaster<TIn = unknown, TOut = unknown> {
   readonly eventType: string;
   readonly fromVersion: number;
@@ -1074,7 +1060,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
             event.eventType,
             event.eventVersion,
             event.commandId,
-            JSON.stringify(storedPayload(event)),
+            JSON.stringify(event.payload),
             event.createdAt,
           );
           const seq = Number(info.lastInsertRowid);
@@ -1144,7 +1130,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
   readUpcastedEvents(projectId: string | null, afterSeq = 0): UpcastedStoredEvent[] {
     const rawEvents = this.db.readEventsSince(projectId, afterSeq);
     return rawEvents.map((row) => {
-      const parsedPayload = readPayload(row.eventType, row.eventVersion, row.payloadJson);
+      const parsedPayload: unknown = JSON.parse(row.payloadJson);
       const upcasted = this.upcasters.upcast(row.eventType, row.eventVersion, parsedPayload);
       return {
         seq: row.seq,

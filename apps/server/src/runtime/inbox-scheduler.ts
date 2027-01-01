@@ -165,6 +165,8 @@ export class InboxScheduler {
         this.scheduleOrEvaluateCoordinator(projectId, thread.id);
       }
     }
+    // 通常起動時に一度だけ呼ばれる。移行対象が空でも未配達の指示は復元する。
+    this.resumePendingIntakeInboxes();
   }
 
   resumeSubscriptionWindows(): void {

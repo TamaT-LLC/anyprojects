@@ -272,11 +272,9 @@ export function decide(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
-  let result = settleThreadDelivery(
-    state,
-    finalizeTurnAttention(state, decideCommand(state, command, ctx)),
-    ctx,
-  );
+  const decision = decideCommand(state, command, ctx);
+  const checked = checkGroupOverlap(state, command, ctx, decision);
+  let result = settleThreadDelivery(state, finalizeTurnAttention(state, checked), ctx);
   if (command.type === "SendPrompt" && !result.events.some((e) => e.eventType === "TurnRequested"))
     return result;
   if (!result.events.length) return result;
@@ -565,7 +563,7 @@ function decideCommand(
     case "RecordBackgroundTurnFeedback":
       return decideTurnAttention(state, command, ctx);
     case "CompleteTurn":
-      return checkGroupOverlap(state, command, ctx, decideCompleteTurn(state, command, ctx));
+      return decideCompleteTurn(state, command, ctx);
     case "FailTurn":
       return decideFailTurn(state, command, ctx);
     case "ExpirePendingPermissions":

@@ -2353,7 +2353,8 @@ export class CommandQueue {
     ) {
       const wt = this.state.worktrees[cmd.threadId];
       const repo = wt && this.state.repositories[wt.repoId];
-      if (wt && repo && this.state.threads[cmd.threadId]?.role === "worker") {
+      const thread = this.state.threads[cmd.threadId];
+      if (wt && repo && thread?.role === "worker" && !thread.readOnly) {
         const read = this.checkpointReader;
         const ref = cmd.endCheckpointRef;
         // 同期例外と Promise の失敗を同じく扱う。確定処理自体の失敗は再試行しない。
