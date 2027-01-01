@@ -200,16 +200,24 @@ export type RepoGroupCommand = { readonly projectId: string } & (
       readonly dispatchId: string;
       readonly targets: readonly { readonly projectId: string; readonly text: string }[];
     }
-  | {
+  | ({
       readonly type: "CloseProject";
       readonly disableSubscriptionIds?: readonly string[];
-      readonly expectedGroupVersion?: number;
-      readonly repoGroupId?: string;
-      readonly promotion?: {
-        readonly expectedDocVersion: number;
-        readonly sections: readonly import("./domain.js").SharedContextSection[];
-      };
-    }
+    } & (
+      | {
+          readonly promotion?: never;
+          readonly repoGroupId?: string;
+          readonly expectedGroupVersion?: number;
+        }
+      | {
+          readonly repoGroupId: string;
+          readonly expectedGroupVersion: number;
+          readonly promotion: {
+            readonly expectedDocVersion: number;
+            readonly sections: readonly import("./domain.js").SharedContextSection[];
+          };
+        }
+    ))
 );
 export interface StartIntakeTurnCommand {
   readonly type: "StartIntakeTurn";

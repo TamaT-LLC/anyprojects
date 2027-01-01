@@ -71,8 +71,6 @@ export function libraryFields(row: LibraryRow | Record<string, unknown>): {
 }
 
 export interface RawProjectRow extends LibraryRow {
-  repo_group_id?: string | null;
-  alias?: string | null;
   id: string;
   name: string;
   default_coordinator_engine: string;
@@ -95,7 +93,6 @@ export interface RawProjectRow extends LibraryRow {
 }
 
 export interface RawRepoRow {
-  group_repo_id?: string | null;
   id: string;
   project_id: string;
   root_path: string;
@@ -504,8 +501,6 @@ export function mapProject(row: RawProjectRow): Project {
   const slotRouteOverrides = parseStoredSlotRouteOverrides(row.slot_route_overrides_json);
   const engineAccountOverrides = storedAccounts(row.engine_account_overrides_json);
   return {
-    ...(row.repo_group_id ? { repoGroupId: row.repo_group_id } : {}),
-    ...(row.alias ? { alias: row.alias } : {}),
     ...libraryFields(row),
     id: row.id,
     name: row.name,
@@ -541,7 +536,6 @@ export function mapProject(row: RawProjectRow): Project {
 
 export function mapRepo(row: RawRepoRow): ProjectRepository {
   return {
-    ...(row.group_repo_id ? { groupRepoId: row.group_repo_id } : {}),
     id: row.id,
     projectId: row.project_id,
     rootPath: row.root_path,

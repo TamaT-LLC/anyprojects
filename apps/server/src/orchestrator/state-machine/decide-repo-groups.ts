@@ -801,7 +801,6 @@ function assign(
   id: string | null,
   links: Readonly<Record<string, string>> = {},
 ): DomainEvent {
-  assertGroupAdoption(state, p.id, []);
   const counts = blockers(state, p.id);
   if (counts.threads || counts.intakes || counts.verifications || counts.plans)
     invalid("PROJECT_BUSY", { blockers: counts });
@@ -829,8 +828,13 @@ function closeProject(
 ) {
   const events: DomainEvent[] = [];
   const id = p.id;
+  if (
+    cmd.promotion !== undefined &&
+    (!cmd.promotion || !validId(cmd.repoGroupId) || !Number.isSafeInteger(cmd.expectedGroupVersion))
+  )
+    invalid("INVALID_PROMOTION_TARGET");
   if (cmd.repoGroupId !== undefined && cmd.repoGroupId !== p.repoGroupId) invalid("GROUP_CHANGED");
-  if (cmd.expectedGroupVersion !== undefined)
+  if (!cmd.promotion && cmd.expectedGroupVersion !== undefined)
     activeGroup(state, p.repoGroupId ?? "", cmd.expectedGroupVersion);
   const enabled = Object.values(state.subscriptions).filter((s) => s.projectId === id && s.enabled);
   if (cmd.disableSubscriptionIds !== undefined && !Array.isArray(cmd.disableSubscriptionIds))
@@ -851,7 +855,7 @@ function closeProject(
       payload: { subscription: { ...sub, enabled: false, updatedAt: ctx.now } },
     });
   if (cmd.promotion) {
-    const g = activeGroup(state, p.repoGroupId ?? "");
+    const g = activeGroup(state, cmd.repoGroupId, cmd.expectedGroupVersion);
     const doc = state.repoGroupContextDocs[`${g.id}:architecture`];
     if (!doc) invalid("MISSING_ARCHITECTURE");
     checkVersion(doc.version, cmd.promotion.expectedDocVersion);
@@ -1191,11 +1195,21 @@ export function checkGroupOverlap(
   ctx: Context,
   result: DecisionResult,
 ): DecisionResult {
-  const group = state.projects[cmd.projectId]?.repoGroupId;
-  if (!group) return result;
+  const before = state.projects[cmd.projectId];
+  const after = result.nextState.projects[cmd.projectId];
+  const previousGroup = before?.repoGroupId;
+  const group = after?.repoGroupId;
+  if (!group && !previousGroup) return result;
   // 先に兄弟の変更が確定していれば、分岐した全候補も作成時点で採用を保留する。
   const changed = new Set<string>();
   let archived = false;
+  const membershipChanged = previousGroup !== group || isHidden(before) !== isHidden(after);
+  if (membershipChanged && group && !isHidden(after)) {
+    const next = result.nextState;
+    for (const id of getStateIndex(next).threadIdsByProject.get(cmd.projectId) ?? []) {
+      if (activeWorkerCheckpointRef(next, next.threads[id])) changed.add(id);
+    }
+  }
   for (const event of result.events) {
     if (
       event.eventType === "ProjectClosed" ||
@@ -1231,7 +1245,7 @@ export function checkGroupOverlap(
     );
     result = finalizeDecision(state, recorded, result.outboxEffects);
   }
-  if (!changed.size && !archived) return result;
+  if (!changed.size && !archived && !membershipChanged) return result;
 
   // アーカイブや重複解消で相手を失った確認も、同一トランザクションで失効させる。
   const next = result.nextState;
@@ -1242,7 +1256,11 @@ export function checkGroupOverlap(
       !d.projectId ||
       d.reason !== "group_checkpoint_conflict" ||
       d.status !== "pending" ||
-      next.projects[d.projectId]?.repoGroupId !== group
+      !(
+        d.projectId === cmd.projectId ||
+        (group && next.projects[d.projectId]?.repoGroupId === group) ||
+        (previousGroup && next.projects[d.projectId]?.repoGroupId === previousGroup)
+      )
     )
       continue;
     const prior = pending.get(d.threadId) ?? [];
@@ -1250,13 +1268,18 @@ export function checkGroupOverlap(
     pending.set(d.threadId, prior);
   }
   if (!changed.size && !pending.size) return result;
-  const checkpoints = groupCheckpoints(next, group);
+  // 移動元の未決分と移動先の新しい相手を、変更後の所属ごとに独立して照合する。
+  const groups = new Map<string, Map<string, GroupCheckpoint>>();
   const affected = new Set([...pending.keys(), ...changed]);
   const events: DomainEvent[] = [];
   for (const threadId of affected) {
     // 兄弟が三件以上あれば、相手側の他の重複も含めて根拠を作り直す。
-    const own = checkpoints.get(threadId);
-    const matches = own ? checkpointMatches(own, checkpoints) : [];
+    const worker = next.threads[threadId];
+    const current = worker && next.projects[worker.projectId]?.repoGroupId;
+    if (current && !groups.has(current)) groups.set(current, groupCheckpoints(next, current));
+    const checkpoints = current ? groups.get(current) : undefined;
+    const own = checkpoints?.get(threadId);
+    const matches = own && checkpoints ? checkpointMatches(own, checkpoints) : [];
     // Set の反復中に追加した相手も、このトランザクションで一度ずつ照合する。
     if (changed.has(threadId)) {
       for (const match of matches) affected.add(match.peer);

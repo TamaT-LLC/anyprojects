@@ -34,6 +34,7 @@ import {
   readIntakeBodies,
 } from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
+import type { GitCheckpointService } from "../git/checkpoint.js";
 import { CHECKPOINT_REF_PREFIX } from "../git/checkpoint.js";
 import { HEX_COMMIT_SHA_RE } from "../git/worktree/refs-and-paths.js";
 import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
@@ -2349,10 +2350,22 @@ export class CommandQueue {
     }
   }
 
-  private checkpointReader?: GitWorktreeService["getChangedFilesCached"];
+  private checkpointReader?: (
+    path: string,
+    base: string,
+    ref: string,
+  ) => Promise<readonly string[]>;
   private resolveCommit: GitWorktreeService["resolveCommit"] | undefined;
+  setCheckpointServices(checkpoints: GitCheckpointService, worktrees: GitWorktreeService) {
+    // 競合判定にはリネーム元も必要なので、--no-renames の差分を使う。
+    this.setCheckpointReader(
+      (path, base, ref) => checkpoints.listChangedFiles(path, base, ref),
+      (path, ref) => worktrees.resolveCommit(path, ref),
+    );
+  }
+
   setCheckpointReader(
-    reader: GitWorktreeService["getChangedFilesCached"],
+    reader: NonNullable<CommandQueue["checkpointReader"]>,
     resolveCommit?: GitWorktreeService["resolveCommit"],
   ) {
     this.checkpointReader = reader;
@@ -2434,7 +2447,7 @@ export class CommandQueue {
                 (thread.origin === "btw" && btwStartedFromCheckpoint(this.mainDb.reader, thread)))
             )
               throw new Error("Cannot resolve base branch for inherited checkpoint");
-            // getChangedFilesCached の git diff A...B は共通祖先から B への正味の差分を返す。
+            // git diff --no-renames A...B で共通祖先からの変更を旧名・新名ともに照合する。
             return read(repo.rootPath, base || wt.baseCommit, ref);
           })
           .then(

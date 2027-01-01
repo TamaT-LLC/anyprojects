@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deriveEngineCaps } from "@anyprojects/acp-adapters";
 import {
   type ArenaGroup,
   CHAT_SCOPE,
@@ -49,6 +51,7 @@ import {
   createEmptyOrchestratorState,
   OrchestratorError,
 } from "../src/orchestrator/state-machine.js";
+import { composeTurnPrompt } from "../src/prompt/composer.js";
 import { CommandQueue } from "../src/runtime/command-queue.js";
 import { InboxScheduler, RESPOND_TO_USER_FIRST_DIRECTIVE } from "../src/runtime/inbox-scheduler.js";
 import { ReminderScheduler } from "../src/runtime/reminder-scheduler.js";
@@ -1967,6 +1970,12 @@ describe("RepoGroup の保存と配送", () => {
     });
     const copy = Object.values(first.state.repositories)[0];
     expect(copy?.groupRepoId).toBe("r");
+    expect(h.db.readSidebar().projects[dst.projectId]?.repoGroupId).toBe("g");
+    expect(h.db.listRepositories(dst.projectId)[0]?.groupRepoId).toBe("r");
+    expect(h.db.listActiveProjectRepositories()[0]?.groupRepoId).toBe("r");
+    const snapshot = h.db.readWorkspaceSnapshot(dst.projectId).state;
+    expect(snapshot.projects[dst.projectId]?.repoGroupId).toBe("g");
+    expect(snapshot.repositories[copy?.id ?? ""]?.groupRepoId).toBe("r");
     expect(first.state.verificationSpecs[copy?.id ?? ""]?.specHash).toHaveLength(64);
     h.db.close();
     const restart = open(h.dir);
@@ -2402,6 +2411,172 @@ describe("RepoGroup の保存と配送", () => {
       scheduler.close();
     }
   });
+  it("昇格先の ID と版を必須にし、同版の別グループへ移った後は昇格も完了も行わない", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send({ ...group, repoGroupId: "other" });
+    await h.send(child);
+    const promotion = {
+      expectedDocVersion: 1,
+      sections: [{ sectionId: "rule", heading: "規約", body: "元のグループ限定" }],
+    };
+    const close = { type: "CloseProject", projectId: "a", promotion } as const;
+    await h.send({ type: "AssignProjectRepoGroup", projectId: "a", repoGroupId: "other" });
+    const before = h.db.readOrchestratorState();
+    for (const target of [
+      {},
+      { repoGroupId: "other" },
+      { expectedGroupVersion: 1 },
+      { repoGroupId: "g", expectedGroupVersion: 1 },
+      { repoGroupId: "other", expectedGroupVersion: 2 },
+    ]) {
+      await expect(h.send({ ...close, ...target } as ClientCommandPayload)).rejects.toThrow();
+    }
+    const after = h.db.readOrchestratorState();
+    expect(after.repoGroupContextDocs).toEqual(before.repoGroupContextDocs);
+    expect(after.projects.a).toEqual(before.projects.a);
+    expect(h.queue.getState().projects.a?.library?.status ?? "active").toBe("active");
+  });
+
+  it("兄弟の昇格は全置換し、固有の決定は差分で同期する。離脱後は親の文書を参照しない", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.send({ ...child, projectId: "b", primaryThreadId: "second" });
+    const section = { sectionId: "rule", heading: "規約", body: "共有の規約" };
+    await h.send({
+      type: "ReplaceContextSection",
+      projectId: "b",
+      docName: "architecture",
+      ...section,
+      body: "固有の規約",
+      expectedVersion: 0,
+    });
+    const append = (body: string) =>
+      h.send({
+        type: "AppendContextEntry",
+        projectId: "b",
+        docName: "decisions",
+        title: "方針",
+        body,
+      });
+    await append("先の決定");
+    const prompt = (since: number) => {
+      const ctx = h.db.readSharedContextState("b");
+      return composeTurnPrompt({
+        role: "worker",
+        caps: deriveEngineCaps("claude", { protocolVersion: 1 }),
+        contractVersion: 1,
+        contextVersion: ctx.version,
+        lastRewriteVersion: ctx.lastRewriteVersion,
+        injected: { contract: 1, context: since },
+        contextSnapshotText: ctx.snapshotText,
+        contextDeltaText: h.db.readSharedContextDelta("b", since, ctx.version),
+        inboxSummaryLines: [],
+        userText: "次へ",
+      });
+    };
+    const before = h.db.readSharedContextState("b").version;
+    await h.send({
+      type: "CloseProject",
+      projectId: "a",
+      repoGroupId: "g",
+      expectedGroupVersion: 1,
+      promotion: { expectedDocVersion: 1, sections: [section] },
+    });
+    const full = prompt(before);
+    expect(full.contextInjectedMode).toBe("full");
+    expect(full.preamble).toContain("共有の規約");
+    expect(full.preamble).toContain("固有の規約");
+    expect(full.preamble).toContain("先の決定");
+    const next = h.db.readSharedContextState("b").version;
+    expect(prompt(next).contextInjectedMode).toBe("none");
+    await append("次の決定");
+    const delta = prompt(next);
+    expect(delta.contextInjectedMode).toBe("delta");
+    expect(delta.preamble).toContain("次の決定");
+    expect(delta.preamble).not.toContain("先の決定");
+    const last = h.db.readSharedContextState("b").version;
+    await h.send({ type: "AssignProjectRepoGroup", projectId: "b", repoGroupId: null });
+    const detached = prompt(last);
+    expect(detached.contextInjectedMode).toBe("full");
+    expect(detached.preamble).toContain("固有の規約");
+    expect(detached.preamble).not.toContain("共有の規約");
+  });
+
+  it("read_shared_context は現在の所属先の版を読み、discoveries は要求された時にだけ返す", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.send({ ...child, projectId: "b", primaryThreadId: "second" });
+    const section = { sectionId: "rule", heading: "規約", body: "兄弟共通" };
+    await h.send({
+      type: "CloseProject",
+      projectId: "a",
+      repoGroupId: "g",
+      expectedGroupVersion: 1,
+      promotion: { expectedDocVersion: 1, sections: [section] },
+    });
+    h.db.writer
+      .prepare(`INSERT INTO repo_group_context_entries
+      (id,repo_group_id,doc_name,author_role,title,body,version_added,created_at)
+      VALUES ('e','g','discoveries','user','罠','要求時のみ',1,1)`)
+      .run();
+    h.db.close();
+    const { db, dir, queue, send, cancel } = open(h.dir);
+    const mcp = new UdsMcpServer({
+      sockPath: join(dir, "mcp.sock"),
+      mainDb: db,
+      commandQueue: queue,
+      gitWorktree: new GitWorktreeService(),
+    });
+    const read = async (id: string) => {
+      await send({ ...begin, projectId: "b", threadId: id, turnId: id, userMessageId: id });
+      const { token } = mcp.issueCapabilityToken({
+        projectId: "b",
+        threadId: id,
+        turnId: id,
+        role: "chat",
+        trustLevel: "trusted",
+      });
+      const doc = async (docName: string) =>
+        (
+          await mcp.handleRequest({
+            token,
+            id: 1,
+            method: "tools/call",
+            params: { name: "read_shared_context", arguments: { docName } },
+          })
+        ).result;
+      const result = [await doc("architecture"), await doc("discoveries")];
+      await cancel("b", id);
+      return result;
+    };
+    expect(db.readSharedContextState("b").snapshotText).not.toContain("要求時のみ");
+    expect(await read("one")).toMatchObject([
+      {
+        structuredContent: {
+          version: 0,
+          sections: [],
+          group: { repoGroupId: "g", version: 2, sections: [section] },
+        },
+      },
+      {
+        structuredContent: {
+          entries: [],
+          group: { repoGroupId: "g", entries: [{ body: "要求時のみ" }] },
+        },
+      },
+    ]);
+    await send({ type: "AssignProjectRepoGroup", projectId: "b", repoGroupId: null });
+    const detached = await read("two");
+    for (const result of detached) expect(result).not.toHaveProperty("structuredContent.group");
+    expect(detached).toMatchObject([
+      { structuredContent: { sections: [] } },
+      { structuredContent: { entries: [] } },
+    ]);
+    expect(db.readSharedContextState("b").snapshotText).toBeNull();
+  });
   it("完了時に明示した Subscription 停止と昇格を一括確定する", async () => {
     const h = open();
     await h.send(group);
@@ -2420,6 +2595,8 @@ describe("RepoGroup の保存と配送", () => {
     const close = {
       type: "CloseProject",
       projectId: "a",
+      repoGroupId: "g",
+      expectedGroupVersion: 1,
       promotion: {
         expectedDocVersion: 1,
         sections: [{ sectionId: "rule", heading: "規約", body: "固定" }],
@@ -3247,6 +3424,59 @@ describe("RepoGroup の直列化と権限", () => {
     );
   });
 
+  it("所属変更の確定時に移動先と照合し、移動元の両側の競合を失効させる", async () => {
+    const h = await setup(4, ["a", "b", "c"]);
+    await h.send({ ...group, repoGroupId: "other" });
+    const move = (projectId: string, repoGroupId: string | null) =>
+      h.send({ type: "AssignProjectRepoGroup", projectId, repoGroupId });
+    await move("a", "other");
+    h.queue.setCheckpointReader(async (_root, _base, ref) =>
+      ref.endsWith("/a") ? ["one.ts", "two.ts"] : [ref.endsWith("/b") ? "one.ts" : "two.ts"],
+    );
+    for (const id of ["a", "b", "c"]) {
+      await createWorker(h, id);
+      await checkpoint(h, id, id);
+    }
+    expect(conflicts(h)).toEqual([]);
+    await move("b", "other");
+    const first = conflicts(h);
+    expect(first.map((d) => d.projectId).sort()).toEqual(["a", "b"]);
+    await expectAdoptionBlocked(h);
+    await move("a", "g");
+    expect(
+      conflicts(h)
+        .map((d) => d.projectId)
+        .sort(),
+    ).toEqual(["a", "c"]);
+    for (const d of first) expect(h.queue.getState().decisions[d.id]?.status).toBe("superseded");
+    await move("a", null);
+    expect(conflicts(h)).toEqual([]);
+    await move("a", "other");
+    await expectAdoptionBlocked(h);
+  });
+
+  it("非表示中の兄弟の変更を Project 復元時に照合し、再度非表示にしたら両側の競合を失効させる", async () => {
+    const h = await setup(4);
+    h.queue.setCheckpointReader(async () => ["shared.ts"]);
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    await checkpoint(h, "a", "prior");
+    const target = {
+      type: "ManageLibraryItem",
+      projectId: "a",
+      target: { kind: "project" },
+    } as const;
+    await h.send({ ...target, expectedVersion: 0, action: { kind: "archive" } });
+    await checkpoint(h, "b", "sibling");
+    expect(conflicts(h)).toEqual([]);
+    h.queue.reloadStateFromDb();
+    await h.send({ ...target, expectedVersion: 1, action: { kind: "restore" } });
+    expect(conflicts(h)).toHaveLength(2);
+    for (const d of conflicts(h)) expect(d.evidence?.summary).toContain("shared.ts");
+    await expectAdoptionBlocked(h);
+    await h.send({ ...target, expectedVersion: 2, action: { kind: "archive" } });
+    expect(conflicts(h)).toEqual([]);
+  });
+
   it("Project を非表示にすると差分を解放し、復元時に使用中の参照だけを取り戻す", async () => {
     const h = await setup(4);
     h.queue.setCheckpointReader(async () => ["shared.ts"]);
@@ -3557,10 +3787,7 @@ describe("RepoGroup の直列化と権限", () => {
     const q = h.queue;
     const worktrees = new GitWorktreeService();
     const captures = new GitCheckpointService(worktrees.semaphores);
-    q.setCheckpointReader(
-      (path, base, ref) => worktrees.getChangedFilesCached(path, base, ref),
-      (path, ref) => worktrees.resolveCommit(path, ref),
-    );
+    q.setCheckpointServices(captures, worktrees);
     async function checkout(projectId: string, threadId: string, fromCommit?: string) {
       const options = {
         repoPath: rootPath,
@@ -3599,6 +3826,22 @@ describe("RepoGroup の直列化と権限", () => {
     }
     return { h, q, rootPath, git, checkout, capture };
   }
+
+  it("実 Git の rename/modify で旧名への変更も競合とする", async () => {
+    const { h, q, capture } = await gitCheckpointHarness();
+    const wt = q.getState().worktrees["a-worker"];
+    if (!wt) throw new Error("Worktree なし");
+    writeFileSync(join(wt.worktreePath, "shared.ts"), "base");
+    renameSync(join(wt.worktreePath, "shared.ts"), join(wt.worktreePath, "new.ts"));
+    const cp = await capture("a", "a-worker", "rename");
+    await capture("b", "b-worker", "modify");
+    expect(q.reloadStateFromDb().checkpointPathsByRef[cp.refName]?.paths).toEqual([
+      "new.ts",
+      "shared.ts",
+    ]);
+    expect(conflicts(h)).toHaveLength(2);
+    await expectAdoptionBlocked(h);
+  });
 
   it.each(["ForkThread", "StartArena"] as const)(
     "%s の実 Worktree で親の変更を基準ブランチから追跡し、子が取り消すと競合が解消する",

@@ -162,9 +162,9 @@ export class SessionManager {
 
     if (options.udsMcpServer) this.setUdsMcpServer(options.udsMcpServer);
 
-    this.runtime.commandQueue.setCheckpointReader(
-      (path, base, ref) => this.runtime.gitWorktree.getChangedFilesCached(path, base, ref),
-      (path, ref) => this.runtime.gitWorktree.resolveCommit(path, ref),
+    this.runtime.commandQueue.setCheckpointServices(
+      this.runtime.gitCheckpoint,
+      this.runtime.gitWorktree,
     );
     this.unsubscribeQueue = this.runtime.commandQueue.onCommitted((result) => {
       this.handleCommittedCommand(result);
