@@ -24,6 +24,7 @@ interface Harness {
   resync: () => void;
   switchScope: (limited: boolean) => void;
   setReady: (ready: boolean) => void;
+  loseNextAck: () => void;
   dispose: () => void;
 }
 let mount: (panel: string) => Harness;
@@ -62,8 +63,9 @@ beforeAll(async () => {
   }});
   switchScope(false);
   const state=store.state;
+  let loseAck=false;
   const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
-    request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent)settle()}};
+    request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent){settle(loseAck?"Disconnected":undefined);loseAck=false}}};
   const review=[];
   const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,onReviewClose:id=>review.push(id),drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
   panel==="trash"?createComponent(LibraryDialog,{
@@ -82,7 +84,7 @@ beforeAll(async () => {
       project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
       blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
   }
-  return {root,frames,review,setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+  return {root,frames,review,loseNextAck:()=>{loseAck=true},setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -135,6 +137,67 @@ const fire = (n: TestNode, name = "onClick", value = "") =>
   });
 const by = (prop: string, value?: string) => findOne(ui.root, (n) => hasProp(n, prop, value));
 const commands = () => ui.frames.filter((f) => f.t === "command").map((f) => f.payload);
+function openConversation(initial: unknown = null) {
+  fire(by("data-group-talk"));
+  const request = ui.frames.findLast((f) => f.t === "requestGroupDetails");
+  const refresh = (latestTurn: unknown) =>
+    ui.update({
+      t: "groupDetails",
+      requestId: request?.requestId,
+      details: {
+        coordinator: {
+          busy: false,
+          activeTurnId: null,
+          latestTurn,
+          messages: [{ id: "question", role: "user", status: "complete", text: "相談" }],
+        },
+      },
+    });
+  refresh(initial);
+  return refresh;
+}
+
+it("会話の ACK 消失後は未編集の再送だけが同じコマンド ID を使う", () => {
+  ui = mount("home");
+  openConversation();
+  const input = () => findOne(by("data-group-conversation"), (n) => n.tag === "textarea");
+  const send = () => fire(by("data-group-send"));
+  const ids = () => ui.frames.flatMap((f) => (f.t === "command" ? [f.commandId] : []));
+  fire(input(), "onInput", "同じ依頼");
+  ui.loseNextAck();
+  send();
+  expect(getText(ui.root)).toContain("Disconnected");
+  fire(by("data-group-talk"));
+  openConversation();
+  expect(input().props.value).toBe("同じ依頼");
+  send();
+  expect(ids()).toEqual([expect.any(String), ids()[0]]);
+  expect(input().props.value).toBe("");
+  fire(input(), "onInput", "同じ依頼");
+  ui.loseNextAck();
+  send();
+  expect(ids()[2]).not.toBe(ids()[0]);
+  fire(input(), "onInput", "別の依頼");
+  send();
+  expect(ids()).toHaveLength(4);
+  expect(new Set(ids()).size).toBe(3);
+});
+
+it("会話で応答前の失敗を再表示し、次のターンで通知を消す", () => {
+  ui = mount("home");
+  const failed = { status: "failed", errorKind: "quota" };
+  openConversation(failed);
+  expect(getText(by("data-group-turn-failed"))).toContain("usage limit");
+  fire(by("data-group-talk"));
+  expect(getText(ui.root)).not.toContain("usage limit");
+  const refresh = openConversation(failed);
+  expect(getText(by("data-group-turn-failed"))).toContain("usage limit");
+  refresh({ status: "failed", errorKind: "unknown" });
+  expect(getText(by("data-group-turn-failed"))).toContain("could not finish responding");
+  refresh({ status: "completed", errorKind: null });
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-group-turn-failed"))).toHaveLength(0);
+});
+
 it("会話は明示送信だけで起動し、購読世代と完了確認を分離する", () => {
   ui = mount("home");
   const request = () => ui.frames.filter((f) => f.t === "requestGroupDetails").at(-1);
@@ -155,7 +218,13 @@ it("会話は明示送信だけで起動し、購読世代と完了確認を分�
   expect(commands()).toEqual([]);
   fire(input, "onKeyDown");
   expect(commands()).toEqual([
-    { type: "SendGroupPrompt", projectId: "@global", repoGroupId: "g", text: "振り分けて" },
+    {
+      type: "SendGroupPrompt",
+      projectId: "@global",
+      repoGroupId: "g",
+      text: "振り分けて",
+      draftId: expect.any(String),
+    },
   ]);
   details({
     coordinator: {

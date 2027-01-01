@@ -187,7 +187,13 @@ export interface GroupCoordinatorAction {
 }
 
 export type RepoGroupCommand = { readonly projectId: string } & (
-  | { readonly type: "SendGroupPrompt"; readonly repoGroupId: string; readonly text: string }
+  | {
+      readonly type: "SendGroupPrompt";
+      readonly repoGroupId: string;
+      readonly text: string;
+      /** 未編集の下書きは再送時も同じ WS commandId を使う。配送ツールの ID とは独立。 */
+      readonly draftId?: string;
+    }
   | {
       readonly type: "CancelGroupCoordinatorTurn";
       readonly repoGroupId: string;

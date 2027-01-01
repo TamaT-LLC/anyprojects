@@ -91,11 +91,12 @@ function CoordinatorPanel(props: HomeProps) {
   } = props;
   const key = JSON.stringify([props.id, "coordinator"]);
   const draft = () => drafts[key];
-  const [conversation, setConversation] = createStore<{
-    busy: boolean;
-    activeTurnId: string | null;
-    messages: NonNullable<GroupDetails["coordinator"]>["messages"];
-  }>({ busy: false, activeTurnId: null, messages: [] });
+  const [conversation, setConversation] = createStore<NonNullable<GroupDetails["coordinator"]>>({
+    busy: false,
+    activeTurnId: null,
+    latestTurn: null,
+    messages: [],
+  });
   const stop = createGroupSubmission(actions);
   const cancel = () => {
     const turnId = conversation.activeTurnId;
@@ -137,7 +138,13 @@ function CoordinatorPanel(props: HomeProps) {
     if (disabled() || composing || !item?.text.trim()) return;
     setDrafts(key, { pending: true, error: undefined });
     actions.send(
-      { type: "SendGroupPrompt", projectId: GLOBAL_SCOPE, repoGroupId: props.id, text: item.text },
+      {
+        type: "SendGroupPrompt",
+        projectId: GLOBAL_SCOPE,
+        repoGroupId: props.id,
+        text: item.text,
+        draftId: item.dispatchId,
+      },
       (error) => {
         if (draft()?.dispatchId !== item.dispatchId) return;
         if (error) setDrafts(key, { pending: false, error });
@@ -174,6 +181,13 @@ function CoordinatorPanel(props: HomeProps) {
             )}
           </For>
         </div>
+        <Show when={conversation.latestTurn?.status === "failed"}>
+          <Notice tone="danger" data-group-turn-failed="">
+            {conversation.latestTurn?.errorKind === "quota"
+              ? tr("The Group Coordinator stopped because the engine reached its usage limit.")
+              : tr("The Group Coordinator could not finish responding.")}
+          </Notice>
+        </Show>
         <FieldLabel class="grid min-w-0 gap-1">
           {tr("Ask the Group Coordinator")}
           <Textarea

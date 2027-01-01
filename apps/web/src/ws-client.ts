@@ -3470,7 +3470,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function sendGroupCommand(
     payload: RepoGroupCommand | Extract<ClientCommandPayload, { type: "CreateProject" }>,
   ) {
-    const commandId = ulid();
+    const commandId =
+      payload.type === "SendGroupPrompt" && payload.draftId ? payload.draftId : ulid();
     if (
       !groupsSynced() ||
       !isMobileWorkspaceCurrent() ||

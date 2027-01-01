@@ -593,22 +593,35 @@ export function groupDetails(state: OrchestratorState, request: DetailRequest): 
   if (view === "group" && request.coordinator === true) {
     if (!group || isHidden(group)) return {};
     const root = group.coordinatorThreadId;
-    const messages = root
+    const recent = root
       ? Object.values(state.messages)
           .filter((m) => m.threadId === root && (m.role === "assistant" || m.role === "user"))
           .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0))
           .slice(-40)
-          .map(({ id, role, text, status }) => ({ id, role, text, status }))
       : [];
     const activeTurnId = root
       ? (getOrchestratorStateIndex(state).activeTurnIdsByThread.get(root)?.values().next().value ??
         null)
       : null;
+    // 専用ターンには必ず人間の発話があるため、応答前に失敗しても最新の結果を引ける。
+    const latestId = activeTurnId ?? recent.at(-1)?.turnId;
+    const latest = latestId ? state.turns[latestId] : undefined;
     return {
       coordinator: {
         busy: activeTurnId !== null,
         activeTurnId,
-        messages,
+        latestTurn: latest
+          ? {
+              status: latest.status,
+              errorKind:
+                latest.status !== "failed"
+                  ? null
+                  : latest.errorKind === "QuotaExceededError"
+                    ? "quota"
+                    : "unknown",
+            }
+          : null,
+        messages: recent.map(({ id, role, text, status }) => ({ id, role, text, status })),
       },
     };
   }

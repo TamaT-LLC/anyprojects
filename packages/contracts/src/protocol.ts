@@ -74,6 +74,10 @@ export interface GroupDetails {
   readonly coordinator?: {
     readonly busy: boolean;
     readonly activeTurnId: string | null;
+    readonly latestTurn: {
+      readonly status: Turn["status"];
+      readonly errorKind: "quota" | "unknown" | null;
+    } | null;
     readonly messages: readonly Pick<
       import("./domain.js").MessageItem,
       "id" | "role" | "text" | "status"

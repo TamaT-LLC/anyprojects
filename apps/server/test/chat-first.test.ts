@@ -1617,6 +1617,70 @@ describe("Chat から Coordinator への引き継ぎ", () => {
     }
   });
 
+  it.each([
+    ["QuotaExceededError", "quota"],
+    ["private-kind", "unknown"],
+  ])(
+    "Group Coordinator は応答前の失敗 %s を再表示で安全に通知する",
+    async (errorKind, safeKind) => {
+      const h = setup();
+      try {
+        const group = { projectId: "@global", repoGroupId: "g" };
+        await h.send({ type: "CreateRepoGroup", ...group, name: "G" });
+        h.frame({ t: "subscribe", projectId: CHAT_SCOPE, liveThreads: [] });
+        await vi.waitFor(() => expect(h.frames.some((f) => f.t === "snapshot")).toBe(true));
+        const view = {
+          t: "requestGroupDetails",
+          requestId: "root",
+          id: "g",
+          view: "group",
+          discoveries: false,
+          coordinator: true,
+        } as const;
+        h.frame(view);
+        const prompt = { ...group, type: "SendGroupPrompt", text: "個別の相談" } as const;
+        await h.send(prompt);
+        const threadId = h.queue.getState().repoGroups.g?.coordinatorThreadId ?? "";
+        const turnId = h.queue.getActiveTurnForThread(threadId)?.id ?? "";
+        await h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            projectId: CHAT_SCOPE,
+            threadId,
+            turnId,
+            errorKind,
+            errorDetail: "private-detail",
+          },
+        });
+        const failed = {
+          activeTurnId: null,
+          busy: false,
+          latestTurn: { status: "failed", errorKind: safeKind },
+          messages: [{ role: "user", text: prompt.text }],
+        };
+        const latest = (id: string) =>
+          h.frames
+            .flatMap((f) =>
+              f.t === "groupDetails" && f.requestId === id ? [f.details.coordinator] : [],
+            )
+            .at(-1);
+        await vi.waitFor(() => expect(latest("root")).toMatchObject(failed));
+        h.frame({ ...view, id: null });
+        h.frame({ ...view, requestId: "reopen" });
+        await vi.waitFor(() => expect(latest("reopen")).toMatchObject(failed));
+        expect(groupDetails(h.db.readOrchestratorState(), view).coordinator).toMatchObject(failed);
+        expect(JSON.stringify(h.frames)).not.toMatch(/private-|QuotaExceededError/);
+        await h.send(prompt);
+        await vi.waitFor(() =>
+          expect(latest("reopen")?.latestTurn).toEqual({ status: "requested", errorKind: null }),
+        );
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
   it("Group Coordinator のストリームは指定した会話の表示中に限り、Handoff と @chats から隠す", async () => {
     const h = setup();
     try {
@@ -2071,7 +2135,7 @@ describe("RepoGroup の保存と配送", () => {
     repoGroupId: "g",
     text: "共通：今週\n😀請求を直す\n検索を速く",
   } as const;
-  async function groupSession() {
+  async function groupSession(commandId: string = randomUUID()) {
     const h = open();
     await h.send(group);
     await h.send(child);
@@ -2089,7 +2153,7 @@ describe("RepoGroup の保存と配送", () => {
       action: { kind: "rename", name: "請求" },
       expectedVersion: 0,
     });
-    const res = await h.send(prompt);
+    const res = await h.send({ ...prompt, draftId: commandId }, commandId);
     const threadId = res.state.repoGroups.g?.coordinatorThreadId;
     const msg = Object.values(res.state.messages).find((m) => m.threadId === threadId);
     if (!threadId || !msg) throw Error("発話がありません");
@@ -2122,6 +2186,35 @@ describe("RepoGroup の保存と配送", () => {
     const args = { originMessageId: msg.id, dispatchId: "split", targets, sharePreamble: true };
     return { ...h, mcp, grant, ids, call, args };
   }
+
+  it("Group Coordinator は ACK 消失後の未編集の再送を再起動後も一度だけ受理する", async () => {
+    const draftId = randomUUID();
+    const h = await groupSession(draftId);
+    await h.call("list_group_projects");
+    const created = await h.call("create_project_and_dispatch", {
+      originMessageId: h.args.originMessageId,
+      dispatchId: "once",
+      startOffset: 0,
+      endOffset: prompt.text.length,
+    });
+    expect(created.result).toMatchObject({ structuredContent: { dispatchId: "once" } });
+    await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...h.ids } });
+    const restarted = open(h.dir);
+    const retry = await restarted.send({ ...prompt, draftId }, draftId);
+    expect(retry).toMatchObject({ duplicate: true, events: [], outboxEffects: [], ops: [] });
+    expect(restarted.queue.getActiveTurnForThread(h.ids.threadId)).toBeUndefined();
+    expect(Object.keys(retry.state.projects)).toHaveLength(4);
+    expect(Object.keys(retry.state.projectIntakeReceipts)).toHaveLength(1);
+    expect(restarted.db.listMessagesForThread(h.ids.threadId).map((m) => m.id)).toEqual([
+      h.args.originMessageId,
+    ]);
+    const nextId = randomUUID();
+    const next = await restarted.send({ ...prompt, draftId: nextId }, nextId);
+    expect(next.duplicate).toBe(false);
+    const messages = restarted.db.listMessagesForThread(h.ids.threadId);
+    expect(messages.map((m) => m.text)).toEqual([prompt.text, prompt.text]);
+    expect(messages[1]?.id).not.toBe(h.args.originMessageId);
+  });
 
   it("Group Coordinator の停止は対象ターンの途中の本文を保ち、他の操作と再発話を妨げない", async () => {
     const h = await groupSession();
@@ -2271,25 +2364,113 @@ describe("RepoGroup の保存と配送", () => {
     expect(second.state.repoGroups.g?.coordinatorThreadId).toBe(root);
     expect(second.events.some((e) => e.eventType === "ThreadCreated")).toBe(false);
   });
-  it("Group Coordinator は現在の人間発話だけを取り次ぎ、ホスト操作と誤ったロールの権限を拒否する", async () => {
-    const h = await groupSession();
-    const root = h.queue.getState().threads[h.ids.threadId];
+  async function composeGroupPrompt(
+    h: ReturnType<typeof open>,
+    threadId: string,
+    turnId: string,
+    needsRehydration: boolean,
+  ) {
+    const root = h.queue.getState().threads[threadId];
     if (!root) throw Error("会話がありません");
-    const composed = await composePromptForTurn(
+    return composePromptForTurn(
       { commandQueue: h.queue, mainDb: h.db, contractVersion: 2 } as Parameters<
         typeof composePromptForTurn
       >[0],
       root,
       {
         catalogRole: "group_coordinator",
+        needsRehydration,
         engine: "codex",
         client: { getCancelSemantics: () => "unknown", getModelSwitchMode: () => "unknown" },
       } as unknown as Parameters<typeof composePromptForTurn>[2],
-      h.ids.turnId,
+      turnId,
       "/btw 置換しない",
       ".",
       null,
     );
+  }
+
+  it("Group Coordinator は再作成時だけ同じ会話の履歴を今回の配送原文から分離して復元する", async () => {
+    const h = await groupSession();
+    const { threadId } = h.ids;
+    await h.send({
+      type: "SendPrompt",
+      projectId: "a",
+      threadId: "main",
+      turnId: "private-turn",
+      userMessageId: "private-user",
+      text: "子案件の秘密",
+    });
+    for (const role of ["thought", "assistant"] as const) {
+      await h.queue.enqueue({
+        source: "runtime",
+        command: { type: "StartMessage", ...h.ids, messageId: role, role },
+      });
+      await h.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteMessage",
+          ...h.ids,
+          messageId: role,
+          text: role === "thought" ? "内部の思考" : "請求と検索のどちらですか？",
+        },
+      });
+    }
+    await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...h.ids } });
+    const restarted = open(h.dir);
+    const text = " 前者です😀\n  ";
+    await restarted.send({ ...prompt, text });
+    const current = restarted.db.listMessagesForThread(threadId).at(-1);
+    if (!current) throw Error("発話がありません");
+    const live = await composeGroupPrompt(restarted, threadId, current.turnId, false);
+    expect(live.body).not.toContain("どちらですか");
+    const restored = await composeGroupPrompt(restarted, threadId, current.turnId, true);
+    expect(restored.body).toContain(JSON.stringify({ role: "user", text: prompt.text }));
+    expect(restored.body).toContain(
+      JSON.stringify({ role: "assistant", text: "請求と検索のどちらですか？" }),
+    );
+    expect(restored.body).not.toMatch(/子案件の秘密|内部の思考|spawn_worker|Shared Context/);
+    expect(restored.body).not.toContain(h.args.originMessageId);
+    expect(restored.body.match(/前者です/g)).toHaveLength(1);
+    expect(restored.body.endsWith(`originMessageId=${current.id}\n${text}`)).toBe(true);
+    expect(restored.body.endsWith(live.body)).toBe(true);
+    expect(restored.promptBlocks).toEqual([{ type: "text", text: restored.body }]);
+  });
+
+  it("Group Coordinator の復元は長い履歴でも最新の確認を残し、原文を削らない", async () => {
+    const h = await groupSession();
+    for (let i = 0; i < 10; i++) {
+      const messageId = `long-${i}`;
+      await h.queue.enqueue({
+        source: "runtime",
+        command: { type: "StartMessage", ...h.ids, messageId, role: "assistant" },
+      });
+      await h.queue.enqueue({
+        source: "runtime",
+        command: {
+          type: "CompleteMessage",
+          ...h.ids,
+          messageId,
+          text: `${"😀".repeat(1800)}確認 ${i}?`,
+        },
+      });
+    }
+    await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...h.ids } });
+    const text = "今回の発話".repeat(1000);
+    await h.send({ ...prompt, text });
+    const { threadId } = h.ids;
+    const turnId = h.queue.getActiveTurnForThread(threadId)?.id ?? "";
+    const live = await composeGroupPrompt(h, threadId, turnId, false);
+    const restored = await composeGroupPrompt(h, threadId, turnId, true);
+    expect(restored.body.length - live.body.length).toBeLessThanOrEqual(24_000);
+    expect(restored.body).not.toMatch(/確認 0\?|[\uD800-\uDFFF]|\\u[dD][89a-fA-F][a-fA-F0-9]{2}/u);
+    expect(restored.body).toContain("確認 9?");
+    expect(restored.body.endsWith(text)).toBe(true);
+  });
+
+  it("Group Coordinator は現在の人間発話だけを取り次ぎ、ホスト操作と誤ったロールの権限を拒否する", async () => {
+    const h = await groupSession();
+    const composed = await composeGroupPrompt(h, h.ids.threadId, h.ids.turnId, false);
     expect(composed.body).toContain("list_group_projects");
     expect(
       composed.body.endsWith(`originMessageId=${h.args.originMessageId}\n${prompt.text}`),

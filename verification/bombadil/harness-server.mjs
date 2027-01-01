@@ -2450,6 +2450,7 @@ export async function startHarnessServer(options = {}) {
       details: {
         coordinator: {
           activeTurnId: view.activeTurnId,
+          latestTurn: view.latestTurn,
           busy: view.activeTurnId !== null,
           messages: view.messages,
         },
@@ -3422,14 +3423,30 @@ export async function startHarnessServer(options = {}) {
         if (payload.type === "CancelGroupCoordinatorTurn") {
           if (!view.activeTurnId || payload.turnId !== view.activeTurnId) return rejectRepository();
           view.activeTurnId = null;
+          view.latestTurn = { status: "interrupted", errorKind: null };
           view.messages.at(-1).status = "interrupted";
         } else {
           if (view.activeTurnId || !payload.text?.trim()) return rejectRepository();
-          view.activeTurnId = nextId("group-turn");
-          view.messages.push(
-            { id: nextId("user"), role: "user", text: payload.text, status: "complete" },
-            { id: nextId("assistant"), role: "assistant", text: "…", status: "streaming" },
-          );
+          view.messages.push({
+            id: nextId("user"),
+            role: "user",
+            text: payload.text,
+            status: "complete",
+          });
+          // 起動時のターンを停止した後、初回だけ応答前の利用上限エラーを再現する。
+          if (view.failNextPrompt) {
+            view.failNextPrompt = false;
+            view.latestTurn = { status: "failed", errorKind: "quota" };
+          } else {
+            view.activeTurnId = nextId("group-turn");
+            view.latestTurn = { status: "streaming", errorKind: null };
+            view.messages.push({
+              id: nextId("assistant"),
+              role: "assistant",
+              text: "…",
+              status: "streaming",
+            });
+          }
         }
         sendGroupConversation(ws, view);
         safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
@@ -6995,6 +7012,8 @@ export async function startHarnessServer(options = {}) {
     groupConversations.set(ws, {
       requestId: null,
       activeTurnId: "studio-turn",
+      failNextPrompt: true,
+      latestTurn: { status: "streaming", errorKind: null },
       messages: [
         { id: "studio-user", role: "user", text: "Release planning", status: "complete" },
         { id: "studio-reply", role: "assistant", text: "…", status: "streaming" },
