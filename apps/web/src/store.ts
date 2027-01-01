@@ -14,6 +14,7 @@ import {
   type ExecutionPlan,
   type ExecutionPlanNode,
   type FailoverSuggestion,
+  type GroupProjection,
   type HtmlArtifactSummary,
   type IntegrationTrain,
   type IssuedDeviceToken,
@@ -30,6 +31,7 @@ import {
   type Permission,
   type PrivilegedCommandSummary,
   type Project,
+  type ProjectIntakeCard,
   type ProjectionOp,
   type ProjectRepository,
   type ProjectThreadSummary,
@@ -38,6 +40,7 @@ import {
   projectContextCuration,
   type RedGreenProof,
   type RemoteAuthContext,
+  type RepoGroupRepository,
   type RepositoryVerificationSpec,
   type ReviewGuideResult,
   type ReviewVerdict,
@@ -124,6 +127,7 @@ export interface PendingCommandEntry {
 // 切断時に必ず解放するため、ここに残るチャット操作は現在の接続で送信したもの。
 export function isPendingChatCommand(entry: PendingCommandEntry): boolean {
   return (
+    entry.type === "GroupCommand" ||
     entry.type === "StartChat" ||
     entry.type === "MoveChat" ||
     entry.type === "HandoffChatToCoordinator" ||
@@ -173,6 +177,10 @@ export interface WorkspaceStoreState {
   localProjectsPath: string | null;
   localChatsPath: string | null;
   projects: Record<string, Project>;
+  repoGroups: NonNullable<GroupProjection["repoGroups"]>;
+  repoGroupRepositories: Record<string, RepoGroupRepository>;
+  projectIntakes: Record<string, ProjectIntakeCard>;
+  groupClosedCounts: Record<string, number>;
   repositories: Record<string, ProjectRepository>;
   threads: Record<string, Thread>;
   spaceRepositorySummaries: SpaceRepositorySummary[];
@@ -932,6 +940,10 @@ function createInitialState(): WorkspaceStoreState {
     localProjectsPath: null,
     localChatsPath: null,
     projects: {},
+    repoGroups: {},
+    repoGroupRepositories: {},
+    projectIntakes: {},
+    groupClosedCounts: {},
     repositories: {},
     threads: {},
     threadSummaries: {},
@@ -2120,6 +2132,9 @@ export function createWorkspaceStore(
         );
         break;
       }
+      case "repoGroups.changed":
+        applyGroups(op);
+        break;
       case "project.upserted": {
         setState("projects", op.project.id, reconcile(cloneProject(op.project), { merge: false }));
         if (op.repository) {
@@ -2570,6 +2585,46 @@ export function createWorkspaceStore(
   /** Single source of truth for UI gating: `isCommandAllowedForAuthContext` from contracts. */
   function isCommandAllowed(commandType: ClientCommandType): boolean {
     return isCommandAllowedForAuthContext(commandType, state.authContext);
+  }
+
+  function applyGroups(frame: GroupProjection, auth = state.authContext, reset = false) {
+    const limited = auth.mode === "remote" && auth.scope !== "full";
+    const patch = frame.groupPatch === true;
+    if (reset || frame.repoGroups) {
+      const groups = Object.fromEntries(
+        Object.entries(frame.repoGroups ?? {}).flatMap(([key, g]) => {
+          if (limited && "library" in g && g.library && g.library.status !== "active") return [];
+          return [[key, limited ? { id: g.id, name: g.name } : g]];
+        }),
+      );
+      setState("repoGroups", reconcile(patch ? { ...state.repoGroups, ...groups } : groups));
+    }
+    if (reset || frame.groupClosedCounts)
+      setState("groupClosedCounts", reconcile(limited ? {} : { ...frame.groupClosedCounts }));
+    if (reset || frame.repoGroupRepositories) {
+      const retained = patch
+        ? Object.entries(state.repoGroupRepositories).filter(
+            ([, r]) => !Object.hasOwn(frame.repoGroups ?? {}, r.repoGroupId),
+          )
+        : [];
+      setState(
+        "repoGroupRepositories",
+        reconcile(
+          limited ? {} : { ...Object.fromEntries(retained), ...frame.repoGroupRepositories },
+        ),
+      );
+    }
+    if (reset || frame.projectIntakes || frame.removedIntakeIds) {
+      const cards = patch ? { ...state.projectIntakes } : {};
+      const removed = new Set(frame.removedIntakeIds);
+      if (removed.size)
+        for (const [key, card] of Object.entries(cards))
+          if (removed.has(card.id)) delete cards[key];
+      if (!limited)
+        for (const card of Object.values(frame.projectIntakes ?? {}))
+          cards[JSON.stringify([card.dispatchId, card.projectId])] = card;
+      setState("projectIntakes", reconcile(limited ? {} : cards));
+    }
   }
 
   function onSnapshot(frame: Extract<ServerFrame, { t: "snapshot" }>): { readonly reset: boolean } {
@@ -3047,6 +3102,7 @@ export function createWorkspaceStore(
       if (nextEngineUsage) {
         setState("engineUsage", reconcile(nextEngineUsage, { merge: false }));
       }
+      applyGroups(snap, nextAuthContext, true);
       setState("authContext", reconcile(nextAuthContext, { merge: false }));
       if (nextAuthContext.mode === "remote") {
         // A raw device token or pairing ticket is only ever shown to the local issuer.
@@ -3758,7 +3814,10 @@ export function createWorkspaceStore(
         if (frame.repositorySummaries)
           setState("spaceRepositorySummaries", [...frame.repositorySummaries]);
         if (frame.arenaSummaries) setState("spaceArenaSummaries", [...frame.arenaSummaries]);
-        applyThreadSummaries(frame.summaries, frame.projects, frame.libraryItems);
+        batch(() => {
+          applyGroups(frame);
+          applyThreadSummaries(frame.summaries, frame.projects, frame.libraryItems);
+        });
         break;
       case "system":
         onSystemEvent(frame.event);

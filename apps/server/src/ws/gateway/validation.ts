@@ -560,6 +560,25 @@ export function isClientFrame(value: unknown): value is ClientFrame {
       (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
     );
   }
+  if (obj.t === "requestGroupDetails") {
+    const { view, id, discoveries } = value as {
+      view?: unknown;
+      id?: unknown;
+      discoveries?: unknown;
+    };
+    return (
+      typeof obj.requestId === "string" &&
+      obj.requestId.length > 0 &&
+      obj.requestId.length <= 128 &&
+      (view === "group" || view === "project") &&
+      typeof discoveries === "boolean" &&
+      (id === null ||
+        (typeof id === "string" &&
+          id.length > 0 &&
+          id.length <= 256 &&
+          !Object.hasOwn(Object.prototype, id)))
+    );
+  }
   if (obj.t === "requestEngineBinaryUpdate") {
     const { engine } = value as { engine?: unknown };
     return (

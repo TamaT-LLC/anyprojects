@@ -1,5 +1,7 @@
 import {
   CHAT_SCOPE,
+  GLOBAL_SCOPE,
+  type GroupProjection,
   LIBRARY_NAME_MAX_LENGTH,
   type LibraryAction,
   type LibraryItem,
@@ -15,6 +17,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { t as tr } from "../i18n/index.js";
 import { ConfirmationDialog } from "./ConfirmationDialog.js";
 import type { MovableChat } from "./chat-move.js";
+import type { GroupDialogTarget } from "./group-actions.js";
 import { Icon } from "./Icon.js";
 import { LibraryMenu } from "./LibraryMenu.js";
 import { Button, FieldLabel, Input, Notice } from "./ui/index.js";
@@ -50,7 +53,8 @@ const LIBRARY_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
 
 const formatDate = (timestamp: number) => LIBRARY_DATE_FORMATTER.format(timestamp);
 
-function selection(item: LibraryItem): Selection {
+type Entry = Omit<LibraryItem, "target"> & { target: LibraryTarget };
+function selection(item: Entry): Selection {
   return {
     name: item.name,
     projectId: item.projectId,
@@ -61,6 +65,8 @@ function selection(item: LibraryItem): Selection {
 
 export function LibraryDialog(props: {
   initial: LibraryView;
+  groups?: GroupProjection["repoGroups"];
+  onGroupDialog?: ((target: GroupDialogTarget) => void) | undefined;
   items: readonly LibraryItem[];
   projects: readonly Project[];
   connected: boolean;
@@ -112,8 +118,24 @@ export function LibraryDialog(props: {
     <Show when={page()} keyed>
       {(view) => {
         if (view.kind === "menu") {
+          const target = view.item.target;
+          const action = (target: GroupDialogTarget, label: string) => (
+            <Button
+              role="menuitem"
+              class="w-full justify-start whitespace-normal"
+              variant="ghost"
+              disabled={disabled()}
+              onClick={() => {
+                props.onClose();
+                props.onGroupDialog?.(target);
+              }}
+            >
+              {label}
+            </Button>
+          );
           return (
             <LibraryMenu
+              group={target.kind === "repo_group"}
               anchor={view.anchor}
               name={view.item.name}
               projectId={view.item.projectId}
@@ -131,14 +153,42 @@ export function LibraryDialog(props: {
                 } else if (kind === "archive") submit(view.item, { kind });
                 else go({ kind, item: view.item });
               }}
-            />
+            >
+              <Show when={props.onGroupDialog}>
+                {target.kind === "repo_group" &&
+                  action({ kind: "edit", id: target.repoGroupId }, tr("Group settings"))}
+                <Show when={target.kind === "project"}>
+                  <Show
+                    when={!props.projects.find((p) => p.id === view.item.projectId)?.repoGroupId}
+                  >
+                    {action(
+                      { kind: "from", id: view.item.projectId },
+                      tr("Create Group from this Project"),
+                    )}
+                  </Show>
+                  {action({ kind: "assign", id: view.item.projectId }, tr("Change Group"))}
+                  {action({ kind: "close", id: view.item.projectId }, tr("Close project"))}
+                </Show>
+              </Show>
+            </LibraryMenu>
           );
         }
         if (view.kind === "list") {
           const trash = view.status === "trashed";
-          const entries = createMemo(() =>
-            props.items.filter((entry) => entry.library.status === view.status),
-          );
+          const entries = createMemo<Entry[]>(() => {
+            const result: Entry[] = props.items.filter(
+              (entry) => entry.library.status === view.status,
+            );
+            for (const g of Object.values(props.groups ?? {}))
+              if ("version" in g && g.library?.status === view.status)
+                result.push({
+                  name: g.name,
+                  projectId: GLOBAL_SCOPE,
+                  target: { kind: "repo_group", repoGroupId: g.id },
+                  library: g.library,
+                });
+            return result;
+          });
           const projectNameById = createMemo(() => {
             const map = new Map<string, string>();
             for (const p of props.projects) {
@@ -146,7 +196,8 @@ export function LibraryDialog(props: {
             }
             return map;
           });
-          const context = (entry: LibraryItem) => {
+          const context = (entry: Entry) => {
+            if (entry.target.kind === "repo_group") return tr("Group");
             if (entry.target.kind === "project") return tr("Project");
             if (entry.projectId === CHAT_SCOPE) return tr("Chat");
             if (entry.target.kind === "arena")
@@ -163,7 +214,11 @@ export function LibraryDialog(props: {
             <ConfirmationDialog title={trash ? tr("Trash") : tr("Archive")} onClose={back}>
               <Show when={trash}>
                 <p>
-                  {tr("Items can be restored for 30 days. Repositories and files stay on disk.")}
+                  {entries().some((entry) => entry.target.kind === "repo_group")
+                    ? tr(
+                        "Groups have no restore deadline. Projects and chats can be restored for 30 days. Repositories and files stay on disk.",
+                      )
+                    : tr("Items can be restored for 30 days. Repositories and files stay on disk.")}
                 </p>
               </Show>
               {notice()}
@@ -181,7 +236,7 @@ export function LibraryDialog(props: {
                     <li class="flex items-center gap-2 py-3">
                       <Icon
                         name={
-                          entry.target.kind === "project"
+                          entry.target.kind === "project" || entry.target.kind === "repo_group"
                             ? Folder
                             : entry.target.kind === "worker"
                               ? Blocks
@@ -201,7 +256,7 @@ export function LibraryDialog(props: {
                           </span>
                           <span>
                             ·{" "}
-                            {trash
+                            {trash && entry.target.kind !== "repo_group"
                               ? tr("Until {p0}", {
                                   p0: formatDate(entry.library.changedAt + TRASH_RETENTION_MS),
                                 })
@@ -219,7 +274,7 @@ export function LibraryDialog(props: {
                       >
                         {tr("Restore")}
                       </Button>
-                      <Show when={trash}>
+                      <Show when={trash && entry.target.kind !== "repo_group"}>
                         <Button
                           type="button"
                           variant="danger"
@@ -255,6 +310,7 @@ export function LibraryDialog(props: {
         }
 
         const { item } = view;
+        const group = item.target.kind === "repo_group";
         const project = item.target.kind === "project";
         if (view.kind === "delete")
           return (
@@ -287,7 +343,9 @@ export function LibraryDialog(props: {
             name().trim().length > LIBRARY_NAME_MAX_LENGTH;
           return (
             <ConfirmationDialog
-              title={project ? tr("Rename project") : tr("Rename chat")}
+              title={
+                group ? tr("Rename Group") : project ? tr("Rename project") : tr("Rename chat")
+              }
               onClose={back}
               onOpen={() => {
                 input.focus();
@@ -302,7 +360,7 @@ export function LibraryDialog(props: {
                 }}
               >
                 <FieldLabel>
-                  {project ? tr("Project name") : tr("Chat name")}
+                  {group ? tr("Group name") : project ? tr("Project name") : tr("Chat name")}
                   <Input
                     type="text"
                     ref={input}
@@ -329,15 +387,30 @@ export function LibraryDialog(props: {
         const [chats, setChats] = createSignal<"keep" | "trash">("keep");
         return (
           <ConfirmationDialog
-            title={project ? tr("Move project to trash?") : tr("Move chat to trash?")}
+            title={
+              group
+                ? tr("Move Group to trash?")
+                : project
+                  ? tr("Move project to trash?")
+                  : tr("Move chat to trash?")
+            }
             onClose={back}
           >
-            <p class="ap-library-explainer wrap-anywhere">
-              {tr("You can restore")} <strong>{item.name}</strong> {tr("for 30 days.")}{" "}
-              {project
-                ? tr("Git repositories, worktrees and local files stay on disk.")
-                : tr("Your local files stay on disk.")}
-            </p>
+            <Show
+              when={!group}
+              fallback={
+                <p>
+                  {tr("Projects and files stay in place. You can restore the Group from Trash.")}
+                </p>
+              }
+            >
+              <p class="ap-library-explainer wrap-anywhere">
+                {tr("You can restore")} <strong>{item.name}</strong> {tr("for 30 days.")}{" "}
+                {project
+                  ? tr("Git repositories, worktrees and local files stay on disk.")
+                  : tr("Your local files stay on disk.")}
+              </p>
+            </Show>
             <Show when={project}>
               <fieldset class="grid min-w-0 gap-3" disabled={busy()}>
                 <legend class="mb-2">{tr("Chats in this project")}</legend>

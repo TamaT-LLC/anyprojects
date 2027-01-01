@@ -7,8 +7,8 @@ import {
   reload,
   scroll,
 } from "@antithesishq/bombadil/browser/defaults/actions";
-
 import { type FiledChat, firstChatStep } from "./first-chat.mts";
+import { inspectGroup } from "./group-view.ts";
 import { inspectSpace, spaceControls, spaceStep } from "./space-view.ts";
 
 export {
@@ -27,6 +27,7 @@ type PageSnapshot = {
   readonly activeProjectId: string;
   readonly activeThreadId: string;
   readonly hasActiveThread: boolean;
+  readonly group: ReturnType<typeof inspectGroup>;
   readonly hasSpaceView: boolean;
   readonly space: ReturnType<typeof inspectSpace>;
   readonly composingChat: boolean;
@@ -281,8 +282,10 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
   const accessiblePanels = Boolean(
     leftToggle?.getAttribute("aria-expanded") === String(leftOpen) &&
       leftToggle.hasAttribute("hidden") === leftOpen &&
-      doc.querySelector("[data-open-details]")?.getAttribute("aria-expanded") ===
-        String(!!rightAside) &&
+      (doc.querySelector("[data-group-home]")
+        ? !rightAside
+        : doc.querySelector("[data-open-details]")?.getAttribute("aria-expanded") ===
+          String(!!rightAside)) &&
       mainEl?.hasAttribute("inert") === overlay &&
       !!doc.querySelector(".ap-backdrop") === overlay,
   );
@@ -801,6 +804,7 @@ const pageSnapshot = extract<PageSnapshot>((state) => {
     hasActiveThread,
     hasSpaceView,
     space: inspectSpace(doc),
+    group: inspectGroup(doc),
     composingChat,
     soloChat,
     projectChat,
@@ -2036,6 +2040,8 @@ export const workspaceActions = actions(() => {
   if (page.firstChatStep === "wait") return ["Wait"];
   if (page.isConnected && !page.space.returned && (page.filedChatMatches || page.hasSpaceView))
     return spaceStep(page.space.next).generate();
+  if (page.space.returned && (!page.group.visited || page.group.open))
+    return spaceStep(page.group.next).generate();
   return explorationActions.generate();
 });
 
@@ -2110,6 +2116,7 @@ export const connectionConvergesToConnected = always(
       (!pageSnapshot.current.isConnected ||
         (!pageSnapshot.current.hasActiveThread &&
           !pageSnapshot.current.composingChat &&
+          !pageSnapshot.current.group.open &&
           !pageSnapshot.current.hasSpaceView)),
   ).implies(
     eventually(
@@ -2117,6 +2124,7 @@ export const connectionConvergesToConnected = always(
         pageSnapshot.current.isConnected &&
         (pageSnapshot.current.hasActiveThread ||
           pageSnapshot.current.composingChat ||
+          pageSnapshot.current.group.open ||
           pageSnapshot.current.hasSpaceView),
     ).within(5, "seconds"),
   ),
@@ -2314,3 +2322,6 @@ export const elicitationDockControlsValid = always(() => pageSnapshot.current.el
 export const exercisesElicitationResolution = eventually(
   () => pageSnapshot.current.hasSettledElicitation,
 );
+
+export const groupDispatchIntegrity = always(() => pageSnapshot.current.group.valid);
+export const exercisesGroupHome = eventually(() => pageSnapshot.current.group.visited);

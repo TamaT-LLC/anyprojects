@@ -15,6 +15,7 @@ import {
   type FilePreviewResult,
   type FormalVerificationCatalog,
   type GenerateReviewGuide,
+  type GroupDetails,
   HTML_ARTIFACT_MAX_BYTES,
   type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
@@ -47,6 +48,7 @@ import {
   type RecentRoutingOutcomesSummary,
   type RemoteScope,
   type RemoteSleepPolicy,
+  type RepoGroupCommand,
   type RepositoryDirectory,
   type RepositoryInstructions,
   type ReviewGuideFrame,
@@ -607,6 +609,7 @@ function isServerFrame(value: unknown): value is ServerFrame {
     t === "body" ||
     t === "command.ack" ||
     t === "command.error" ||
+    t === "groupDetails" ||
     t === "threadSummaries" ||
     t === "space.folderLocks" ||
     t === "system" ||
@@ -676,6 +679,28 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   let foreground = options.foreground ?? true;
   // 非プール接続では workspaceVerified が初期状態でも true。VRM は現接続の明示的な local snapshot を待つ。
   const [localAvatarSnapshot, setLocalAvatarSnapshot] = createSignal(false);
+  const [groupsSynced, setGroupsSynced] = createSignal(false);
+  const detailListeners = new Map<string, (details: GroupDetails) => void>();
+  function requestGroupDetails(
+    view: "group" | "project",
+    id: string,
+    discoveries: boolean,
+    receive: (details: GroupDetails) => void,
+  ) {
+    const requestId = ulid();
+    const frame = { t: "requestGroupDetails", view, id, requestId, discoveries } as const;
+    if (
+      !groupsSynced() ||
+      !isClientFrameAllowedForAuthContext(frame, store.state.authContext) ||
+      !sendFrame(frame)
+    )
+      return () => {};
+    detailListeners.set(requestId, receive);
+    return () => {
+      detailListeners.delete(requestId);
+      sendFrame({ ...frame, id: null });
+    };
+  }
   const [workspaceVerified, setWorkspaceVerified] = createSignal(!acceptEpoch);
   const [duplicateOf, setDuplicateOf] = createSignal<string | null>(null);
   let activeWsUrl = options.url === null ? "" : resolveWsUrl(options.url);
@@ -955,7 +980,10 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (sent) {
       skipStoreFallbackOnNextSubscribe = false;
       if (frame.t === "subscribe") {
-        if (frame.lastSeq === undefined) pendingSnapshots.push(frame.projectId);
+        if (frame.lastSeq === undefined) {
+          setGroupsSynced(false);
+          pendingSnapshots.push(frame.projectId);
+        }
         lastSentSubscriptionSocket = socket;
         lastSentSubscriptionKey = normalizeSubscriptionKey(
           frame.projectId,
@@ -1313,6 +1341,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (retained.size !== current.size) updateSessions(retained);
   }
   function beginWorkspaceResync() {
+    setGroupsSynced(false);
     suspendPrivilegedSessions();
     if (requireFreshMobileSnapshot) setAwaitingMobileSnapshot(true);
   }
@@ -2617,6 +2646,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       if (socket !== ws || disposed) {
         return;
       }
+      setGroupsSynced(false);
       pendingSnapshots.length = 0;
       echoesSnapshotId = false;
       desktopTokenRefreshedForAttempt = false;
@@ -2659,6 +2689,11 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
+      if (parsed.t === "groupDetails") {
+        if (store.isCommandAllowed("UpdateRepoGroup"))
+          detailListeners.get(parsed.requestId)?.(parsed.details);
+        return;
+      }
       const spaceRequestId = spaceRequest();
       if (parsed.t === "snapshot") {
         if (!acceptsSnapshot(parsed, spaceRequestId)) return;
@@ -2913,6 +2948,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
       const previousSeq = store.state.seq;
       batch(() => {
         store.applyFrame(parsed);
+        if (
+          (parsed.t === "snapshot" &&
+            (parsed.requestId !== undefined || !pendingSnapshots.length)) ||
+          (parsed.t === "threadSummaries" && parsed.libraryItems && !pendingSnapshots.length)
+        )
+          setGroupsSynced(true);
         if (parsed.t === "snapshot") {
           setLocalAvatarSnapshot(
             connectedHost === "local" && parsed.state.authContext?.mode === "local",
@@ -3278,7 +3319,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     if (document.hidden) flushSurfaceDrafts();
     setSurfaceVisible(!document.hidden);
     if (document.hidden) {
-      beginWorkspaceResync();
+      if (requireFreshMobileSnapshot) beginWorkspaceResync();
+      else suspendPrivilegedSessions();
       failPendingPrivileged();
     }
     setClientPresence(foreground && !document.hidden);
@@ -3419,6 +3461,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return { ...res, projectId, repoId, primaryThreadId };
   }
 
+  function sendGroupCommand(
+    payload: RepoGroupCommand | Extract<ClientCommandPayload, { type: "CreateProject" }>,
+  ) {
+    const commandId = ulid();
+    if (
+      !groupsSynced() ||
+      !isMobileWorkspaceCurrent() ||
+      !store.isCommandAllowed("UpdateRepoGroup")
+    )
+      return { sent: false, commandId };
+    store.trackPendingCommand({ commandId, type: "GroupCommand" });
+    return sendCommand(payload, commandId);
+  }
   function sendChatCommand(
     payload: Extract<
       ClientCommandPayload,
@@ -4169,6 +4224,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function updateRepositoryVerificationSpec(input: {
+    readonly groupDefaults?:
+      | { readonly expectedRepoGroupId: string; readonly expectedGroupVersion: number }
+      | undefined;
     readonly projectId: string;
     readonly repoId?: string;
     readonly commands: readonly VerificationCommandSpec[];
@@ -4183,6 +4241,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendCommand(
       {
         type: "UpdateRepositoryVerificationSpec",
+        ...(input.groupDefaults ? { alsoUpdateGroupDefault: true, ...input.groupDefaults } : {}),
         projectId: input.projectId,
         ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
         commands: input.commands.map((cmd) => ({
@@ -4552,6 +4611,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     reconnectAttempt,
     isMobileWorkspaceCurrent,
     workspaceVerified,
+    groupsSynced,
+    sendGroupCommand,
+    requestGroupDetails,
     reportWorkspaceNotSynced,
     duplicateOf,
     setForeground,

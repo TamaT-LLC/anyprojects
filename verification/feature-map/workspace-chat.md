@@ -30,6 +30,14 @@ For projects that are not loaded, notifications for `untrusted` approval request
 5. Use **New worker** under Workers, fill `#new-worker-title` and add a thread. The count in `[data-worker-count]` matches the Worker rows in `section[aria-label="Workers"]` and the new conversation receives focus.
 6. Switch projects and reload in the same tab. Check that the saved selection and draft return and subscriptions settle. A stale snapshot cannot switch back to the previous project.
 
+## Groups and project completion
+
+1. Choose **Create Group** or **Create Group from this Project** in a project menu. Use **Change Group** after work and delivery finish. **Also update Group default** starts unchecked in project settings. Archive and Trash support restoring a Group.
+2. Toggle `[data-group-toggle]` and check `aria-expanded` without changing the selected thread or subscription. Open `[data-open-group]` or use **+** to focus the new project composer. In Space, changing `[data-space-group]` leaves desks and slots in place.
+3. Send one sentence to create a project. Choose an existing target to enqueue instead. On mobile, check the destination above each reply, switch targets with a draft, and try Enter during IME composition or resync. Open history from failed or interrupted cards. Only authorized users can see unread excerpts. Supervisor sees the active Group name only.
+4. Expand **Group assets** to edit Shared Context. Load discoveries explicitly. In **Close project**, check `[data-blocker]`, consent to each subscription stop, review the additions and confirm via `[data-close-confirm]`. Undo uses the resulting architecture version and keeps the project archived.
+5. Bombadil opens Studio after Space in both languages at three widths. `exercisesGroupHome` requires a card. `groupDispatchIntegrity` checks the toggle, unique dispatch keys, waiting priority, status, history and reply destination.
+
 ## Reviewing HTML
 
 1. Inspect the source and any untrusted warning in `[data-html-artifact]`. **Copy HTML** and **Expand** grant no execution permission.

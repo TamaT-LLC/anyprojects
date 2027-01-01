@@ -34,6 +34,7 @@ import {
   spaceText,
 } from "./space-meta.js";
 export interface Space3DStageProps extends StageInput {
+  groupName?: ((id: string) => string | undefined) | undefined;
   bindStageView?: (read: (() => StageView) | undefined) => void;
   takeStageView?: () => StageView | null | undefined;
   hostId?: string;
@@ -448,6 +449,13 @@ export function Space3DStage(p: Space3DStageProps) {
               {r().name}
             </strong>
             <span class="sr-only">{tr("Space")}</span>
+            <Show when={p.groupName?.(id)}>
+              {(name) => (
+                <Badge data-space-group="" class="max-w-24 truncate" title={name()}>
+                  {name()}
+                </Badge>
+              )}
+            </Show>
             <Show when={counts().get(id)?.running}>
               <Badge tone="accent">
                 {tr("Running")} {counts().get(id)?.running}

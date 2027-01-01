@@ -40,6 +40,7 @@ import {
   handleReviewGuide,
   handleRoutingOutcomes,
 } from "./service-rpc.js";
+import { setGroupView } from "./subscriptions.js";
 import { isClientFrame } from "./validation.js";
 
 export function handleClientRawMessage(
@@ -240,6 +241,9 @@ export function handleClientRawMessage(
     case "requestCommandCatalog":
       void handleCommandCatalog(gateway, client, parsed);
       break;
+    case "requestGroupDetails":
+      setGroupView(gateway, client, parsed);
+      return;
     case "requestEngineBinaryUpdate":
       handleEngineBinaryUpdate(gateway, client, parsed);
       return;

@@ -5,6 +5,7 @@ import {
   patchNewThreadDraftMap,
   resetNewThreadDraftInMap,
 } from "../new-thread-draft.js";
+import type { GroupDialogTarget } from "./group-actions.js";
 import { HostAttentionList } from "./HostAttentionList.js";
 import { Badge, Button, Input } from "./ui/index.js";
 
@@ -17,6 +18,9 @@ import {
   type EngineCircuitStatus,
   type EngineId,
   type EngineUsageSnapshot,
+  GLOBAL_SCOPE,
+  type GroupProjection,
+  isHidden,
   isRestartInterruptReason,
   type LibraryItem,
   type Project,
@@ -501,6 +505,11 @@ export function buildWorkerThreadInput(
 }
 
 export interface LeftSidebarProps {
+  readonly groups?: GroupProjection["repoGroups"];
+  readonly groupClosedCounts?: GroupProjection["groupClosedCounts"];
+  readonly onGroupDialog?: ((target: GroupDialogTarget) => void) | undefined;
+  readonly onGroupHome?: (id: string, focus: boolean) => void;
+  readonly selectedGroup?: string | undefined;
   unread?: ReadonlySet<string>;
   readonly spaceActive: boolean;
   readonly spaceAttention: number;
@@ -771,9 +780,31 @@ export function LeftSidebar(props: LeftSidebarProps) {
     return map;
   });
 
-  const projectIds = createMemo(() => props.projects.map((p) => p.id), undefined, {
-    equals: areStringListsEqual,
-  });
+  const [collapsedGroups, setCollapsedGroups] = createSignal(new Set<string>());
+  const rows = createMemo(
+    () => {
+      const grouped = new Map<string, string[]>();
+      for (const g of Object.values(props.groups ?? {})) {
+        if (!("library" in g && isHidden(g))) grouped.set(g.id, []);
+      }
+      const other: string[] = [];
+      for (const p of props.projects) {
+        const list = p.repoGroupId ? grouped.get(p.repoGroupId) : undefined;
+        (list ?? other).push(`p:${p.id}`);
+      }
+      const result: string[] = [];
+      for (const [id, ids] of grouped) {
+        result.push(`g:${id}`);
+        if (!collapsedGroups().has(id)) result.push(...ids);
+      }
+      if (result.length && other.length) result.push("ungrouped");
+      return [...result, ...other];
+    },
+    undefined,
+    {
+      equals: areStringListsEqual,
+    },
+  );
 
   const treeItemById = createMemo(() => {
     const map = new Map<string, ProjectTreeThreadItem>();
@@ -1401,9 +1432,107 @@ export function LeftSidebar(props: LeftSidebarProps) {
             </button>
           </div>
 
+          <Show when={props.canEdit && props.onGroupDialog}>
+            <Button
+              size="sm"
+              variant="ghost"
+              data-group-create=""
+              disabled={!props.isConnected}
+              onClick={() => props.onGroupDialog?.({ kind: "create" })}
+            >
+              <Icon name={Plus} size={14} />
+              {tr("Create Group")}
+            </Button>
+          </Show>
           <div data-project-tree="true" class="space-y-2">
-            <For each={projectIds()}>
-              {(projectId) => {
+            <For each={rows()}>
+              {(row) => {
+                if (row === "ungrouped")
+                  return (
+                    <div class="ap-heading">
+                      <h2>{tr("Ungrouped")}</h2>
+                    </div>
+                  );
+                const projectId = row.slice(2);
+                if (row.startsWith("g:")) {
+                  const id = projectId;
+                  const group = () => props.groups?.[id];
+                  const expanded = () => !collapsedGroups().has(id);
+                  const closed = () => props.groupClosedCounts?.[id] ?? 0;
+                  return (
+                    <div data-group-header={id}>
+                      <div class="flex min-w-0 items-center">
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          data-group-toggle={id}
+                          aria-label={tr("Toggle Group {p0}", { p0: group()?.name ?? id })}
+                          aria-expanded={expanded()}
+                          onClick={() =>
+                            setCollapsedGroups((prev) => {
+                              const next = new Set(prev);
+                              if (!next.delete(id)) next.add(id);
+                              return next;
+                            })
+                          }
+                        >
+                          <Icon
+                            name={ChevronDown}
+                            size={14}
+                            class={expanded() ? "" : "-rotate-90"}
+                          />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          class="min-w-0 flex-1 justify-start"
+                          data-open-group={id}
+                          aria-current={props.selectedGroup === id ? "page" : undefined}
+                          title={group()?.name}
+                          onClick={() => props.onGroupHome?.(id, false)}
+                        >
+                          <strong class="truncate">{group()?.name}</strong>
+                        </Button>
+                        <Show when={props.canEdit}>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={tr("New project in {p0}", { p0: group()?.name ?? id })}
+                            onClick={() => props.onGroupHome?.(id, true)}
+                          >
+                            <Icon name={Plus} size={14} />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-haspopup="menu"
+                            aria-label={tr("Group actions for {p0}", { p0: group()?.name ?? id })}
+                            onClick={(e) => {
+                              const g = group();
+                              if (!g || !("version" in g)) return;
+                              setLibraryView({
+                                kind: "menu",
+                                anchor: e.currentTarget,
+                                blocked: () => false,
+                                item: {
+                                  name: g.name,
+                                  projectId: GLOBAL_SCOPE,
+                                  target: { kind: "repo_group", repoGroupId: id },
+                                  version: g.library?.version ?? 0,
+                                },
+                              });
+                            }}
+                          >
+                            <Icon name={Ellipsis} size={16} />
+                          </Button>
+                        </Show>
+                      </div>
+                      <Show when={props.canEdit && closed() > 0}>
+                        <Badge data-group-closed="">{tr("✓ {p0} closed", { p0: closed() })}</Badge>
+                      </Show>
+                    </div>
+                  );
+                }
                 const project = () => projectById().get(projectId);
                 const isActive = () => isActiveProject(projectId);
                 const expanded = () => isProjectExpanded(projectId);
@@ -2250,6 +2379,8 @@ export function LeftSidebar(props: LeftSidebarProps) {
             <LibraryDialog
               initial={initial}
               items={props.libraryItems}
+              groups={props.groups}
+              onGroupDialog={props.onGroupDialog}
               projects={props.projects}
               connected={props.isConnected && props.canEdit}
               onManage={props.onManage}

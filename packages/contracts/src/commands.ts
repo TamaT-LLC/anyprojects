@@ -154,6 +154,7 @@ export interface GroupCreationOptions {
 }
 export interface GroupDefaultUpdate {
   readonly alsoUpdateGroupDefault?: boolean;
+  readonly expectedRepoGroupId?: string;
   readonly expectedGroupVersion?: number;
 }
 type GroupSettings = Pick<
@@ -185,9 +186,17 @@ export type RepoGroupCommand = { readonly projectId: string } & (
   | ({
       readonly type: "UpdateRepoGroup";
       readonly repoGroupId: string;
-      readonly name?: string;
       readonly expectedVersion: number;
-    } & GroupSettings)
+    } & (
+      | (GroupSettings & { readonly name?: string; readonly contextEdit?: never })
+      | ({ readonly [K in keyof GroupSettings | "name"]?: never } & {
+          readonly contextEdit: {
+            readonly docName: import("./domain.js").RepoGroupContextDoc["docName"];
+            readonly expectedDocVersion: number;
+            readonly sections: readonly import("./domain.js").SharedContextSection[];
+          };
+        })
+    ))
   | {
       readonly type: "AssignProjectRepoGroup";
       readonly repoGroupId: string | null;
@@ -203,6 +212,7 @@ export type RepoGroupCommand = { readonly projectId: string } & (
   | ({
       readonly type: "CloseProject";
       readonly disableSubscriptionIds?: readonly string[];
+      readonly expectedSubscriptionUpdatedAt?: Readonly<Record<string, number>>;
     } & (
       | {
           readonly promotion?: never;
@@ -1960,17 +1970,7 @@ export type ClientCommandPayload =
       /** System (daemon-wide): return from `draining` to `running`. */
       readonly type: "CancelDaemonDrain";
     }
-  | {
-      readonly type: "UpdateRepositoryVerificationSpec";
-      readonly alsoUpdateGroupDefault?: boolean;
-      readonly expectedGroupVersion?: number;
-      readonly projectId: string;
-      readonly repoId?: string;
-      readonly commands: readonly VerificationCommandSpec[];
-      readonly surfaceGlobs?: readonly string[];
-      readonly testGlobs?: readonly string[];
-      readonly artifactGlobs?: readonly string[];
-    }
+  | UpdateRepositoryVerificationSpecCommand
   | {
       readonly type: "RunVerification";
       readonly projectId: string;

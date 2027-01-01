@@ -1,9 +1,12 @@
 import type {
+  GroupDetails,
   GroupProjection,
   Project,
   ProjectIntakeCard,
   ProjectionOp,
 } from "@anyprojects/contracts";
+import { projectBlockers } from "../../orchestrator/state-machine/decide-repo-groups.js";
+import { countGroupWorkers } from "../../orchestrator/state-machine/state-helpers.js";
 import {
   getOrchestratorStateIndex,
   type OrchestratorState,
@@ -546,6 +549,109 @@ export function buildSerializedSnapshotFrame(
   };
 }
 
+export function groupClosedCounts(state: OrchestratorState) {
+  const counts = new Map<string, number>();
+  for (const p of Object.values(state.projects)) {
+    if (p.repoGroupId && p.library?.status === "archived")
+      counts.set(p.repoGroupId, (counts.get(p.repoGroupId) ?? 0) + 1);
+  }
+  return Object.fromEntries(counts);
+}
+
+type DetailRequest = Extract<ClientFrame, { t: "requestGroupDetails" }>;
+type DetailView = { request: DetailRequest; last?: string };
+// 表示中のパネルだけを更新する。Project の購読先・seq・liveThreads は変更しない。
+const views = new WeakMap<ClientSubscriptionState, Map<DetailRequest["view"], DetailView>>();
+export function setGroupView(
+  gateway: GatewayState,
+  client: ClientSubscriptionState,
+  request: DetailRequest,
+) {
+  const open = views.get(client) ?? new Map<DetailRequest["view"], DetailView>();
+  if (request.id === null) {
+    if (open.get(request.view)?.request.requestId === request.requestId) open.delete(request.view);
+    return;
+  }
+  open.set(request.view, { request });
+  views.set(client, open);
+  refreshGroupViews(gateway, client, gateway.commandQueue.getState());
+}
+
+export function groupDetails(state: OrchestratorState, request: DetailRequest): GroupDetails {
+  const { id, view } = request;
+  if (!id) return {};
+  const p = view === "project" ? state.projects[id] : undefined;
+  if (view === "project" && (!p || isHidden(p))) return {};
+  const groupId = p ? p.repoGroupId : id;
+  const group = groupId ? state.repoGroups[groupId] : undefined;
+  const architecture =
+    group && !isHidden(group) ? state.repoGroupContextDocs[`${group.id}:architecture`] : undefined;
+  const discoveries =
+    architecture && !p && request.discoveries
+      ? state.repoGroupContextDocs[`${groupId}:discoveries`]
+      : undefined;
+  return {
+    ...(architecture ? { architecture } : {}),
+    ...(discoveries
+      ? {
+          discoveries: {
+            ...discoveries,
+            sections: [
+              ...discoveries.sections,
+              ...Object.values(state.repoGroupContextEntries)
+                .filter(
+                  (e) =>
+                    e.repoGroupId === groupId &&
+                    e.docName === "discoveries" &&
+                    e.status !== "retired",
+                )
+                .map((e) => ({ sectionId: e.id, heading: e.title, body: e.body })),
+            ],
+          },
+        }
+      : {}),
+    ...(p
+      ? {
+          project: {
+            id: p.id,
+            repoGroupId: p.repoGroupId ?? null,
+            blockers: projectBlockers(state, p.id),
+            subscriptions: Object.values(state.subscriptions)
+              .filter((s) => s.projectId === id && s.enabled)
+              .map(({ id, name, updatedAt }) => ({ id, name, updatedAt })),
+            decisions: (state.sharedContextByProject[id]?.entries ?? [])
+              .filter((e) => e.docName === "decisions" && e.status !== "retired")
+              .map(({ id, title, body }) => ({ id, title, body })),
+          },
+        }
+      : group && !isHidden(group)
+        ? { workers: countGroupWorkers(state, group.id, undefined, true) }
+        : {}),
+  };
+}
+export function refreshGroupViews(
+  gateway: GatewayState,
+  client: ClientSubscriptionState,
+  state: OrchestratorState,
+  affected?: Set<string>,
+) {
+  const open = views.get(client);
+  if (!open?.size || (client.authContext.mode === "remote" && client.authContext.scope !== "full"))
+    return;
+  for (const view of open.values()) {
+    const { request } = view;
+    if (affected && !affected.has("@global") && request.id && !affected.has(request.id)) continue;
+    const json = JSON.stringify({
+      t: "groupDetails",
+      requestId: request.requestId,
+      details: groupDetails(state, request),
+    } satisfies ServerFrame);
+    if (view.last !== json) {
+      if (sendSerializedFrame(gateway, client, json)) view.last = json;
+    }
+  }
+}
+
 export function groupProjection(
   state: OrchestratorState,
   supervisor: boolean,
@@ -567,6 +673,7 @@ export function groupProjection(
     };
   }
   return {
+    groupClosedCounts: groupClosedCounts(state),
     repoGroups: state.repoGroups ?? {},
     repoGroupRepositories: state.repoGroupRepositories ?? {},
     projectIntakes: intakeCards(state, scope),
@@ -663,7 +770,7 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
         createdAt,
         deliveredTurnId,
         status,
-        ...(excerpt ? { excerpt } : {}),
+        ...(excerpt && reply ? { excerpt, excerptTurnId: reply } : {}),
       };
     }
   }
@@ -728,6 +835,7 @@ export function changedIntakeCards(
         !prior ||
         prior.status !== card.status ||
         prior.deliveredTurnId !== card.deliveredTurnId ||
+        prior.excerptTurnId !== card.excerptTurnId ||
         prior.excerpt !== card.excerpt
       );
     });

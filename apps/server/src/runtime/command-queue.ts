@@ -831,6 +831,9 @@ export function normalizeClientCommand(
       return {
         type: "UpdateProjectSettings",
         ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedRepoGroupId !== undefined
+          ? { expectedRepoGroupId: payload.expectedRepoGroupId }
+          : {}),
         ...(payload.expectedGroupVersion !== undefined
           ? { expectedGroupVersion: payload.expectedGroupVersion }
           : {}),
@@ -877,6 +880,9 @@ export function normalizeClientCommand(
       return {
         type: "UpdateRepositoryVerificationSpec",
         ...(payload.alsoUpdateGroupDefault === true ? { alsoUpdateGroupDefault: true } : {}),
+        ...(payload.expectedRepoGroupId !== undefined
+          ? { expectedRepoGroupId: payload.expectedRepoGroupId }
+          : {}),
         ...(payload.expectedGroupVersion !== undefined
           ? { expectedGroupVersion: payload.expectedGroupVersion }
           : {}),

@@ -1209,4 +1209,5 @@ export interface ProjectIntakeCard
     | "failed"
     | "interrupted";
   readonly excerpt?: string;
+  readonly excerptTurnId?: string;
 }
