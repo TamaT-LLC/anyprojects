@@ -1671,7 +1671,7 @@ function createInitialState(origin) {
       defaultWorkerEngine: "codex",
       routingPreset: "balanced",
       worktreeSetupScript: null,
-      coordinatorThreadId: null,
+      coordinatorThreadId: "studio-root",
       createdAt: now,
       updatedAt: now,
     },
@@ -2440,6 +2440,22 @@ export async function startHarnessServer(options = {}) {
   const subscribedClients = new Set();
   const subscriptionsBySocket = new WeakMap();
   const clientAuthContexts = new WeakMap();
+  // 各ブラウザは Studio の実行中の会話を開き、停止後の状態まで確認する。
+  const groupConversations = new WeakMap();
+  function sendGroupConversation(ws, view) {
+    if (!view.requestId) return;
+    safeSend(ws, {
+      t: "groupDetails",
+      requestId: view.requestId,
+      details: {
+        coordinator: {
+          activeTurnId: view.activeTurnId,
+          busy: view.activeTurnId !== null,
+          messages: view.messages,
+        },
+      },
+    });
+  }
   const activeTimers = new Set();
   const activeTurns = new Map();
 
@@ -3398,6 +3414,27 @@ export async function startHarnessServer(options = {}) {
     )
       return rejectRepository("Restore this item first.");
     switch (payload.type) {
+      case "SendGroupPrompt":
+      case "CancelGroupCoordinatorTurn": {
+        const view = groupConversations.get(ws);
+        if (!view || payload.projectId !== "@global" || payload.repoGroupId !== state.group.id)
+          return rejectRepository();
+        if (payload.type === "CancelGroupCoordinatorTurn") {
+          if (!view.activeTurnId || payload.turnId !== view.activeTurnId) return rejectRepository();
+          view.activeTurnId = null;
+          view.messages.at(-1).status = "interrupted";
+        } else {
+          if (view.activeTurnId || !payload.text?.trim()) return rejectRepository();
+          view.activeTurnId = nextId("group-turn");
+          view.messages.push(
+            { id: nextId("user"), role: "user", text: payload.text, status: "complete" },
+            { id: nextId("assistant"), role: "assistant", text: "…", status: "streaming" },
+          );
+        }
+        sendGroupConversation(ws, view);
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
       case "TrashPastArenas": {
         const ids = payload.arenaGroupIds;
         if (
@@ -6955,6 +6992,14 @@ export async function startHarnessServer(options = {}) {
       return;
     }
     clientAuthContexts.set(ws, authContext);
+    groupConversations.set(ws, {
+      requestId: null,
+      activeTurnId: "studio-turn",
+      messages: [
+        { id: "studio-user", role: "user", text: "Release planning", status: "complete" },
+        { id: "studio-reply", role: "assistant", text: "…", status: "streaming" },
+      ],
+    });
 
     let projectId;
     let login = null;
@@ -6967,7 +7012,16 @@ export async function startHarnessServer(options = {}) {
           return;
         }
         if (frame.t === "requestGroupDetails") {
-          if (!frame.id || authContext.scope === "supervisor") return;
+          if (authContext.scope === "supervisor") return;
+          if (frame.coordinator === true) {
+            const view = groupConversations.get(ws);
+            if (frame.id === state.group.id) {
+              view.requestId = frame.requestId;
+              sendGroupConversation(ws, view);
+            } else if (!frame.id && frame.requestId === view.requestId) view.requestId = null;
+            return;
+          }
+          if (!frame.id) return;
           const doc = {
             repoGroupId: "studio",
             version: 1,
@@ -6979,39 +7033,34 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, {
             t: "groupDetails",
             requestId: frame.requestId,
-            details:
-              frame.coordinator === true
-                ? { coordinator: { busy: false, messages: [] } }
-                : {
-                    closeProposals: ["proj-studio"],
-                    workers: 0,
-                    architecture: { ...doc, docName: "architecture" },
-                    ...(frame.discoveries
-                      ? { discoveries: { ...doc, docName: "discoveries" } }
-                      : {}),
-                    ...(p
-                      ? {
-                          project: {
-                            id: p.id,
-                            repoGroupId: p.repoGroupId ?? null,
-                            subscriptions: [],
-                            decisions: [],
-                            blockers: {
-                              threads: 1,
-                              intakes: 0,
-                              workRequests: 0,
-                              decisions: 0,
-                              permissions: 0,
-                              elicitations: 0,
-                              verifications: 0,
-                              plans: 0,
-                              openArenas: 0,
-                              prWatches: 0,
-                            },
-                          },
-                        }
-                      : {}),
-                  },
+            details: {
+              closeProposals: ["proj-studio"],
+              workers: 0,
+              architecture: { ...doc, docName: "architecture" },
+              ...(frame.discoveries ? { discoveries: { ...doc, docName: "discoveries" } } : {}),
+              ...(p
+                ? {
+                    project: {
+                      id: p.id,
+                      repoGroupId: p.repoGroupId ?? null,
+                      subscriptions: [],
+                      decisions: [],
+                      blockers: {
+                        threads: 1,
+                        intakes: 0,
+                        workRequests: 0,
+                        decisions: 0,
+                        permissions: 0,
+                        elicitations: 0,
+                        verifications: 0,
+                        plans: 0,
+                        openArenas: 0,
+                        prWatches: 0,
+                      },
+                    },
+                  }
+                : {}),
+            },
           });
           return;
         }

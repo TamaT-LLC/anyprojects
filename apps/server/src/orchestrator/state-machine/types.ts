@@ -118,7 +118,7 @@ export interface OrchestratorState {
     Record<string, import("@anyprojects/contracts").RepoGroupContextEntry>
   >;
   readonly groupDispatchReceipts: Readonly<
-    Record<string, import("@anyprojects/contracts").RepoGroupDispatchReceipt>
+    Record<string, import("@anyprojects/contracts").RecordedGroupDispatch>
   >;
   readonly projectIntakeReceipts: Readonly<
     Record<string, import("@anyprojects/contracts").ProjectIntakeReceipt>

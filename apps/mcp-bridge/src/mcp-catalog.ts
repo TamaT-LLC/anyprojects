@@ -20,7 +20,7 @@ export interface McpToolPropertySchema {
     | readonly ["string", "null"]
     | readonly ["boolean", "string", "null"];
   readonly description: string;
-  readonly enum?: readonly (string | number)[];
+  readonly enum?: readonly (string | number | boolean)[];
   readonly items?:
     | McpToolInputSchema
     | {
@@ -37,6 +37,7 @@ export interface McpToolPropertySchema {
 
 export interface McpToolInputSchema {
   readonly type: "object";
+  readonly oneOf?: readonly { readonly required: readonly string[] }[];
   readonly properties: Readonly<Record<string, McpToolPropertySchema>>;
   readonly required: readonly string[];
   readonly additionalProperties: false;
@@ -1410,7 +1411,8 @@ const GROUP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "create_project_and_dispatch",
-    description: "新しい Project を作り、人間の原文から担当範囲を届ける。",
+    description:
+      "宛先が新規 Project 1 件だけの場合に使う。分割時は新規分も send_to_project に含める。",
     inputSchema: {
       type: "object",
       properties: { ...dispatch, ...range },
@@ -1420,7 +1422,8 @@ const GROUP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "send_to_project",
-    description: "担当範囲を重複のない一括指定で配送する。曖昧なら人間に確認する。",
+    description:
+      "1 発話につき全宛先を 1 回で配送する。既存は projectId、新規は createProject: true を指定。担当範囲が曖昧なら人間に確認する。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1434,8 +1437,17 @@ const GROUP_TOOLS: readonly McpToolDefinition[] = [
           description: "各 Project と担当範囲",
           items: {
             type: "object",
-            properties: { projectId, ...range },
-            required: ["projectId", ...Object.keys(range)],
+            properties: {
+              projectId,
+              createProject: {
+                type: "boolean",
+                enum: [true],
+                description: "新規 Project を作る場合のみ true",
+              },
+              ...range,
+            },
+            required: Object.keys(range),
+            oneOf: [{ required: ["projectId"] }, { required: ["createProject"] }],
             additionalProperties: false,
           },
         },

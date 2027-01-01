@@ -73,6 +73,7 @@ export interface GroupDetails {
   readonly closeProposals?: readonly string[];
   readonly coordinator?: {
     readonly busy: boolean;
+    readonly activeTurnId: string | null;
     readonly messages: readonly Pick<
       import("./domain.js").MessageItem,
       "id" | "role" | "text" | "status"

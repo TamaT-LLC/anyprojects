@@ -43,6 +43,7 @@ import {
   assertGroupAdoption,
   checkRepeatedDispatch,
   coordinatorGroup,
+  resolveGroupCancellation,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
   canCarryWorkerChanges,
@@ -470,18 +471,24 @@ export function normalizeClientCommand(
 
     case "RecordBackgroundTurnFeedback":
       return payload;
+    case "CancelGroupCoordinatorTurn":
     case "CancelTurn": {
-      let turnId = payload.turnId;
+      // SessionManager の ACP 中断とジャーナルの回収も通常の停止処理を通す。
+      const target =
+        payload.type === "CancelGroupCoordinatorTurn"
+          ? resolveGroupCancellation(state, payload)
+          : payload;
+      let turnId = target.turnId;
       if (!turnId) {
         const activeTurn = options?.findActiveTurnForThread
-          ? options.findActiveTurnForThread(payload.threadId)
+          ? options.findActiveTurnForThread(target.threadId)
           : Object.values(state.turns).find(
-              (t) => t.threadId === payload.threadId && isTurnActive(t.status),
+              (t) => t.threadId === target.threadId && isTurnActive(t.status),
             );
         if (!activeTurn) {
           throw new OrchestratorError(
             "NOT_FOUND",
-            `No active turn found on thread ${payload.threadId} to cancel`,
+            `No active turn found on thread ${target.threadId} to cancel`,
           );
         }
         turnId = activeTurn.id;
@@ -489,10 +496,10 @@ export function normalizeClientCommand(
       const inflightMessages = getInflightMessagesForTurn?.(turnId);
       return {
         type: "CancelTurn",
-        projectId: payload.projectId,
-        threadId: payload.threadId,
+        projectId: target.projectId,
+        threadId: target.threadId,
         turnId,
-        ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+        ...(target.reason !== undefined ? { reason: target.reason } : {}),
         ...(inflightMessages && inflightMessages.length > 0 ? { inflightMessages } : {}),
       };
     }

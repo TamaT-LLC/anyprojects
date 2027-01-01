@@ -600,9 +600,14 @@ export function groupDetails(state: OrchestratorState, request: DetailRequest): 
           .slice(-40)
           .map(({ id, role, text, status }) => ({ id, role, text, status }))
       : [];
+    const activeTurnId = root
+      ? (getOrchestratorStateIndex(state).activeTurnIdsByThread.get(root)?.values().next().value ??
+        null)
+      : null;
     return {
       coordinator: {
-        busy: !!root && !!getOrchestratorStateIndex(state).activeTurnIdsByThread.get(root)?.size,
+        busy: activeTurnId !== null,
+        activeTurnId,
         messages,
       },
     };

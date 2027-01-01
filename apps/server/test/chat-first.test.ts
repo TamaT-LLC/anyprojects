@@ -1588,7 +1588,30 @@ describe("Chat から Coordinator への引き継ぎ", () => {
       expect(h.queue.getState().repoGroups.g?.coordinatorThreadId).toBeNull();
       auth.mockReturnValue(token);
       expect(await h.request(prompt)).toMatchObject({ t: "command.ack", ok: true });
-      expect(h.queue.getState().repoGroups.g?.coordinatorThreadId).toBeTruthy();
+      const threadId = h.queue.getState().repoGroups.g?.coordinatorThreadId;
+      if (!threadId) throw new Error("グループの会話がありません");
+      const turnId = h.queue.getActiveTurnForThread(threadId)?.id;
+      if (!turnId) throw new Error("ターンがありません");
+      const cancel = { ...group, type: "CancelGroupCoordinatorTurn", turnId };
+      auth
+        .mockClear()
+        .mockReturnValueOnce(token)
+        .mockReturnValue({ ...token, scope: "supervisor" });
+      expect(await h.request(cancel)).toMatchObject({
+        t: "command.error",
+        code: "REMOTE_SCOPE_FORBIDDEN",
+      });
+      expect(auth.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(h.queue.getActiveTurnForThread(threadId)?.id).toBe(turnId);
+      auth.mockReturnValue(token);
+      expect(await h.request(cancel)).toMatchObject({ t: "command.ack", ok: true });
+      expect(h.queue.getState().turns[turnId]?.status).toBe("interrupted");
+      expect(await h.request(prompt)).toMatchObject({ t: "command.ack", ok: true });
+      const next = h.queue.getActiveTurnForThread(threadId)?.id;
+      expect(next).toBeTruthy();
+      expect(next).not.toBe(turnId);
+      expect(await h.request(cancel)).toMatchObject({ t: "command.error" });
+      expect(h.queue.getActiveTurnForThread(threadId)?.id).toBe(next);
     } finally {
       await h.close();
     }
@@ -1679,6 +1702,7 @@ describe("Chat から Coordinator への引き継ぎ", () => {
       for (const payload of [
         createGroup,
         { type: "SendGroupPrompt", repoGroupId: "g", projectId: "@global", text: "起動" },
+        { type: "CancelGroupCoordinatorTurn", repoGroupId: "g", projectId: "@global", turnId: "t" },
         cmd,
         {
           type: "ManageLibraryItem",
@@ -2099,6 +2123,68 @@ describe("RepoGroup の保存と配送", () => {
     return { ...h, mcp, grant, ids, call, args };
   }
 
+  it("Group Coordinator の停止は対象ターンの途中の本文を保ち、他の操作と再発話を妨げない", async () => {
+    const h = await groupSession();
+    const { ids } = h;
+    await h.call("list_group_projects");
+    const cancel = {
+      type: "CancelGroupCoordinatorTurn",
+      projectId: "@global",
+      repoGroupId: "g",
+      turnId: ids.turnId,
+    } as const;
+    await h.send({ ...group, repoGroupId: "g2" });
+    const other = await h.send({ ...prompt, repoGroupId: "g2" });
+    const otherRoot = other.state.repoGroups.g2?.coordinatorThreadId ?? "";
+    await expect(h.send({ ...cancel, repoGroupId: "g2" })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    await expect(h.send({ ...cancel, projectId: "a" })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    await expect(h.cancel(CHAT_SCOPE, ids.threadId)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "StartMessage", ...ids, messageId: "answer", role: "assistant" },
+    });
+    h.queue.setInflightMessagesProvider((turnId) =>
+      turnId === ids.turnId ? [{ messageId: "answer", text: "途中😀" }] : [],
+    );
+    const view = {
+      t: "requestGroupDetails",
+      requestId: "r",
+      view: "group",
+      id: "g",
+      coordinator: true,
+      discoveries: false,
+    } as const;
+    expect(groupDetails(h.queue.getState(), view).coordinator).toMatchObject({
+      busy: true,
+      activeTurnId: ids.turnId,
+    });
+    const result = await h.send(cancel, "stop");
+    // SessionManager はこの内部コマンドと TurnInterrupted を照合して ACP を止める。
+    expect(result.command).toMatchObject({ ...ids, type: "CancelTurn" });
+    expect(result.events.map((e) => e.eventType)).toContain("TurnInterrupted");
+    for (const state of [result.state, h.db.readOrchestratorState()]) {
+      expect(state.turns[ids.turnId]?.status).toBe("interrupted");
+      expect(state.threads[ids.threadId]?.status).toBe("idle");
+      expect(state.messages.answer).toMatchObject({ text: "途中😀", status: "interrupted" });
+      expect(groupDetails(state, view).coordinator).toMatchObject({
+        busy: false,
+        activeTurnId: null,
+      });
+    }
+    expect(h.queue.getActiveTurnForThread(otherRoot)).toBeDefined();
+    expect((await h.call("send_to_project", h.args)).error?.code).toBe(-32004);
+    await h.send(intake("after", "次の指示"));
+    await h.send({ ...prompt, text: "再発話" });
+    const next = h.queue.getActiveTurnForThread(ids.threadId);
+    expect(next?.status).toBe("requested");
+    expect((await h.send(cancel, "stop")).duplicate).toBe(true);
+    expect(h.queue.getActiveTurnForThread(ids.threadId)?.id).toBe(next?.id);
+  });
+
   it("Group Coordinator は初回発話だけで作成し @chats と汎用の操作から隔離する", async () => {
     const h = open();
     await h.send(group);
@@ -2420,6 +2506,145 @@ describe("RepoGroup の保存と配送", () => {
       h.db.readEventsSince("a", 0).filter((e) => e.eventType === "AutonomousLoopResumed"),
     ).toHaveLength(1);
   });
+  it.each(["send_to_project", "create_project_and_dispatch"])(
+    "Group Coordinator は %s の後に別の配送 ID やツールでも同じ発話を再分割できない",
+    async (first) => {
+      const h = await groupSession();
+      await h.call("list_group_projects");
+      const [a, b] = h.args.targets;
+      if (!a || !b) throw Error("宛先なし");
+      const original = { originMessageId: h.args.originMessageId, dispatchId: "first" };
+      const firstArgs =
+        first === "send_to_project"
+          ? { ...original, targets: [a] }
+          : { ...original, startOffset: a.startOffset, endOffset: a.endOffset };
+      const sent = await h.call(first, firstArgs);
+      expect(sent.result).toBeDefined();
+      const before = h.queue.getState();
+      const overlap = { startOffset: a.endOffset - 1, endOffset: b.endOffset };
+      const retry = { originMessageId: original.originMessageId, dispatchId: "retry" };
+      for (const [tool, args] of [
+        ["send_to_project", { ...retry, targets: [{ ...b, ...overlap }] }],
+        ["create_project_and_dispatch", { ...retry, ...overlap }],
+      ] as const) {
+        expect((await h.call(tool, args)).error?.message).toBe("OVERLAPPING_INTAKE_RANGES");
+        const restored = h.db.readOrchestratorState();
+        expect(() =>
+          decide(
+            restored,
+            {
+              ...h.ids,
+              projectId: "@global",
+              type: "GroupCoordinatorAction",
+              tool,
+              repoGroupId: "g",
+              originMessageId: original.originMessageId,
+              trustLevel: "trusted",
+              ledgerTrust: "trusted",
+              args,
+            },
+            { now: Date.now(), nextId: randomUUID, commandId: "restored" },
+          ),
+        ).toThrow("OVERLAPPING_INTAKE_RANGES");
+      }
+      expect((await h.call("send_to_project", { ...retry, targets: [b] })).error?.message).toBe(
+        "ORIGIN_ALREADY_DISPATCHED",
+      );
+      if (first === "send_to_project")
+        expect(
+          (await h.call("send_to_project", { ...retry, targets: [{ ...b, projectId: "a" }] })).error
+            ?.message,
+        ).toBe("DUPLICATE_INTAKE_TARGET");
+      expect((await h.call(first, firstArgs)).result).toEqual(sent.result);
+      const after = h.db.readOrchestratorState();
+      expect(after.groupDispatchReceipts).toEqual(before.groupDispatchReceipts);
+      expect(Object.keys(after.projects)).toEqual(Object.keys(before.projects));
+      expect(Object.keys(after.projectIntakeReceipts)).toHaveLength(1);
+      expect(Object.keys(after.inboxItems)).toHaveLength(1);
+    },
+  );
+
+  it("Group Coordinator は既存と新規の担当範囲を一括確定し、取り消し時はどちらも残さない", async () => {
+    const h = await groupSession();
+    await h.call("list_group_projects");
+    const [a, b] = h.args.targets;
+    if (!a || !b) throw Error("宛先なし");
+    const fresh = { createProject: true, startOffset: b.startOffset, endOffset: b.endOffset };
+    const batch = { ...h.args, targets: [a, fresh] };
+    for (const bad of [
+      { ...fresh, startOffset: a.endOffset - 1 },
+      { ...fresh, projectId: "b" },
+      { ...fresh, createProject: false },
+    ]) {
+      expect(
+        (await h.call("send_to_project", { ...batch, targets: [a, bad] })).error,
+      ).toBeDefined();
+    }
+    const enqueue = h.queue.enqueue.bind(h.queue);
+    const spy = vi.spyOn(h.queue, "enqueue").mockImplementationOnce((input) =>
+      enqueue({
+        ...input,
+        beforeCommitHook: (state, events) => {
+          h.grant.trustLevel = "untrusted";
+          input.beforeCommitHook?.(state, events);
+        },
+      }),
+    );
+    expect((await h.call("send_to_project", batch)).error?.code).toBe(-32004);
+    spy.mockRestore();
+    h.grant.trustLevel = "trusted";
+    const rolledBack = h.db.readOrchestratorState();
+    expect(Object.keys(rolledBack.projects)).toHaveLength(3);
+    expect(rolledBack.projectIntakeReceipts).toEqual({});
+    expect(rolledBack.inboxItems).toEqual({});
+    expect(rolledBack.groupDispatchReceipts).toEqual({});
+    await h.call("list_group_projects");
+    const sent = await h.call("send_to_project", batch);
+    expect(sent.result).toBeDefined();
+    expect((await h.call("send_to_project", { ...batch, targets: [fresh, a] })).result).toEqual(
+      sent.result,
+    );
+    expect(
+      (
+        await h.call("send_to_project", {
+          ...batch,
+          targets: [a, { ...fresh, startOffset: b.startOffset + 1 }],
+        })
+      ).error?.message,
+    ).toBe("DISPATCH_ID_CONFLICT");
+    const state = h.db.readOrchestratorState();
+    const receipt = state.groupDispatchReceipts.split;
+    const newId = receipt?.deliveries[1]?.projectId;
+    if (!newId) throw Error("新しい宛先がありません");
+    expect(receipt?.allocation).toEqual({
+      sharedEndOffset: a.startOffset,
+      spans: [
+        { ...a, createProject: false },
+        { ...fresh, projectId: newId },
+      ],
+    });
+    expect(Object.keys(state.projects)).toHaveLength(4);
+    expect(state.projects[newId]).toMatchObject({
+      repoGroupId: "g",
+      name: "検索を速く",
+      maxConcurrentWorkers: 1,
+    });
+    expect(Object.keys(state.inboxItems)).toHaveLength(2);
+    const rows = h.db.writer.prepare("SELECT project_id,body_text FROM project_intakes").all() as {
+      project_id: string;
+      body_text: string;
+    }[];
+    expect(rows).toHaveLength(2);
+    const body = (id: string) => rows.find((r) => r.project_id === id)?.body_text;
+    const label = body(newId)?.match(
+      /^共通：今週\n担当は「(Project [a-f0-9]+)」。請求 は別の Project に配送済み。\n検索を速く$/u,
+    )?.[1];
+    expect(label).toBeTruthy();
+    expect(body("a")).toBe(
+      `共通：今週\n担当は「請求」。${label} は別の Project に配送済み。\n😀請求を直す`,
+    );
+  });
+
   it("Group Coordinator は子の完了、質問、権限、判断、購読、クローズで再起動しない", async () => {
     const h = await groupSession();
     await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...h.ids } });

@@ -93,8 +93,23 @@ function CoordinatorPanel(props: HomeProps) {
   const draft = () => drafts[key];
   const [conversation, setConversation] = createStore<{
     busy: boolean;
+    activeTurnId: string | null;
     messages: NonNullable<GroupDetails["coordinator"]>["messages"];
-  }>({ busy: false, messages: [] });
+  }>({ busy: false, activeTurnId: null, messages: [] });
+  const stop = createGroupSubmission(actions);
+  const cancel = () => {
+    const turnId = conversation.activeTurnId;
+    if (!turnId || !synced() || !conversation.busy) return;
+    stop.submit(
+      {
+        type: "CancelGroupCoordinatorTurn",
+        projectId: GLOBAL_SCOPE,
+        repoGroupId: props.id,
+        turnId,
+      },
+      () => {},
+    );
+  };
   const [synced, setSynced] = createSignal(false);
   createEffect(() => {
     setSynced(false);
@@ -132,7 +147,11 @@ function CoordinatorPanel(props: HomeProps) {
   };
   return (
     <Card tone="inset">
-      <div class="grid min-w-0 gap-3" data-group-conversation="">
+      <div
+        class="grid min-w-0 gap-3"
+        data-group-conversation=""
+        data-group-running={String(conversation.busy)}
+      >
         <div role="log" aria-label={tr("Group Coordinator")} class="grid gap-3">
           <For
             each={conversation.messages}
@@ -194,6 +213,15 @@ function CoordinatorPanel(props: HomeProps) {
           <Show when={!synced()}>{tr("Waiting for sync…")}</Show>
           <Show when={conversation.busy}>
             <Badge>{tr("Running")}</Badge>
+            <Button
+              size="sm"
+              data-group-stop=""
+              disabled={!synced() || !conversation.activeTurnId || stop.disabled()}
+              onClick={cancel}
+              aria-label={tr("Stop the Group Coordinator")}
+            >
+              {tr("Stop")}
+            </Button>
           </Show>
           <Button
             data-group-send=""
@@ -205,6 +233,9 @@ function CoordinatorPanel(props: HomeProps) {
             {tr("Send")}
           </Button>
         </div>
+        <Show when={conversation.busy && stop.error()}>
+          <Notice tone="danger">{stop.error()}</Notice>
+        </Show>
         <Show when={draft()?.error}>
           <Notice tone="danger">{draft()?.error}</Notice>
         </Show>

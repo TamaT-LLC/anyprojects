@@ -145,7 +145,8 @@ it("会話は明示送信だけで起動し、購読世代と完了確認を分�
   expect(root).toMatchObject({ coordinator: true, id: "g" });
   const details = (details: unknown) =>
     ui.update({ t: "groupDetails", requestId: root?.requestId, details });
-  details({ coordinator: { busy: false, messages: [] } });
+  details({ coordinator: { busy: false, activeTurnId: null, messages: [] } });
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-group-stop"))).toHaveLength(0);
   const input = findOne(by("data-group-conversation"), (n) => n.tag === "textarea");
   fire(input, "onInput", "振り分けて");
   fire(input, "onCompositionStart");
@@ -159,6 +160,7 @@ it("会話は明示送信だけで起動し、購読世代と完了確認を分�
   details({
     coordinator: {
       busy: true,
+      activeTurnId: "group-turn",
       messages: [{ id: "reply", role: "assistant", status: "streaming", text: "😀" }],
     },
   });
@@ -170,6 +172,26 @@ it("会話は明示送信だけで起動し、購読世代と完了確認を分�
   fire(by("data-group-review-close", "a"));
   expect(ui.review).toEqual(["a"]);
   expect(commands()).toHaveLength(1);
+  expect(by("data-group-stop").props.disabled).toBe(false);
+  fire(by("data-group-stop"));
+  expect(commands().at(-1)).toEqual({
+    type: "CancelGroupCoordinatorTurn",
+    projectId: "@global",
+    repoGroupId: "g",
+    turnId: "group-turn",
+  });
+  details({
+    coordinator: {
+      busy: false,
+      activeTurnId: null,
+      messages: [{ id: "reply", role: "assistant", status: "interrupted", text: "😀応答" }],
+    },
+  });
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-group-stop"))).toHaveLength(0);
+  fire(input, "onInput", "新しい相談");
+  expect(by("data-group-send").props.disabled).toBe(false);
+  fire(by("data-group-send"));
+  expect(commands().at(-1)).toMatchObject({ type: "SendGroupPrompt", text: "新しい相談" });
   fire(by("data-group-talk"));
   expect(request()).toMatchObject({ coordinator: true, id: null });
   details({ coordinatorChunk: { id: "reply", text: "old", off: 4 } });
@@ -179,7 +201,10 @@ it("会話は明示送信だけで起動し、購読世代と完了確認を分�
   expect(
     collectNodes(
       ui.root,
-      (n) => hasProp(n, "data-group-talk") || hasProp(n, "data-group-review-close"),
+      (n) =>
+        hasProp(n, "data-group-talk") ||
+        hasProp(n, "data-group-review-close") ||
+        hasProp(n, "data-group-stop"),
     ),
   ).toHaveLength(0);
 });

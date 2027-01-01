@@ -21,6 +21,7 @@ export const ja = {
   Group: "グループ",
   "Group Coordinator": "グループの Coordinator",
   "Ask the Group Coordinator": "グループの Coordinator に相談",
+  "Stop the Group Coordinator": "グループの Coordinator を停止",
   "Send a message to start. The Coordinator can split work across projects in this Group.":
     "送信すると会話が始まります。グループ内の複数のプロジェクトに作業を振り分けられます。",
   "The Coordinator suggests closing {p0}.": "Coordinator が「{p0}」の完了を提案しています。",

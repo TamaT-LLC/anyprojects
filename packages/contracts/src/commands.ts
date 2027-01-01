@@ -188,6 +188,11 @@ export interface GroupCoordinatorAction {
 
 export type RepoGroupCommand = { readonly projectId: string } & (
   | { readonly type: "SendGroupPrompt"; readonly repoGroupId: string; readonly text: string }
+  | {
+      readonly type: "CancelGroupCoordinatorTurn";
+      readonly repoGroupId: string;
+      readonly turnId: string;
+    }
   | ({
       readonly type: "CreateRepoGroup";
       readonly repoGroupId: string;

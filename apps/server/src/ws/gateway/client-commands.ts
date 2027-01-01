@@ -90,6 +90,7 @@ export async function handleClientCommand(
         "UpdateRepoGroup",
         "AssignProjectRepoGroup",
         "SendGroupPrompt",
+        "CancelGroupCoordinatorTurn",
         "EnqueueProjectIntake",
         "CloseProject",
       ].includes(payload.type) ||

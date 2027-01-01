@@ -1,9 +1,9 @@
 import type {
   ProjectIntakeReceipt,
+  RecordedGroupDispatch,
   RepoGroup,
   RepoGroupContextDoc,
   RepoGroupContextEntry,
-  RepoGroupDispatchReceipt,
   RepoGroupRepository,
 } from "@anyprojects/contracts";
 import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
@@ -913,13 +913,13 @@ export function readGroupState(db: DbReader) {
     )
     .all() as ProjectIntakeReceipt[])
     projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = i;
-  const groupDispatchReceipts: Record<string, RepoGroupDispatchReceipt> = {};
+  const groupDispatchReceipts: Record<string, RecordedGroupDispatch> = {};
   for (const row of db
     .prepareRead(
       "SELECT payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
     )
     .all() as { payload_json: string }[]) {
-    const { receipt }: { receipt: RepoGroupDispatchReceipt } = JSON.parse(row.payload_json);
+    const { receipt }: { receipt: RecordedGroupDispatch } = JSON.parse(row.payload_json);
     groupDispatchReceipts[receipt.dispatchId] = receipt;
   }
   return {
