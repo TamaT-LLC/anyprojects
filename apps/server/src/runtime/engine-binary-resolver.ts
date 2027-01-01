@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants,
   createReadStream,
   existsSync,
   lstatSync,
+  openSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
@@ -141,6 +144,22 @@ export async function atomicJson(file: string, value: unknown) {
     await rm(tmp, { force: true });
   }
 }
+// 同期の host() で隔離済みパスの再導入を確認する場合だけ、世代ごとに一度読む。
+function hostDigest(path: string) {
+  const fd = openSync(path, "r");
+  try {
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    for (;;) {
+      const size = readSync(fd, buffer, 0, buffer.length, null);
+      if (!size) return hash.digest("hex");
+      hash.update(buffer.subarray(0, size));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function identity(path: string) {
   const info = statSync(path, { bigint: true });
   if (!info.isFile()) throw new Error("Not a file");
@@ -312,7 +331,8 @@ export class EngineBinaryResolver {
       missing?: Map<string, bigint | undefined>;
     }
   >();
-  private readonly rejectedHostGeneration = new Map<HostEngine, string>();
+  private readonly hostDigests = new Map<string, { key: string; digest: string }>();
+  private quarantineLoaded = false;
   private readonly refs = new Map<string, number>();
   private readonly versions = new Map<
     string,
@@ -386,15 +406,31 @@ export class EngineBinaryResolver {
       else this.refs.delete(slot);
     };
   }
+  private readQuarantine() {
+    if (this.quarantineLoaded) return;
+    const file = join(this.root, "quarantine.json");
+    const dir = lstatSync(this.root, { throwIfNoEntry: false });
+    if (dir) {
+      if (
+        !dir.isDirectory() ||
+        (!windows && (dir.uid !== process.getuid?.() || (dir.mode & 0o077) !== 0))
+      )
+        throw new Error("Unsafe quarantine directory");
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (info) {
+        if (!info.isFile()) throw new Error("Unsafe quarantine file");
+        const entries: unknown = JSON.parse(readFileSync(file, "utf8"));
+        if (!Array.isArray(entries)) throw new Error("Invalid quarantine");
+        for (const key of entries) if (typeof key === "string") this.excluded.add(key);
+      }
+    }
+    this.quarantineLoaded = true;
+  }
   loadQuarantine() {
     this.loadExclusions ??= (async () => {
       try {
         await ensurePrivateDir(this.root, { checkOnly: true });
-        const path = join(this.root, "quarantine.json");
-        if (!(await lstat(path)).isFile()) return;
-        const entries: unknown = JSON.parse(await readFile(path, "utf8"));
-        if (Array.isArray(entries))
-          for (const key of entries) if (typeof key === "string") this.excluded.add(key);
+        this.readQuarantine();
       } catch {
         /* 初回起動 */
       }
@@ -404,8 +440,8 @@ export class EngineBinaryResolver {
   async quarantine(lease: BinaryLease) {
     if (!lease.executablePath || !(lease.source === "managed" || lease.source === "local_cli"))
       return;
-    await this.loadQuarantine();
     this.excluded.add(lease.generationKey);
+    await this.loadQuarantine();
     this.versions.delete(lease.generationKey);
     if (lease.managed) {
       const { engine, version, sha256 } = lease.managed;
@@ -571,7 +607,12 @@ export class EngineBinaryResolver {
               !cmd.args.length ||
               resolveWindowsCommand(name, { PATH: dir })?.args[0] === cmd.args[0]),
         );
-        if (this.rejectedHostGeneration.get(engine) === cli.key) continue;
+        this.readQuarantine();
+        const assertCurrent = () => {
+          cli.assertCurrent();
+          if (this.hostExcluded(cli)) throw new Error("Stale CLI");
+        };
+        if (this.hostExcluded(cli)) continue;
         return {
           ...empty,
           source: "local_cli",
@@ -584,7 +625,7 @@ export class EngineBinaryResolver {
             ...(windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
           },
           generationKey: cli.key,
-          assertCurrent: cli.assertCurrent,
+          assertCurrent,
         };
       } catch {
         /* 次の PATH 候補へ */
@@ -592,9 +633,17 @@ export class EngineBinaryResolver {
     }
     return { ...empty, source: "unresolved", generationKey: "unresolved" };
   }
-  rejectHostGeneration(engine: HostEngine, lease: BinaryLease) {
-    this.rejectedHostGeneration.set(engine, lease.generationKey);
-    this.invalidateHostCache(engine);
+  private hostExcluded(cli: ReturnType<typeof localCommand>) {
+    if (this.excluded.has(cli.key) || this.excluded.has(cli.targetKey)) return true;
+    if (![...this.excluded].some((key) => key.startsWith(`${cli.target}:`))) return false;
+    let cached = this.hostDigests.get(cli.target);
+    if (cached?.key !== cli.targetKey) {
+      const digest = hostDigest(cli.target);
+      cli.assertCurrent();
+      cached = { key: cli.targetKey, digest };
+      this.hostDigests.set(cli.target, cached);
+    }
+    return this.excluded.has(`${cli.target}:${cached.digest}`);
   }
   invalidateHostCache(engine?: HostEngine) {
     if (engine) this.installed.delete(engine);

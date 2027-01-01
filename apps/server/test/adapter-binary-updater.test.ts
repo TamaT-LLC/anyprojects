@@ -235,11 +235,13 @@ it.each(["antigravity", "grok"] as const)(
       probe: async (file) => readFileSync(file, "utf8"),
     });
     let busy = true;
+    const notifications = vi.fn();
     const order: string[] = [];
     const changed = vi.fn();
     let staging = "";
     const release = vi.fn();
     const service = new AdapterBinaryUpdater(r, {
+      onStatusChanged: notifications,
       isEngineBusy: () => busy,
       prepareEngineForBinarySwap: async (id) => {
         order.push(`close-${id}`);
@@ -266,6 +268,9 @@ it.each(["antigravity", "grok"] as const)(
         pendingIdle: true,
         updating: false,
       });
+      await service.checkForUpdates({ engine });
+      service.notifyEngineIdle(engine);
+      expect(notifications).toHaveBeenCalledOnce();
       expect(order).toEqual([]);
       busy = false;
       service.notifyEngineIdle(engine);
@@ -292,6 +297,159 @@ it.each(["antigravity", "grok"] as const)(
       );
       await service.checkForUpdates({ engine });
       expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      await service.shutdown();
+    }
+  },
+);
+function hostFixture() {
+  const path = join(root, process.platform === "win32" ? "agy.exe" : "agy");
+  writeFileSync(path, "1.6.7", { mode: 0o755 });
+  const probe = vi.fn(async (file: string) => readFileSync(file, "utf8"));
+  const createResolver = () =>
+    new EngineBinaryResolver(root, { env: {}, localDirs: [root], probe });
+  return { path, probe, createResolver };
+}
+it.each(["exit", "timeout", "success"])(
+  "差し替え後の署名不正を終了状態にかかわらず隔離し、再導入を許す (%s)",
+  async (outcome) => {
+    const { path, probe, createResolver } = hostFixture();
+    const r = createResolver();
+    const engine = "antigravity";
+    const timeout = new AbortController();
+    const originalTimeout = AbortSignal.timeout;
+    const timer = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) => (ms === 180_000 ? timeout.signal : originalTimeout(ms)));
+    let commandSignal: AbortSignal | undefined;
+    const verify = vi.fn(async (_id: string, _path: string, signal: AbortSignal) => {
+      if (commandSignal) {
+        signal.throwIfAborted();
+        throw new Error("Untrusted signature");
+      }
+    });
+    const service = new AdapterBinaryUpdater(r, {
+      verify,
+      execSelfUpdate: async (_engine, file, _cwd, _env, signal) => {
+        commandSignal = signal;
+        writeFileSync(file, "tampered executable");
+        if (outcome === "timeout") timeout.abort();
+        signal.throwIfAborted();
+        if (outcome === "exit") throw new Error("exit 1");
+      },
+    });
+    try {
+      await service.checkForUpdates({ engine });
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(verify.mock.calls[1]?.[2]).not.toBe(commandSignal);
+      expect(verify.mock.calls[1]?.[2].aborted).toBe(false);
+      expect(service.getStatusSnapshot()[engine].updateError).toBe("update_failed");
+      expect((await r.resolveForSession(engine)).source).toBe("unresolved");
+      const restarted = createResolver();
+      expect(restarted.host(engine).source).toBe("unresolved");
+      expect(restarted.hostInstalled(engine)).toBe(false);
+      expect(await restarted.inspectBinaryStatus(engine)).toMatchObject({
+        version: null,
+        selfUpdateSupported: false,
+      });
+      expect((await restarted.resolveForSession(engine)).source).toBe("unresolved");
+      // 同じ内容なら時刻や inode を変更しても隔離を維持する。
+      rmSync(path);
+      writeFileSync(path, "tampered executable", { mode: 0o755 });
+      expect(restarted.host(engine).source).toBe("unresolved");
+      expect(probe).toHaveBeenCalledOnce();
+      writeFileSync(path, "1.6.8");
+      expect(restarted.hostInstalled(engine)).toBe(true);
+      expect((await restarted.resolveForSession(engine)).executablePath).toBe(path);
+      expect(await restarted.inspectBinaryStatus(engine)).toMatchObject({
+        version: "1.6.8",
+        selfUpdateSupported: true,
+      });
+    } finally {
+      timer.mockRestore();
+      await service.shutdown();
+    }
+  },
+);
+it("更新後の署名検査中にデーモンを停止しても正規版を隔離しない", async () => {
+  const { path, createResolver } = hostFixture();
+  const r = createResolver();
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  const service = new AdapterBinaryUpdater(r, {
+    execSelfUpdate: async () => {
+      writeFileSync(path, "1.6.8");
+    },
+    verify: async (_engine, file, signal) => {
+      if (readFileSync(file, "utf8") === "1.6.7") return;
+      notifyStarted();
+      await new Promise<void>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      );
+    },
+  });
+  const check = service.checkForUpdates({ engine: "antigravity" });
+  await started;
+  await service.shutdown();
+  await check;
+  expect(existsSync(join(r.root, "quarantine.json"))).toBe(false);
+  expect(r.host("antigravity").executablePath).toBe(path);
+  expect((await createResolver().inspectBinaryStatus("antigravity")).version).toBe("1.6.8");
+});
+it("予約が取れない間はタイマーで署名検査を繰り返さない", async () => {
+  const { createResolver } = hostFixture();
+  let locked = true;
+  const verify = vi.fn(async () => {});
+  const execSelfUpdate = vi.fn(async () => {});
+  const service = new AdapterBinaryUpdater(createResolver(), {
+    verify,
+    execSelfUpdate,
+    tryBeginBinarySwap: () => (locked ? undefined : () => {}),
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  try {
+    await service.checkForUpdates({ engine: "antigravity" });
+    locked = false;
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(service.getStatusSnapshot().antigravity).toMatchObject({
+      updating: false,
+      pendingIdle: true,
+    });
+    expect(verify).toHaveBeenCalledOnce();
+    expect(execSelfUpdate).not.toHaveBeenCalled();
+    service.notifyEngineIdle("antigravity");
+    await service.checkForUpdates({ engine: "antigravity" });
+    expect(execSelfUpdate).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    await service.shutdown();
+  }
+});
+it.skipIf(process.platform === "win32")(
+  "更新の中断時にダウンロード子プロセスも終了する",
+  async () => {
+    const { path } = hostFixture();
+    const pidFile = join(root, "child.pid");
+    writeFileSync(path, '#!/bin/sh\n/bin/sleep 10 &\necho $! > "$PID_FILE"\nwait\n');
+    const r = new EngineBinaryResolver(root, {
+      env: { PID_FILE: pidFile },
+      localDirs: [root],
+      probe: async () => "1.6.7",
+    });
+    const service = new AdapterBinaryUpdater(r, { verify: async () => {} });
+    const check = service.checkForUpdates({ engine: "antigravity" });
+    try {
+      await vi.waitFor(() => expect(readFileSync(pidFile, "utf8")).toMatch(/^\d+\s*$/), {
+        timeout: 3000,
+      });
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(pid).toBeGreaterThan(1);
+      process.kill(pid, 0);
+      await service.shutdown();
+      await check;
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
     } finally {
       await service.shutdown();
     }

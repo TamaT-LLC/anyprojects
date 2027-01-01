@@ -838,6 +838,17 @@ export class SessionManager {
     await Promise.all(disposals);
   }
 
+  isBinarySwapBusy(engine: EngineId) {
+    if (this.runtime.authChanges.has(engine) || this.isEngineAuthBusy(engine)) return true;
+    for (const route of this.pendingPermissions.values()) {
+      if (route.sessionHandle.engine === engine) return true;
+    }
+    for (const id of this.runtime.deferredWorkerNudges.keys()) {
+      if (this.sessions.get(id)?.engine === engine) return true;
+    }
+    return false;
+  }
+
   async disposeIdleSessionsForEngine(engine: EngineId): Promise<void> {
     if (this.runtime.authChanges.has(engine) || this.hasActiveTurnForEngine(engine)) return;
     await recycleIdleSessions(this.runtime, engine);

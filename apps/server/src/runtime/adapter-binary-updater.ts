@@ -147,22 +147,34 @@ async function runSelfUpdate(
   signal: AbortSignal,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const detached = process.platform !== "win32";
     const child = spawn(path, ["update"], {
       cwd,
       env,
-      signal,
-      timeout: 180_000,
+      detached,
       windowsHide: true,
       stdio: "ignore",
-      killSignal: "SIGKILL",
     });
+    const abort = () => {
+      if (!child.pid) return;
+      try {
+        if (detached) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        // 終了と中断が競合した場合は close で回収する。
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    };
+    signal.addEventListener("abort", abort, { once: true });
     // 中断時も子の終了を待ってからエンジンの排他を解除する。
     let failed = false;
     child.on("error", () => {
       failed = true;
     });
     child.once("close", (code) => {
-      if (!failed && code === 0) resolve();
+      signal.removeEventListener("abort", abort);
+      if (!failed && !signal.aborted && code === 0) resolve();
       else reject(new Error("Provider update failed"));
     });
   });
@@ -186,7 +198,6 @@ export class AdapterBinaryUpdater {
   private last = -Infinity;
   private running: Promise<void> | undefined;
   private readonly checks = new Map<EngineId, Promise<void>>();
-  private readonly idleTimers = new Map<EngineId, NodeJS.Timeout>();
   private status: Record<EngineId, UpdateState> = {
     claude: initialState(),
     codex: initialState(),
@@ -245,8 +256,6 @@ export class AdapterBinaryUpdater {
   async shutdown() {
     clearTimeout(this.timer);
     this.controller.abort();
-    for (const timer of this.idleTimers.values()) clearTimeout(timer);
-    this.idleTimers.clear();
     await Promise.allSettled([this.running, ...this.checks.values()]);
   }
   private async *download(url: string, max: number, signal: AbortSignal) {
@@ -349,26 +358,33 @@ export class AdapterBinaryUpdater {
   }
   notifyEngineIdle(engine: EngineId) {
     if (!this.status[engine].pendingIdle || this.options.isEngineBusy?.(engine)) return;
+    const prior = this.checks.get(engine);
+    if (prior) {
+      // 解放通知が一時ディレクトリの後始末と重なったら、完了後に再判定する。
+      void prior.then(
+        () => this.notifyEngineIdle(engine),
+        () => undefined,
+      );
+      return;
+    }
     void this.checkForUpdates({ engine });
   }
   private defer(engine: HostEngine) {
-    if (this.controller.signal.aborted) return;
-    this.setStatus(engine, { pendingIdle: true });
-    // 認証変更やターン終了通知との競合でも保留を取りこぼさない。
-    const retry = () => {
-      if (!this.status[engine].pendingIdle || this.controller.signal.aborted) return;
-      if (this.options.isEngineBusy?.(engine))
-        this.idleTimers.set(engine, setTimeout(retry, 5000).unref());
-      else this.notifyEngineIdle(engine);
-    };
-    this.idleTimers.set(engine, setTimeout(retry, 5000).unref());
+    if (this.controller.signal.aborted || this.status[engine].pendingIdle) return;
+    this.setStatus(engine, { pendingIdle: true, updating: false, updateError: null });
   }
   update(engine: EngineId): Promise<void> {
     const prior = this.checks.get(engine);
     if (prior) return prior;
     if (this.controller.signal.aborted) return Promise.resolve();
-    clearTimeout(this.idleTimers.get(engine));
-    this.idleTimers.delete(engine);
+    if (
+      (engine === "antigravity" || engine === "grok") &&
+      this.options.isEngineBusy?.(engine) &&
+      this.resolver.hostWritable(this.resolver.host(engine))
+    ) {
+      this.defer(engine);
+      return Promise.resolve();
+    }
     const pending = Promise.resolve()
       .then(async () => {
         if (engine === "antigravity" || engine === "grok") await this.updateHost(engine);
@@ -380,10 +396,8 @@ export class AdapterBinaryUpdater {
       })
       .finally(() => {
         this.checks.delete(engine);
-        this.setStatus(engine, {
-          updating: false,
-          ...(this.status[engine].pendingIdle ? {} : { lastCheckedAt: Date.now() }),
-        });
+        if (!this.status[engine].pendingIdle)
+          this.setStatus(engine, { updating: false, lastCheckedAt: Date.now() });
       });
     this.checks.set(engine, pending);
     this.setStatus(engine, { updating: true, pendingIdle: false, updateError: null });
@@ -418,6 +432,7 @@ export class AdapterBinaryUpdater {
         this.resolver.host(engine).generationKey !== before.generationKey
       )
         throw new Error("Stale CLI");
+      let failure: { error: unknown } | undefined;
       try {
         await (this.options.execSelfUpdate ?? runSelfUpdate)(
           engine,
@@ -426,21 +441,27 @@ export class AdapterBinaryUpdater {
           { ...this.resolver.env, ...before.envOverrides, CI: "1" },
           signal,
         );
-      } finally {
-        this.resolver.invalidateHostCache(engine);
-      }
-      const after = this.resolver.host(engine);
-      if (!after.executablePath) throw new Error("Missing updated CLI");
-      try {
-        await verify(engine, after.executablePath, signal);
       } catch (error) {
-        // 失敗後の利用量通知や新規ターンが未検証の新世代を起動しないようにする。
-        if (after.generationKey !== before.generationKey)
-          this.resolver.rejectHostGeneration(engine, after);
+        failure = { error };
+      }
+      // 置換後の終了コードやタイムアウトに関係なく、排他解除前に新世代を検証する。
+      this.resolver.invalidateHostCache(engine);
+      const after = this.resolver.host(engine);
+      const replaced = after.generationKey !== before.generationKey;
+      if (failure && !replaced) throw failure.error;
+      if (!after.executablePath) throw new Error("Missing updated CLI");
+      const verification = AbortSignal.any([this.controller.signal, AbortSignal.timeout(60_000)]);
+      verification.throwIfAborted();
+      try {
+        await verify(engine, after.executablePath, verification);
+      } catch (error) {
+        if (replaced && !this.controller.signal.aborted) await this.resolver.quarantine(after);
         throw error;
       }
+      verification.throwIfAborted();
       const version = await this.resolver.probeLeaseVersion(engine, after, cwd);
       if (version !== status.version) this.updated(engine);
+      if (failure) throw failure.error;
     } finally {
       release?.();
       await rm(cwd, { recursive: true, force: true });

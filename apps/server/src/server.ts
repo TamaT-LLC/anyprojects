@@ -5,7 +5,7 @@ import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import {
   type AcpProcessSpawner,
   buildEngineSpawnSpec,
@@ -677,19 +677,22 @@ export async function startAnyProjectsServer(
           try {
             do {
               refreshPending = false;
-              const next = {} as Record<EngineId, EngineBinaryStatus>;
               const updater = adapterUpdater;
-              await Promise.all(
+              const inspected = await Promise.all(
                 ALL_ENGINE_IDS.map(async (engine) => {
                   const info =
                     binaries?.[engine] && updater.getStatusSnapshot()[engine].updating
                       ? binaries[engine]
                       : await binaryResolver.inspectBinaryStatus(engine);
-                  next[engine] = { ...info, ...updater.getStatusSnapshot()[engine] };
+                  return [engine, info] as const;
                 }),
               );
               if (stopBinaryRefresh) return;
-              if (!refreshPending) {
+              // 並行したプローブの完了待ちに開始した更新を古い進捗で上書きしない。
+              const latest = updater.getStatusSnapshot();
+              const next = {} as Record<EngineId, EngineBinaryStatus>;
+              for (const [engine, info] of inspected) next[engine] = { ...info, ...latest[engine] };
+              if (!refreshPending && !isDeepStrictEqual(next, binaries)) {
                 binaries = next;
                 broadcastUsage(engineUsageService.getSnapshot());
               }
@@ -717,8 +720,8 @@ export async function startAnyProjectsServer(
             at: Date.now(),
           });
         };
-        const publishUsage = (usage: EngineUsageSnapshot) => {
-          broadcastUsage(usage);
+        const publishAuthChange = () => {
+          broadcastUsage(engineUsageService.getSnapshot());
           void refreshBinaries();
         };
         const engineAuth: EngineAuthTracker = new EngineAuthTracker(
@@ -727,7 +730,7 @@ export async function startAnyProjectsServer(
             probeContext
               ? probeEngineAuth(engine, probeContext, signal)
               : Promise.resolve(undefined),
-          () => publishUsage(engineUsageService.getSnapshot()),
+          publishAuthChange,
           antigravityMcp.managedForDisplay,
           accounts,
         );
@@ -742,26 +745,34 @@ export async function startAnyProjectsServer(
                   probeResolvedQuota(engine, probeContext, () => isEngineBusy(engine)),
               }
             : {}),
-          onUpdated: publishUsage,
+          onUpdated: broadcastUsage,
         });
         if (binaryResolver && (options.enableEvergreenAdapters ?? !test)) {
           adapterUpdater = new AdapterBinaryUpdater(binaryResolver, {
             ...options.evergreenAdapters,
-            isEngineBusy,
+            isEngineBusy: (engine) => sessionManagerRef?.isBinarySwapBusy(engine) ?? false,
             prepareEngineForBinarySwap: async (engine) =>
               sessionManagerRef?.disposeIdleSessionsForEngine(engine),
             tryBeginBinarySwap: (engine) => sessionManagerRef?.tryBeginBinarySwap(engine),
             onStatusChanged: () => {
               if (stopBinaryRefresh) return;
               const status = adapterUpdater?.getStatusSnapshot();
-              if (status && binaries) {
-                const next = { ...binaries };
-                for (const engine of ALL_ENGINE_IDS)
-                  next[engine] = { ...next[engine], ...status[engine] };
-                binaries = next;
-                broadcastUsage(engineUsageService.getSnapshot());
+              if (!status || !binaries) return;
+              const next = { ...binaries };
+              let completed = false;
+              for (const engine of ALL_ENGINE_IDS) {
+                if (
+                  binaries[engine].updating &&
+                  !status[engine].updating &&
+                  !status[engine].pendingIdle
+                )
+                  completed = true;
+                next[engine] = { ...next[engine], ...status[engine] };
               }
-              void refreshBinaries();
+              if (isDeepStrictEqual(next, binaries)) return;
+              binaries = next;
+              broadcastUsage(engineUsageService.getSnapshot());
+              if (completed) void refreshBinaries();
             },
             onBinaryUpdated: (engine) => {
               if (stopBinaryRefresh) return;
@@ -851,7 +862,10 @@ export async function startAnyProjectsServer(
               ...(engine ? { engine } : {}),
               allowSubprocessProbe,
             });
-            if (allowSubprocessProbe && probeContext) engineAuth.refresh(engine, force === true);
+            if (allowSubprocessProbe && probeContext) {
+              if (force) void refreshBinaries();
+              engineAuth.refresh(engine, force === true);
+            }
             return authSnapshot(await usage);
           },
           getModelCatalog: async (engine, threadId, forceRefresh) => {
@@ -1342,10 +1356,17 @@ export async function startAnyProjectsServer(
                 catalog.invalidate(engine);
                 engineAuth.changeAccount(engine);
                 engineUsageService.changeAccount(engine);
-              } else publishUsage(engineUsageService.getSnapshot());
+              } else publishAuthChange();
             },
             busy: (engine) => sessionManager.isEngineAuthBusy(engine),
-            beginChange: (engine) => sessionManager.tryBeginAuthChange(engine),
+            beginChange: (engine) => {
+              const release = sessionManager.tryBeginAuthChange(engine);
+              if (!release) return;
+              return () => {
+                release();
+                adapterUpdater?.notifyEngineIdle(engine);
+              };
+            },
             running: () => daemonLifecycle.getPhase() === "running",
             recycle: (engine) => sessionManager.recycleIdleSessions(engine),
             notify: (owner, view) => wsGateway.notifyEngineLogin(owner, view),

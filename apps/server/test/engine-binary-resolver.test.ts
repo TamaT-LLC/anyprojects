@@ -25,6 +25,7 @@ import {
   type ResolverOptions,
   sha256,
 } from "../src/runtime/engine-binary-resolver.js";
+import { EngineUsageService } from "../src/runtime/engine-usage-service.js";
 import { createModelCatalog } from "../src/runtime/model-catalog.js";
 import { binaryStartupFailure } from "../src/runtime/session-manager.js";
 import { createCachedInstalledEnginesDetector, startAnyProjectsServer } from "../src/server.js";
@@ -133,6 +134,8 @@ it.skipIf(windows || process.getuid?.() === 0)(
 );
 it("手動更新の開始と完了を利用量イベントと応答に反映する", async () => {
   native("agy", "1.6.7");
+  const snapshots = vi.spyOn(EngineUsageService.prototype, "getSnapshot");
+  const inspections = vi.spyOn(EngineBinaryResolver.prototype, "inspectBinaryStatus");
   const execSelfUpdate = vi.fn(async () => {});
   const server = await startAnyProjectsServer({
     port: 0,
@@ -173,6 +176,14 @@ it("手動更新の開始と完了を利用量イベントと応答に反映す�
     expect(frames.find((f) => f.t === "snapshot")).toMatchObject({
       state: { engineUsage: { binaries: { claude: {}, codex: {}, antigravity: {}, grok: {} } } },
     });
+    const usage = snapshots.mock.contexts.at(-1);
+    if (!(usage instanceof EngineUsageService)) throw new Error("利用量サービスが未初期化です");
+    inspections.mockClear();
+    events.length = 0;
+    usage.notifyConsumptionChanged();
+    usage.recordLiveQuotaPools("antigravity", []);
+    await vi.waitFor(() => expect(events).toHaveLength(2));
+    expect(inspections).not.toHaveBeenCalled();
     ws.send(JSON.stringify({ t: "requestEngineBinaryUpdate", engine: "antigravity" }));
     await vi.waitFor(() =>
       expect(events.at(-1)).toMatchObject({
@@ -181,7 +192,7 @@ it("手動更新の開始と完了を利用量イベントと応答に反映す�
         lastCheckedAt: expect.any(Number),
       }),
     );
-    expect(events.some((e) => e.updating)).toBe(true);
+    expect(events.map((e) => e.updating)).toEqual([false, false, true, false]);
     expect(execSelfUpdate).toHaveBeenCalledOnce();
     ws.send(JSON.stringify({ t: "requestEngineUsage", requestId: "read" }));
     await vi.waitFor(() =>
@@ -197,6 +208,8 @@ it("手動更新の開始と完了を利用量イベントと応答に反映す�
       }),
     );
   } finally {
+    snapshots.mockRestore();
+    inspections.mockRestore();
     ws.close();
     await server.shutdown();
   }
