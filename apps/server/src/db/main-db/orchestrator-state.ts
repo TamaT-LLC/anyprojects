@@ -573,7 +573,7 @@ export function readOrchestratorStateImpl(
     }
   }
 
-  const checkpointPaths: Record<string, { ref: string; paths: readonly string[] }> = {};
+  const checkpointPaths: Record<string, OrchestratorState["checkpointPaths"][string]> = {};
   const refs = Object.values(threads)
     .filter(
       (t) =>
@@ -593,7 +593,11 @@ export function readOrchestratorStateImpl(
         row.payload_json,
       );
       if (p.checkpointPaths && p.endCheckpointRef)
-        checkpointPaths[p.threadId] = { ref: p.endCheckpointRef, paths: p.checkpointPaths };
+        checkpointPaths[p.threadId] = {
+          ref: p.endCheckpointRef,
+          paths: p.checkpointPaths,
+          ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
+        };
     }
   return {
     projects,

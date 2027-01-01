@@ -16,6 +16,8 @@ export interface OrchestratorStateIndex {
   readonly pendingPermissionsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingElicitationsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingElicitationsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly intakeKeysByProject: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly assistantRepliesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly streamingMessagesByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly runningToolCallsByTurn: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pendingInboxByThread: ReadonlyMap<string, ReadonlySet<string>>;
@@ -56,6 +58,8 @@ function createEmptyStateIndex(): StateIndex {
     pendingPermissionsByTurn: new Map(),
     pendingElicitationsByThread: new Map(),
     pendingElicitationsByTurn: new Map(),
+    intakeKeysByProject: new Map(),
+    assistantRepliesByTurn: new Map(),
     streamingMessagesByTurn: new Map(),
     runningToolCallsByTurn: new Map(),
     pendingInboxByThread: new Map(),
@@ -83,6 +87,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
   const pendingPermissionsByTurn = new Map<string, Set<string>>();
   const pendingElicitationsByThread = new Map<string, Set<string>>();
   const pendingElicitationsByTurn = new Map<string, Set<string>>();
+  const intakeKeysByProject = new Map<string, Set<string>>();
+  const assistantRepliesByTurn = new Map<string, Set<string>>();
   const streamingMessagesByTurn = new Map<string, Set<string>>();
   const runningToolCallsByTurn = new Map<string, Set<string>>();
   const pendingInboxByThread = new Map<string, Set<string>>();
@@ -147,8 +153,16 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     }
   }
 
+  for (const [key, item] of Object.entries(state.projectIntakeReceipts ?? {}))
+    addToSetMap(intakeKeysByProject, item.projectId, key);
   for (const msgId in state.messages) {
     const msg = state.messages[msgId];
+    if (
+      msg?.role === "assistant" &&
+      msg.status === "complete" &&
+      state.threads[msg.threadId]?.role === "coordinator"
+    )
+      addToSetMap(assistantRepliesByTurn, msg.turnId, msg.id);
     if (msg?.status === "streaming") {
       addToSetMap(streamingMessagesByTurn, msg.turnId, msg.id);
     }
@@ -239,6 +253,8 @@ function buildStateIndex(state: OrchestratorState): StateIndex {
     pendingPermissionsByTurn,
     pendingElicitationsByThread,
     pendingElicitationsByTurn,
+    intakeKeysByProject,
+    assistantRepliesByTurn,
     streamingMessagesByTurn,
     runningToolCallsByTurn,
     pendingInboxByThread,
@@ -436,6 +452,8 @@ export class IndexDraft {
   private _pendingPermissionsByTurn: SetMapDraft | null = null;
   private _pendingElicitationsByThread: SetMapDraft | null = null;
   private _pendingElicitationsByTurn: SetMapDraft | null = null;
+  private _intakeKeysByProject: SetMapDraft | null = null;
+  private _assistantRepliesByTurn: SetMapDraft | null = null;
   private _streamingMessagesByTurn: SetMapDraft | null = null;
   private _runningToolCallsByTurn: SetMapDraft | null = null;
   private _pendingInboxByThread: SetMapDraft | null = null;
@@ -555,6 +573,18 @@ export class IndexDraft {
       this._pendingElicitationsByTurn = new SetMapDraft(this.prev.pendingElicitationsByTurn);
     }
     return this._pendingElicitationsByTurn;
+  }
+
+  get intakeKeysByProject(): SetMapDraft {
+    this.dirty = true;
+    this._intakeKeysByProject ??= new SetMapDraft(this.prev.intakeKeysByProject);
+    return this._intakeKeysByProject;
+  }
+
+  get assistantRepliesByTurn(): SetMapDraft {
+    this.dirty = true;
+    this._assistantRepliesByTurn ??= new SetMapDraft(this.prev.assistantRepliesByTurn);
+    return this._assistantRepliesByTurn;
   }
 
   get streamingMessagesByTurn(): SetMapDraft {
@@ -810,6 +840,9 @@ export class IndexDraft {
       pendingElicitationsByTurn: this._pendingElicitationsByTurn
         ? this._pendingElicitationsByTurn.finish()
         : this.prev.pendingElicitationsByTurn,
+      intakeKeysByProject: this._intakeKeysByProject?.finish() ?? this.prev.intakeKeysByProject,
+      assistantRepliesByTurn:
+        this._assistantRepliesByTurn?.finish() ?? this.prev.assistantRepliesByTurn,
       streamingMessagesByTurn: this._streamingMessagesByTurn
         ? this._streamingMessagesByTurn.finish()
         : this.prev.streamingMessagesByTurn,

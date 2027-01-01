@@ -163,10 +163,9 @@ export function applyEventsToState(
       }
       case "ProjectIntakeEnqueued": {
         const { bodyText, ...intake } = event.payload.intake;
-        draft.projectIntakeReceipts = {
-          ...draft.projectIntakeReceipts,
-          [JSON.stringify([intake.projectId, intake.dispatchId])]: intake,
-        };
+        const key = JSON.stringify([intake.projectId, intake.dispatchId]);
+        draft.projectIntakeReceipts = { ...draft.projectIntakeReceipts, [key]: intake };
+        draft.idx?.intakeKeysByProject.add(intake.projectId, key);
         draft.changed = true;
         break;
       }
@@ -229,9 +228,12 @@ export function applyEventsToState(
       case "ThreadStatusChanged":
         applyThreadStatusChanged(draft, event);
         break;
-      case "TurnRequested":
+      case "TurnRequested": {
+        const previous = draft.autonomousTurnsSinceUserByProject[event.projectId] ?? 0;
         applyTurnRequested(draft, event);
+        if (event.payload.intakeDelivery) draft.mutAutonomousTurns()[event.projectId] = previous;
         break;
+      }
       case "TurnDispatched":
         applyTurnDispatched(draft, event);
         break;
@@ -251,6 +253,7 @@ export function applyEventsToState(
             [event.payload.threadId]: {
               ref: event.payload.endCheckpointRef,
               paths: event.payload.checkpointPaths,
+              ...(event.payload.checkpointDiffUnreadable ? { unreadable: true } : {}),
             },
           };
 
@@ -267,9 +270,13 @@ export function applyEventsToState(
       case "MessageModelResolved":
         applyMessageModelResolved(draft, event);
         break;
-      case "MessageCompleted":
+      case "MessageCompleted": {
         applyMessageCompleted(draft, event);
+        const item = draft.messages[event.payload.messageId];
+        if (item?.role === "assistant" && draft.threads[item.threadId]?.role === "coordinator")
+          draft.idx?.assistantRepliesByTurn.add(item.turnId, item.id);
         break;
+      }
       case "MessageInterrupted":
         applyMessageInterrupted(draft, event);
         break;

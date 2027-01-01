@@ -9,6 +9,7 @@ import {
   isPermissionMode,
   isReservedScope,
   LIBRARY_NAME_MAX_LENGTH,
+  MAX_GLOBAL_INTAKE_TARGETS,
   MAX_INITIAL_REPOSITORIES,
   MAX_PROJECT_INTAKE_TEXT_LENGTH,
   type ManageLibraryItemCommand,
@@ -35,7 +36,11 @@ import { workRequestEvents } from "../work-requests.js";
 import { isWorkerThreadAdopted } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
 import { decideDeliverInboxBatch } from "./decide-inbox.js";
-import { decideCreateProject, decideUpdateProjectSettings } from "./decide-projects.js";
+import {
+  decideArchiveWorkers,
+  decideCreateProject,
+  decideUpdateProjectSettings,
+} from "./decide-projects.js";
 import { decideSendPrompt } from "./decide-threads-and-prompts.js";
 import {
   decideRunVerification,
@@ -44,7 +49,6 @@ import {
 import {
   countGroupWorkers,
   findPrimaryCoordinatorThread,
-  makeThreadStatusEvent,
   validateRepository,
 } from "./state-helpers.js";
 import { createEmptyOrchestratorState, getStateIndex } from "./state-index.js";
@@ -358,6 +362,7 @@ function inspectDispatch(
     (repoGroupId !== undefined && !validId(repoGroupId))
   )
     invalid("INVALID_DISPATCH");
+  if (targets.length > MAX_GLOBAL_INTAKE_TARGETS) invalid("TOO_MANY_INTAKE_TARGETS");
   if (createText !== undefined) validateText(createText);
   for (const t of targets) {
     if (!validId(t?.projectId)) invalid("INVALID_INTAKE_TARGET");
@@ -700,7 +705,11 @@ export function decideStartIntake(
       .sort((a, b) => a.createdSeq - b.createdSeq)[0];
     if (reply?.summary) {
       itemIds.push(reply.id);
-      text = reply.summary;
+      // summary は旧形式の内部 JSON。外部入力や参照配列を人間の発話に昇格させない。
+      const decision = state.decisions[reply.refId];
+      text =
+        decision?.responseNote?.trim() ||
+        `確認した外部通知（Decision ${reply.refId}）に対応してください。`;
     }
   }
   if (!itemIds.length) return finalizeDecision(state, [], []);
@@ -716,8 +725,19 @@ export function decideStartIntake(
   } as const;
   const result = decideSendPrompt(state, prompt, ctx);
   if (!result.events.some((e) => e.eventType === "TurnRequested")) invalid("INTAKE_NOT_STARTED");
+  // user ターンとして実行するが、配送への燃料補充は受理時点だけ。
+  const started: readonly DomainEvent[] = pending.length
+    ? result.events
+        .filter((e) => e.eventType !== "AutonomousLoopResumed")
+        .map((e) =>
+          e.eventType === "TurnRequested"
+            ? { ...e, eventVersion: 2, payload: { ...e.payload, intakeDelivery: true } }
+            : e,
+        )
+    : result.events;
+  const next = applyEventsToState(state, started);
   const delivery = decideDeliverInboxBatch(
-    result.nextState,
+    next,
     {
       type: "DeliverInboxBatch",
       projectId,
@@ -730,7 +750,7 @@ export function decideStartIntake(
   );
   return finalizeDecision(
     state,
-    [...result.events, ...workRequestEvents(result.nextState, prompt, ctx), ...delivery.events],
+    [...started, ...workRequestEvents(next, prompt, ctx), ...delivery.events],
     result.outboxEffects,
   );
 }
@@ -812,6 +832,9 @@ function closeProject(
     invalid("INVALID_SUBSCRIPTIONS");
   const counts = {
     ...blockers(state, id),
+    openArenas: Object.values(state.arenas).filter(
+      (a) => a.projectId === id && (a.status === "running" || a.status === "ready"),
+    ).length,
     subscriptions: enabled.filter((s) => !cmd.disableSubscriptionIds?.includes(s.id)).length,
   };
   if (Object.values(counts).some(Boolean)) invalid("PROJECT_CLOSE_BLOCKED", { blockers: counts });
@@ -863,9 +886,13 @@ function closeProject(
     version: (item.library?.version ?? 0) + 1,
     changedAt: ctx.now,
   });
-  for (const t of Object.values(state.threads))
-    if (t.projectId === id && t.role === "worker" && t.status !== "archived")
-      events.push(makeThreadStatusEvent(ctx, id, t.id, "archived"));
+  const threadIds = Object.values(state.threads)
+    .filter((t) => t.projectId === id && t.role === "worker" && t.status !== "archived")
+    .map((t) => t.id);
+  const workers = threadIds.length
+    ? decideArchiveWorkers(state, { type: "ArchiveWorkers", projectId: id, threadIds }, ctx)
+    : null;
+  if (workers) events.push(...workers.events);
   for (const a of Object.values(state.arenas))
     if (a.projectId === id && !isHidden(a))
       events.push({
@@ -892,7 +919,7 @@ function closeProject(
       payload: { project: { ...p, library, updatedAt: ctx.now } },
     },
   );
-  return finalizeDecision(state, events, []);
+  return finalizeDecision(state, events, workers?.outboxEffects ?? []);
 }
 export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): DecisionResult {
   if (cmd.type === "EnqueueProjectIntake") {
@@ -1094,16 +1121,31 @@ export function checkGroupOverlap(
   const files = new Set(paths.map(normalized));
   const events: DomainEvent[] = result.events.map((e) =>
     e.eventType === "TurnCompleted" && e.payload.turnId === cmd.turnId
-      ? { ...e, payload: { ...e.payload, checkpointPaths: [...files] } }
+      ? {
+          ...e,
+          payload: {
+            ...e.payload,
+            checkpointPaths: [...files],
+            ...(ctx.checkpointDiffUnreadable ? { checkpointDiffUnreadable: true } : {}),
+          },
+        }
       : e,
   );
-  for (const [otherId, checkpoint] of Object.entries(state.checkpointPaths)) {
-    const other = state.threads[otherId];
+  type Evidence = {
+    peer: string;
+    checkpoints: readonly string[];
+    unreadable: boolean;
+    count: number | null;
+    paths: readonly string[];
+  };
+  const affected = new Map<string, Evidence[]>();
+  for (const other of Object.values(state.threads)) {
+    const otherId = other.id;
     if (
       other?.role !== "worker" ||
       other.projectId === cmd.projectId ||
       other.status === "archived" ||
-      other.latestCheckpointRef !== checkpoint.ref ||
+      !other.latestCheckpointRef ||
       isHidden(other) ||
       isHidden(state.projects[other.projectId]) ||
       state.projects[other.projectId]?.repoGroupId !== group ||
@@ -1117,38 +1159,76 @@ export function checkGroupOverlap(
         normalized(repo.rootPath) !== normalized(sibling.rootPath))
     )
       continue;
-    const overlap = checkpoint.paths.map(normalized).filter((p) => files.has(p));
-    if (!overlap.length) continue;
-    const key = sha256Hex(JSON.stringify([cmd.endCheckpointRef, checkpoint.ref].sort()));
-    for (const [projectId, threadId, peer] of [
-      [cmd.projectId, cmd.threadId, otherId],
-      [other.projectId, otherId, cmd.threadId],
+    const checkpoint = state.checkpointPaths[otherId];
+    const unreadable =
+      !!ctx.checkpointDiffUnreadable ||
+      !checkpoint ||
+      checkpoint.ref !== other.latestCheckpointRef ||
+      !!checkpoint.unreadable;
+    const overlap = unreadable ? [] : checkpoint.paths.map(normalized).filter((p) => files.has(p));
+    if (!unreadable && !overlap.length) continue;
+    const checkpoints = [cmd.endCheckpointRef, other.latestCheckpointRef].sort();
+    for (const [threadId, peer] of [
+      [cmd.threadId, otherId],
+      [otherId, cmd.threadId],
     ] as const) {
-      const sourceRefId = `group-conflict:${key}:${threadId}`;
-      if (Object.values(state.decisions).some((d) => d.sourceRefId === sourceRefId)) continue;
-      const summary = JSON.stringify({
-        threadId,
+      const evidence = affected.get(threadId) ?? [];
+      evidence.push({
         peer,
-        checkpoints: [cmd.endCheckpointRef, checkpoint.ref],
-        count: overlap.length,
+        checkpoints,
+        unreadable,
+        count: unreadable ? null : overlap.length,
         paths: overlap.slice(0, 20),
       });
-      const d = buildEscalateQuestionDecision({
-        ctx,
-        state,
-        projectId,
-        decisionId: ctx.nextId(),
-        sourceRefId,
-        reason: "group_checkpoint_conflict",
-        question: "兄弟 Project と変更ファイルが重複しています。調整後に再検証してください。",
-        options: [{ id: "reviewed", label: "調整済み", riskLevel: "high", action: "dismiss" }],
-        recommendedOptionId: null,
-        blockedThreadIds: [threadId],
-        blockedNodeIds: [],
-        trustLevel: resolveThreadTrustLevel(state, threadId),
-      });
-      emitUpsertDecisionEvent(ctx, { ...d, evidence: { summary } }, events);
+      affected.set(threadId, evidence);
     }
+  }
+  // 同じ Worker と物理リポジトリには確認を一件だけ残す。複数の兄弟との重複はまとめる。
+  for (const [threadId, matches] of affected) {
+    const thread = state.threads[threadId];
+    if (!thread) continue;
+    const projectId = thread.projectId;
+    const own = state.repositories[state.worktrees[threadId]?.repoId ?? thread.repoId ?? ""];
+    if (!own) continue;
+    const identity = sha256Hex(own.checkoutIdentity || normalized(own.rootPath));
+    const prefix = `group-conflict:${identity}:`;
+    matches.sort((a, b) => (a.peer < b.peer ? -1 : 1));
+    const sourceRefId = `${prefix}${sha256Hex(JSON.stringify(matches))}:${threadId}`;
+    const prior = Object.values(state.decisions).filter(
+      (d) => d.threadId === threadId && d.reason === "group_checkpoint_conflict",
+    );
+    if (prior.some((d) => d.sourceRefId === sourceRefId)) continue;
+    for (const d of prior) {
+      if (
+        d.status === "pending" &&
+        (d.sourceRefId.startsWith(prefix) ||
+          /^group-conflict:[a-f0-9]{64}:[^:]+$/.test(d.sourceRefId)) &&
+        result.nextState.decisions[d.id]?.status === "pending"
+      )
+        emitInvalidateDecision(ctx, d, "superseded", "group_checkpoint_changed", events);
+    }
+    const unreadable = matches.some((m) => m.unreadable);
+    const d = buildEscalateQuestionDecision({
+      ctx,
+      state,
+      projectId,
+      decisionId: ctx.nextId(),
+      sourceRefId,
+      reason: "group_checkpoint_conflict",
+      question: unreadable
+        ? "兄弟 Project との変更差分を読み取れません。両方のチェックポイントを確認し、再検証してください。"
+        : "兄弟 Project と変更ファイルが重複しています。調整後に再検証してください。",
+      options: [{ id: "reviewed", label: "調整済み", riskLevel: "high", action: "dismiss" }],
+      recommendedOptionId: null,
+      blockedThreadIds: [threadId],
+      blockedNodeIds: [],
+      trustLevel: resolveThreadTrustLevel(state, threadId),
+    });
+    emitUpsertDecisionEvent(
+      ctx,
+      { ...d, evidence: { summary: JSON.stringify({ threadId, matches }) } },
+      events,
+    );
   }
   return finalizeDecision(state, events, result.outboxEffects);
 }

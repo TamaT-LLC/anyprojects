@@ -190,6 +190,8 @@ export type TurnRequestedEvent = DomainEventBase<
   "TurnRequested",
   {
     readonly turn: Turn;
+    /** 受理時に燃料を補充済みの配送。実行上の triggerKind は user。 */
+    readonly intakeDelivery?: true;
     readonly userMessage?: MessageItem;
     readonly surfaceSubmission?: Pick<
       import("./surface.js").SurfaceSubmission,
@@ -221,6 +223,7 @@ export type TurnCompletedEvent = DomainEventBase<
   "TurnCompleted",
   TurnAttention & {
     readonly checkpointPaths?: readonly string[];
+    readonly checkpointDiffUnreadable?: boolean;
     readonly turnId: string;
     readonly threadId: string;
     readonly endCheckpointRef: string | null;

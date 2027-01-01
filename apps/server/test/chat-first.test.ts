@@ -2027,6 +2027,127 @@ describe("RepoGroup の保存と配送", () => {
     await expect(h.send(intake("big", "🙂".repeat(16385)))).rejects.toThrow();
     expect(Object.keys(h.queue.getState().projectIntakeReceipts)).toHaveLength(3);
   });
+  it("一括配送の宛先は8件まで。上限超過は一件も受理しない", async () => {
+    const h = open();
+    const targets = Array.from({ length: 9 }, (_, i) => ({ projectId: String(i), text: "作業" }));
+    for (const { projectId } of targets)
+      await h.send({ ...create, projectId, primaryThreadId: `main-${projectId}` });
+    const cmd = {
+      type: "EnqueueProjectIntake",
+      projectId: "@global",
+      dispatchId: "batch",
+      targets,
+    } as const;
+    await expect(h.send(cmd)).rejects.toMatchObject({
+      details: { reason: "TOO_MANY_INTAKE_TARGETS" },
+    });
+    expect(Object.keys(h.queue.getState().projectIntakeReceipts)).toHaveLength(0);
+    await h.send({ ...cmd, targets: targets.slice(0, 8) });
+    expect(Object.keys(h.queue.getState().projectIntakeReceipts)).toHaveLength(8);
+  });
+
+  it("受理後に消費した自律ターンと停止を配達時も保持し、トリアージの回答は本文だけを渡す", async () => {
+    const h = open();
+    await h.send(create);
+    const projectId = "a",
+      threadId = "main",
+      subscriptionId = "sub",
+      turnId = "triage";
+    await h.send({ type: "UpdateProjectSettings", projectId, maxAutonomousTurns: 1 });
+    await h.send({
+      type: "EnqueueProjectIntake",
+      projectId: "@global",
+      dispatchId: "first",
+      targets: [{ projectId, text: "先の依頼" }],
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "CreateSubscription",
+        projectId,
+        subscriptionId,
+        name: "監視",
+        enabled: true,
+        config: { source: "github_pr", repo: "org/app", events: ["opened"] },
+      },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordSubscriptionTrigger",
+        projectId,
+        coordinatorThreadId: threadId,
+        inboxItemId: "notice",
+        cursorStateJson: null,
+        trigger: {
+          subscriptionId,
+          source: "github_pr",
+          dedupeKey: "one",
+          causeKey: "pr:org/app#1",
+          summary: "外部",
+          body: "外部本文",
+          trustLevel: "untrusted",
+        },
+      },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "StartTriage", projectId, threadId, turnId, itemIds: ["notice"] },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "FinishTriage", projectId, turnId, output: "" },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "PauseAutonomousLoop",
+        projectId,
+        threadId,
+        consecutiveTurns: 1,
+        reason: "上限",
+      },
+    });
+    const deliver = () =>
+      h.queue.enqueue({
+        source: "runtime",
+        command: { type: "StartIntakeTurn", projectId, threadId },
+      });
+    const result = await deliver();
+    expect(result.events.some((e) => e.eventType === "AutonomousLoopResumed")).toBe(false);
+    for (const state of [result.state, h.db.readOrchestratorState()]) {
+      expect(state.autonomousTurnsSinceUserByProject.a).toBe(1);
+      expect(state.autonomousPausedByProject.a).toBe(true);
+    }
+    await h.cancel(projectId, threadId);
+    expect(h.db.readAutonomousStateMap(projectId)).toMatchObject({
+      turnsByProject: { a: 1 },
+      pausedByProject: { a: true },
+    });
+    expect(h.db.readWorkspaceSnapshot(projectId).state).toMatchObject({
+      autonomousTurnsSinceUser: 1,
+      autonomousPaused: true,
+    });
+    const events = new EventSink(h.db).readUpcastedEvents(null).map((row) => row as DomainEvent);
+    const replay = events.reduce(applyEventToState, createEmptyOrchestratorState());
+    expect(replay.autonomousTurnsSinceUserByProject.a).toBe(1);
+    expect(replay.autonomousPausedByProject.a).toBe(true);
+    expect(Object.values(replay.turns).find((t) => t.threadId === threadId)?.triggerKind).toBe(
+      "user",
+    );
+    const d = Object.values(result.state.decisions).find((d) => d.reason === "untrusted_triage");
+    if (!d) throw new Error("トリアージなし");
+    await h.send({
+      type: "ResolveDecision",
+      projectId,
+      decisionId: d.id,
+      optionId: "act",
+      responseNote: "対応してください",
+    });
+    await deliver();
+    expect(h.db.listMessagesForThread(threadId).at(-1)?.text).toBe("対応してください");
+  });
+
   it("自律処理を中断せず、同じ時刻の全文を FIFO で 2 回に分けて配達する", async () => {
     const h = open(undefined, () => 1000);
     await h.send(group);
@@ -2157,6 +2278,38 @@ describe("RepoGroup の保存と配送", () => {
     await expect(
       h.send({ ...child, projectId: "b", primaryThreadId: "other" }),
     ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+  });
+  it("MCP 準備中の中断は配送済み Intake を再キューせず、次回起動でも再送しない", async () => {
+    const h = open();
+    await h.send(group);
+    await h.send(child);
+    await h.send(intake("once", "依頼"));
+    const target = { projectId: "a", threadId: "main" };
+    await h.queue.enqueue({ source: "runtime", command: { type: "StartIntakeTurn", ...target } });
+    const turnId = h.queue.getActiveTurnForThread("main")?.id;
+    if (!turnId) throw new Error("ターンなし");
+    const deferred = await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "RequeueInboxBatch", ...target, deliveredTurnId: turnId },
+    });
+    expect(deferred.events).toEqual([]);
+    await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "InterruptTurn", ...target, turnId, reason: "process_exited" },
+    });
+    expect(h.db.readOrchestratorState().turns[turnId]?.status).toBe("interrupted");
+    expect(Object.values(h.db.readOrchestratorState().inboxItems)[0]).toMatchObject({
+      status: "delivered",
+      deliveredTurnId: turnId,
+    });
+    expect(
+      (
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "StartIntakeTurn", ...target },
+        })
+      ).events,
+    ).toEqual([]);
   });
   it("未配達のみ再開し中断後は再送しない", async () => {
     const h = open();
@@ -2350,6 +2503,194 @@ describe("RepoGroup の直列化と権限", () => {
       });
     return h;
   }
+  function clients(h: ReturnType<typeof open>) {
+    const gateway = new WsGateway({
+      epoch: "group",
+      port: 0,
+      mainDb: h.db,
+      commandQueue: h.queue,
+      dataDir: h.dir,
+      remoteAuthenticator: { authenticate: () => null, isDeviceActive: () => true },
+    });
+    const detach: Array<() => void> = [];
+    const subscribe = async (supervisor: boolean, lastSeq?: number) => {
+      const frames: ServerFrame[] = [];
+      const socket = Object.assign(new EventEmitter(), {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (s: string) => frames.push(JSON.parse(s)),
+        close: vi.fn(),
+      });
+      detach.push(
+        gateway.attachExternalAuthenticatedClient(
+          socket as unknown as WebSocket,
+          supervisor
+            ? { mode: "remote", scope: "supervisor", deviceId: "device", deviceName: "device" }
+            : LOCAL_AUTH_CONTEXT,
+          { deliveryTransport: supervisor ? "direct_remote" : "local" },
+        ),
+      );
+      socket.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({
+            t: "subscribe",
+            projectId: "a",
+            liveThreads: [],
+            ...(lastSeq !== undefined ? { epoch: "group", lastSeq } : {}),
+          }),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(frames.some((f) => f.t === "snapshot" || f.t === "delta")).toBe(true),
+      );
+      return frames;
+    };
+    return {
+      subscribe,
+      close: async () => {
+        for (const d of detach) d();
+        await gateway.close();
+      },
+    };
+  }
+
+  it("supervisor のサイドバー再配信から非表示グループの参照を除く", async () => {
+    const h = await setup();
+    const ws = clients(h);
+    try {
+      const full = await ws.subscribe(false);
+      const limited = await ws.subscribe(true);
+      await h.send({
+        type: "ManageLibraryItem",
+        projectId: "@global",
+        target: { kind: "repo_group", repoGroupId: "g" },
+        action: { kind: "archive" },
+        expectedVersion: 0,
+      });
+      expect(
+        limited.some(
+          (f) =>
+            f.t === "threadSummaries" && f.repoGroups && Object.keys(f.repoGroups).length === 0,
+        ),
+      ).toBe(true);
+      full.length = limited.length = 0;
+      await h.send({
+        type: "AttachRepository",
+        projectId: "a",
+        repoId: "added",
+        rootPath: "/added",
+        defaultBaseBranch: "main",
+      });
+      const projects = (frames: ServerFrame[]) =>
+        frames.flatMap((f) => (f.t === "threadSummaries" ? (f.projects ?? []) : []));
+      expect(projects(full).some((p) => p.repoGroupId === "g")).toBe(true);
+      expect(projects(limited).length).toBeGreaterThan(0);
+      expect(projects(limited).every((p) => !p.repoGroupId)).toBe(true);
+      expect(JSON.stringify(limited)).not.toContain('"repoGroupId":"g"');
+    } finally {
+      await ws.close();
+    }
+  });
+
+  it("購読差分は変化したカードに絞り、別の会話への応答で再送せず再接続でも追従する", async () => {
+    const h = await setup();
+    const ws = clients(h);
+    try {
+      await h.send({
+        ...intake,
+        dispatchId: "other",
+        targets: [{ projectId: "b", text: "他の案件" }],
+      });
+      const frames = await ws.subscribe(false);
+      const snap = frames.find((f) => f.t === "snapshot");
+      if (!snap) throw new Error("スナップショットなし");
+      const ops = (frames: ServerFrame[]) =>
+        frames
+          .flatMap((f) => (f.t === "delta" ? f.ops : []))
+          .filter((o) => o.op === "repoGroups.changed");
+      await h.send(intake);
+      expect(ops(frames)).toHaveLength(1);
+      expect(ops(frames)[0]?.repoGroups).toBeUndefined();
+      expect(Object.values(ops(frames)[0]?.projectIntakes ?? {}).map((c) => c.dispatchId)).toEqual([
+        "dispatch",
+      ]);
+      const replay = await ws.subscribe(false, snap.seq);
+      expect(replay.some((f) => f.t === "snapshot")).toBe(false);
+      expect(ops(replay)).toEqual(ops(frames));
+      const limited = await ws.subscribe(true, snap.seq);
+      expect(limited.some((f) => f.t === "snapshot")).toBe(false);
+      expect(JSON.stringify(limited)).not.toContain('"projectIntakes"');
+      frames.length = 0;
+      const projectId = "a",
+        threadId = "a-main";
+      const reply = async (turnId: string) => {
+        const ids = { projectId, threadId, turnId };
+        const messageId = `answer-${turnId}`;
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "StartTurnStreaming", ...ids },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "StartMessage", ...ids, messageId, role: "assistant" },
+        });
+        await h.queue.enqueue({
+          source: "runtime",
+          command: { type: "CompleteMessage", ...ids, messageId, text: "応答" },
+        });
+        await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...ids } });
+      };
+      await h.send({
+        type: "SendPrompt",
+        projectId,
+        threadId,
+        turnId: "regular",
+        userMessageId: "message",
+        text: "通常の発話",
+      });
+      await reply("regular");
+      expect(ops(frames)).toEqual([]);
+      expect(frames.some((f) => f.t === "threadSummaries" && f.projectIntakes)).toBe(false);
+      await h.queue.enqueue({
+        source: "runtime",
+        command: { type: "StartIntakeTurn", projectId, threadId },
+      });
+      const turn = h.queue.getActiveTurnForThread(threadId);
+      if (!turn) throw new Error("配達なし");
+      await reply(turn.id);
+      const cards = ops(frames).flatMap((op) => Object.values(op.projectIntakes ?? {}));
+      expect(cards.map((c) => [c.projectId, c.status, c.excerpt])).toEqual([
+        ["a", "running", undefined],
+        ["a", "running", "応答"],
+        ["a", "completed", "応答"],
+      ]);
+      frames.length = 0;
+      limited.length = 0;
+      await h.send({ ...group, repoGroupId: "otherGroup", name: "別グループ" });
+      expect(limited.some((f) => f.t === "threadSummaries" && f.repoGroups)).toBe(false);
+      expect(frames.some((f) => f.t === "snapshot")).toBe(false);
+      expect(
+        frames.flatMap((f) => (f.t === "threadSummaries" ? Object.keys(f.repoGroups ?? {}) : [])),
+      ).toEqual(["otherGroup"]);
+      await h.send({
+        type: "ManageLibraryItem",
+        projectId: "@global",
+        target: { kind: "repo_group", repoGroupId: "g" },
+        action: { kind: "rename", name: "変更後" },
+        expectedVersion: 0,
+      });
+      expect(
+        limited.flatMap((f) => (f.t === "threadSummaries" && f.repoGroups ? [f.repoGroups] : [])),
+      ).toEqual([{ g: { id: "g", name: "変更後" } }]);
+    } finally {
+      await ws.close();
+    }
+  });
   it("supervisor には使用中の最小メタデータだけを返す", async () => {
     const h = await setup();
     for (const type of [
@@ -2446,106 +2787,224 @@ describe("RepoGroup の直列化と権限", () => {
     await h.send({ type: "CloseProject", projectId: "b" });
     expect(h.queue.getState().projects.a?.library?.status ?? "active").toBe("active");
   });
-  it("兄弟 Project の Worker は予約枠を共有し、同一ファイルの変更だけを双方の Decision にする", async () => {
+  it("クローズで未統合ブランチを保護し、Task と双方の競合も片付ける", async () => {
     const h = await setup();
-    const q = h.queue;
-    q.setCheckpointReader(async (_root, _base, ref) =>
-      ref === "ref-a" ? ["./src/file.ts", "unique.ts"] : ["src/file.ts"],
-    );
-    for (const projectId of ["a", "b"]) {
-      const threadId = `${projectId}-worker`;
-      const repoId = Object.values(q.getState().repositories).find(
-        (r) => r.projectId === projectId,
-      )?.id;
-      if (!repoId) throw new Error("接続先なし");
-      await h.send({
-        type: "CreateThread",
+    const repoId = Object.values(h.queue.getState().repositories).find(
+      (r) => r.projectId === "a",
+    )?.id;
+    if (!repoId) throw new Error("接続先なし");
+    const projectId = "a",
+      threadId = "worker";
+    await h.send({
+      type: "CreateThread",
+      projectId,
+      threadId,
+      role: "worker",
+      title: "作業",
+      repoId,
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "RecordWorktreeCreated",
         projectId,
-        threadId,
-        title: threadId,
-        role: "worker",
-        repoId,
-      });
-      await q.enqueue({
+        worktree: {
+          repoId,
+          threadId,
+          worktreePath: "/tmp/worker",
+          branchName: "feature",
+          baseBranch: "main",
+          baseCommit: "base",
+        },
+      },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "UpsertTask",
+        projectId,
+        task: {
+          id: "linked",
+          projectId,
+          title: "作業",
+          assignedThreadId: threadId,
+          arenaGroupId: null,
+          status: "review",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+    for (const [id, peer] of [
+      ["worker", "a-main"],
+      ["a-main", "worker"],
+    ] as const)
+      await h.queue.enqueue({
         source: "runtime",
         command: {
-          type: "RecordWorktreeCreated",
+          type: "UpdateConflicts",
+          threadId: id,
           projectId,
-          worktree: {
-            threadId,
-            repoId,
-            worktreePath: `/tmp/${threadId}`,
-            branchName: threadId,
-            baseBranch: "main",
-            baseCommit: "base",
-          },
+          conflicts: [{ threadId: id, conflictingThreadId: peer, conflictingFiles: ["a.ts"] }],
         },
       });
+    const closed = await h.send({ type: "CloseProject", projectId });
+    expect(closed.outboxEffects).toMatchObject([
+      { effectType: "REMOVE_WORKTREE", payload: { threadId, repoId, preserveBranch: true } },
+    ]);
+    for (const s of [closed.state, h.db.readOrchestratorState()]) {
+      expect(s.tasks.linked?.status).toBe("cancelled");
+      expect(s.threads.worker?.status).toBe("archived");
+      for (const id of ["worker", "a-main"]) expect(s.conflicts[id] ?? []).toEqual([]);
     }
-    const prompt = (id: string) =>
-      ({
-        type: "SendPrompt",
-        projectId: id,
-        threadId: `${id}-worker`,
-        turnId: `turn-${id}`,
-        userMessageId: `msg-${id}`,
-        text: "変更",
-      }) as const;
-    await h.send(prompt("a"));
-    await expect(h.send(prompt("b"))).rejects.toMatchObject({ code: "THREAD_BUSY" });
-    for (const id of ["a", "b"]) {
-      const { projectId, threadId, turnId } = prompt(id);
-      if (id === "b") await h.send(prompt(id));
-      const ids = { projectId, threadId, turnId };
-      await q.enqueue({
-        source: "runtime",
-        command: { type: "DispatchTurn", ...ids, engineSessionId: null },
-      });
-      await q.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
-      await q.enqueue({
-        source: "runtime",
-        command: { type: "CompleteTurn", ...ids, endCheckpointRef: `ref-${id}` },
-      });
-    }
-    const state = h.db.readOrchestratorState();
-    const decisions = Object.values(state.decisions).filter(
-      (d) => d.reason === "group_checkpoint_conflict",
-    );
-    expect(decisions.map((d) => d.projectId).sort()).toEqual(["a", "b"]);
-    expect(decisions[0]?.evidence?.summary).toContain("src/file.ts");
-    expect(decisions[0]?.evidence?.summary).not.toContain("unique.ts");
-    expect(Object.keys(state.checkpointPaths)).toHaveLength(2);
-    const d = decisions.find((item) => item.projectId === "a");
-    const repoId = state.worktrees["a-worker"]?.repoId;
-    if (!d || !repoId) throw new Error("競合の証拠がありません");
-    await h.send({
-      type: "UpdateRepositoryVerificationSpec",
-      projectId: "a",
-      repoId,
-      commands: [{ id: "tests", label: "tests", executable: "pnpm", args: ["test"] }],
-      surfaceGlobs: ["**"],
-      testGlobs: ["*.test.ts"],
-    });
-    const reviewed = await h.send({
-      type: "ResolveDecision",
-      projectId: "a",
-      decisionId: d.id,
-      optionId: "reviewed",
-    });
-    expect(
-      reviewed.events.some(
-        (e) => e.eventType === "VerificationQueued" && e.payload.run.threadId === "a-worker",
-      ),
-    ).toBe(true);
-    expect(
-      Object.values(reviewed.state.decisions).some(
-        (item) =>
-          item.projectId === "b" &&
-          item.reason === "group_checkpoint_conflict" &&
-          item.status === "pending",
-      ),
-    ).toBe(true);
+    expect(closed.events.filter((e) => e.eventType === "ConflictsUpdated")).toHaveLength(2);
   });
+  it.each(["通常", "先発で読取失敗", "後発で読取失敗"])(
+    "兄弟のチェックポイントを照合し、読めない場合も双方の採用を止める（%s）",
+    async (mode) => {
+      const h = await setup();
+      const q = h.queue;
+      q.setCheckpointReader((_root, _base, ref) => {
+        if (mode === "先発で読取失敗" && ref === "ref-a") throw new Error("rev-parse failed");
+        if (mode === "後発で読取失敗" && ref === "ref-b")
+          return Promise.reject(new Error("diff failed"));
+        return Promise.resolve(ref === "ref-a" ? ["./src/file.ts", "unique.ts"] : ["src/file.ts"]);
+      });
+      for (const projectId of ["a", "b"]) {
+        const threadId = `${projectId}-worker`;
+        const repoId = Object.values(q.getState().repositories).find(
+          (r) => r.projectId === projectId,
+        )?.id;
+        if (!repoId) throw new Error("接続先なし");
+        await h.send({
+          type: "CreateThread",
+          projectId,
+          threadId,
+          title: threadId,
+          role: "worker",
+          repoId,
+        });
+        await q.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordWorktreeCreated",
+            projectId,
+            worktree: {
+              threadId,
+              repoId,
+              worktreePath: `/tmp/${threadId}`,
+              branchName: threadId,
+              baseBranch: "main",
+              baseCommit: "base",
+            },
+          },
+        });
+      }
+      const prompt = (id: string) =>
+        ({
+          type: "SendPrompt",
+          projectId: id,
+          threadId: `${id}-worker`,
+          turnId: `turn-${id}`,
+          userMessageId: `msg-${id}`,
+          text: "変更",
+        }) as const;
+      await h.send(prompt("a"));
+      await expect(h.send(prompt("b"))).rejects.toMatchObject({ code: "THREAD_BUSY" });
+      for (const id of ["a", "b"]) {
+        const { projectId, threadId, turnId } = prompt(id);
+        if (id === "b") await h.send(prompt(id));
+        const ids = { projectId, threadId, turnId };
+        await q.enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+        });
+        await q.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
+        await q.enqueue({
+          source: "runtime",
+          command: { type: "CompleteTurn", ...ids, endCheckpointRef: `ref-${id}` },
+        });
+      }
+      const state = h.db.readOrchestratorState();
+      const decisions = Object.values(state.decisions).filter(
+        (d) => d.reason === "group_checkpoint_conflict",
+      );
+      expect(decisions.map((d) => d.projectId).sort()).toEqual(["a", "b"]);
+      expect(state.turns["turn-b"]?.status).toBe("completed");
+      if (mode === "通常") expect(decisions[0]?.evidence?.summary).toContain("src/file.ts");
+      else {
+        const failed = mode === "先発で読取失敗" ? "a-worker" : "b-worker";
+        expect(state.checkpointPaths[failed]).toMatchObject({ unreadable: true });
+        expect(decisions[0]?.evidence?.summary).toContain("unreadable");
+        for (const id of ["a", "b"]) {
+          await expect(
+            q.enqueue({
+              source: "runtime",
+              command: {
+                type: "AdoptArenaWinner",
+                projectId: id,
+                arenaGroupId: "arena",
+                winnerThreadId: `${id}-worker`,
+                strategy: "merge",
+              },
+            }),
+          ).rejects.toMatchObject({ details: { reason: "GROUP_CONFLICT_PENDING" } });
+        }
+      }
+      expect(decisions[0]?.evidence?.summary).not.toContain("unique.ts");
+      expect(Object.keys(state.checkpointPaths)).toHaveLength(2);
+      await h.send({ ...prompt("b"), turnId: "new-b", userMessageId: "msg-new-b" });
+      const newer = { projectId: "b", threadId: "b-worker", turnId: "new-b" };
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "DispatchTurn", ...newer, engineSessionId: null },
+      });
+      await q.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...newer } });
+      await q.enqueue({
+        source: "runtime",
+        command: { type: "CompleteTurn", ...newer, endCheckpointRef: "new-ref" },
+      });
+      const refreshed = h.db.readOrchestratorState();
+      expect(decisions.map((d) => refreshed.decisions[d.id]?.status)).toEqual([
+        "superseded",
+        "superseded",
+      ]);
+      const pending = Object.values(refreshed.decisions).filter(
+        (d) => d.status === "pending" && d.reason === "group_checkpoint_conflict",
+      );
+      expect(pending).toHaveLength(2);
+      const d = pending.find((item) => item.projectId === "a");
+      const repoId = state.worktrees["a-worker"]?.repoId;
+      if (!d || !repoId) throw new Error("競合の証拠がありません");
+      await h.send({
+        type: "UpdateRepositoryVerificationSpec",
+        projectId: "a",
+        repoId,
+        commands: [{ id: "tests", label: "tests", executable: "pnpm", args: ["test"] }],
+        surfaceGlobs: ["**"],
+        testGlobs: ["*.test.ts"],
+      });
+      const reviewed = await h.send({
+        type: "ResolveDecision",
+        projectId: "a",
+        decisionId: d.id,
+        optionId: "reviewed",
+      });
+      expect(
+        reviewed.events.some(
+          (e) => e.eventType === "VerificationQueued" && e.payload.run.threadId === "a-worker",
+        ),
+      ).toBe(true);
+      expect(
+        Object.values(reviewed.state.decisions).some(
+          (item) =>
+            item.projectId === "b" &&
+            item.reason === "group_checkpoint_conflict" &&
+            item.status === "pending",
+        ),
+      ).toBe(true);
+    },
+  );
 });
 
 describe("RepoGroup の並行受理", () => {

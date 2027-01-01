@@ -70,6 +70,9 @@ import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export interface GroupProjection {
+  /** 差分では指定したカードだけを更新し、指定したグループの台帳を入れ替える。 */
+  readonly groupPatch?: true;
+  readonly removedIntakeIds?: readonly string[];
   readonly repoGroups?: Readonly<
     Record<
       string,

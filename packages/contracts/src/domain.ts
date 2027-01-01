@@ -1166,6 +1166,7 @@ export interface RepoGroupContextEntry extends Omit<SharedContextEntry, "docName
   readonly docName: RepoGroupContextDoc["docName"];
   readonly sourceProjectId: string | null;
 }
+export const MAX_GLOBAL_INTAKE_TARGETS = 8;
 export const MAX_PROJECT_INTAKE_TEXT_LENGTH = 32768;
 export type ProjectIntakeOriginKind = "human_direct" | "group_coordinator";
 export interface ProjectIntake {

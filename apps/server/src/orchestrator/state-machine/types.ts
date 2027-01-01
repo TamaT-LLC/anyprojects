@@ -52,6 +52,7 @@ export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
   readonly checkpointPaths?: readonly string[];
+  readonly checkpointDiffUnreadable?: boolean;
   readonly intakeBodies?: ReadonlyMap<string, string>;
   /** 計画ノードの経路選択に使う、呼び出し側が取得済みの時点情報。 */
   readonly routingAvailability?: RoutingAvailability | undefined;
@@ -99,7 +100,9 @@ export interface SubscriptionDedupeState {
 }
 
 export interface OrchestratorState {
-  readonly checkpointPaths: Readonly<Record<string, { ref: string; paths: readonly string[] }>>;
+  readonly checkpointPaths: Readonly<
+    Record<string, { ref: string; paths: readonly string[]; unreadable?: boolean }>
+  >;
   readonly repoGroups: Readonly<Record<string, import("@anyprojects/contracts").RepoGroup>>;
   readonly repoGroupRepositories: Readonly<
     Record<string, import("@anyprojects/contracts").RepoGroupRepository>

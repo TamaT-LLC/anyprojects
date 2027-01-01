@@ -81,6 +81,7 @@ export interface ExecutedCommandResult {
   readonly events: readonly DomainEvent[];
   readonly outboxEffects: readonly OutboxEffect[];
   readonly ops: readonly ProjectionOp[];
+  readonly previousState?: OrchestratorState;
   readonly previousThreads?: OrchestratorState["threads"];
   readonly state: OrchestratorState;
 }
@@ -2352,16 +2353,24 @@ export class CommandQueue {
     ) {
       const wt = this.state.worktrees[cmd.threadId];
       const repo = wt && this.state.repositories[wt.repoId];
-      if (wt && repo && this.state.threads[cmd.threadId]?.role === "worker")
-        return this.checkpointReader(repo.rootPath, wt.baseCommit, cmd.endCheckpointRef).then(
-          (paths) => this.enqueuePrepared(input, paths),
-        );
+      if (wt && repo && this.state.threads[cmd.threadId]?.role === "worker") {
+        const read = this.checkpointReader;
+        const ref = cmd.endCheckpointRef;
+        // 同期例外と Promise の失敗を同じく扱う。確定処理自体の失敗は再試行しない。
+        return Promise.resolve()
+          .then(() => read(repo.rootPath, wt.baseCommit, ref))
+          .then(
+            (paths) => this.enqueuePrepared(input, { checkpointPaths: paths }),
+            () =>
+              this.enqueuePrepared(input, { checkpointPaths: [], checkpointDiffUnreadable: true }),
+          );
+      }
     }
     return this.enqueuePrepared(input);
   }
   private enqueuePrepared(
     input: EnqueueCommandInput,
-    checkpointPaths?: readonly string[],
+    checkpoint?: { checkpointPaths: readonly string[]; checkpointDiffUnreadable?: boolean },
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {
@@ -2438,7 +2447,7 @@ export class CommandQueue {
           moveEvents = moved.events;
         }
         const decision = decide(base, this.validatePrompt(decisionCommand), {
-          ...(checkpointPaths ? { checkpointPaths } : {}),
+          ...checkpoint,
           ...(decisionCommand.type === "StartIntakeTurn"
             ? {
                 intakeBodies: readIntakeBodies(
@@ -2476,7 +2485,7 @@ export class CommandQueue {
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 
-      const previousThreads = this.state.threads;
+      const previousState = this.state;
       if (!commitRes.duplicate) {
         const prevState = this.state;
         this.state = decision.nextState;
@@ -2493,7 +2502,8 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
-        previousThreads,
+        previousState,
+        previousThreads: previousState.threads,
         state: this.state,
       };
 
@@ -2689,7 +2699,7 @@ export class CommandQueue {
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 
-      const previousThreads = this.state.threads;
+      const previousState = this.state;
       if (!commitRes.duplicate) {
         const prevState = this.state;
         this.state = decision.nextState;
@@ -2706,7 +2716,8 @@ export class CommandQueue {
         events: commitRes.duplicate ? [] : decision.events,
         outboxEffects: commitRes.duplicate ? [] : decision.outboxEffects,
         ops: commitRes.ops,
-        previousThreads,
+        previousState,
+        previousThreads: previousState.threads,
         state: this.state,
       };
 

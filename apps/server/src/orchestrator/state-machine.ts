@@ -614,14 +614,16 @@ function decideCommand(
       if (command.itemIds.some((id) => state.inboxItems[id]?.kind === "user_message"))
         throw new OrchestratorError("INVALID_STATE", "Intake requires a dedicated turn");
       return decideDeliverInboxBatch(state, command, ctx);
-    case "RequeueInboxBatch":
-      if (
-        Object.values(state.projectIntakeReceipts).some(
-          (i) => i.deliveredTurnId === command.deliveredTurnId,
-        )
-      )
-        throw new OrchestratorError("INVALID_STATE", "Delivered intake cannot be requeued");
-      return decideRequeueInboxBatch(state, command, ctx);
+    case "RequeueInboxBatch": {
+      // MCP 準備前の中断でも user_message は配達済み。通常の通知だけを戻す。
+      const delivered = getStateIndex(state).deliveredInboxByTurn.get(command.deliveredTurnId);
+      const itemIds = (command.itemIds ?? Array.from(delivered ?? [])).filter(
+        (id) => delivered?.has(id) && state.inboxItems[id]?.kind !== "user_message",
+      );
+      if (!itemIds.length && state.threads[command.threadId]?.projectId === command.projectId)
+        return finalizeDecision(state, [], []);
+      return decideRequeueInboxBatch(state, { ...command, itemIds }, ctx);
+    }
     case "RecordCoordinatorViolation":
       return decideRecordCoordinatorViolation(state, command, ctx);
     case "BtwRequested":
