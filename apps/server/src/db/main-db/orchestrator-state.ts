@@ -7,7 +7,7 @@ import type {
   RepoGroupRepository,
 } from "@anyprojects/contracts";
 import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
-
+import { activeWorkerCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
 import type {
   OrchestratorState,
   PendingFailoverHandover,
@@ -573,24 +573,9 @@ export function readOrchestratorStateImpl(
     }
   }
 
-  // 過去のターンからも分岐できる。作成元の最新参照やアーカイブ状態に依存しない。
-  const checkpointPathsByRef: Record<string, OrchestratorState["checkpointPathsByRef"][string]> =
-    {};
-  const checkpoints = db.prepareRead(
-    `SELECT payload_json FROM event_log
-     WHERE event_type = 'TurnCompleted' AND json_type(payload_json, '$.checkpointPaths') = 'array'
-     ORDER BY seq`,
-  );
-  for (const row of checkpoints.iterate() as Iterable<{ payload_json: string }>) {
-    const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
-      row.payload_json,
-    );
-    if (p.endCheckpointRef && p.checkpointPaths)
-      checkpointPathsByRef[p.endCheckpointRef] = {
-        paths: p.checkpointPaths,
-        ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
-      };
-  }
+  // 分岐元がアーカイブ済みでも、今使われている参照の差分を復元する。
+  const refs = activeWorkerCheckpointRefs({ projects, threads });
+  const checkpointPathsByRef = readCheckpointPaths(db, refs);
   return {
     projects,
     ...readGroupState(db),
@@ -638,6 +623,41 @@ export function readOrchestratorStateImpl(
     mediaArtifacts,
   };
 }
+
+export function readCheckpointPaths(db: DbReader, refs: ReadonlySet<string>) {
+  const paths: Record<string, OrchestratorState["checkpointPathsByRef"][string]> = {};
+  if (!refs.size) return paths;
+  const checkpoints = db.prepareRead(
+    `SELECT e.payload_json FROM event_log e JOIN turns t ON t.id=e.aggregate_id
+     WHERE e.event_type = 'TurnCompleted' AND t.end_checkpoint_ref IN (SELECT value FROM json_each(?))
+     ORDER BY e.seq`,
+  );
+  for (const row of checkpoints.iterate(JSON.stringify([...refs])) as Iterable<{
+    payload_json: string;
+  }>) {
+    const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
+      row.payload_json,
+    );
+    if (p.endCheckpointRef && refs.has(p.endCheckpointRef) && p.checkpointPaths)
+      paths[p.endCheckpointRef] = {
+        paths: p.checkpointPaths,
+        ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
+      };
+  }
+  return paths;
+}
+
+// /btw の parentThreadId は常に Coordinator。初回以降も分岐の有無は作成時の参照で判定する。
+export function btwStartedFromCheckpoint(db: import("better-sqlite3").Database, thread: Thread) {
+  const row = db
+    .prepare(
+      `SELECT json_extract(payload_json,'$.thread.latestCheckpointRef') AS ref FROM event_log
+     WHERE project_id=? AND event_type='ThreadCreated' AND aggregate_id=? LIMIT 1`,
+    )
+    .get(thread.projectId, thread.id) as { ref: string | null } | undefined;
+  return !row || !!row.ref?.startsWith("refs/anyprojects/checkpoints/");
+}
+
 export function readGroupState(db: DbReader) {
   const repoGroups: Record<string, RepoGroup> = {};
   for (const row of db.prepareRead("SELECT * FROM repo_groups").all() as (RawProjectRow & {

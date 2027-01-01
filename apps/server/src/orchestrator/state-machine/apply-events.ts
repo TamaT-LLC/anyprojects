@@ -102,6 +102,7 @@ import {
   applyWorktreeRemoved,
 } from "./apply-events-work.js";
 import { EventDraft } from "./event-draft.js";
+import { activeWorkerCheckpointRef, activeWorkerCheckpointRefs } from "./state-index.js";
 import type { DecisionResult, OrchestratorState } from "./types.js";
 
 /**
@@ -116,6 +117,8 @@ export function applyEventsToState(
     return state;
   }
   const draft = new EventDraft(state);
+  let pruneCheckpoints = false;
+  let paths: Record<string, OrchestratorState["checkpointPathsByRef"][string]> | undefined;
   for (const event of events) {
     switch (event.eventType) {
       case "RepoGroupCreated":
@@ -179,6 +182,7 @@ export function applyEventsToState(
         break;
       }
       case "ProjectClosed":
+        pruneCheckpoints = true;
         draft.mutProjects()[event.projectId] = event.payload.project;
         break;
       case "ProjectCreated":
@@ -191,6 +195,7 @@ export function applyEventsToState(
         applyRepositoryChange(draft, event);
         break;
       case "LibraryItemChanged":
+        pruneCheckpoints ||= event.payload.library.status !== "active";
         applyLibraryItemChanged(draft, event);
         break;
       case "ChatLeft":
@@ -226,6 +231,7 @@ export function applyEventsToState(
         applyThreadEngineSwitched(draft, event);
         break;
       case "ThreadStatusChanged":
+        pruneCheckpoints ||= event.payload.status === "archived";
         applyThreadStatusChanged(draft, event);
         break;
       case "TurnRequested": {
@@ -246,20 +252,29 @@ export function applyEventsToState(
         applyTurnAttention(draft, event);
         break;
       case "TurnCompleted":
+      case "TurnFailed": {
+        const { threadId, endCheckpointRef } = event.payload;
+        const previous = draft.threads[threadId]?.latestCheckpointRef;
+        if (endCheckpointRef && previous && (paths ?? state.checkpointPathsByRef)[previous])
+          pruneCheckpoints = true;
+        if (event.eventType === "TurnFailed") {
+          applyTurnFailed(draft, event);
+          break;
+        }
         applyTurnCompleted(draft, event);
-        if (event.payload.checkpointPaths && event.payload.endCheckpointRef)
-          draft.checkpointPathsByRef = {
-            ...draft.checkpointPathsByRef,
-            [event.payload.endCheckpointRef]: {
-              paths: event.payload.checkpointPaths,
-              ...(event.payload.checkpointDiffUnreadable ? { unreadable: true } : {}),
-            },
+        if (
+          event.payload.checkpointPaths &&
+          endCheckpointRef &&
+          activeWorkerCheckpointRef(draft, draft.threads[threadId]) === endCheckpointRef
+        ) {
+          paths ??= { ...state.checkpointPathsByRef };
+          paths[endCheckpointRef] = {
+            paths: event.payload.checkpointPaths,
+            ...(event.payload.checkpointDiffUnreadable ? { unreadable: true } : {}),
           };
-
+        }
         break;
-      case "TurnFailed":
-        applyTurnFailed(draft, event);
-        break;
+      }
       case "TurnInterrupted":
         applyTurnInterrupted(draft, event);
         break;
@@ -446,6 +461,7 @@ export function applyEventsToState(
         applyRepositoryBaseAdvanced(draft, event);
         break;
       case "ManualCheckpointCaptured":
+        pruneCheckpoints = true;
         applyManualCheckpointCaptured(draft, event);
         break;
       case "VerificationQueued":
@@ -509,6 +525,18 @@ export function applyEventsToState(
       }
     }
   }
+  // バッチ完了時に全利用者を確認し、親と複数の子が共有する参照を途中で捨てない。
+  if (pruneCheckpoints) {
+    let active: Set<string> | undefined;
+    for (const ref in paths ?? state.checkpointPathsByRef) {
+      active ??= activeWorkerCheckpointRefs(draft);
+      if (!active.has(ref)) {
+        paths ??= { ...state.checkpointPathsByRef };
+        delete paths[ref];
+      }
+    }
+  }
+  if (paths) draft.checkpointPathsByRef = paths;
   return draft.finish();
 }
 

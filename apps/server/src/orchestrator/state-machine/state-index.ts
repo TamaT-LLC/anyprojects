@@ -1,5 +1,42 @@
+import { isHidden, type Thread } from "@anyprojects/contracts";
 import { isTurnActive } from "../turn-status.js";
 import type { OrchestratorState } from "./types.js";
+
+const checkpointPrefix = "refs/anyprojects/checkpoints/";
+type CheckpointState = Pick<OrchestratorState, "threads" | "projects">;
+
+// 分岐元がアーカイブされても、その参照を使う子の差分は有効。
+// 読取専用と確認できた所有者だけを除外し、不明な所有者の参照は照合に残す。
+export function writableCheckpointRef(state: CheckpointState, ref: string | null | undefined) {
+  if (!ref?.startsWith(checkpointPrefix)) return;
+  const end = ref.indexOf("/", checkpointPrefix.length);
+  const ownerId = end < 0 ? "" : ref.slice(checkpointPrefix.length, end);
+  const owner = Object.hasOwn(state.threads, ownerId) ? state.threads[ownerId] : undefined;
+  if (owner && (owner.role !== "worker" || owner.readOnly)) return;
+  return ref;
+}
+
+export function activeWorkerCheckpointRef(state: CheckpointState, thread: Thread | undefined) {
+  if (
+    thread?.role !== "worker" ||
+    thread.readOnly ||
+    thread.status === "archived" ||
+    isHidden(thread)
+  )
+    return;
+  return writableCheckpointRef(state, thread.latestCheckpointRef);
+}
+
+export function activeWorkerCheckpointRefs(state: CheckpointState) {
+  const refs = new Set<string>();
+  for (const id in state.threads) {
+    const thread = state.threads[id];
+    if (!thread || isHidden(state.projects[thread.projectId])) continue;
+    const ref = activeWorkerCheckpointRef(state, thread);
+    if (ref) refs.add(ref);
+  }
+  return refs;
+}
 
 export interface OrchestratorStateIndex {
   readonly activeTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;

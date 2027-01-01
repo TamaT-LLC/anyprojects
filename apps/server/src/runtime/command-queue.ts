@@ -28,7 +28,11 @@ import { monotonicFactory } from "ulid";
 import { AttachmentStore } from "../attachments.js";
 import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
-import { readIntakeBodies } from "../db/main-db/orchestrator-state.js";
+import {
+  btwStartedFromCheckpoint,
+  readCheckpointPaths,
+  readIntakeBodies,
+} from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
 import { CHECKPOINT_REF_PREFIX } from "../git/checkpoint.js";
 import { HEX_COMMIT_SHA_RE } from "../git/worktree/refs-and-paths.js";
@@ -38,6 +42,10 @@ import {
   assertGroupAdoption,
   checkRepeatedDispatch,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
+import {
+  activeWorkerCheckpointRef,
+  writableCheckpointRef,
+} from "../orchestrator/state-machine/state-index.js";
 import {
   type DecisionContext,
   decide,
@@ -2400,17 +2408,22 @@ export class CommandQueue {
         const read = this.checkpointReader;
         const ref = cmd.endCheckpointRef;
         const resolve = this.resolveCommit;
-        const baseTarget = wt.baseRemoteRef || wt.baseBranch || wt.baseCommit;
+        const baseTarget = wt.baseRemoteRef || wt.baseBranch;
         // 同期例外と Promise の失敗を同じく扱う。確定処理自体の失敗は再試行しない。
         return Promise.resolve()
           .then(async () => {
-            // 移動するブランチ名でキャッシュしない。基準が未解決のときだけ作成時の SHA に戻す。
+            // 分岐時の baseCommit は親の変更を含むため、基準ブランチの代替にできない。
             const base =
-              resolve && baseTarget !== wt.baseCommit
-                ? await resolve(repo.rootPath, baseTarget)
-                : baseTarget;
+              resolve && baseTarget ? await resolve(repo.rootPath, baseTarget) : baseTarget;
+            if (
+              !base &&
+              (thread.origin === "fork" ||
+                thread.origin === "arena" ||
+                (thread.origin === "btw" && btwStartedFromCheckpoint(this.mainDb.reader, thread)))
+            )
+              throw new Error("Cannot resolve base branch for inherited checkpoint");
             // getChangedFilesCached の git diff A...B は共通祖先から B への正味の差分を返す。
-            return read(repo.rootPath, base ?? wt.baseCommit, ref);
+            return read(repo.rootPath, base || wt.baseCommit, ref);
           })
           .then(
             (paths) => this.enqueuePrepared(input, { checkpointPaths: paths }),
@@ -2421,6 +2434,43 @@ export class CommandQueue {
     }
     return this.enqueuePrepared(input);
   }
+
+  // 過去のターンからの分岐や Project の復元では、解放済みの差分が再び必要になる。
+  private withCheckpointHistory(state: OrchestratorState, cmd: Command, arenaRef?: string) {
+    if (!state.projects[cmd.projectId]?.repoGroupId) return state;
+    let refs: Set<string>;
+    if (
+      cmd.type === "ManageLibraryItem" &&
+      cmd.target.kind === "project" &&
+      cmd.action.kind === "restore"
+    ) {
+      refs = new Set();
+      for (const id of getOrchestratorStateIndex(state).threadIdsByProject.get(cmd.projectId) ??
+        []) {
+        const ref = activeWorkerCheckpointRef(state, state.threads[id]);
+        if (ref) refs.add(ref);
+      }
+    } else {
+      let ref: string | null | undefined;
+      if (cmd.type === "ForkThread" || (cmd.type === "BtwRequested" && !cmd.readOnly))
+        ref = cmd.fromCommit;
+      else if (cmd.type === "StartArena") {
+        if (cmd.dedupKey && this.findArenaByDedupKey(cmd.projectId, cmd.dedupKey)) return state;
+        ref = arenaRef ?? cmd.baseCommit;
+      }
+      if (!ref || state.checkpointPathsByRef[ref] || !writableCheckpointRef(state, ref))
+        return state;
+      refs = new Set([ref]);
+    }
+    const restored = readCheckpointPaths(
+      { prepareRead: (sql) => this.mainDb.reader.prepare(sql) },
+      refs,
+    );
+    return Object.keys(restored).length
+      ? { ...state, checkpointPathsByRef: { ...state.checkpointPathsByRef, ...restored } }
+      : state;
+  }
+
   private enqueuePrepared(
     input: EnqueueCommandInput,
     checkpoint?: Pick<
@@ -2502,6 +2552,7 @@ export class CommandQueue {
             throw new OrchestratorError("ALREADY_EXISTS", "Move command ID already used");
           moveEvents = moved.events;
         }
+        base = this.withCheckpointHistory(base, decisionCommand, checkpoint?.arenaCheckpointRef);
         const decision = decide(base, this.validatePrompt(decisionCommand), {
           ...checkpoint,
           ...(decisionCommand.type === "StartIntakeTurn"
@@ -2738,7 +2789,8 @@ export class CommandQueue {
           : command;
 
       const execute = () => {
-        const decision = decide(this.state, this.validatePrompt(decisionCommand), {
+        const base = this.withCheckpointHistory(this.state, decisionCommand);
+        const decision = decide(base, this.validatePrompt(decisionCommand), {
           surface: this.surfaceFor(decisionCommand),
           toolDenials: this.toolDenialsFor(decisionCommand),
           routingAvailability: this.routingAvailabilityFor(decisionCommand),

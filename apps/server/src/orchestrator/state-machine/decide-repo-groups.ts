@@ -52,7 +52,11 @@ import {
   findPrimaryCoordinatorThread,
   validateRepository,
 } from "./state-helpers.js";
-import { createEmptyOrchestratorState, getStateIndex } from "./state-index.js";
+import {
+  activeWorkerCheckpointRef,
+  createEmptyOrchestratorState,
+  getStateIndex,
+} from "./state-index.js";
 import { countPendingInboxForThread } from "./subscriptions.js";
 import {
   type DecisionContext as Context,
@@ -1119,8 +1123,6 @@ interface GroupCheckpoint {
   readonly unreadable: boolean;
 }
 
-const checkpointPrefix = "refs/anyprojects/checkpoints/";
-
 // Fork・Compare・/btw の子は初回の変更まで親と同じ参照を持つ。基点 OID は対象外。
 // quota や手動取得で参照だけが進んだ場合は、変更範囲が不明なまま採用させない。
 function groupCheckpoints(state: State, group: string) {
@@ -1130,16 +1132,8 @@ function groupCheckpoints(state: State, group: string) {
     if (project.repoGroupId !== group || isHidden(project)) continue;
     for (const id of index.threadIdsByProject.get(project.id) ?? []) {
       const thread = state.threads[id];
-      const ref = thread?.latestCheckpointRef;
-      if (
-        thread?.role !== "worker" ||
-        thread.readOnly ||
-        thread.status === "archived" ||
-        !ref?.startsWith(checkpointPrefix) ||
-        isHidden(thread) ||
-        isWorkerThreadAdopted(state, project.id, thread)
-      )
-        continue;
+      const ref = activeWorkerCheckpointRef(state, thread);
+      if (!thread || !ref || isWorkerThreadAdopted(state, project.id, thread)) continue;
       const repo = state.repositories[state.worktrees[id]?.repoId ?? thread.repoId ?? ""];
       if (!repo) continue;
       const checkpoint = state.checkpointPathsByRef[ref];
@@ -1210,12 +1204,7 @@ export function checkGroupOverlap(
       archived = true;
     if (event.eventType === "ThreadCreated") {
       const { thread } = event.payload;
-      if (
-        thread.role === "worker" &&
-        !thread.readOnly &&
-        thread.latestCheckpointRef?.startsWith(checkpointPrefix)
-      )
-        changed.add(thread.id);
+      if (activeWorkerCheckpointRef(result.nextState, thread)) changed.add(thread.id);
     } else if (
       event.eventType === "ManualCheckpointCaptured" ||
       ((event.eventType === "TurnCompleted" || event.eventType === "TurnFailed") &&

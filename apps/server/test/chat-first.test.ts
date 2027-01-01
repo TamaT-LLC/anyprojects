@@ -3002,7 +3002,12 @@ describe("RepoGroup の直列化と権限", () => {
       (d) => d.reason === "group_checkpoint_conflict" && d.status === "pending",
     );
   const baseCommit = "a".repeat(40);
-  async function compare(h: Harness, sourceThreadId = "a-main", fromCommit = baseCommit) {
+  async function compare(
+    h: Harness,
+    sourceThreadId = "a-main",
+    fromCommit = baseCommit,
+    workerThreadIds = ["candidate"],
+  ) {
     await h.queue.enqueue({
       source: "runtime",
       command: {
@@ -3016,10 +3021,10 @@ describe("RepoGroup の直列化と権限", () => {
         prompt: "実装",
         baseCommit: fromCommit,
         contextVersion: 1,
-        engines: ["codex"],
-        workerThreadIds: ["candidate"],
-        initialTurnIds: ["candidate-turn"],
-        initialUserMessageIds: ["candidate-msg"],
+        engines: workerThreadIds.map((_, i) => (i === 0 ? "codex" : "claude")),
+        workerThreadIds,
+        initialTurnIds: workerThreadIds.map((id) => `${id}-turn`),
+        initialUserMessageIds: workerThreadIds.map((id) => `${id}-msg`),
       },
     });
   }
@@ -3098,7 +3103,7 @@ describe("RepoGroup の直列化と権限", () => {
     expect(conflicts(h)).toEqual([]);
   });
 
-  it("リモート基準を優先し、参照を解決できない場合だけ作成時の SHA を使う", async () => {
+  it("通常の Worker はリモート基準を優先し、解決できない場合だけ作成時の SHA を使う", async () => {
     const h = await setup();
     await createWorker(h, "a");
     const q = h.queue;
@@ -3131,13 +3136,13 @@ describe("RepoGroup の直列化と権限", () => {
   });
 
   const branches = ["ForkThread", "BtwRequested", "StartArena"] as const;
-  async function branchFromWorker(
+  async function branchFromThread(
     h: Harness,
     type: (typeof branches)[number],
+    sourceThreadId = "a-worker",
     resolvedCommit?: string,
   ) {
     const q = h.queue;
-    const sourceThreadId = "a-worker";
     const parentRef = q.getState().threads[sourceThreadId]?.latestCheckpointRef;
     if (!parentRef) throw new Error("親のチェックポイントなし");
     const childId = type === "StartArena" ? "candidate" : "a-work";
@@ -3172,6 +3177,170 @@ describe("RepoGroup の直列化と権限", () => {
     return { sourceThreadId, childId, parentRef };
   }
 
+  describe.each(["a-main", "read-only"])("変更を行わない参照元 %s", (sourceId) => {
+    it.each(branches)("%s は継承時に競合せず、子自身の最初の変更から照合する", async (type) => {
+      const h = await setup(5);
+      const q = h.queue;
+      const read = vi.fn(async () => ["shared.ts"]);
+      q.setCheckpointReader(read);
+      await createWorker(h, "b");
+      await checkpoint(h, "b", "first");
+      if (sourceId === "read-only") {
+        await q.enqueue({
+          source: "runtime",
+          command: {
+            type: "BtwRequested",
+            projectId: "a",
+            coordinatorThreadId: "a-main",
+            workerThreadId: sourceId,
+            chipId: "review-chip",
+            initialTurnId: "review-turn",
+            initialUserMessageId: "review-msg",
+            text: "調査",
+            readOnly: true,
+            fromCommit: baseCommit,
+          },
+        });
+        expect(q.getState().threads[sourceId]?.readOnly).toBe(true);
+      }
+      await checkpoint(h, "a", "source", sourceId);
+      const { childId, parentRef } = await branchFromThread(h, type, sourceId);
+      expect(parentRef).toBe(`refs/anyprojects/checkpoints/${sourceId}/source`);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(conflicts(h)).toEqual([]);
+      q.reloadStateFromDb();
+      await checkpoint(h, "b", "second");
+      expect(conflicts(h)).toEqual([]);
+      await checkpoint(h, "a", "own", childId);
+      expect(
+        conflicts(h)
+          .map((d) => d.threadId)
+          .sort(),
+      ).toEqual([childId, "b-worker"].sort());
+    });
+  });
+
+  it("解放した過去のターンから再び分岐するときだけ、その差分を再取得する", async () => {
+    const h = await setup(4);
+    const q = h.queue;
+    q.setCheckpointReader(async (_path, _base, ref) =>
+      ref.endsWith("/sibling") ? ["sibling.ts"] : ["parent.ts"],
+    );
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    const ref = "refs/anyprojects/checkpoints/a-worker/past";
+    await checkpoint(h, "a", "past");
+    await checkpoint(h, "a", "current");
+    await checkpoint(h, "b", "sibling");
+    q.reloadStateFromDb();
+    expect(q.getState().checkpointPathsByRef[ref]).toBeUndefined();
+    await h.send({
+      type: "ForkThread",
+      projectId: "a",
+      sourceThreadId: "a-worker",
+      fromTurnId: "turn-past",
+    });
+    expect(conflicts(h)).toEqual([]);
+    expect(q.getState().checkpointPathsByRef[ref]?.paths).toEqual(["parent.ts"]);
+    expect(q.getState().checkpointPathsByRef).toEqual(
+      h.db.readOrchestratorState().checkpointPathsByRef,
+    );
+  });
+
+  it("Project を非表示にすると差分を解放し、復元時に使用中の参照だけを取り戻す", async () => {
+    const h = await setup(4);
+    h.queue.setCheckpointReader(async () => ["shared.ts"]);
+    await createWorker(h, "a");
+    await checkpoint(h, "a", "old");
+    await checkpoint(h, "a", "latest");
+    const target = {
+      type: "ManageLibraryItem",
+      projectId: "a",
+      target: { kind: "project" },
+    } as const;
+    await h.send({ ...target, expectedVersion: 0, action: { kind: "archive" } });
+    expect(h.queue.getState().checkpointPathsByRef).toEqual({});
+    expect(h.queue.reloadStateFromDb().checkpointPathsByRef).toEqual({});
+    await h.send({ ...target, expectedVersion: 1, action: { kind: "restore" } });
+    expect(Object.keys(h.queue.getState().checkpointPathsByRef)).toEqual([
+      "refs/anyprojects/checkpoints/a-worker/latest",
+    ]);
+  });
+
+  it("参照元が不明なチェックポイントでは子と兄弟の採用を保留する", async () => {
+    const h = await setup(4);
+    h.queue.setCheckpointReader(async () => []);
+    await createWorker(h, "b");
+    await checkpoint(h, "b", "sibling");
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "ForkThread",
+        projectId: "a",
+        sourceThreadId: "a-main",
+        newThreadId: "child",
+        fromCommit: "refs/anyprojects/checkpoints/missing/turn",
+      },
+    });
+    await expectAdoptionBlocked(h, "child");
+  });
+
+  it.each(branches)(
+    "%s の基準を解決できなければ親の SHA に戻さず、次のターンも差分不明として扱う",
+    async (type) => {
+      const h = await setup(4);
+      const q = h.queue;
+      q.setCheckpointReader(async () => ["shared.ts"]);
+      for (const id of ["a", "b"]) {
+        await createWorker(h, id);
+        await checkpoint(h, id, id);
+      }
+      const { childId, sourceThreadId } = await branchFromThread(h, type);
+      await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: [sourceThreadId] });
+      const read = vi.fn(async () => ["other.ts"]);
+      q.setCheckpointReader(read, async () => null);
+      for (const name of ["one", "two"]) {
+        await checkpoint(h, "a", name, childId);
+        q.reloadStateFromDb();
+        const ref = `refs/anyprojects/checkpoints/${childId}/${name}`;
+        expect(q.getState().checkpointPathsByRef[ref]).toEqual({ paths: [], unreadable: true });
+        await expectAdoptionBlocked(h, childId);
+      }
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
+
+  it("親のアーカイブ後も Compare の両候補で採用を拒否し、最後の参照が移るまで差分を保持する", async () => {
+    const h = await setup(5);
+    const q = h.queue;
+    q.setCheckpointReader(async (_path, _base, ref) =>
+      ref.endsWith("/parent") || ref.endsWith("/sibling") ? ["shared.ts"] : [],
+    );
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    await checkpoint(h, "a", "parent");
+    const parentRef = "refs/anyprojects/checkpoints/a-worker/parent";
+    const candidates = ["first", "second"];
+    await compare(h, "a-worker", parentRef, candidates);
+    await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: ["a-worker"] });
+    await checkpoint(h, "b", "sibling");
+    q.reloadStateFromDb();
+    expect(
+      conflicts(h)
+        .map((d) => d.threadId)
+        .sort(),
+    ).toEqual(["b-worker", ...candidates]);
+    for (const id of candidates) {
+      await expectAdoptionBlocked(h, id);
+      expect(q.getState().checkpointPathsByRef[parentRef]?.paths).toEqual(["shared.ts"]);
+      await checkpoint(h, "a", id, id);
+      const inUse = id === "first";
+      for (const state of [q.getState(), h.db.readOrchestratorState()]) {
+        expect(Object.hasOwn(state.checkpointPathsByRef, parentRef)).toBe(inUse);
+        expect(Object.keys(state.checkpointPathsByRef)).toHaveLength(3);
+      }
+    }
+    expect(conflicts(h)).toEqual([]);
+  });
+
   it.each(branches)(
     "%s が継承した親の変更が兄弟と重複しない場合、子の初回変更から独立して照合する",
     async (type) => {
@@ -3182,7 +3351,7 @@ describe("RepoGroup の直列化と権限", () => {
       );
       for (const id of ["a", "b"]) await createWorker(h, id);
       await checkpoint(h, "a", "parent");
-      const { sourceThreadId, childId, parentRef } = await branchFromWorker(h, type);
+      const { sourceThreadId, childId, parentRef } = await branchFromThread(h, type);
       expect(q.getState().checkpointPathsByRef[parentRef]?.paths).toEqual(["parent.ts"]);
       await checkpoint(h, "b", "disjoint");
       expect(conflicts(h)).toEqual([]);
@@ -3215,7 +3384,7 @@ describe("RepoGroup の直列化と権限", () => {
         await createWorker(h, id);
         await checkpoint(h, id, id);
       }
-      const { sourceThreadId, childId, parentRef } = await branchFromWorker(h, type);
+      const { sourceThreadId, childId, parentRef } = await branchFromThread(h, type);
       const pending = () =>
         conflicts(h)
           .map((d) => d.threadId)
@@ -3245,7 +3414,7 @@ describe("RepoGroup の直列化と権限", () => {
           throw new Error("diff failed");
         });
       await checkpoint(h, "a", "parent");
-      const { childId, sourceThreadId } = await branchFromWorker(h, "ForkThread");
+      const { childId, sourceThreadId } = await branchFromThread(h, "ForkThread");
       await h.send({ type: "ArchiveWorkers", projectId: "a", threadIds: [sourceThreadId] });
       h.queue.reloadStateFromDb();
       h.queue.setCheckpointReader(async () => []);
@@ -3318,9 +3487,10 @@ describe("RepoGroup の直列化と権限", () => {
       }
       const parent = await capture("a", "a-worker", "parent");
       // 実際の Compare は Git で解決済みの SHA を渡す。Worktree の固定値と元の参照を両方確認する。
-      const { sourceThreadId, childId, parentRef } = await branchFromWorker(
+      const { sourceThreadId, childId, parentRef } = await branchFromThread(
         h,
         type,
+        "a-worker",
         parent.commitSha,
       );
       const child = await checkout(
@@ -3478,6 +3648,10 @@ describe("RepoGroup の直列化と権限", () => {
         await h.send({ type: "CloseProject", projectId: "a" });
       }
       expect(conflicts(h)).toEqual([]);
+      for (const state of [h.queue.getState(), h.db.readOrchestratorState()])
+        expect(
+          state.checkpointPathsByRef["refs/anyprojects/checkpoints/a-worker/a"],
+        ).toBeUndefined();
       for (const d of original)
         expect(h.queue.getState().decisions[d.id]?.status).toBe(
           action === "Project のクローズ" && d.projectId === "a" ? "resolved" : "superseded",
@@ -3568,12 +3742,12 @@ describe("RepoGroup の直列化と権限", () => {
       }
       expect(q.getState().threads[threadId]?.latestCheckpointRef).toBe(ref);
       const previousRef = "refs/anyprojects/checkpoints/a-worker/a";
-      expect(q.getState().checkpointPathsByRef[previousRef]?.paths).toEqual(["shared.ts"]);
+      expect(q.getState().checkpointPathsByRef[previousRef]).toBeUndefined();
       expect(q.getState().checkpointPathsByRef[ref]).toBeUndefined();
       for (const stage of ["captured", "live", "reload"]) {
         if (stage === "reload") {
           q.reloadStateFromDb();
-          expect(q.getState().checkpointPathsByRef[previousRef]?.paths).toEqual(["shared.ts"]);
+          expect(q.getState().checkpointPathsByRef[previousRef]).toBeUndefined();
           expect(q.getState().checkpointPathsByRef[ref]).toBeUndefined();
         }
         if (stage !== "captured") await checkpoint(h, "b", stage);
