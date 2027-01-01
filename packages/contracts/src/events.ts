@@ -74,13 +74,27 @@ export interface DomainEventBase<TType extends string, TPayload> {
   readonly payload: TPayload;
 }
 
+// 配送先と原文上の担当範囲を受理記録に残す。従来の直接配送には allocation がない。
+export type RecordedGroupDispatch = import("./domain.js").RepoGroupDispatchReceipt & {
+  readonly allocation?: {
+    readonly sharedEndOffset: number;
+    readonly spans: readonly {
+      readonly projectId: string;
+      readonly createProject: boolean;
+      readonly startOffset: number;
+      readonly endOffset: number;
+    }[];
+  };
+};
+
 type GroupEvents = {
+  GroupProjectCloseProposed: { repoGroupId: string; projectId: string; originMessageId: string };
   RepoGroupCreated: {
     group: import("./domain.js").RepoGroup;
     repositories: readonly import("./domain.js").RepoGroupRepository[];
   };
   RepoGroupUpdated: GroupEvents["RepoGroupCreated"];
-  RepoGroupDispatchAccepted: { receipt: import("./domain.js").RepoGroupDispatchReceipt };
+  RepoGroupDispatchAccepted: { receipt: RecordedGroupDispatch };
   RepoGroupContextUpdated: {
     doc: import("./domain.js").RepoGroupContextDoc;
     entries: readonly import("./domain.js").RepoGroupContextEntry[];

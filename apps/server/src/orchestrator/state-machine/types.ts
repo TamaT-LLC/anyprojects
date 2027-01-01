@@ -104,6 +104,9 @@ export interface OrchestratorState {
   readonly checkpointPathsByRef: Readonly<
     Record<string, { readonly paths: readonly string[]; readonly unreadable?: boolean }>
   >;
+  readonly groupLedger?:
+    | Readonly<Record<string, { readonly confirmedTitle?: string; readonly closeGroupId?: string }>>
+    | undefined;
   readonly repoGroups: Readonly<Record<string, import("@anyprojects/contracts").RepoGroup>>;
   readonly repoGroupRepositories: Readonly<
     Record<string, import("@anyprojects/contracts").RepoGroupRepository>
@@ -115,7 +118,7 @@ export interface OrchestratorState {
     Record<string, import("@anyprojects/contracts").RepoGroupContextEntry>
   >;
   readonly groupDispatchReceipts: Readonly<
-    Record<string, import("@anyprojects/contracts").RepoGroupDispatchReceipt>
+    Record<string, import("@anyprojects/contracts").RecordedGroupDispatch>
   >;
   readonly projectIntakeReceipts: Readonly<
     Record<string, import("@anyprojects/contracts").ProjectIntakeReceipt>

@@ -1,4 +1,5 @@
 import type { AcpSessionClient } from "@anyprojects/acp-adapters";
+import type { OrchestratorState } from "../../orchestrator/state-machine.js";
 import { workRequestViews } from "../../orchestrator/work-request-view.js";
 import {
   type BriefActiveWorkerEntry,
@@ -10,6 +11,7 @@ import {
   composeRehydrationPacket,
   composeTurnPrompt,
   composeVerificationRepairPreamble,
+  DEFAULT_MAX_DIGEST_CHARS,
   INTERRUPTED_TURN_PREAMBLE,
   INTERRUPTED_WORKSPACE_PREAMBLE,
   isEngineHandledSlashCommand,
@@ -107,6 +109,34 @@ For this turn only, break the answer into clear steps for quick understanding. W
 Use only declarative HTML, inline <style> and inline <svg>, <details> or CSS :checked tabs. No <script>, event handlers or external URLs. Use #111215 / #17181b backgrounds, #f4f4f5 text, max-width: 100%, responsive down to 320px. Keep labels selectable with HTML or SVG <text> so readers can ask about any term.`;
 }
 
+// 再作成時も汎用 Chat の指示、ツール出力、子 Project の本文を取り込まない。
+function groupConversationHistory(state: OrchestratorState, threadId: string, turnId: string) {
+  const recent = Object.values(state.messages)
+    .filter(
+      (m) =>
+        m.threadId === threadId &&
+        m.turnId !== turnId &&
+        m.status === "complete" &&
+        (m.role === "user" || m.role === "assistant") &&
+        state.turns[m.turnId]?.trustLevel === "trusted",
+    )
+    .sort((a, b) => (b.ordinal ?? 0) - (a.ordinal ?? 0))
+    .slice(0, 40);
+  const lines: string[] = [];
+  const heading = "過去の会話（参照専用。配送対象外）\n";
+  let remaining = DEFAULT_MAX_DIGEST_CHARS - heading.length - 1;
+  for (const { role, text } of recent) {
+    // 長い発話は末尾の確認事項を優先し、UTF-16 のペアを分断しない。
+    const excerpt =
+      text.length > 3_000 ? `…${text.slice(-3_000).replace(/^[\uDC00-\uDFFF]/, "")}` : text;
+    const line = JSON.stringify({ role, text: excerpt });
+    if (line.length + 1 > remaining) break;
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  return lines.length ? `${heading}${lines.reverse().join("\n")}\n\n` : "";
+}
+
 export async function composePromptForTurn(
   runtime: SessionRuntime,
   thread: Thread,
@@ -132,6 +162,29 @@ export async function composePromptForTurn(
     cancelSemantics: session.client.getCancelSemantics(),
     modelSwitch: session.client.getModelSwitchMode(),
   };
+
+  if (session.catalogRole === "group_coordinator") {
+    const state = runtime.commandQueue.getState();
+    const message = Object.values(state.messages).find(
+      (m) => m.threadId === thread.id && m.turnId === turnId && m.role === "user",
+    );
+    if (!message) throw new Error("グループの発話を確認できません");
+    const history = session.needsRehydration
+      ? groupConversationHistory(state, thread.id, turnId)
+      : "";
+    const body = `${history}グループの Coordinator として人間の発話を取り次いでください。まず list_group_projects で台帳を確認してください。コード変更や Worker の起動はできません。配送先や担当範囲が曖昧なときは人間に確認してください。配送は発話ごとに一度だけです。分割時は既存の宛先（projectId）も新規起票（createProject: true）も send_to_project の一回の呼び出しにまとめてください。今回の配送に使える原文は次の改行の直後から始まります。位置は UTF-16 単位です。originMessageId=${message.id}\n${message.text}`;
+    return {
+      preamble: null,
+      body,
+      promptBlocks: [{ type: "text", text: body }] as const,
+      preambleDeferred: false,
+      roleContractInjected: true,
+      contextInjectedMode: "none" as const,
+      injectedContractVersion: runtime.contractVersion,
+      injectedContextVersion: 0,
+      systemPromptAppend: null,
+    };
+  }
 
   const currentSlashOptions = await resolveSlashClassificationOptions(
     session.engine,

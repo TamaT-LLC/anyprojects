@@ -1397,6 +1397,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
     switch (event.eventType) {
       case "RepoGroupCreated":
       case "RepoGroupUpdated":
+      case "GroupProjectCloseProposed":
       case "RepoGroupDispatchAccepted":
       case "RepoGroupContextUpdated":
       case "ProjectIntakeEnqueued":
@@ -3331,19 +3332,21 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
 }
 export function persistGroupEvent(db: Database.Database, event: RepoGroupEvent) {
   switch (event.eventType) {
+    case "GroupProjectCloseProposed":
     case "RepoGroupDispatchAccepted":
       return; // 正本は @global のイベント
     case "RepoGroupCreated":
     case "RepoGroupUpdated": {
       const { group: g, repositories } = event.payload;
       const result = db
-        .prepare(`INSERT INTO repo_groups(id,name,version,library_status,library_changed_at,library_version,max_concurrent_workers,permission_mode,default_coordinator_engine,default_worker_engine,routing_preset,slot_profile_overrides_json,slot_route_overrides_json,engine_account_overrides_json,worktree_setup_script,worktree_copy_paths,created_at,updated_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
- ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,library_status=excluded.library_status,library_changed_at=excluded.library_changed_at,library_version=excluded.library_version,max_concurrent_workers=excluded.max_concurrent_workers,permission_mode=excluded.permission_mode,default_coordinator_engine=excluded.default_coordinator_engine,default_worker_engine=excluded.default_worker_engine,routing_preset=excluded.routing_preset,slot_profile_overrides_json=excluded.slot_profile_overrides_json,slot_route_overrides_json=excluded.slot_route_overrides_json,engine_account_overrides_json=excluded.engine_account_overrides_json,worktree_setup_script=excluded.worktree_setup_script,worktree_copy_paths=excluded.worktree_copy_paths,updated_at=excluded.updated_at WHERE version=excluded.version-1`)
+        .prepare(`INSERT INTO repo_groups(id,name,version,coordinator_thread_id,library_status,library_changed_at,library_version,max_concurrent_workers,permission_mode,default_coordinator_engine,default_worker_engine,routing_preset,slot_profile_overrides_json,slot_route_overrides_json,engine_account_overrides_json,worktree_setup_script,worktree_copy_paths,created_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,coordinator_thread_id=excluded.coordinator_thread_id,library_status=excluded.library_status,library_changed_at=excluded.library_changed_at,library_version=excluded.library_version,max_concurrent_workers=excluded.max_concurrent_workers,permission_mode=excluded.permission_mode,default_coordinator_engine=excluded.default_coordinator_engine,default_worker_engine=excluded.default_worker_engine,routing_preset=excluded.routing_preset,slot_profile_overrides_json=excluded.slot_profile_overrides_json,slot_route_overrides_json=excluded.slot_route_overrides_json,engine_account_overrides_json=excluded.engine_account_overrides_json,worktree_setup_script=excluded.worktree_setup_script,worktree_copy_paths=excluded.worktree_copy_paths,updated_at=excluded.updated_at WHERE version=excluded.version-1`)
         .run(
           g.id,
           g.name,
           g.version,
+          g.coordinatorThreadId,
           g.library?.status ?? "active",
           g.library?.changedAt ?? 0,
           g.library?.version ?? 0,

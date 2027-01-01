@@ -1,10 +1,12 @@
 import {
+  CHAT_SCOPE,
   type Command,
   type CreateProjectCommand,
   chatTitle,
   type Decision,
   type DomainEvent,
   GLOBAL_SCOPE,
+  type GroupCoordinatorAction,
   getGithubPrOneShotWatch,
   isHidden,
   isPermissionMode,
@@ -14,12 +16,13 @@ import {
   MAX_INITIAL_REPOSITORIES,
   MAX_PROJECT_INTAKE_TEXT_LENGTH,
   type ManageLibraryItemCommand,
+  newConversation,
   type Project,
   type ProjectRepository,
+  type RecordedGroupDispatch,
   type RepoGroup,
   type RepoGroupCommand,
   type RepoGroupContextEntry,
-  type RepoGroupDispatchReceipt,
   type RepoGroupRepository,
   type RepositoryVerificationSpec,
   sha256Hex,
@@ -265,7 +268,7 @@ function editedDefaults(
     id: group.id,
     name: group.name,
     version: group.version,
-    coordinatorThreadId: null,
+    coordinatorThreadId: group.coordinatorThreadId,
     ...(group.library ? { library: group.library } : {}),
     createdAt: group.createdAt,
     updatedAt: ctx.now,
@@ -361,6 +364,7 @@ function inspectDispatch(
   repoGroupId: string | undefined,
   targets: readonly Target[],
   createText?: string,
+  originMessageId: string | null = null,
 ) {
   if (
     !validId(dispatchId) ||
@@ -385,8 +389,8 @@ function inspectDispatch(
       .map((t) => ({ projectId: t.projectId, wireBodySha256: sha256Hex(t.text) }))
       .sort((a, b) => (a.projectId < b.projectId ? -1 : 1)),
     createBodySha256: createText !== undefined ? sha256Hex(createText) : null,
-    originKind: "human_direct",
-    originMessageId: null,
+    originKind: originMessageId ? "group_coordinator" : "human_direct",
+    originMessageId,
   } as const;
   const prior = state.groupDispatchReceipts[dispatchId];
   if (prior) {
@@ -394,7 +398,7 @@ function inspectDispatch(
       prior.repoGroupId !== repoGroupId ||
       prior.route !== request.route ||
       prior.originKind !== request.originKind ||
-      prior.originMessageId !== null ||
+      prior.originMessageId !== request.originMessageId ||
       prior.createBodySha256 !== request.createBodySha256 ||
       JSON.stringify(prior.targets) !== JSON.stringify(request.targets)
     )
@@ -441,7 +445,7 @@ function bodyFor(state: State, text: string) {
 function accept(
   state: State,
   ctx: Context,
-  request: Omit<RepoGroupDispatchReceipt, "deliveries">,
+  request: Omit<RecordedGroupDispatch, "deliveries">,
   targets: readonly Target[],
 ) {
   if (request.repoGroupId) activeGroup(state, request.repoGroupId);
@@ -460,7 +464,7 @@ function accept(
     return {
       projectId: p.id,
       coordinatorThreadId: coord.id,
-      bodyText: bodyFor(state, t.text),
+      bodyText: request.originKind === "group_coordinator" ? t.text : bodyFor(state, t.text),
       wireBodySha256: sha256Hex(t.text),
     };
   });
@@ -951,7 +955,391 @@ function closeProject(
   );
   return finalizeDecision(state, events, workers?.outboxEffects ?? []);
 }
-export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): DecisionResult {
+export function coordinatorGroup(state: State, threadId: string) {
+  if (!threadId) return undefined;
+  return Object.values(state.repoGroups ?? {}).find((g) => g.coordinatorThreadId === threadId);
+}
+
+function forbidden(): never {
+  throw new OrchestratorError("FORBIDDEN", "グループの発話または配送先を確認できません");
+}
+
+// 公開コマンドには threadId を受け取らない。表示したターンだけを停止し、遅延した操作で次の発話を止めない。
+export function resolveGroupCancellation(
+  state: State,
+  cmd: Extract<RepoGroupCommand, { type: "CancelGroupCoordinatorTurn" }>,
+): Extract<Command, { type: "CancelTurn" }> {
+  if (cmd.projectId !== GLOBAL_SCOPE || !validId(cmd.turnId)) forbidden();
+  const group = activeGroup(state, cmd.repoGroupId);
+  const threadId = group.coordinatorThreadId;
+  const root = threadId ? state.threads[threadId] : undefined;
+  const turn = state.turns[cmd.turnId];
+  if (
+    !threadId ||
+    root?.role !== "chat" ||
+    root.projectId !== CHAT_SCOPE ||
+    !root.readOnly ||
+    isHidden(root) ||
+    turn?.threadId !== threadId ||
+    turn.triggerKind !== "user"
+  )
+    forbidden();
+  return { type: "CancelTurn", projectId: CHAT_SCOPE, threadId, turnId: cmd.turnId };
+}
+
+function groupPrompt(
+  state: State,
+  cmd: Extract<RepoGroupCommand, { type: "SendGroupPrompt" }>,
+  ctx: Context,
+) {
+  if (cmd.projectId !== GLOBAL_SCOPE) forbidden();
+  const g = activeGroup(state, cmd.repoGroupId);
+  validateText(cmd.text);
+  const threadId = g.coordinatorThreadId ?? ctx.nextId();
+  const events: DomainEvent[] = [];
+  if (!g.coordinatorThreadId) {
+    if (!validId(threadId) || state.threads[threadId]) invalid("INVALID_GROUP_THREAD");
+    const thread = {
+      ...newConversation(
+        {
+          id: threadId,
+          projectId: CHAT_SCOPE,
+          role: "chat",
+          title: "Group Coordinator",
+          preferredEngine: g.defaultCoordinatorEngine,
+        },
+        ctx.now,
+      ),
+      readOnly: true,
+    };
+    events.push(
+      {
+        ...base(ctx, CHAT_SCOPE, threadId),
+        aggregateKind: "thread",
+        eventType: "ThreadCreated",
+        eventVersion: 2,
+        payload: { thread },
+      },
+      groupEvent(state, ctx, {
+        ...g,
+        coordinatorThreadId: threadId,
+        version: g.version + 1,
+        updatedAt: ctx.now,
+      }),
+    );
+  }
+  const next = applyEventsToState(state, events);
+  const root = next.threads[threadId];
+  if (root?.role !== "chat" || root.projectId !== CHAT_SCOPE || !root.readOnly || isHidden(root))
+    forbidden();
+  const result = decideSendPrompt(
+    next,
+    {
+      type: "SendPrompt",
+      projectId: CHAT_SCOPE,
+      threadId,
+      turnId: ctx.nextId(),
+      userMessageId: ctx.nextId(),
+      text: cmd.text,
+    },
+    ctx,
+  );
+  return finalizeDecision(state, [...events, ...result.events], result.outboxEffects);
+}
+
+function safeTitle(state: State, p: Project) {
+  const title = state.groupLedger?.[p.id]?.confirmedTitle;
+  return title && title === p.name && /^[\p{L}\p{N}\p{M} _()（）-]{1,64}$/u.test(title)
+    ? title
+    : "untrusted";
+}
+
+// 旧データなどで ID にパスや自由文が混ざっても、台帳には識別子だけを出す。
+export function ledgerProjectId(id: string) {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : `ref.${sha256Hex(id)}`;
+}
+export function groupProjects(state: State, groupId: string) {
+  const g = state.repoGroups[groupId];
+  if (!g || isHidden(g)) forbidden();
+  const rows = new Map(
+    Object.values(state.projects)
+      .filter((p) => p.repoGroupId === g.id && !isHidden(p))
+      .map((p) => {
+        const row = {
+          projectId: ledgerProjectId(p.id),
+          title: safeTitle(state, p),
+          status: "active",
+          workRequests: 0,
+          decisions: 0,
+          intakes: 0,
+          workers: 0,
+        };
+        return [p.id, row] as const;
+      }),
+  );
+  for (const r of Object.values(state.workRequests)) {
+    const row = rows.get(r.projectId);
+    if (row && !r.closure) row.workRequests++;
+  }
+  for (const d of Object.values(state.decisions)) {
+    if (d.projectId === null) continue;
+    const row = rows.get(d.projectId);
+    if (row && d.status === "pending") row.decisions++;
+  }
+  for (const i of Object.values(state.projectIntakeReceipts)) {
+    const row = rows.get(i.projectId);
+    if (row && !i.deliveredTurnId) row.intakes++;
+  }
+  for (const t of Object.values(state.threads)) {
+    const row = rows.get(t.projectId);
+    if (
+      row &&
+      t.role === "worker" &&
+      (t.status === "running" || t.status === "awaiting_permission")
+    )
+      row.workers++;
+  }
+  return [...rows.values()];
+}
+
+// 本文をモデルから受け取らない。文字列の長さと slice はいずれも UTF-16 単位。
+function span(text: string, start: unknown, end: unknown) {
+  const boundary = (n: unknown): n is number =>
+    typeof n === "number" &&
+    Number.isSafeInteger(n) &&
+    n >= 0 &&
+    n <= text.length &&
+    !(
+      text.charCodeAt(n - 1) >= 0xd800 &&
+      text.charCodeAt(n - 1) <= 0xdbff &&
+      text.charCodeAt(n) >= 0xdc00 &&
+      text.charCodeAt(n) <= 0xdfff
+    );
+  if (!boundary(start) || !boundary(end) || start >= end || !text.slice(start, end).trim())
+    invalid("INVALID_INTAKE_RANGE");
+  return { start, end, text: text.slice(start, end) };
+}
+
+export function decideGroupAction(
+  state: State,
+  cmd: GroupCoordinatorAction,
+  ctx: Context,
+  decide: import("./types.js").Decide,
+) {
+  const { repoGroupId, threadId, turnId, originMessageId, args, tool } = cmd;
+  const group = state.repoGroups[repoGroupId];
+  const root = state.threads[threadId];
+  const turn = state.turns[turnId];
+  const message = state.messages[originMessageId];
+  if (
+    cmd.projectId !== GLOBAL_SCOPE ||
+    !group ||
+    isHidden(group) ||
+    group.coordinatorThreadId !== threadId ||
+    root?.role !== "chat" ||
+    root.projectId !== CHAT_SCOPE ||
+    !root.readOnly ||
+    isHidden(root) ||
+    cmd.trustLevel !== "trusted" ||
+    cmd.ledgerTrust !== "trusted" ||
+    turn?.trustLevel !== "trusted" ||
+    turn.triggerKind !== "user" ||
+    turn.threadId !== threadId ||
+    !["dispatched", "streaming"].includes(turn.status) ||
+    !validId(originMessageId) ||
+    message?.role !== "user" ||
+    message.status !== "complete" ||
+    message.threadId !== threadId ||
+    message.turnId !== turnId ||
+    args.originMessageId !== originMessageId
+  )
+    forbidden();
+
+  const destination = (id: unknown) => {
+    if (!validId(id)) forbidden();
+    const p = id.startsWith("ref.")
+      ? Object.values(state.projects).find(
+          (project) => project.repoGroupId === repoGroupId && ledgerProjectId(project.id) === id,
+        )
+      : state.projects[id];
+    if (!p || ledgerProjectId(p.id) !== id || isHidden(p) || p.repoGroupId !== repoGroupId)
+      forbidden();
+    return p;
+  };
+  if (tool === "propose_project_close") {
+    const projectId = destination(args.projectId).id;
+    return finalizeDecision(
+      state,
+      [
+        {
+          ...base(ctx, GLOBAL_SCOPE, repoGroupId),
+          eventType: "GroupProjectCloseProposed",
+          payload: { repoGroupId, projectId, originMessageId },
+        },
+      ],
+      [],
+    );
+  }
+  const { dispatchId } = args;
+  if (
+    !validId(dispatchId) ||
+    (tool !== "send_to_project" && tool !== "create_project_and_dispatch")
+  )
+    invalid("INVALID_DISPATCH");
+  const createOnly = tool === "create_project_and_dispatch";
+  const input = createOnly
+    ? [{ createProject: true, startOffset: args.startOffset, endOffset: args.endOffset }]
+    : args.targets;
+  if (
+    !Array.isArray(input) ||
+    !input.length ||
+    input.length > MAX_GLOBAL_INTAKE_TARGETS ||
+    (createOnly && (args.targets !== undefined || args.sharePreamble !== undefined)) ||
+    (args.sharePreamble !== undefined && typeof args.sharePreamble !== "boolean")
+  )
+    invalid("INVALID_DISPATCH");
+
+  // 共有を明示した冒頭一行だけを共通の前置きにできる。
+  const common =
+    args.sharePreamble === true
+      ? message.text.match(/^(?:共通|Shared)[:：][^\r\n]+(?:\r?\n)/iu)?.[0]
+      : "";
+  if (common === undefined) invalid("INVALID_SHARED_PREAMBLE");
+  const ranges = input
+    .map((t: unknown) => {
+      if (!t || typeof t !== "object" || !("startOffset" in t) || !("endOffset" in t))
+        invalid("INVALID_INTAKE_RANGE");
+      const range = span(message.text, t.startOffset, t.endOffset);
+      if ("createProject" in t) {
+        if (t.createProject !== true || "projectId" in t) invalid("INVALID_INTAKE_TARGET");
+        return { ...range, projectId: null };
+      }
+      if (!("projectId" in t) || !validId(t.projectId)) invalid("INVALID_INTAKE_TARGET");
+      return { ...range, projectId: t.projectId };
+    })
+    .sort((a, b) => a.start - b.start);
+  const ids = new Set<string>();
+  for (const [i, range] of ranges.entries()) {
+    if (range.projectId && ids.has(range.projectId)) invalid("DUPLICATE_INTAKE_TARGET");
+    if (range.projectId) ids.add(range.projectId);
+    if (range.start < (ranges[i - 1]?.end ?? common.length)) invalid("OVERLAPPING_INTAKE_RANGES");
+  }
+
+  // 再送は採番・再作成より先に照合する。見出しに使う表示名が変わっても元の結果を返す。
+  const prior = state.groupDispatchReceipts[dispatchId];
+  if (prior) {
+    const allocation = prior.allocation;
+    if (
+      prior.originKind !== "group_coordinator" ||
+      prior.originMessageId !== originMessageId ||
+      prior.repoGroupId !== repoGroupId ||
+      prior.route !== (createOnly ? "create" : "existing") ||
+      allocation?.sharedEndOffset !== common.length ||
+      allocation.spans.length !== ranges.length ||
+      !allocation.spans.every((saved, i) => {
+        const r = ranges[i];
+        return (
+          r &&
+          r.start === saved.startOffset &&
+          r.end === saved.endOffset &&
+          r.projectId === (saved.createProject ? null : ledgerProjectId(saved.projectId))
+        );
+      })
+    )
+      invalid("DISPATCH_ID_CONFLICT");
+    return finalizeDecision(state, [], []);
+  }
+
+  // 先に届いた担当境界は後から書き換えられない。新規起票を含む全宛先を一度に確定する。
+  const accepted = Object.values(state.groupDispatchReceipts).find(
+    (r) => r.originKind === "group_coordinator" && r.originMessageId === originMessageId,
+  );
+  if (accepted) {
+    const used = accepted.allocation;
+    if (
+      used &&
+      ranges.some(
+        (r) =>
+          r.start < used.sharedEndOffset ||
+          used.spans.some((s) => r.start < s.endOffset && r.end > s.startOffset),
+      )
+    )
+      invalid("OVERLAPPING_INTAKE_RANGES");
+    if (accepted.deliveries.some((d) => ids.has(ledgerProjectId(d.projectId))))
+      invalid("DUPLICATE_INTAKE_TARGET");
+    invalid("ORIGIN_ALREADY_DISPATCHED");
+  }
+  if (Object.values(state.projectIntakeReceipts).some((i) => i.dispatchId === dispatchId))
+    invalid("DISPATCH_ID_CONFLICT");
+
+  const checked = ranges.map((r) => ({
+    ...r,
+    project: r.projectId === null ? null : destination(r.projectId),
+  }));
+  let next = state;
+  const events: DomainEvent[] = [];
+  const assignments = checked.map(({ start, end, text, project }) => {
+    if (project) return { startOffset: start, endOffset: end, text, project, createProject: false };
+    const projectId = ctx.nextId();
+    const created = decideGroupedProject(
+      next,
+      {
+        type: "CreateProject",
+        repoGroupId,
+        expectedGroupVersion: group.version,
+        projectId,
+        primaryThreadId: "",
+        name: chatTitle(text),
+        defaultCoordinatorEngine: group.defaultCoordinatorEngine,
+        defaultWorkerEngine: group.defaultWorkerEngine,
+      },
+      ctx,
+      decide,
+    );
+    events.push(...created.events);
+    next = created.nextState;
+    const fresh = next.projects[projectId];
+    if (!fresh) invalid("INVALID_GROUP_PROJECT");
+    return { startOffset: start, endOffset: end, text, project: fresh, createProject: true };
+  });
+  const label = (p: Project) => {
+    const title = safeTitle(next, p);
+    return title === "untrusted" ? `Project ${sha256Hex(p.id).slice(0, 10)}` : title;
+  };
+  const targets = assignments.map(({ text, project }) => {
+    const others = assignments.filter((r) => r.project !== project).map((r) => label(r.project));
+    const header = others.length
+      ? `担当は「${label(project)}」。${others.join("、")} は別の Project に配送済み。\n`
+      : "";
+    return { projectId: project.id, text: common + header + text };
+  });
+  const { request } = inspectDispatch(
+    state,
+    dispatchId,
+    repoGroupId,
+    createOnly ? [] : targets,
+    createOnly ? targets[0]?.text : undefined,
+    originMessageId,
+  );
+  const allocation = {
+    sharedEndOffset: common.length,
+    spans: assignments.map(({ startOffset, endOffset, project, createProject }) => ({
+      startOffset,
+      endOffset,
+      projectId: project.id,
+      createProject,
+    })),
+  };
+  events.push(...accept(next, ctx, { ...request, allocation }, targets));
+  return finalizeDecision(state, events, []);
+}
+
+export function decideGroup(
+  state: State,
+  cmd: Exclude<RepoGroupCommand, { type: "CancelGroupCoordinatorTurn" }>,
+  ctx: Context,
+): DecisionResult {
+  if (cmd.type === "SendGroupPrompt") return groupPrompt(state, cmd, ctx);
   if (cmd.type === "EnqueueProjectIntake") {
     if (
       ("originKind" in cmd && cmd.originKind !== "human_direct") ||

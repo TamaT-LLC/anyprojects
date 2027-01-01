@@ -754,6 +754,9 @@ export function evaluatePermissionPolicyDetailed(
   const builtin = eager
     ? eagerBuiltin && (mcpServer === undefined || mcpServer === ANYPROJECTS_MCP_SERVER_NAME)
     : isAnyProjectsMcpToolName(params.toolName, mcpServer, hasExplicitToolName);
+  // グループの会話にはホスト操作や外部 MCP を許可しない。内蔵ツール名は UDS でも照合する。
+  if (params.catalogRole === "group_coordinator")
+    return builtin && !params.privileged ? AUTO_ALLOW : DENY_COORDINATOR;
   if (builtin) {
     // AnyProjects MCP tools enforce the untrusted spawn/arena approval gate server-side.
     return AUTO_ALLOW;

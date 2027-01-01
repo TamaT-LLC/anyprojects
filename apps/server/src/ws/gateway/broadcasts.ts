@@ -23,6 +23,7 @@ import {
 import {
   changedIntakeCards,
   createSnapshotBroadcastCache,
+  flushGroupStream,
   groupClosedCounts,
   groupProjection,
   MAX_DELTA_REPLAY_BATCH,
@@ -33,6 +34,38 @@ import {
 import { flushMessageToClients, markMessageCompleted } from "./utf16-stream.js";
 
 const MAX_DELTA_HISTORY_PROJECTS = 12;
+
+function projectionThreadId(op: ProjectionOp, state: ExecutedCommandResult["state"]) {
+  switch (op.op) {
+    case "thread.upserted":
+      return op.thread.id;
+    case "turn.upserted":
+      return op.turn.threadId;
+    case "message.completed":
+    case "message.interrupted":
+    case "message.modelUpdated":
+      return state.messages[op.id]?.threadId;
+    case "message.started":
+    case "toolCall.upserted":
+    case "htmlArtifact.presented":
+      return op.item.threadId;
+    case "permission.upserted":
+      return op.permission.threadId;
+    case "elicitation.upserted":
+      return op.elicitation.threadId;
+    case "decision.upserted":
+      return op.decision.threadId;
+    case "coordinator.violationRecorded":
+      return op.violation.threadId;
+    case "privilegedCommand.upserted":
+      return op.command.threadId;
+    case "btw.spawned":
+    case "btw.updated":
+      return op.chip.threadId;
+    default:
+      return "threadId" in op ? op.threadId : undefined;
+  }
+}
 
 function isSupervisor(client: ClientSubscriptionState) {
   return client.authContext?.mode === "remote" && client.authContext.scope === "supervisor";
@@ -239,7 +272,7 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
         e.eventType === "RepoGroupCreated" ||
         e.eventType === "ProjectClosed",
     ) ||
-    (result.command.type === "CreateProject" && result.command.repoGroupId) ||
+    result.events.some((e) => e.eventType === "ProjectCreated" && e.payload.project.repoGroupId) ||
     result.command.type === "TrashPastArenas" ||
     result.command.type === "TrashArchivedWorkers" ||
     result.command.type === "ManageLibraryItem" ||
@@ -251,7 +284,30 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     refreshLibrary(gateway, result);
     return;
   }
-  const ops = result.ops;
+  const roots = new Set(
+    Object.values(result.state.repoGroups ?? {}).flatMap((g) =>
+      g.coordinatorThreadId ? [g.coordinatorThreadId] : [],
+    ),
+  );
+  const ops = roots.size
+    ? result.ops.filter((op) => {
+        const threadId = projectionThreadId(op, result.state);
+        if (!threadId || !roots.has(threadId)) return true;
+        if (op.op === "message.started" && op.item.status === "streaming")
+          gateway.owner.registerLiveMessage(op.item.id, CHAT_SCOPE, threadId, op.item.turnId);
+        if (op.op === "message.completed" || op.op === "message.interrupted") {
+          const entry = gateway.liveBuffers.get(op.id);
+          if (entry) {
+            if (op.op === "message.completed") flushGroupStream(gateway, entry, true);
+            entry.completed = true;
+            gateway.dirtyLiveBuffers.delete(entry);
+          }
+          gateway.liveBuffers.delete(op.id);
+          markMessageCompleted(gateway, op.id);
+        }
+        return false;
+      })
+    : result.ops;
   if (ops.length === 0 && result.prevSeq >= result.seq) {
     return;
   }
@@ -411,7 +467,8 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
   }
 
   if (opsByProject.size === 0 && result.prevSeq < result.seq) {
-    opsByProject.set(defaultProjectId, []);
+    // 2 通目以降は @chats のイベントだけが進む。受付スコープ @global の seq を進めない。
+    opsByProject.set(result.command.type === "SendGroupPrompt" ? CHAT_SCOPE : defaultProjectId, []);
   }
 
   broadcastGroupChanges(gateway, result, opsByProject);

@@ -31,7 +31,11 @@ export function secretOwner(gateway: GatewayState, client: ClientSubscriptionSta
 export function hiddenThread(gateway: GatewayState, id: string): boolean {
   const state = gateway.commandQueue.getState();
   const thread = state.threads[id];
-  return isHidden(thread) || (!!thread && isHidden(state.projects[thread.projectId]));
+  return (
+    Object.values(state.repoGroups ?? {}).some((g) => g.coordinatorThreadId === id) ||
+    isHidden(thread) ||
+    (!!thread && isHidden(state.projects[thread.projectId]))
+  );
 }
 
 export function authenticateRequest(

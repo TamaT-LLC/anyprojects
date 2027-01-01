@@ -3078,6 +3078,7 @@ function Workspace(props: {
                       onProjects={panels.toggleLeft}
                       onClose={leaveGroup}
                       onOpen={handleSelectProjectThread}
+                      onReviewClose={(id) => setGroupDialog({ kind: "close", id })}
                       onSettings={() => setGroupDialog({ kind: "edit", id })}
                     />
                   )}

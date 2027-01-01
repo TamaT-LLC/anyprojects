@@ -682,13 +682,19 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   const [groupsSynced, setGroupsSynced] = createSignal(false);
   const detailListeners = new Map<string, (details: GroupDetails) => void>();
   function requestGroupDetails(
-    view: "group" | "project",
+    view: "group" | "project" | "coordinator",
     id: string,
     discoveries: boolean,
     receive: (details: GroupDetails) => void,
   ) {
     const requestId = ulid();
-    const frame = { t: "requestGroupDetails", view, id, requestId, discoveries } as const;
+    const frame = {
+      t: "requestGroupDetails",
+      ...(view === "coordinator" ? { view: "group" as const, coordinator: true } : { view }),
+      id,
+      requestId,
+      discoveries,
+    } as const;
     if (
       !groupsSynced() ||
       !isClientFrameAllowedForAuthContext(frame, store.state.authContext) ||
@@ -3464,7 +3470,8 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   function sendGroupCommand(
     payload: RepoGroupCommand | Extract<ClientCommandPayload, { type: "CreateProject" }>,
   ) {
-    const commandId = ulid();
+    const commandId =
+      payload.type === "SendGroupPrompt" && payload.draftId ? payload.draftId : ulid();
     if (
       !groupsSynced() ||
       !isMobileWorkspaceCurrent() ||

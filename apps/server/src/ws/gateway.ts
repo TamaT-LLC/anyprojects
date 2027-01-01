@@ -41,7 +41,11 @@ import {
   type ServerFrame,
   type SystemEvent,
 } from "./gateway/protocol.js";
-import { buildSerializedSnapshotFrame, handleSubscribe } from "./gateway/subscriptions.js";
+import {
+  buildSerializedSnapshotFrame,
+  flushGroupStream,
+  handleSubscribe,
+} from "./gateway/subscriptions.js";
 import type {
   AdoptArenaWinnerHandler,
   AdoptWorktreeDecisionHandler,
@@ -460,7 +464,9 @@ export class WsGateway {
         if (entry.completed) {
           continue;
         }
-        const deferred = flushMessageToClients(this.state, entry, forceIgnoreBackpressure);
+        const deferred =
+          flushGroupStream(this.state, entry, forceIgnoreBackpressure) ??
+          flushMessageToClients(this.state, entry, forceIgnoreBackpressure);
         if (deferred) {
           this.state.dirtyLiveBuffers.add(entry);
           hasDeferredWork = true;

@@ -1,12 +1,13 @@
 import {
   GLOBAL_SCOPE,
+  type GroupDetails,
   isHidden,
   MAX_PROJECT_INTAKE_TEXT_LENGTH,
   type RepoGroupContextDoc,
   type SharedContextSection,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { createStore } from "solid-js/store";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import { ulid } from "ulid";
 import { t as tr } from "../i18n/index.js";
 import {
@@ -38,6 +39,7 @@ interface HomeProps {
   onClose: () => void;
   onOpen: (projectId: string, threadId: string) => void;
   onSettings: () => void;
+  onReviewClose: (id: string) => void;
 }
 
 export function GroupHome(props: HomeProps) {
@@ -82,7 +84,182 @@ export function GroupHome(props: HomeProps) {
   );
 }
 
+function CoordinatorPanel(props: HomeProps) {
+  const {
+    actions,
+    drafts: { drafts, setDrafts },
+  } = props;
+  const key = JSON.stringify([props.id, "coordinator"]);
+  const draft = () => drafts[key];
+  const [conversation, setConversation] = createStore<NonNullable<GroupDetails["coordinator"]>>({
+    busy: false,
+    activeTurnId: null,
+    latestTurn: null,
+    messages: [],
+  });
+  const stop = createGroupSubmission(actions);
+  const cancel = () => {
+    const turnId = conversation.activeTurnId;
+    if (!turnId || !synced() || !conversation.busy) return;
+    stop.submit(
+      {
+        type: "CancelGroupCoordinatorTurn",
+        projectId: GLOBAL_SCOPE,
+        repoGroupId: props.id,
+        turnId,
+      },
+      () => {},
+    );
+  };
+  const [synced, setSynced] = createSignal(false);
+  createEffect(() => {
+    setSynced(false);
+    if (!actions.ready() || !actions.allowed()) return;
+    onCleanup(
+      actions.request("coordinator", props.id, false, (details) => {
+        if (details.coordinator) {
+          setConversation(reconcile(details.coordinator));
+          setSynced(true);
+        } else if (details.coordinatorChunk) {
+          const { id, off, text } = details.coordinatorChunk;
+          setConversation(
+            "messages",
+            (m) => m.id === id && m.status === "streaming" && m.text.length === off,
+            (prev) => ({ ...prev, text: prev.text + text }),
+          );
+        }
+      }),
+    );
+  });
+  let composing = false;
+  const disabled = () => !actions.ready() || !synced() || conversation.busy || !!draft()?.pending;
+  const send = () => {
+    const item = draft();
+    if (disabled() || composing || !item?.text.trim()) return;
+    setDrafts(key, { pending: true, error: undefined });
+    actions.send(
+      {
+        type: "SendGroupPrompt",
+        projectId: GLOBAL_SCOPE,
+        repoGroupId: props.id,
+        text: item.text,
+        draftId: item.dispatchId,
+      },
+      (error) => {
+        if (draft()?.dispatchId !== item.dispatchId) return;
+        if (error) setDrafts(key, { pending: false, error });
+        else setDrafts(key, undefined);
+      },
+    );
+  };
+  return (
+    <Card tone="inset">
+      <div
+        class="grid min-w-0 gap-3"
+        data-group-conversation=""
+        data-group-running={String(conversation.busy)}
+      >
+        <div role="log" aria-label={tr("Group Coordinator")} class="grid gap-3">
+          <For
+            each={conversation.messages}
+            fallback={
+              <p>
+                {tr(
+                  "Send a message to start. The Coordinator can split work across projects in this Group.",
+                )}
+              </p>
+            }
+          >
+            {(message) => (
+              <div class="grid min-w-0 gap-1">
+                <strong>{message.role === "user" ? tr("You") : tr("Group Coordinator")}</strong>
+                <p class="whitespace-pre-wrap wrap-anywhere">{message.text}</p>
+                <Show when={message.status === "interrupted"}>
+                  <Badge>{tr("Interrupted")}</Badge>
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+        <Show when={conversation.latestTurn?.status === "failed"}>
+          <Notice tone="danger" data-group-turn-failed="">
+            {conversation.latestTurn?.errorKind === "quota"
+              ? tr("The Group Coordinator stopped because the engine reached its usage limit.")
+              : tr("The Group Coordinator could not finish responding.")}
+          </Notice>
+        </Show>
+        <FieldLabel class="grid min-w-0 gap-1">
+          {tr("Ask the Group Coordinator")}
+          <Textarea
+            rows={3}
+            maxLength={MAX_PROJECT_INTAKE_TEXT_LENGTH}
+            value={draft()?.text ?? ""}
+            disabled={draft()?.pending}
+            onInput={(e) =>
+              setDrafts(key, {
+                text: e.currentTarget.value,
+                pending: false,
+                dispatchId: ulid(),
+                error: undefined,
+              })
+            }
+            onCompositionStart={() => {
+              composing = true;
+            }}
+            onCompositionEnd={() => {
+              composing = false;
+            }}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !composing &&
+                !e.isComposing &&
+                e.keyCode !== 229
+              ) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+        </FieldLabel>
+        <div class="flex items-center justify-end gap-2">
+          <Show when={!synced()}>{tr("Waiting for sync…")}</Show>
+          <Show when={conversation.busy}>
+            <Badge>{tr("Running")}</Badge>
+            <Button
+              size="sm"
+              data-group-stop=""
+              disabled={!synced() || !conversation.activeTurnId || stop.disabled()}
+              onClick={cancel}
+              aria-label={tr("Stop the Group Coordinator")}
+            >
+              {tr("Stop")}
+            </Button>
+          </Show>
+          <Button
+            data-group-send=""
+            size="sm"
+            variant="primary"
+            onClick={send}
+            disabled={disabled() || !draft()?.text.trim()}
+          >
+            {tr("Send")}
+          </Button>
+        </div>
+        <Show when={conversation.busy && stop.error()}>
+          <Notice tone="danger">{stop.error()}</Notice>
+        </Show>
+        <Show when={draft()?.error}>
+          <Notice tone="danger">{draft()?.error}</Notice>
+        </Show>
+      </div>
+    </Card>
+  );
+}
+
 function GroupWorkspace(props: HomeProps) {
+  const [talk, setTalk] = createSignal(false);
   const { state } = props.actions;
   const group = () => activeGroup(state, props.id);
   const [target, setTarget] = createSignal("");
@@ -241,6 +418,37 @@ function GroupWorkspace(props: HomeProps) {
           <DispatchInput projectId={target()} />
         </div>
       </Card>
+      <div class="grid gap-2">
+        <Button data-group-talk="" aria-expanded={talk()} onClick={() => setTalk((v) => !v)}>
+          {tr("Ask the Group Coordinator")}
+        </Button>
+        <Show when={talk()}>
+          <CoordinatorPanel {...props} />
+        </Show>
+        <For each={details()?.closeProposals}>
+          {(id) => (
+            <Show when={projects().find((p) => p.id === id)}>
+              {(project) => (
+                <Card>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <p class="wrap-anywhere">
+                      {tr("The Coordinator suggests closing {p0}.", { p0: project().name })}
+                    </p>
+                    <Button
+                      size="sm"
+                      data-group-review-close={id}
+                      disabled={!props.actions.ready()}
+                      onClick={() => props.onReviewClose(id)}
+                    >
+                      {tr("Review before closing")}
+                    </Button>
+                  </div>
+                </Card>
+              )}
+            </Show>
+          )}
+        </For>
+      </div>
       <details>
         <summary>
           {tr("Group assets")} · {tr("Shared Context")}

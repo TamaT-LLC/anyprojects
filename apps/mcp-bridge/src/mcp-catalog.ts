@@ -20,7 +20,7 @@ export interface McpToolPropertySchema {
     | readonly ["string", "null"]
     | readonly ["boolean", "string", "null"];
   readonly description: string;
-  readonly enum?: readonly (string | number)[];
+  readonly enum?: readonly (string | number | boolean)[];
   readonly items?:
     | McpToolInputSchema
     | {
@@ -37,6 +37,7 @@ export interface McpToolPropertySchema {
 
 export interface McpToolInputSchema {
   readonly type: "object";
+  readonly oneOf?: readonly { readonly required: readonly string[] }[];
   readonly properties: Readonly<Record<string, McpToolPropertySchema>>;
   readonly required: readonly string[];
   readonly additionalProperties: false;
@@ -1388,7 +1389,85 @@ const CHAT_TOOLS = [
 ];
 const CHAT_TOOL_NAME_SET: ReadonlySet<string> = new Set(CHAT_TOOLS.map((tool) => tool.name));
 
-export type McpCatalogRole = ThreadRole | WorkerIntentRole | "unfiled_chat";
+const origin = { originMessageId: { type: "string", description: "現在の人間の発話 ID" } } as const;
+const dispatch = {
+  ...origin,
+  dispatchId: { type: "string", description: "再送でも変えない一意な配送 ID" },
+} as const;
+const range = {
+  startOffset: { type: "integer", minimum: 0, description: "発話原文の開始位置（UTF-16、0 起点）" },
+  endOffset: {
+    type: "integer",
+    minimum: 1,
+    description: "発話原文の終了位置（UTF-16、末尾を含めない）",
+  },
+} as const;
+const projectId = { type: "string", description: "同じグループの有効な Project ID" } as const;
+const GROUP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "list_group_projects",
+    description: "このグループの有効な Project と件数を確認する。操作前に毎ターン呼ぶ。",
+    inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: "create_project_and_dispatch",
+    description:
+      "宛先が新規 Project 1 件だけの場合に使う。分割時は新規分も send_to_project に含める。",
+    inputSchema: {
+      type: "object",
+      properties: { ...dispatch, ...range },
+      required: [...Object.keys(dispatch), ...Object.keys(range)],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "send_to_project",
+    description:
+      "1 発話につき全宛先を 1 回で配送する。既存は projectId、新規は createProject: true を指定。担当範囲が曖昧なら人間に確認する。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...dispatch,
+        sharePreamble: {
+          type: "boolean",
+          description: "冒頭の「共通：」または「Shared:」の一行を全宛先で共有する場合だけ true",
+        },
+        targets: {
+          type: "array",
+          description: "各 Project と担当範囲",
+          items: {
+            type: "object",
+            properties: {
+              projectId,
+              createProject: {
+                type: "boolean",
+                enum: [true],
+                description: "新規 Project を作る場合のみ true",
+              },
+              ...range,
+            },
+            required: Object.keys(range),
+            oneOf: [{ required: ["projectId"] }, { required: ["createProject"] }],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: [...Object.keys(dispatch), "targets"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "propose_project_close",
+    description: "クローズの確認を人間に依頼する。実行はしない。",
+    inputSchema: {
+      type: "object",
+      properties: { ...origin, projectId },
+      required: ["originMessageId", "projectId"],
+      additionalProperties: false,
+    },
+  },
+];
+export type McpCatalogRole = ThreadRole | WorkerIntentRole | "unfiled_chat" | "group_coordinator";
 
 function isReviewRole(role: McpCatalogRole, workerIntentRole?: WorkerIntentRole): boolean {
   return role === "review" || (role === "worker" && workerIntentRole === "review");
@@ -1398,6 +1477,7 @@ export function getToolsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): readonly McpToolDefinition[] {
+  if (role === "group_coordinator") return GROUP_TOOLS;
   if (role === "unfiled_chat") return [PRESENT_HTML_TOOL, PRESENT_INTERACTIVE_TOOL];
   if (role === "chat") return CHAT_TOOLS;
   if (role === "coordinator") return COORDINATOR_TOOLS;
@@ -1410,6 +1490,8 @@ export function getServerInstructionsForRole(
   role: McpCatalogRole,
   workerIntentRole?: WorkerIntentRole,
 ): string {
+  if (role === "group_coordinator")
+    return "グループの Coordinator として、人間の発話だけを同じグループの Project に取り次ぐ。最初に list_group_projects を呼ぶ。実装やクローズの実行はしない。";
   if (role === "unfiled_chat")
     return "Only present_html and present_interactive are available in this chat.";
   if (role === "chat")
@@ -1425,6 +1507,7 @@ export function isToolAllowedForRole(
   toolName: string,
   workerIntentRole?: WorkerIntentRole,
 ): boolean {
+  if (role === "group_coordinator") return GROUP_TOOLS.some((t) => t.name === toolName);
   if (role === "unfiled_chat")
     return toolName === PRESENT_HTML_TOOL.name || toolName === PRESENT_INTERACTIVE_TOOL.name;
   if (role === "chat") return CHAT_TOOL_NAME_SET.has(toolName);

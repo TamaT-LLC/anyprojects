@@ -1,9 +1,9 @@
 import type {
   ProjectIntakeReceipt,
+  RecordedGroupDispatch,
   RepoGroup,
   RepoGroupContextDoc,
   RepoGroupContextEntry,
-  RepoGroupDispatchReceipt,
   RepoGroupRepository,
 } from "@anyprojects/contracts";
 import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
@@ -830,6 +830,31 @@ export function withGroupPrompt(
 }
 
 export function readGroupState(db: DbReader) {
+  // 自動命名や出所不明の既存名は、明示的な改名と区別する。
+  const groupLedger: Record<string, { confirmedTitle?: string; closeGroupId?: string }> = {};
+  for (const row of db
+    .prepareRead(`SELECT project_id, event_type, payload_json FROM event_log
+    WHERE event_type IN ('GroupProjectCloseProposed','LibraryItemChanged','ProjectClosed','ProjectGroupAssigned') ORDER BY seq`)
+    .all() as { project_id: string; event_type: string; payload_json: string }[]) {
+    if (row.event_type === "ProjectClosed" || row.event_type === "ProjectGroupAssigned") {
+      delete groupLedger[row.project_id]?.closeGroupId;
+      continue;
+    }
+    const value = JSON.parse(row.payload_json);
+    if (row.event_type === "GroupProjectCloseProposed")
+      groupLedger[value.projectId] = {
+        ...groupLedger[value.projectId],
+        closeGroupId: value.repoGroupId,
+      };
+    else if (value.target?.kind === "project") {
+      if (value.library.status !== "active") delete groupLedger[row.project_id]?.closeGroupId;
+      if (value.operation === "rename")
+        groupLedger[row.project_id] = {
+          ...groupLedger[row.project_id],
+          confirmedTitle: value.name,
+        };
+    }
+  }
   const repoGroups: Record<string, RepoGroup> = {};
   for (const row of db.prepareRead("SELECT * FROM repo_groups").all() as (RawProjectRow & {
     version: number;
@@ -888,16 +913,17 @@ export function readGroupState(db: DbReader) {
     )
     .all() as ProjectIntakeReceipt[])
     projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = i;
-  const groupDispatchReceipts: Record<string, RepoGroupDispatchReceipt> = {};
+  const groupDispatchReceipts: Record<string, RecordedGroupDispatch> = {};
   for (const row of db
     .prepareRead(
       "SELECT payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
     )
     .all() as { payload_json: string }[]) {
-    const { receipt }: { receipt: RepoGroupDispatchReceipt } = JSON.parse(row.payload_json);
+    const { receipt }: { receipt: RecordedGroupDispatch } = JSON.parse(row.payload_json);
     groupDispatchReceipts[receipt.dispatchId] = receipt;
   }
   return {
+    groupLedger,
     repoGroups,
     repoGroupRepositories,
     repoGroupContextDocs,

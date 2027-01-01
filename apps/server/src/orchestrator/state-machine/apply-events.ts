@@ -120,6 +120,19 @@ export function applyEventsToState(
   let pruneCheckpoints = false;
   let paths: Record<string, OrchestratorState["checkpointPathsByRef"][string]> | undefined;
   for (const event of events) {
+    if (
+      event.eventType === "ProjectClosed" ||
+      event.eventType === "ProjectGroupAssigned" ||
+      (event.eventType === "LibraryItemChanged" &&
+        event.payload.target.kind === "project" &&
+        event.payload.library.status !== "active")
+    ) {
+      const entry = draft.groupLedger?.[event.projectId];
+      if (entry?.closeGroupId) {
+        const { closeGroupId, ...rest } = entry;
+        draft.groupLedger = { ...draft.groupLedger, [event.projectId]: rest };
+      }
+    }
     switch (event.eventType) {
       case "RepoGroupCreated":
       case "RepoGroupUpdated": {
@@ -138,6 +151,15 @@ export function applyEventsToState(
           }
         for (const r of repositories) next[r.id] = r;
         draft.repoGroupRepositories = next;
+        draft.changed = true;
+        break;
+      }
+      case "GroupProjectCloseProposed": {
+        const { projectId, repoGroupId } = event.payload;
+        draft.groupLedger = {
+          ...draft.groupLedger,
+          [projectId]: { ...draft.groupLedger?.[projectId], closeGroupId: repoGroupId },
+        };
         draft.changed = true;
         break;
       }
@@ -196,6 +218,14 @@ export function applyEventsToState(
         break;
       case "LibraryItemChanged":
         pruneCheckpoints ||= event.payload.library.status !== "active";
+        if (event.payload.target.kind === "project" && event.payload.operation === "rename")
+          draft.groupLedger = {
+            ...draft.groupLedger,
+            [event.projectId]: {
+              ...draft.groupLedger?.[event.projectId],
+              confirmedTitle: event.payload.name,
+            },
+          };
         applyLibraryItemChanged(draft, event);
         break;
       case "ChatLeft":
