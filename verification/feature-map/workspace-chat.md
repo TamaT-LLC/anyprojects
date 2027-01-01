@@ -36,7 +36,8 @@ For projects that are not loaded, notifications for `untrusted` approval request
 2. Toggle `[data-group-toggle]` and check `aria-expanded` without changing the selected thread or subscription. Open `[data-open-group]` or use **+** to focus the new project composer. In Space, changing `[data-space-group]` leaves desks and slots in place.
 3. Send one sentence to create a project. Choose an existing target to enqueue instead. On mobile, check the destination above each reply, switch targets with a draft, and try Enter during IME composition or resync. Open history from failed or interrupted cards. Only authorized users can see unread excerpts. Supervisor sees the active Group name only.
 4. Expand **Group assets** to edit Shared Context. Load discoveries explicitly. In **Close project**, check `[data-blocker]`, consent to each subscription stop, review the additions and confirm via `[data-close-confirm]`. Undo uses the resulting architecture version and keeps the project archived.
-5. Bombadil opens Studio after Space in both languages at three widths. `exercisesGroupHome` requires a card. `groupDispatchIntegrity` checks the toggle, unique dispatch keys, waiting priority, status, history and reply destination.
+5. Open **Ask the Group Coordinator** with `[data-group-talk]`. The first `[data-group-send]` starts a dedicated conversation. Closing the panel stops the stream and leaves child subscriptions unchanged. Use `[data-group-review-close]` to review a proposed closure and confirm it manually. Supervisors see neither the conversation nor proposals.
+6. Bombadil opens Studio after Space in both languages at three widths and checks the conversation panel and closure proposal. `exercisesGroupHome` requires a card. `groupDispatchIntegrity` checks the toggle, unique dispatch keys, waiting priority, status, history and reply destination.
 
 ## Reviewing HTML
 

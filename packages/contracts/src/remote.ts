@@ -103,6 +103,7 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   CreateRepoGroupFromProject: "full",
   UpdateRepoGroup: "full",
   AssignProjectRepoGroup: "full",
+  SendGroupPrompt: "full",
   EnqueueProjectIntake: "full",
   CloseProject: "full",
   AttachRepository: "full",

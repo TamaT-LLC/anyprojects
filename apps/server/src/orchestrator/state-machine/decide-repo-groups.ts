@@ -1,10 +1,12 @@
 import {
+  CHAT_SCOPE,
   type Command,
   type CreateProjectCommand,
   chatTitle,
   type Decision,
   type DomainEvent,
   GLOBAL_SCOPE,
+  type GroupCoordinatorAction,
   getGithubPrOneShotWatch,
   isHidden,
   isPermissionMode,
@@ -14,6 +16,7 @@ import {
   MAX_INITIAL_REPOSITORIES,
   MAX_PROJECT_INTAKE_TEXT_LENGTH,
   type ManageLibraryItemCommand,
+  newConversation,
   type Project,
   type ProjectRepository,
   type RepoGroup,
@@ -265,7 +268,7 @@ function editedDefaults(
     id: group.id,
     name: group.name,
     version: group.version,
-    coordinatorThreadId: null,
+    coordinatorThreadId: group.coordinatorThreadId,
     ...(group.library ? { library: group.library } : {}),
     createdAt: group.createdAt,
     updatedAt: ctx.now,
@@ -361,6 +364,7 @@ function inspectDispatch(
   repoGroupId: string | undefined,
   targets: readonly Target[],
   createText?: string,
+  originMessageId: string | null = null,
 ) {
   if (
     !validId(dispatchId) ||
@@ -385,8 +389,8 @@ function inspectDispatch(
       .map((t) => ({ projectId: t.projectId, wireBodySha256: sha256Hex(t.text) }))
       .sort((a, b) => (a.projectId < b.projectId ? -1 : 1)),
     createBodySha256: createText !== undefined ? sha256Hex(createText) : null,
-    originKind: "human_direct",
-    originMessageId: null,
+    originKind: originMessageId ? "group_coordinator" : "human_direct",
+    originMessageId,
   } as const;
   const prior = state.groupDispatchReceipts[dispatchId];
   if (prior) {
@@ -394,7 +398,7 @@ function inspectDispatch(
       prior.repoGroupId !== repoGroupId ||
       prior.route !== request.route ||
       prior.originKind !== request.originKind ||
-      prior.originMessageId !== null ||
+      prior.originMessageId !== request.originMessageId ||
       prior.createBodySha256 !== request.createBodySha256 ||
       JSON.stringify(prior.targets) !== JSON.stringify(request.targets)
     )
@@ -460,7 +464,7 @@ function accept(
     return {
       projectId: p.id,
       coordinatorThreadId: coord.id,
-      bodyText: bodyFor(state, t.text),
+      bodyText: request.originKind === "group_coordinator" ? t.text : bodyFor(state, t.text),
       wireBodySha256: sha256Hex(t.text),
     };
   });
@@ -532,6 +536,7 @@ export function decideGroupedProject(
   cmd: CreateProjectCommand,
   ctx: Context,
   decide: import("./types.js").Decide,
+  originMessageId: string | null = null,
 ) {
   const { initialIntake: first, repoGroupId } = cmd;
   if (
@@ -549,12 +554,12 @@ export function decideGroupedProject(
   )
     invalid("INVALID_GROUP_PROJECT");
   const dispatch = first
-    ? inspectDispatch(state, first.dispatchId, repoGroupId, [], first.text)
+    ? inspectDispatch(state, first.dispatchId, repoGroupId, [], first.text, originMessageId)
     : null;
   if (dispatch?.duplicate) return finalizeDecision(state, [], []);
   const g = activeGroup(state, repoGroupId);
   checkVersion(g.version, cmd.expectedGroupVersion);
-  if (first) bodyFor(state, first.text);
+  if (first && !originMessageId) bodyFor(state, first.text);
   const projectId = cmd.projectId || ctx.nextId();
   const created = decideCreateProject(
     state,
@@ -951,7 +956,287 @@ function closeProject(
   );
   return finalizeDecision(state, events, workers?.outboxEffects ?? []);
 }
+export function coordinatorGroup(state: State, threadId: string) {
+  if (!threadId) return undefined;
+  return Object.values(state.repoGroups ?? {}).find((g) => g.coordinatorThreadId === threadId);
+}
+
+function forbidden(): never {
+  throw new OrchestratorError("FORBIDDEN", "グループの発話または配送先を確認できません");
+}
+
+function groupPrompt(
+  state: State,
+  cmd: Extract<RepoGroupCommand, { type: "SendGroupPrompt" }>,
+  ctx: Context,
+) {
+  if (cmd.projectId !== GLOBAL_SCOPE) forbidden();
+  const g = activeGroup(state, cmd.repoGroupId);
+  validateText(cmd.text);
+  const threadId = g.coordinatorThreadId ?? ctx.nextId();
+  const events: DomainEvent[] = [];
+  if (!g.coordinatorThreadId) {
+    if (!validId(threadId) || state.threads[threadId]) invalid("INVALID_GROUP_THREAD");
+    const thread = {
+      ...newConversation(
+        {
+          id: threadId,
+          projectId: CHAT_SCOPE,
+          role: "chat",
+          title: "Group Coordinator",
+          preferredEngine: g.defaultCoordinatorEngine,
+        },
+        ctx.now,
+      ),
+      readOnly: true,
+    };
+    events.push(
+      {
+        ...base(ctx, CHAT_SCOPE, threadId),
+        aggregateKind: "thread",
+        eventType: "ThreadCreated",
+        eventVersion: 2,
+        payload: { thread },
+      },
+      groupEvent(state, ctx, {
+        ...g,
+        coordinatorThreadId: threadId,
+        version: g.version + 1,
+        updatedAt: ctx.now,
+      }),
+    );
+  }
+  const next = applyEventsToState(state, events);
+  const root = next.threads[threadId];
+  if (root?.role !== "chat" || root.projectId !== CHAT_SCOPE || !root.readOnly || isHidden(root))
+    forbidden();
+  const result = decideSendPrompt(
+    next,
+    {
+      type: "SendPrompt",
+      projectId: CHAT_SCOPE,
+      threadId,
+      turnId: ctx.nextId(),
+      userMessageId: ctx.nextId(),
+      text: cmd.text,
+    },
+    ctx,
+  );
+  return finalizeDecision(state, [...events, ...result.events], result.outboxEffects);
+}
+
+function safeTitle(state: State, p: Project) {
+  const title = state.groupLedger?.[p.id]?.confirmedTitle;
+  return title && title === p.name && /^[\p{L}\p{N}\p{M} _()（）-]{1,64}$/u.test(title)
+    ? title
+    : "untrusted";
+}
+
+// 旧データなどで ID にパスや自由文が混ざっても、台帳には識別子だけを出す。
+export function ledgerProjectId(id: string) {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : `ref.${sha256Hex(id)}`;
+}
+export function groupProjects(state: State, groupId: string) {
+  const g = state.repoGroups[groupId];
+  if (!g || isHidden(g)) forbidden();
+  const rows = new Map(
+    Object.values(state.projects)
+      .filter((p) => p.repoGroupId === g.id && !isHidden(p))
+      .map((p) => {
+        const row = {
+          projectId: ledgerProjectId(p.id),
+          title: safeTitle(state, p),
+          status: "active",
+          workRequests: 0,
+          decisions: 0,
+          intakes: 0,
+          workers: 0,
+        };
+        return [p.id, row] as const;
+      }),
+  );
+  for (const r of Object.values(state.workRequests)) {
+    const row = rows.get(r.projectId);
+    if (row && !r.closure) row.workRequests++;
+  }
+  for (const d of Object.values(state.decisions)) {
+    if (d.projectId === null) continue;
+    const row = rows.get(d.projectId);
+    if (row && d.status === "pending") row.decisions++;
+  }
+  for (const i of Object.values(state.projectIntakeReceipts)) {
+    const row = rows.get(i.projectId);
+    if (row && !i.deliveredTurnId) row.intakes++;
+  }
+  for (const t of Object.values(state.threads)) {
+    const row = rows.get(t.projectId);
+    if (
+      row &&
+      t.role === "worker" &&
+      (t.status === "running" || t.status === "awaiting_permission")
+    )
+      row.workers++;
+  }
+  return [...rows.values()];
+}
+
+// 本文をモデルから受け取らない。文字列の長さと slice はいずれも UTF-16 単位。
+function span(text: string, start: unknown, end: unknown) {
+  const boundary = (n: unknown): n is number =>
+    typeof n === "number" &&
+    Number.isSafeInteger(n) &&
+    n >= 0 &&
+    n <= text.length &&
+    !(
+      text.charCodeAt(n - 1) >= 0xd800 &&
+      text.charCodeAt(n - 1) <= 0xdbff &&
+      text.charCodeAt(n) >= 0xdc00 &&
+      text.charCodeAt(n) <= 0xdfff
+    );
+  if (!boundary(start) || !boundary(end) || start >= end || !text.slice(start, end).trim())
+    invalid("INVALID_INTAKE_RANGE");
+  return { start, end, text: text.slice(start, end) };
+}
+
+export function decideGroupAction(
+  state: State,
+  cmd: GroupCoordinatorAction,
+  ctx: Context,
+  decide: import("./types.js").Decide,
+) {
+  const { repoGroupId, threadId, turnId, originMessageId, args, tool } = cmd;
+  const group = state.repoGroups[repoGroupId];
+  const root = state.threads[threadId];
+  const turn = state.turns[turnId];
+  const message = state.messages[originMessageId];
+  if (
+    cmd.projectId !== GLOBAL_SCOPE ||
+    !group ||
+    isHidden(group) ||
+    group.coordinatorThreadId !== threadId ||
+    root?.role !== "chat" ||
+    root.projectId !== CHAT_SCOPE ||
+    !root.readOnly ||
+    isHidden(root) ||
+    cmd.trustLevel !== "trusted" ||
+    cmd.ledgerTrust !== "trusted" ||
+    turn?.trustLevel !== "trusted" ||
+    turn.triggerKind !== "user" ||
+    turn.threadId !== threadId ||
+    !["dispatched", "streaming"].includes(turn.status) ||
+    !validId(originMessageId) ||
+    message?.role !== "user" ||
+    message.status !== "complete" ||
+    message.threadId !== threadId ||
+    message.turnId !== turnId ||
+    args.originMessageId !== originMessageId
+  )
+    forbidden();
+
+  const destination = (id: unknown) => {
+    if (!validId(id)) forbidden();
+    const p = id.startsWith("ref.")
+      ? Object.values(state.projects).find(
+          (project) => project.repoGroupId === repoGroupId && ledgerProjectId(project.id) === id,
+        )
+      : state.projects[id];
+    if (!p || ledgerProjectId(p.id) !== id || isHidden(p) || p.repoGroupId !== repoGroupId)
+      forbidden();
+    return p;
+  };
+  if (tool === "propose_project_close") {
+    const projectId = destination(args.projectId).id;
+    return finalizeDecision(
+      state,
+      [
+        {
+          ...base(ctx, GLOBAL_SCOPE, repoGroupId),
+          eventType: "GroupProjectCloseProposed",
+          payload: { repoGroupId, projectId, originMessageId },
+        },
+      ],
+      [],
+    );
+  }
+  const { dispatchId } = args;
+  if (!validId(dispatchId)) invalid("INVALID_DISPATCH");
+  if (tool === "create_project_and_dispatch") {
+    const text = span(message.text, args.startOffset, args.endOffset).text;
+    return decideGroupedProject(
+      state,
+      {
+        type: "CreateProject",
+        repoGroupId,
+        expectedGroupVersion: group.version,
+        initialIntake: { dispatchId, text },
+        projectId: "",
+        primaryThreadId: "",
+        name: "",
+        defaultCoordinatorEngine: group.defaultCoordinatorEngine,
+        defaultWorkerEngine: group.defaultWorkerEngine,
+      },
+      ctx,
+      decide,
+      originMessageId,
+    );
+  }
+  if (
+    tool !== "send_to_project" ||
+    !Array.isArray(args.targets) ||
+    !args.targets.length ||
+    args.targets.length > MAX_GLOBAL_INTAKE_TARGETS
+  )
+    invalid("INVALID_DISPATCH");
+  // 共有を明示した冒頭一行だけを共通の前置きにできる。
+  const common =
+    args.sharePreamble === true
+      ? message.text.match(/^(?:共通|Shared)[:：][^\r\n]+(?:\r?\n)/iu)?.[0]
+      : "";
+  if (common === undefined) invalid("INVALID_SHARED_PREAMBLE");
+  const ranges = args.targets
+    .map((t: unknown) => {
+      if (
+        !t ||
+        typeof t !== "object" ||
+        !("projectId" in t) ||
+        !("startOffset" in t) ||
+        !("endOffset" in t)
+      )
+        invalid("INVALID_INTAKE_RANGE");
+      const p = destination(t.projectId);
+      return { ...span(message.text, t.startOffset, t.endOffset), p };
+    })
+    .sort((a, b) => a.start - b.start);
+  if (new Set(ranges.map((t) => t.p.id)).size !== ranges.length) invalid("DUPLICATE_INTAKE_TARGET");
+  const label = (p: Project) => {
+    const title = safeTitle(state, p);
+    return title === "untrusted" ? `Project ${sha256Hex(p.id).slice(0, 10)}` : title;
+  };
+  const targets = ranges.map(({ start, text, p }, i) => {
+    if (start < (ranges[i - 1]?.end ?? common.length)) invalid("OVERLAPPING_INTAKE_RANGES");
+    const others = ranges.filter((r) => r.p !== p).map((r) => label(r.p));
+    const header = others.length
+      ? `担当は「${label(p)}」。${others.join("、")} は別の Project に配送済み。\n`
+      : "";
+    return { projectId: p.id, text: common + header + text };
+  });
+  const { request, remaining } = inspectDispatch(
+    state,
+    dispatchId,
+    repoGroupId,
+    targets,
+    undefined,
+    originMessageId,
+  );
+  return finalizeDecision(
+    state,
+    remaining.length ? accept(state, ctx, request, remaining) : [],
+    [],
+  );
+}
+
 export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): DecisionResult {
+  if (cmd.type === "SendGroupPrompt") return groupPrompt(state, cmd, ctx);
   if (cmd.type === "EnqueueProjectIntake") {
     if (
       ("originKind" in cmd && cmd.originKind !== "human_direct") ||

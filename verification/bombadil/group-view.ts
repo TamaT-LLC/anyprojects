@@ -31,7 +31,20 @@ export function inspectGroup(doc: Document) {
           !!c.querySelector('[data-tone="danger"]'))
       );
     });
+  const toggle = home?.querySelector("[data-group-talk]");
+  const panel = home?.querySelector("[data-group-conversation]");
+  const coordinatorValid =
+    !home ||
+    (limited
+      ? !toggle && !panel && !home.querySelector("[data-group-review-close]")
+      : !!toggle &&
+        toggle.getAttribute("aria-expanded") === String(!!panel) &&
+        (!panel ||
+          (!!panel.querySelector("textarea") &&
+            !!panel.querySelector("[data-group-send]") &&
+            (!locked || !panel.querySelector("[data-group-send]:enabled")))));
   const valid =
+    coordinatorValid &&
     validHeaders &&
     (!locked || !home?.querySelector("[data-dispatch-send]:enabled")) &&
     validCards &&
@@ -41,9 +54,14 @@ export function inspectGroup(doc: Document) {
             "textarea,select,input,[data-dispatch-key],[data-dispatch-excerpt]",
           ) && !doc.querySelector("[data-group-closed],[data-group-create]")
         : !!home.querySelector('[data-dispatch-input="new"] textarea')));
-  if (home && cards.length && valid) visited.add(doc);
+  if (home && cards.length && panel && home.querySelector("[data-group-review-close]") && valid)
+    visited.add(doc);
   const next = home
-    ? "[data-close-group]"
+    ? limited || visited.has(doc)
+      ? "[data-close-group]"
+      : panel
+        ? "[data-group-conversation]"
+        : "[data-group-talk]"
     : doc.querySelector("#ap-left[hidden]")
       ? 'button[aria-controls="ap-left"]'
       : '[data-open-group="studio"]';

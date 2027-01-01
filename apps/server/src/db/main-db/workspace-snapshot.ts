@@ -51,6 +51,7 @@ import {
 import { readSharedContextImpl } from "./shared-context.js";
 import { readWorkRequestLedger } from "./tasks-and-inbox.js";
 import {
+  EXCLUDE_GROUP_ROOT,
   LATEST_TURN_ORDER,
   selectPreferredWorktrees,
   VISIBLE_THREAD_JOIN,
@@ -108,13 +109,13 @@ export function readWorkspaceSnapshotImpl(
     projectId
       ? db
           .prepareRead(
-            `SELECT * FROM threads WHERE project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
+            `SELECT * FROM threads th WHERE ${EXCLUDE_GROUP_ROOT} AND project_id IS ? AND library_status = 'active' ORDER BY created_at ASC`,
           )
           .all(threadProjectParam)
       : hiddenProjects.size === 0
         ? db
             .prepareRead(
-              `SELECT * FROM threads WHERE library_status = 'active' ORDER BY created_at ASC`,
+              `SELECT * FROM threads th WHERE ${EXCLUDE_GROUP_ROOT} AND library_status = 'active' ORDER BY created_at ASC`,
             )
             .all()
         : db
@@ -278,7 +279,7 @@ export function readWorkspaceSnapshotImpl(
               `SELECT p.*
                FROM permissions p
                INNER JOIN threads th ON th.id = p.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active' AND p.status = 'pending'`,
+               WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active' AND p.status = 'pending'`,
             )
             .all(threadProjectParam)
         : db
@@ -298,7 +299,7 @@ export function readWorkspaceSnapshotImpl(
               `SELECT p.*
                FROM permissions p
                INNER JOIN threads th ON th.id = p.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active' AND p.status <> 'pending'
+               WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active' AND p.status <> 'pending'
                ORDER BY COALESCE(p.resolved_at, p.created_at) DESC, p.created_at DESC
                LIMIT ?`,
             )
@@ -335,7 +336,7 @@ export function readWorkspaceSnapshotImpl(
               `SELECT e.*
                FROM elicitations e
                INNER JOIN threads th ON th.id = e.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active' AND e.status = 'pending'`,
+               WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active' AND e.status = 'pending'`,
             )
             .all(threadProjectParam)
         : db
@@ -355,7 +356,7 @@ export function readWorkspaceSnapshotImpl(
               `SELECT e.*
                FROM elicitations e
                INNER JOIN threads th ON th.id = e.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active' AND e.status <> 'pending'
+               WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active' AND e.status <> 'pending'
                ORDER BY COALESCE(e.resolved_at, e.created_at) DESC, e.created_at DESC
                LIMIT ?`,
             )
@@ -411,7 +412,7 @@ export function readWorkspaceSnapshotImpl(
               `SELECT tu.*
                FROM turns tu
                INNER JOIN threads th ON th.id = tu.thread_id
-               WHERE th.project_id IS ? AND th.library_status = 'active'
+               WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active'
                  AND tu.status IN ('requested', 'dispatched', 'streaming')`,
             )
             .all(threadProjectParam)
@@ -520,7 +521,7 @@ export function readWorkspaceSnapshotImpl(
                  FROM thread_worktrees tw
                  INNER JOIN threads th ON th.id = tw.thread_id
                  LEFT JOIN project_repositories pr ON pr.id = tw.repo_id
-                 WHERE th.project_id IS ? AND th.library_status = 'active'`,
+                 WHERE ${EXCLUDE_GROUP_ROOT} AND th.project_id IS ? AND th.library_status = 'active'`,
               )
               .all(threadProjectParam)
           : db

@@ -24,6 +24,7 @@ import {
   type RawThreadSummaryRow,
 } from "./row-mappers.js";
 import {
+  EXCLUDE_GROUP_ROOT,
   LATEST_TURN_ORDER,
   selectPreferredWorktreeBranches,
   VISIBLE_THREAD_JOIN,
@@ -249,12 +250,12 @@ export function readAllThreadSummariesImpl(
     noHiddenProjects
       ? db
           .prepareRead(
-            `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=threads.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
+            `SELECT id, project_id, role, origin, title, preferred_engine, status, repo_id, additional_write_repo_ids_json, arena_group_id, preferred_model, routing_json, (SELECT execution_model FROM turns WHERE thread_id=th.id ORDER BY ${LATEST_TURN_ORDER} LIMIT 1) AS execution_model,
                     read_only, remind_at, conflict_thread_ids_json, updated_at,
                     library_status, library_changed_at, library_version,
-                    ${buildInterruptedByRestartSql("threads")}, ${latestReplySql("threads")}
-             FROM threads
-             WHERE library_status = 'active'
+                    ${buildInterruptedByRestartSql("th")}, ${latestReplySql("th")}
+             FROM threads th
+             WHERE library_status = 'active' AND ${EXCLUDE_GROUP_ROOT}
              ORDER BY created_at ASC`,
           )
           .all()

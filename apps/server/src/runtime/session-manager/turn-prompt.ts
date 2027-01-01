@@ -133,6 +133,26 @@ export async function composePromptForTurn(
     modelSwitch: session.client.getModelSwitchMode(),
   };
 
+  if (session.catalogRole === "group_coordinator") {
+    const state = runtime.commandQueue.getState();
+    const message = Object.values(state.messages).find(
+      (m) => m.threadId === thread.id && m.turnId === turnId && m.role === "user",
+    );
+    if (!message) throw new Error("グループの発話を確認できません");
+    const body = `グループの Coordinator として人間の発話を取り次いでください。まず list_group_projects で台帳を確認してください。コード変更や Worker の起動はできません。配送先や担当範囲が曖昧なときは人間に確認してください。分割は send_to_project の一回の呼び出しにまとめてください。原文は次の改行の直後から始まります。位置は UTF-16 単位です。originMessageId=${message.id}\n${message.text}`;
+    return {
+      preamble: null,
+      body,
+      promptBlocks: [{ type: "text", text: body }] as const,
+      preambleDeferred: false,
+      roleContractInjected: true,
+      contextInjectedMode: "none" as const,
+      injectedContractVersion: runtime.contractVersion,
+      injectedContextVersion: 0,
+      systemPromptAppend: null,
+    };
+  }
+
   const currentSlashOptions = await resolveSlashClassificationOptions(
     session.engine,
     session.client,

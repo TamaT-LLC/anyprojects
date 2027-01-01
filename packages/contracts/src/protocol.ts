@@ -70,6 +70,15 @@ import type { SubscriptionRecord } from "./subscriptions.js";
 import type { EngineUsageSnapshot } from "./usage.js";
 
 export interface GroupDetails {
+  readonly closeProposals?: readonly string[];
+  readonly coordinator?: {
+    readonly busy: boolean;
+    readonly messages: readonly Pick<
+      import("./domain.js").MessageItem,
+      "id" | "role" | "text" | "status"
+    >[];
+  };
+  readonly coordinatorChunk?: { readonly id: string; readonly off: number; readonly text: string };
   readonly architecture?: import("./domain.js").RepoGroupContextDoc;
   readonly discoveries?: import("./domain.js").RepoGroupContextDoc;
   readonly workers?: number;
@@ -701,6 +710,7 @@ export type ClientFrame =
       readonly t: "requestGroupDetails";
       readonly requestId: string;
       readonly view: "group" | "project";
+      readonly coordinator?: boolean;
       readonly id: string | null;
       readonly discoveries: boolean;
     }

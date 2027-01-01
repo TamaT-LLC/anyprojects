@@ -42,6 +42,7 @@ import { HtmlArtifactStore } from "../html-artifacts.js";
 import {
   assertGroupAdoption,
   checkRepeatedDispatch,
+  coordinatorGroup,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
   canCarryWorkerChanges,
@@ -295,6 +296,13 @@ export function normalizeClientCommand(
     readonly findActiveTurnForThread?: (threadId: string) => Turn | undefined;
   },
 ): Command {
+  if (
+    payload &&
+    "threadId" in payload &&
+    payload.threadId &&
+    coordinatorGroup(state, payload.threadId)
+  )
+    throw new OrchestratorError("FORBIDDEN", "グループ専用のスレッドです");
   switch (payload?.type) {
     case "StartChat": {
       const projectId = payload.projectId ?? CHAT_SCOPE;
@@ -320,6 +328,7 @@ export function normalizeClientCommand(
     case "CreateRepoGroup":
     case "UpdateRepoGroup":
     case "AssignProjectRepoGroup":
+    case "SendGroupPrompt":
     case "EnqueueProjectIntake":
     case "CloseProject":
     case "CreateRepoGroupFromProject":
@@ -1756,6 +1765,7 @@ export class CommandQueue {
         case "MediaArtifactsRecorded":
         case "RepoGroupCreated":
         case "RepoGroupUpdated":
+        case "GroupProjectCloseProposed":
         case "RepoGroupDispatchAccepted":
         case "RepoGroupContextUpdated":
         case "ProjectIntakeEnqueued":

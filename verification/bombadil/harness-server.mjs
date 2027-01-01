@@ -6979,33 +6979,39 @@ export async function startHarnessServer(options = {}) {
           safeSend(ws, {
             t: "groupDetails",
             requestId: frame.requestId,
-            details: {
-              workers: 0,
-              architecture: { ...doc, docName: "architecture" },
-              ...(frame.discoveries ? { discoveries: { ...doc, docName: "discoveries" } } : {}),
-              ...(p
-                ? {
-                    project: {
-                      id: p.id,
-                      repoGroupId: p.repoGroupId ?? null,
-                      subscriptions: [],
-                      decisions: [],
-                      blockers: {
-                        threads: 1,
-                        intakes: 0,
-                        workRequests: 0,
-                        decisions: 0,
-                        permissions: 0,
-                        elicitations: 0,
-                        verifications: 0,
-                        plans: 0,
-                        openArenas: 0,
-                        prWatches: 0,
-                      },
-                    },
-                  }
-                : {}),
-            },
+            details:
+              frame.coordinator === true
+                ? { coordinator: { busy: false, messages: [] } }
+                : {
+                    closeProposals: ["proj-studio"],
+                    workers: 0,
+                    architecture: { ...doc, docName: "architecture" },
+                    ...(frame.discoveries
+                      ? { discoveries: { ...doc, docName: "discoveries" } }
+                      : {}),
+                    ...(p
+                      ? {
+                          project: {
+                            id: p.id,
+                            repoGroupId: p.repoGroupId ?? null,
+                            subscriptions: [],
+                            decisions: [],
+                            blockers: {
+                              threads: 1,
+                              intakes: 0,
+                              workRequests: 0,
+                              decisions: 0,
+                              permissions: 0,
+                              elicitations: 0,
+                              verifications: 0,
+                              plans: 0,
+                              openArenas: 0,
+                              prWatches: 0,
+                            },
+                          },
+                        }
+                      : {}),
+                  },
           });
           return;
         }

@@ -19,6 +19,7 @@ interface Harness {
   frames: ClientFrame[];
   update: (frame: unknown) => void;
   details: (threads: number, version?: number, updatedAt?: number) => void;
+  review: string[];
   setUnread: (turnId: string | undefined) => void;
   resync: () => void;
   switchScope: (limited: boolean) => void;
@@ -63,7 +64,8 @@ beforeAll(async () => {
   const state=store.state;
   const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
     request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent)settle()}};
-  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
+  const review=[];
+  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,onReviewClose:id=>review.push(id),drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
   panel==="trash"?createComponent(LibraryDialog,{
     initial:{kind:"list",status:"trashed"},connected:true,onClose:noop,projects:[],
     groups:{g:{...group,library:{status:"trashed",version:1,changedAt:1}}},
@@ -80,7 +82,7 @@ beforeAll(async () => {
       project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
       blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
   }
-  return {root,frames,setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+  return {root,frames,review,setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -133,6 +135,54 @@ const fire = (n: TestNode, name = "onClick", value = "") =>
   });
 const by = (prop: string, value?: string) => findOne(ui.root, (n) => hasProp(n, prop, value));
 const commands = () => ui.frames.filter((f) => f.t === "command").map((f) => f.payload);
+it("会話は明示送信だけで起動し、購読世代と完了確認を分離する", () => {
+  ui = mount("home");
+  const request = () => ui.frames.filter((f) => f.t === "requestGroupDetails").at(-1);
+  const group = request();
+  expect(group?.coordinator).toBeUndefined();
+  fire(by("data-group-talk"));
+  const root = request();
+  expect(root).toMatchObject({ coordinator: true, id: "g" });
+  const details = (details: unknown) =>
+    ui.update({ t: "groupDetails", requestId: root?.requestId, details });
+  details({ coordinator: { busy: false, messages: [] } });
+  const input = findOne(by("data-group-conversation"), (n) => n.tag === "textarea");
+  fire(input, "onInput", "振り分けて");
+  fire(input, "onCompositionStart");
+  fire(input, "onKeyDown");
+  fire(input, "onCompositionEnd");
+  expect(commands()).toEqual([]);
+  fire(input, "onKeyDown");
+  expect(commands()).toEqual([
+    { type: "SendGroupPrompt", projectId: "@global", repoGroupId: "g", text: "振り分けて" },
+  ]);
+  details({
+    coordinator: {
+      busy: true,
+      messages: [{ id: "reply", role: "assistant", status: "streaming", text: "😀" }],
+    },
+  });
+  for (const off of [2, 2]) details({ coordinatorChunk: { id: "reply", text: "応答", off } });
+  expect(getText(ui.root)).toContain("😀応答");
+  expect(getText(ui.root)).not.toContain("応答応答");
+  expect(by("data-group-send").props.disabled).toBe(true);
+  ui.update({ t: "groupDetails", requestId: group?.requestId, details: { closeProposals: ["a"] } });
+  fire(by("data-group-review-close", "a"));
+  expect(ui.review).toEqual(["a"]);
+  expect(commands()).toHaveLength(1);
+  fire(by("data-group-talk"));
+  expect(request()).toMatchObject({ coordinator: true, id: null });
+  details({ coordinatorChunk: { id: "reply", text: "old", off: 4 } });
+  expect(getText(ui.root)).not.toContain("応答");
+  expect(ui.frames.filter((f) => f.t === "subscribe")).toHaveLength(1);
+  ui.switchScope(true);
+  expect(
+    collectNodes(
+      ui.root,
+      (n) => hasProp(n, "data-group-talk") || hasProp(n, "data-group-review-close"),
+    ),
+  ).toHaveLength(0);
+});
 it("グループとプロジェクトが混在するゴミ箱では両方の復元期限を案内する", () => {
   ui = mount("trash");
   expect(getText(ui.root)).toContain(

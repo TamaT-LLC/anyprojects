@@ -7,6 +7,7 @@ import {
 } from "@anyprojects/acp-adapters";
 import {
   ANYPROJECTS_MCP_SERVER_NAME,
+  getServerInstructionsForRole,
   getToolsForRole,
   type McpCatalogRole,
   PROCESS_SCOPE_ENV,
@@ -288,7 +289,11 @@ async function ensureSessionAttempt(
         ? ("explore" as const)
         : undefined;
   const catalogRole =
-    thread.projectId === CHAT_SCOPE ? "unfiled_chat" : (workerIntentRole ?? thread.role);
+    thread.projectId === CHAT_SCOPE
+      ? Object.values(stateForRole.repoGroups ?? {}).some((g) => g.coordinatorThreadId === threadId)
+        ? "group_coordinator"
+        : "unfiled_chat"
+      : (workerIntentRole ?? thread.role);
   const { client, getShimmed } = createAcpClient(
     runtime,
     catalogRole,
@@ -339,9 +344,10 @@ async function ensureSessionAttempt(
           server.name === ANYPROJECTS_MCP_SERVER_NAME ||
           !profile.materializedServerNames.includes(server.name),
       );
-    const clientCapabilities = shouldAdvertiseFormElicitation(thread)
-      ? { elicitation: { form: {} } }
-      : {};
+    const clientCapabilities =
+      catalogRole !== "group_coordinator" && shouldAdvertiseFormElicitation(thread)
+        ? { elicitation: { form: {} } }
+        : {};
     phase = "initialize";
     const initRes = await client.initialize({
       timeoutMs: runtime.initTimeoutMs,
@@ -357,17 +363,19 @@ async function ensureSessionAttempt(
     shimmedRef = getShimmed();
     const caps = initRes.caps;
     const roleContractAppend =
-      thread.readOnly === true
-        ? buildReadOnlyBtwRoleContract(runtime.contractVersion)
-        : buildRoleContract(
-            thread.role,
-            runtime.contractVersion,
-            thread.repoId &&
-              runtime.commandQueue.getState().repositories[thread.repoId]?.kind === "folder"
-              ? "folder"
-              : thread.repoId === null,
-            runtime.udsMcpServer?.privilegedCommandsEnabled(capabilityToken),
-          );
+      catalogRole === "group_coordinator"
+        ? getServerInstructionsForRole(catalogRole)
+        : thread.readOnly === true
+          ? buildReadOnlyBtwRoleContract(runtime.contractVersion)
+          : buildRoleContract(
+              thread.role,
+              runtime.contractVersion,
+              thread.repoId &&
+                runtime.commandQueue.getState().repositories[thread.repoId]?.kind === "folder"
+                ? "folder"
+                : thread.repoId === null,
+              runtime.udsMcpServer?.privilegedCommandsEnabled(capabilityToken),
+            );
 
     const systemPromptAppend = caps.systemPrompt === "append" ? roleContractAppend : null;
 

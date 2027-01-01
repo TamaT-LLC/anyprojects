@@ -75,6 +75,7 @@ export interface DomainEventBase<TType extends string, TPayload> {
 }
 
 type GroupEvents = {
+  GroupProjectCloseProposed: { repoGroupId: string; projectId: string; originMessageId: string };
   RepoGroupCreated: {
     group: import("./domain.js").RepoGroup;
     repositories: readonly import("./domain.js").RepoGroupRepository[];

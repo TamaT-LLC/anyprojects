@@ -4,7 +4,9 @@ import type { RawWorktreeRow } from "./row-mappers.js";
 export const LATEST_TURN_ORDER = "COALESCE(ordinal, -1) DESC, started_at DESC, rowid DESC";
 
 export const VISIBLE_THREAD_JOIN = `LEFT JOIN projects p ON p.id = th.project_id AND p.library_status = 'active'`;
-export const VISIBLE_THREAD_WHERE = `th.library_status = 'active' AND (th.project_id IS NULL OR p.id IS NOT NULL)`;
+export const EXCLUDE_GROUP_ROOT =
+  "NOT EXISTS (SELECT 1 FROM repo_groups g WHERE g.coordinator_thread_id = th.id)";
+export const VISIBLE_THREAD_WHERE = `${EXCLUDE_GROUP_ROOT} AND th.library_status = 'active' AND (th.project_id IS NULL OR p.id IS NOT NULL)`;
 
 /**
  * Compares two strings in SQLite `BINARY` (UTF-8 byte) order.

@@ -11,7 +11,7 @@ import {
   getOrchestratorStateIndex,
   type OrchestratorState,
 } from "../../orchestrator/state-machine.js";
-import { secretOwner } from "./auth.js";
+import { fullDevice, secretOwner } from "./auth.js";
 import {
   broadcastLocks,
   releasePreview,
@@ -23,6 +23,7 @@ import type {
   CachedDbSnapshot,
   ClientSubscriptionState,
   DeltaHistoryEntry,
+  LiveStreamEntry,
   SnapshotBroadcastCache,
 } from "./client-state.js";
 import { getClientBufferedAmount, sendSerializedFrame } from "./delivery.js";
@@ -104,6 +105,8 @@ export function handleSubscribe(
   }
   const excludeArchivedHistory = client.excludeArchivedHistory === true;
   const nextLiveThreads = new Set<string>(redirected ? [] : frame.liveThreads);
+  for (const g of Object.values(currentState.repoGroups ?? {}))
+    if (g.coordinatorThreadId) nextLiveThreads.delete(g.coordinatorThreadId);
   const sameEpoch = !redirected && frame.epoch === gateway.epoch;
   const sameProject =
     targetProjectId !== "" &&
@@ -559,20 +562,23 @@ export function groupClosedCounts(state: OrchestratorState) {
 }
 
 type DetailRequest = Extract<ClientFrame, { t: "requestGroupDetails" }>;
-type DetailView = { request: DetailRequest; last?: string };
+type DetailView = { request: DetailRequest; last?: string; offsets?: Map<string, number> };
+type DetailKey = DetailRequest["view"] | "coordinator";
 // 表示中のパネルだけを更新する。Project の購読先・seq・liveThreads は変更しない。
-const views = new WeakMap<ClientSubscriptionState, Map<DetailRequest["view"], DetailView>>();
+const views = new WeakMap<ClientSubscriptionState, Map<DetailKey, DetailView>>();
 export function setGroupView(
   gateway: GatewayState,
   client: ClientSubscriptionState,
   request: DetailRequest,
 ) {
-  const open = views.get(client) ?? new Map<DetailRequest["view"], DetailView>();
+  const open = views.get(client) ?? new Map<DetailKey, DetailView>();
+  const key =
+    request.view === "group" && request.coordinator === true ? "coordinator" : request.view;
   if (request.id === null) {
-    if (open.get(request.view)?.request.requestId === request.requestId) open.delete(request.view);
+    if (open.get(key)?.request.requestId === request.requestId) open.delete(key);
     return;
   }
-  open.set(request.view, { request });
+  open.set(key, { request });
   views.set(client, open);
   refreshGroupViews(gateway, client, gateway.commandQueue.getState());
 }
@@ -584,6 +590,23 @@ export function groupDetails(state: OrchestratorState, request: DetailRequest): 
   if (view === "project" && (!p || isHidden(p))) return {};
   const groupId = p ? p.repoGroupId : id;
   const group = groupId ? state.repoGroups[groupId] : undefined;
+  if (view === "group" && request.coordinator === true) {
+    if (!group || isHidden(group)) return {};
+    const root = group.coordinatorThreadId;
+    const messages = root
+      ? Object.values(state.messages)
+          .filter((m) => m.threadId === root && (m.role === "assistant" || m.role === "user"))
+          .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0))
+          .slice(-40)
+          .map(({ id, role, text, status }) => ({ id, role, text, status }))
+      : [];
+    return {
+      coordinator: {
+        busy: !!root && !!getOrchestratorStateIndex(state).activeTurnIdsByThread.get(root)?.size,
+        messages,
+      },
+    };
+  }
   const architecture =
     group && !isHidden(group) ? state.repoGroupContextDocs[`${group.id}:architecture`] : undefined;
   const discoveries =
@@ -625,7 +648,15 @@ export function groupDetails(state: OrchestratorState, request: DetailRequest): 
           },
         }
       : group && !isHidden(group)
-        ? { workers: countGroupWorkers(state, group.id, undefined, true) }
+        ? {
+            workers: countGroupWorkers(state, group.id, undefined, true),
+            closeProposals: Object.keys(state.groupLedger ?? {}).filter(
+              (id) =>
+                state.groupLedger?.[id]?.closeGroupId === group.id &&
+                state.projects[id]?.repoGroupId === group.id &&
+                !isHidden(state.projects[id]),
+            ),
+          }
         : {}),
   };
 }
@@ -640,16 +671,100 @@ export function refreshGroupViews(
     return;
   for (const view of open.values()) {
     const { request } = view;
-    if (affected && !affected.has("@global") && request.id && !affected.has(request.id)) continue;
+    if (
+      request.coordinator &&
+      client.authContext.mode === "remote" &&
+      !fullDevice(gateway, client.authContext.deviceId)
+    ) {
+      open.delete("coordinator");
+      continue;
+    }
+    if (
+      request.coordinator !== true &&
+      affected &&
+      !affected.has("@global") &&
+      request.id &&
+      !affected.has(request.id)
+    )
+      continue;
+    if (
+      request.coordinator === true &&
+      affected &&
+      !affected.has("@global") &&
+      !affected.has(CHAT_SCOPE)
+    )
+      continue;
+    const details = groupDetails(state, request);
     const json = JSON.stringify({
       t: "groupDetails",
       requestId: request.requestId,
-      details: groupDetails(state, request),
+      details,
     } satisfies ServerFrame);
     if (view.last !== json) {
-      if (sendSerializedFrame(gateway, client, json)) view.last = json;
+      let frame = json;
+      if (details.coordinator) {
+        const offsets = new Map<string, number>();
+        const messages = details.coordinator.messages.map((m) => {
+          if (m.status !== "streaming") return m;
+          const entry = gateway.liveBuffers.get(m.id);
+          const text = entry ? getLiveEntryText(entry) : m.text;
+          offsets.set(m.id, text.length);
+          return { ...m, text };
+        });
+        view.offsets = offsets;
+        frame = JSON.stringify({
+          t: "groupDetails",
+          requestId: request.requestId,
+          details: { coordinator: { ...details.coordinator, messages } },
+        } satisfies ServerFrame);
+      }
+      if (sendSerializedFrame(gateway, client, frame)) view.last = json;
     }
   }
+}
+
+// 通常の liveThreads / 差分履歴には入れず、専用ビューの購読世代ごとに送信位置を管理する。
+export function flushGroupStream(gateway: GatewayState, entry: LiveStreamEntry, force: boolean) {
+  if (entry.projectId !== CHAT_SCOPE) return undefined;
+  const group = Object.values(gateway.commandQueue.getState().repoGroups ?? {}).find(
+    (g) => g.coordinatorThreadId === entry.threadId,
+  );
+  if (!group) return undefined;
+  if (isHidden(group)) return false;
+  let deferred = false;
+  for (const client of gateway.subscribedClients) {
+    const view = views.get(client)?.get("coordinator");
+    if (
+      !view ||
+      view.request.id !== group.id ||
+      (client.authContext.mode === "remote" &&
+        (client.authContext.scope !== "full" || !fullDevice(gateway, client.authContext.deviceId)))
+    )
+      continue;
+    const off = view.offsets?.get(entry.messageId);
+    if (off === undefined || off >= entry.totalLen) continue;
+    if (
+      !force &&
+      getClientBufferedAmount(gateway, client.ws, client) > gateway.bufferedAmountHighWaterMark
+    ) {
+      deferred = true;
+      continue;
+    }
+    const text = getLiveEntryText(entry).slice(off);
+    if (
+      sendSerializedFrame(
+        gateway,
+        client,
+        JSON.stringify({
+          t: "groupDetails",
+          requestId: view.request.requestId,
+          details: { coordinatorChunk: { id: entry.messageId, off, text } },
+        } satisfies ServerFrame),
+      )
+    )
+      view.offsets?.set(entry.messageId, entry.totalLen);
+  }
+  return deferred;
 }
 
 export function groupProjection(

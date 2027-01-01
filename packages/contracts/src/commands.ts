@@ -172,7 +172,22 @@ type GroupSettings = Pick<
   readonly defaultWorkerEngine?: EngineId;
   readonly repositories?: readonly Omit<import("./domain.js").RepoGroupRepository, "repoGroupId">[];
 };
+// UDS の検証済み capability からのみ生成する。ClientCommandPayload に含めない。
+export interface GroupCoordinatorAction {
+  readonly type: "GroupCoordinatorAction";
+  readonly projectId: string;
+  readonly repoGroupId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly trustLevel: "trusted" | "untrusted";
+  readonly ledgerTrust: "trusted" | "untrusted";
+  readonly originMessageId: string;
+  readonly tool: "send_to_project" | "create_project_and_dispatch" | "propose_project_close";
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
 export type RepoGroupCommand = { readonly projectId: string } & (
+  | { readonly type: "SendGroupPrompt"; readonly repoGroupId: string; readonly text: string }
   | ({
       readonly type: "CreateRepoGroup";
       readonly repoGroupId: string;
@@ -1477,6 +1492,7 @@ export type ProposedChange =
   | DeleteSubscriptionCommand
   | UpdateGoalDocumentCommand;
 export type Command =
+  | GroupCoordinatorAction
   | RepoGroupCommand
   | StartIntakeTurnCommand
   | {

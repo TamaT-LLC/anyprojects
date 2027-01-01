@@ -50,6 +50,7 @@ export class EventDraft {
   repoGroupRepositories: OrchestratorState["repoGroupRepositories"];
   repoGroupContextDocs: OrchestratorState["repoGroupContextDocs"];
   repoGroupContextEntries: OrchestratorState["repoGroupContextEntries"];
+  groupLedger: OrchestratorState["groupLedger"];
   groupDispatchReceipts: OrchestratorState["groupDispatchReceipts"];
   projectIntakeReceipts: OrchestratorState["projectIntakeReceipts"];
   projects: OrchestratorState["projects"];
@@ -138,6 +139,7 @@ export class EventDraft {
     this.repoGroupRepositories = state.repoGroupRepositories;
     this.repoGroupContextDocs = state.repoGroupContextDocs;
     this.repoGroupContextEntries = state.repoGroupContextEntries;
+    this.groupLedger = state.groupLedger;
     this.groupDispatchReceipts = state.groupDispatchReceipts;
     this.projectIntakeReceipts = state.projectIntakeReceipts;
     this.repositories = state.repositories;
@@ -682,6 +684,7 @@ export class EventDraft {
       repoGroupRepositories: this.repoGroupRepositories,
       repoGroupContextDocs: this.repoGroupContextDocs,
       repoGroupContextEntries: this.repoGroupContextEntries,
+      groupLedger: this.groupLedger,
       groupDispatchReceipts: this.groupDispatchReceipts,
       projectIntakeReceipts: this.projectIntakeReceipts,
       repositories: this.repositories,

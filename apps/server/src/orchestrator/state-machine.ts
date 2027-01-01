@@ -86,7 +86,9 @@ import {
 import {
   assertGroupAdoption,
   checkGroupOverlap,
+  coordinatorGroup,
   decideGroup,
+  decideGroupAction,
   decideGroupedProject,
   decideGroupLibrary,
   decideStartIntake,
@@ -359,6 +361,39 @@ function decideCommand(
   command: Command,
   ctx: DecisionContext,
 ): DecisionResult {
+  if (command.type === "GroupCoordinatorAction")
+    return decideGroupAction(state, command, ctx, decide);
+  if (command.type === "SendGroupPrompt") return decideGroup(state, command, ctx);
+  const targetId =
+    command.type === "ManageLibraryItem" && "threadId" in command.target
+      ? command.target.threadId
+      : "sourceThreadId" in command
+        ? command.sourceThreadId
+        : "threadId" in command
+          ? command.threadId
+          : undefined;
+  if (
+    targetId &&
+    coordinatorGroup(state, targetId) &&
+    ![
+      "DispatchTurn",
+      "StartTurnStreaming",
+      "StartMessage",
+      "CompleteMessage",
+      "ResolveReplyModels",
+      "RecordToolCallStarted",
+      "RecordToolCallUpdated",
+      "RecordToolCallCompleted",
+      "RecordThreadStartup",
+      "RecordTurnUsage",
+      "RecordCoordinatorViolation",
+      "CompleteTurn",
+      "FailTurn",
+      "InterruptTurn",
+      "CancelTurn",
+    ].includes(command.type)
+  )
+    throw new OrchestratorError("FORBIDDEN", "グループ専用のスレッドです");
   if (
     command.type === "ManageLibraryItem" &&
     "threadId" in command.target &&

@@ -19,6 +19,12 @@ export const enOverrides = {
 
 export const ja = {
   Group: "グループ",
+  "Group Coordinator": "グループの Coordinator",
+  "Ask the Group Coordinator": "グループの Coordinator に相談",
+  "Send a message to start. The Coordinator can split work across projects in this Group.":
+    "送信すると会話が始まります。グループ内の複数のプロジェクトに作業を振り分けられます。",
+  "The Coordinator suggests closing {p0}.": "Coordinator が「{p0}」の完了を提案しています。",
+  "Review before closing": "完了条件を確認",
   "Group settings": "グループ設定",
   "Group name": "グループ名",
   "Group actions": "グループの操作",

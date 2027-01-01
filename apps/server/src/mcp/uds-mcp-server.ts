@@ -19,6 +19,7 @@ import {
   GITHUB_PR_WATCH_MAX_TTL_MS,
   GITHUB_PR_WATCH_MIN_TTL_MS,
   type GithubPrSubscriptionConfig,
+  GLOBAL_SCOPE,
   getGithubPrOneShotWatch,
   HTML_ARTIFACT_MAX_BYTES_PER_THREAD,
   HTML_ARTIFACT_MAX_PER_TURN,
@@ -26,6 +27,7 @@ import {
   type InboxNotificationPointer,
   inferModelFamily,
   isGitOid,
+  isHidden,
   isModelAdvertised,
   isSurfaceId,
   isValidGithubRepoSlug,
@@ -95,6 +97,11 @@ import {
 } from "../orchestrator/evidence.js";
 import { isValidPlanReview } from "../orchestrator/execution-plan.js";
 import { summarizeRecentRoutingOutcomes } from "../orchestrator/routing-recommendations.js";
+import {
+  coordinatorGroup,
+  groupProjects,
+  ledgerProjectId,
+} from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
   buildNormalizedSpawnIntentKey,
   buildSpawnDedupKey,
@@ -828,7 +835,11 @@ export class UdsMcpServer {
       threadId: params.threadId,
       role: params.role,
       ...(inferredIntentRole !== undefined ? { workerIntentRole: inferredIntentRole } : {}),
-      trustLevel: params.trustLevel ?? "trusted",
+      trustLevel:
+        params.trustLevel ??
+        (params.role === "chat" && coordinatorGroup(this.commandQueue.getState(), params.threadId)
+          ? "untrusted"
+          : "trusted"),
       turnId: params.turnId ?? null,
       createdAt: this.now(),
     };
@@ -972,8 +983,8 @@ export class UdsMcpServer {
    */
   async handleRequest(req: McpUdsRequest): Promise<McpUdsResponse> {
     const grant = typeof req.token === "string" ? this.tokens.get(req.token) : undefined;
-    const chat =
-      grant?.role === "chat" ? this.commandQueue.getState().threads[grant.threadId] : undefined;
+    const state = grant && this.commandQueue.getState?.();
+    const chat = grant?.role === "chat" ? state?.threads[grant.threadId] : undefined;
     if (
       !grant ||
       (grant.projectId === CHAT_SCOPE && grant.role !== "chat") ||
@@ -988,7 +999,21 @@ export class UdsMcpServer {
       };
     }
 
-    const catalogRole = grant.projectId === CHAT_SCOPE ? "unfiled_chat" : grant.role;
+    const group = state && coordinatorGroup(state, grant.threadId);
+    if (
+      group &&
+      (grant.role !== "chat" ||
+        grant.projectId !== CHAT_SCOPE ||
+        !chat?.readOnly ||
+        isHidden(group) ||
+        isHidden(chat))
+    )
+      return { id: req.id, error: { code: JSONRPC_FORBIDDEN, message: "forbidden" } };
+    const catalogRole = group
+      ? "group_coordinator"
+      : grant.projectId === CHAT_SCOPE
+        ? "unfiled_chat"
+        : grant.role;
     const effectiveIntentRole = this.resolveGrantWorkerIntentRole(grant);
 
     try {
@@ -1051,6 +1076,30 @@ export class UdsMcpServer {
           }
 
           this.onToolActivity?.(grant.threadId);
+          if (group) {
+            try {
+              const result = await this.groupTool(grant, group.id, toolName, rawArgs);
+              return { id: req.id, result: makeToolResult(result) };
+            } catch (error) {
+              if (!(error instanceof OrchestratorError))
+                return {
+                  id: req.id,
+                  error: {
+                    code: JSONRPC_INTERNAL_ERROR,
+                    message: "グループの操作を確定できませんでした",
+                  },
+                };
+              if (error.code !== "FORBIDDEN")
+                return {
+                  id: req.id,
+                  error: {
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String(error.details?.reason ?? error.code),
+                  },
+                };
+              return { id: req.id, error: { code: JSONRPC_FORBIDDEN, message: "forbidden" } };
+            }
+          }
           switch (toolName) {
             case "propose_goal":
             case "propose_subscription":
@@ -1122,6 +1171,84 @@ export class UdsMcpServer {
         },
       };
     }
+  }
+
+  // 台帳の出所は capability と起動ターンに束縛し、モデルの申告を使わない。
+  private readonly groupLedgers = new WeakMap<
+    CapabilityTokenGrant,
+    { turnId: string; repoGroupId: string; trust: TrustLevel }
+  >();
+  private async groupTool(
+    grant: CapabilityTokenGrant,
+    repoGroupId: string,
+    tool: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const { threadId, turnId, trustLevel } = grant;
+    const state = this.commandQueue.getState();
+    const turn = turnId && state.turns[turnId];
+    if (
+      !turnId ||
+      !turn ||
+      turn.threadId !== threadId ||
+      turn.triggerKind !== "user" ||
+      !["dispatched", "streaming"].includes(turn.status)
+    )
+      throw new OrchestratorError("FORBIDDEN", "forbidden");
+    if (tool === "list_group_projects") {
+      const projects = groupProjects(state, repoGroupId);
+      this.groupLedgers.set(grant, {
+        turnId,
+        repoGroupId,
+        trust: turn.trustLevel === "trusted" && trustLevel === "trusted" ? "trusted" : "untrusted",
+      });
+      return { projects };
+    }
+    const ledger = this.groupLedgers.get(grant);
+    const originMessageId = args.originMessageId;
+    if (
+      !ledger ||
+      ledger.turnId !== turnId ||
+      ledger.repoGroupId !== repoGroupId ||
+      ledger.trust !== "trusted" ||
+      trustLevel !== "trusted" ||
+      turn.trustLevel !== "trusted" ||
+      typeof originMessageId !== "string" ||
+      (tool !== "create_project_and_dispatch" &&
+        tool !== "send_to_project" &&
+        tool !== "propose_project_close")
+    )
+      throw new OrchestratorError("FORBIDDEN", "forbidden");
+    const result = await this.commandQueue.enqueue({
+      source: "external",
+      command: {
+        type: "GroupCoordinatorAction",
+        projectId: GLOBAL_SCOPE,
+        repoGroupId,
+        threadId,
+        turnId,
+        originMessageId,
+        trustLevel,
+        ledgerTrust: ledger.trust,
+        tool,
+        args,
+      },
+      beforeCommitHook: () => {
+        if (
+          this.tokens.get(grant.token) !== grant ||
+          grant.turnId !== turnId ||
+          grant.trustLevel !== "trusted" ||
+          this.groupLedgers.get(grant)?.trust !== "trusted"
+        )
+          throw new OrchestratorError("FORBIDDEN", "forbidden");
+      },
+    });
+    if (tool === "propose_project_close") return { proposed: true };
+    const dispatchId = String(args.dispatchId);
+    const deliveries = result.state.groupDispatchReceipts[dispatchId]?.deliveries.map(
+      ({ projectId }) => ({ projectId: ledgerProjectId(projectId) }),
+    );
+    return { dispatchId, deliveries };
   }
 
   private handleSocketConnection(socket: Socket): void {

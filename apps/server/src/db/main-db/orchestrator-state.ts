@@ -830,6 +830,31 @@ export function withGroupPrompt(
 }
 
 export function readGroupState(db: DbReader) {
+  // 自動命名や出所不明の既存名は、明示的な改名と区別する。
+  const groupLedger: Record<string, { confirmedTitle?: string; closeGroupId?: string }> = {};
+  for (const row of db
+    .prepareRead(`SELECT project_id, event_type, payload_json FROM event_log
+    WHERE event_type IN ('GroupProjectCloseProposed','LibraryItemChanged','ProjectClosed','ProjectGroupAssigned') ORDER BY seq`)
+    .all() as { project_id: string; event_type: string; payload_json: string }[]) {
+    if (row.event_type === "ProjectClosed" || row.event_type === "ProjectGroupAssigned") {
+      delete groupLedger[row.project_id]?.closeGroupId;
+      continue;
+    }
+    const value = JSON.parse(row.payload_json);
+    if (row.event_type === "GroupProjectCloseProposed")
+      groupLedger[value.projectId] = {
+        ...groupLedger[value.projectId],
+        closeGroupId: value.repoGroupId,
+      };
+    else if (value.target?.kind === "project") {
+      if (value.library.status !== "active") delete groupLedger[row.project_id]?.closeGroupId;
+      if (value.operation === "rename")
+        groupLedger[row.project_id] = {
+          ...groupLedger[row.project_id],
+          confirmedTitle: value.name,
+        };
+    }
+  }
   const repoGroups: Record<string, RepoGroup> = {};
   for (const row of db.prepareRead("SELECT * FROM repo_groups").all() as (RawProjectRow & {
     version: number;
@@ -898,6 +923,7 @@ export function readGroupState(db: DbReader) {
     groupDispatchReceipts[receipt.dispatchId] = receipt;
   }
   return {
+    groupLedger,
     repoGroups,
     repoGroupRepositories,
     repoGroupContextDocs,
