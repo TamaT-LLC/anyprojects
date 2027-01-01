@@ -10,7 +10,7 @@ inductive Scope where
   deriving DecidableEq
 
 inductive Command where
-  | create | settings | dispatch | close
+  | create | membership | settings | dispatch | close | promote
   deriving DecidableEq
 
 inductive Result where
@@ -34,9 +34,11 @@ inductive Status where
   deriving DecidableEq
 
 structure Metadata where
+  groupId : Nat
   groupStatus : Status
   projectStatus : Status
   title : String
+  titleTrust : Trust
 
 def snapshot (scope : Scope) (rows : List Metadata) : List Metadata :=
   match scope with
@@ -56,6 +58,27 @@ theorem supervisor_cannot_mutate_or_dispatch_group : SupervisorIsolation := by
   · intro rows r visible
     simp [snapshot] at visible
     exact visible.2
+
+/-! Group Coordinator 用の台帳には、人間が確認した同一グループのタイトルだけを渡す。 -/
+def coordinatorTitle (groupId : Nat) (r : Metadata) : Option String :=
+  if r.groupId = groupId ∧ r.groupStatus = .active ∧ r.projectStatus = .active ∧
+      r.titleTrust = .trusted then some r.title
+  else none
+
+def LedgerTitleIsolation : Prop :=
+  ∀ groupId (r : Metadata),
+    (r.titleTrust = Trust.untrusted → coordinatorTitle groupId r = none) ∧
+    (∀ title, coordinatorTitle groupId r = some title ↔
+      r.groupId = groupId ∧ r.groupStatus = .active ∧ r.projectStatus = .active ∧
+      r.titleTrust = .trusted ∧ r.title = title)
+
+theorem coordinator_redacts_untrusted_titles : LedgerTitleIsolation := by
+  intro groupId r
+  constructor
+  · intro external
+    simp [coordinatorTitle, external]
+  · intro title
+    simp [coordinatorTitle, and_assoc]
 
 /-! 既存のロール制限を通過した操作だけが継承判定に進む。各 Bool は対象ごとの許可。 -/
 structure Permissions where
@@ -133,10 +156,11 @@ theorem group_worker_budget_and_sibling_conflict_safety : WorkerSafety := by
     simp [classify, sameGroup, siblings, sameRepo, List.any_eq_true, overlap]
 
 theorem groupIsolationAndDispatch_invariants :
-    DispatchIsolation ∧ SupervisorIsolation ∧ InheritanceSafety ∧ WorkerSafety := by
-  refine ⟨?dispatch, ?scope, ?inheritance, ?workers⟩
+    DispatchIsolation ∧ SupervisorIsolation ∧ LedgerTitleIsolation ∧ InheritanceSafety ∧ WorkerSafety := by
+  refine ⟨?dispatch, ?scope, ?titles, ?inheritance, ?workers⟩
   · exact untrusted_never_dispatches_across_projects
   · exact supervisor_cannot_mutate_or_dispatch_group
+  · exact coordinator_redacts_untrusted_titles
   · exact inherited_permissions_never_exceed_group_or_grant_privilege
   · exact group_worker_budget_and_sibling_conflict_safety
 

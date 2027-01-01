@@ -1,10 +1,12 @@
 -------------------------- MODULE GroupProjectIntake --------------------------
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, TLC
 
 \* docs/08 §1.3–1.6. Two reusable IDs across both queues and running intakes.
 \* One unit of fuel exposes both the exhausted and replenished boundary.
 Projects == {"P1", "P2"}
-Ids == {1, 2}
+CONSTANT Ids
+\* ID の名前だけを入れ替える。キューの順序と Project の区別は保つ。
+IdSymmetry == Permutations(Ids)
 Batches == {{"P1"}, {"P2"}, Projects}
 VARIABLES GroupCoordinator, turn, intakeQueue, current, workOpen, closed, autonomousFuel
 projectVars == <<turn, intakeQueue, current, workOpen, closed, autonomousFuel>>
@@ -36,7 +38,7 @@ Free(i) ==
     /\ \A k \in DOMAIN intakeQueue[p] : intakeQueue[p][k] /= i
 
 \* i assigns the P1 slot. P2 uses the other slot, including on split dispatch.
-Slot(p, i) == IF p = "P1" THEN i ELSE 3 - i
+Slot(p, i) == IF p = "P1" THEN i ELSE CHOOSE j \in Ids : j /= i
 Enqueue(targets, i) ==
   /\ \A p \in targets : ~closed[p] /\ Free(Slot(p, i))
   /\ intakeQueue' = [p \in Projects |->
@@ -55,7 +57,7 @@ GroupDispatch(targets, i) ==
   /\ Enqueue(targets, i)
 
 StartIntake(p) ==
-  /\ ~closed[p] /\ turn[p] = "idle" /\ ~workOpen[p]
+  /\ ~closed[p] /\ turn[p] = "idle"
   /\ intakeQueue[p] /= <<>>
   /\ current' = [current EXCEPT ![p] = Head(intakeQueue[p])]
   /\ intakeQueue' = [intakeQueue EXCEPT ![p] = Tail(@)]
@@ -117,12 +119,21 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
   /\ GroupCoordinator \in {"idle", "human_turn"}
   /\ turn \in [Projects -> {"idle", "running_auto", "running_intake"}]
-  /\ current \in [Projects -> 0..2]
-  /\ intakeQueue \in [Projects -> {<<>>, <<1>>, <<2>>, <<1,2>>, <<2,1>>}]
+  /\ current \in [Projects -> Ids \cup {0}]
+  /\ \A p \in Projects :
+       /\ intakeQueue[p] \in Seq(Ids)
+       /\ Len(intakeQueue[p]) <= 2
+       /\ (Len(intakeQueue[p]) = 2 => intakeQueue[p][1] /= intakeQueue[p][2])
   /\ workOpen \in [Projects -> BOOLEAN]
   /\ closed \in [Projects -> BOOLEAN]
   /\ autonomousFuel \in [Projects -> 0..1]
   /\ \A p \in Projects : (current[p] /= 0) <=> (turn[p] = "running_intake")
+
+\* 判断待ちの返信は受け付ける。自律起動とクローズは引き続き禁止する。
+OpenDecisionAllowsIntake ==
+  \A p \in Projects :
+    (workOpen[p] /\ turn[p] = "idle" /\ intakeQueue[p] /= <<>>) =>
+      ENABLED StartIntake(p)
 
 CloseRequiresQuiescenceAndDrainedIntakes ==
   \A p \in Projects : closed[p] =>

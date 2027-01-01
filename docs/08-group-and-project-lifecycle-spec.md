@@ -12,6 +12,8 @@
 
 **1 Project = 1 専属 Project Coordinator = 1 Goal = 1 Task Board = 1 Space の部屋 = 1 WS 購読**。Tasks、Worker、Compare、実行履歴、権限要求と Decision は Project に属する。Host が同時に購読する Project は 1 件まで。親を開いても子の購読を増やさない。`projects.repo_group_id IS NULL` は「未所属」（Ungrouped）。既存の全行をそのまま扱い、従来の作成・実行・購読・権限と並び順を変えない。既存テーブルは再構築しない。
 
+Group Home はグループとポートフォリオの軽量なメタデータと `project_intakes` の投影を使い、子 Project のメッセージストリームを購読しない。Stage 2 の Group Coordinator のストリームを配信するのは、人間がそのグループのルートスレッドを開いている間またはそこに発話するときだけとする。開いただけでは Coordinator は起動しない。
+
 ```mermaid
 flowchart TD
   H[Human] --> G[Group Home]
@@ -47,6 +49,8 @@ flowchart TD
 3. `SendPrompt` や `CancelTurn` は呼ばない。実行中の自律ターンはそのまま完了させる。`_pendingNotifications`、通常の会話、自律 Inbox に本文も要約も混ぜない。待機中の Coordinator がターン境界で `created_at ASC, id ASC` の先頭から配達する。同時刻の ID は受理順で採番する。
 4. `StartIntakeTurn` で専用ターン、ユーザーの全文、Inbox 配達済み記録と `delivered_turn_id` を原子的に確定する。区切りを含め 32,768 文字以内の FIFO 先頭部分だけを取り出し、残りを次の境界まで保つ。単体で上限を超す入力は受理前に拒否する。再起動時は未配達分を再評価し、配達後に中断したターンは自動再送しない。
 
+未決の Decision がある間は自律起動とクローズを禁止する。Project Coordinator が待機状態に戻ったターン境界では、カードからの返信を含む人間の Intake を配達できる。配達だけで Decision を解決したり権限を付与したりしない。
+
 ライブ配送カードは SQLite の状態を 0 トークンで投影する。受理後に配達先ターンが未確定なら未配達とする。配達後は紐づくターンと作業を追跡し、人間の判断待ちを通常の進捗より優先して表示する。対象の作業が終わって初めて完了とする。基本経路は `pending → running → waiting_on_user → completed`。判断が不要なら待機を省き、回答後は実行に戻れる。未読の返信抜粋と Project Coordinator 直通の返信欄を表示する。失敗・中断を成功扱いせず、対象の履歴に案内する。
 
 ### 1.4 一方向の Group Coordinator（INV-GRP-004）
@@ -63,11 +67,13 @@ flowchart TD
 
 | 経路 | 許可条件と拒否時の動作 |
 | --- | --- |
-| Group Coordinator の台帳参照 | 同じグループの有効な Project に限り、状態の列挙値、件数、人間が確定した安全なタイトルだけを返す。外部由来・出所不明のタイトルは伏せる。抜粋、質問、ログ、パス、自由記述を返さない |
+| Group Coordinator の台帳参照 | 同じグループの有効な Project に限り、状態の列挙値、件数、人間が確定した安全なタイトルだけを返す。外部由来・出所不明のタイトルは `untrusted` として伏せる。抜粋、質問、ログ、パス、自由記述を返さない |
 | 配送 MCP | `trustLevel === "trusted"`、台帳の出所も trusted、現在の人間発話との紐付け、同一グループの有効な宛先をすべて要求する。欠落または `untrusted` なら `forbidden`。受信側の粘着 `untrusted` は維持する |
 | 作成・所属変更・設定・配送・クローズ・昇格 | `local` または `full` に限る。`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。サーバーがコマンド受付と確定の両方で検査する |
 | `supervisor` の表示 | 親子ともに `active` の Project に付随するグループの最小メタデータだけを返す。初期表示、差分、再接続のすべてで `archived` / `trashed` を件数やタイトルからも除く |
 | 権限の継承 | グループの上限と Project の要求の共通部分に限る。未承認フォルダの `sharedWrite` は無効。ロールによる拒否を優先し、特権操作は毎回人間が個別承認する。`untrusted` に自動承認を与えない |
+
+`REMOTE_COMMAND_ACCESS` では `CreateRepoGroup`、`CreateRepoGroupFromProject`、`UpdateRepoGroup`、`AssignProjectRepoGroup`、`EnqueueProjectIntake`、`CloseProject` を `"full"` に設定する。`ManageLibraryItem` も `target.kind === "repo_group"` の場合に `"full"` を維持する。実行できるのは `local` または `full` のみとし、`supervisor` は副作用の発生前に `REMOTE_SCOPE_FORBIDDEN` で拒否する。
 
 外部通知を含む Project の原文を、兄弟への信頼済み指示に転用してはならない。人間向け投影と MCP の入力を分離し、`untrusted` 由来の Shared Context 提案は人間の精査を経るまで共有しない。
 
@@ -151,6 +157,8 @@ CREATE TABLE IF NOT EXISTS repo_group_context_entries (
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+  retired_reason TEXT,
+  absorbed_into TEXT,
   version_added INTEGER NOT NULL,
   retired_at_version INTEGER,
   created_at INTEGER NOT NULL,
@@ -181,7 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
 
 ### 2.2 既存テーブルと再実行
 
-`ensureColumnsIdempotent` で列の存在を調べ、不足分だけを追加する。[06 §3](./06-global-home-and-portfolio-plane-spec.md) の形の `project_intakes` が先に存在する場合も、出所列を同じ手順で補う。
+`ensureColumnsIdempotent` で列の存在を調べ、不足分だけを追加する。[06 §4.1](./06-global-home-and-portfolio-plane-spec.md) の形の `project_intakes` が先に存在する場合も、出所列を同じ手順で補う。
 
 ```ts
 ensureColumnsIdempotent(db, "projects", [
@@ -209,6 +217,17 @@ PRAGMA user_version = 30;
 - グループの Context の版は Project 文書の版とは独立して照合する。昇格時の差分と Undo 用の逆差分をキュレーション記録に保存する。
 - Stage 1 から `origin_kind` と `origin_message_id` を NULL 許容で確保する。直接入力は `human_direct`、メッセージが未作成なら ID は NULL。Stage 2 の `group_coordinator` には元の人間のメッセージ ID を必須とし、同一グループ・起動中のターンとの対応を受理時に検証する。NULL を信頼や燃料補充の根拠にしない。出所はサーバーが記録する。
 - `coordinator_thread_id` は `project_intakes` では宛先、`repo_groups` では Stage 2 専用スレッドを指す。後者は Stage 1 で NULL。既存の `threads` 制約に合わせ、Stage 2 では保存上 `role='chat'`、`project_id IS NULL`、`read_only=1` とし、親との一意な紐付けで識別する。通常の `@chats`、移動、汎用 Chat の権限経路から除外し、専用の MCP 許可リストだけを使う。Stage 2 で DDL の変更は不要。
+
+### 2.3 イベントの帰属
+
+`event_log.project_id` は `TEXT NOT NULL` で、`projects` への外部キー制約はない。コマンドの受付経路にかかわらず、イベントごとに帰属先を決める。
+
+| ドメインイベント | `event_log.project_id` の値 |
+| --- | --- |
+| `RepoGroupCreated`、`RepoGroupUpdated`、`RepoGroupContextUpdated` | `'@global'`（`GLOBAL_SCOPE`）。対象グループはペイロードで識別する |
+| `ProjectGroupAssigned`、`ProjectIntakeEnqueued`、`ProjectClosed` | 対象の Project ID。分割配送では宛先ごとに Intake イベントを記録する |
+
+`@global` に帰属してもペイロードをそのまま一斉配信しない。§1.5 の閲覧制限と §1.1 の購読範囲を適用してから投影を配信する。
 
 ## 3. 画面と操作
 

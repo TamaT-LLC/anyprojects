@@ -6,6 +6,7 @@ export const title = {
 const rules = {
   untrusted_never_dispatches_across_projects: "ターンと台帳の出所を検査",
   supervisor_cannot_mutate_or_dispatch_group: "supervisor の変更拒否と表示制限",
+  coordinator_redacts_untrusted_titles: "台帳のタイトルを所属と出所で絞り込む",
   inherited_permissions_never_exceed_group_or_grant_privilege: "権限の上限と個別承認を維持",
   group_worker_budget_and_sibling_conflict_safety: "Worker の合計上限と競合時の人間判断",
 };

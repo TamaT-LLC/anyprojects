@@ -97,6 +97,11 @@ const AUXILIARY_AUDIT_TARGETS = [
     theorem: "GroupIsolation.supervisor_cannot_mutate_or_dispatch_group",
   },
   {
+    id: "aux-group-titles",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.coordinator_redacts_untrusted_titles",
+  },
+  {
     id: "aux-group-inheritance",
     file: "GroupIsolationAndDispatch.lean",
     theorem: "GroupIsolation.inherited_permissions_never_exceed_group_or_grant_privilege",

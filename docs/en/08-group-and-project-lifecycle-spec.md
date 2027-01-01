@@ -6,11 +6,13 @@ This document defines the design contract for AnyProjects. PR-0 establishes the 
 
 ## 1. Architecture and invariants
 
-### 1.1 Optional parent and finite Project (INV-GRP-001)
+### 1.1 Optional parent and closable Project (INV-GRP-001)
 
 The UI calls a `RepoGroup` a Group (グループ in Japanese). This optional parent holds shared assets and limits. It has no Goal, Task Board or execution workspace of its own. Group only work that can share those assets. For example, a billing redesign and a search performance improvement for one product can start as separate Projects. Close whichever finishes first. Never share assets covered by an NDA across Groups.
 
 **1 Project = 1 dedicated Project Coordinator = 1 Goal = 1 Task Board = 1 Space room = 1 WS subscription**. Tasks, Workers, Compare, execution history, permissions and Decisions belong to a Project. Each Host subscribes to at most one Project at a time. Opening the parent adds no child subscriptions. `projects.repo_group_id IS NULL` means Ungrouped. All existing rows retain their creation, execution, subscription, permission and ordering behavior. No existing table is rebuilt.
+
+Group Home reads lightweight Group and portfolio metadata and a projection of `project_intakes`. It subscribes to no child Project message streams. In Stage 2, stream the Group Coordinator thread only while the user has that Group’s root thread open or is addressing it. Opening the thread alone never wakes the Coordinator.
 
 ```mermaid
 flowchart TD
@@ -47,6 +49,8 @@ Change membership of an existing Project only with no active operations or undel
 3. Never invoke `SendPrompt` or `CancelTurn`. Let an active autonomous turn finish. Keep text and summaries out of `_pendingNotifications`, normal conversations and autonomous Inbox delivery. At a turn boundary the idle Coordinator consumes the head in `created_at ASC, id ASC` order. Allocate equal-timestamp IDs in acceptance order.
 4. In `StartIntakeTurn`, atomically commit the dedicated turn, full user message, Inbox delivery and `delivered_turn_id`. Consume only a FIFO prefix fitting 32,768 characters including separators. Retain the rest until the next boundary. Reject oversized individual inputs before acceptance. On restart reconsider undelivered rows and never automatically resend an interrupted turn after delivery.
 
+An open Decision blocks autonomous wakeups and closure. At an idle turn boundary the Project Coordinator can still receive a human intake, including a card reply. Delivery alone never resolves a Decision or grants permission.
+
 Live Dispatch Cards project SQLite state at zero tokens. An accepted row without a delivery turn is pending. Once delivered, follow the linked turn and its work, showing requests for human input before ordinary progress. Mark completion only after the corresponding work finishes. The usual path is `pending → running → waiting_on_user → completed`. Skip waiting when no decision is needed and allow execution to resume after a reply. Show an unread reply excerpt and an input addressed directly to the Project Coordinator. Show failures and interruptions distinctly and link to the target history.
 
 ### 1.4 One-way Group Coordinator (INV-GRP-004)
@@ -63,11 +67,13 @@ Each split requires a shared preamble, the target’s verbatim user span and an 
 
 | Path | Conditions and rejection behavior |
 | --- | --- |
-| Group Coordinator ledger reads | Return only status enums, counts and safe human-confirmed titles for active Projects in the same Group. Redact external or unknown titles. Omit excerpts, questions, logs, paths and free text |
+| Group Coordinator ledger reads | Return only status enums, counts and safe human-confirmed titles for active Projects in the same Group. Treat external titles and titles of unknown origin as `untrusted` and omit them. Omit excerpts, questions, logs, paths and free text |
 | Dispatch MCP | Require `trustLevel === "trusted"`, trusted ledger provenance, a binding to the current human prompt and an active target in the same Group. Missing or `untrusted` inputs yield `forbidden`. Preserve sticky `untrusted` at the recipient |
 | Creation, membership, settings, dispatch, closure and promotion | Require `local` or `full`. Return `REMOTE_SCOPE_FORBIDDEN` to `supervisor`. The server checks at command admission and commit |
 | `supervisor` view | Return only minimal Group metadata attached to Projects where both parent and child are `active`. Exclude `archived` / `trashed` rows even from counts and titles on snapshots, deltas and reconnects |
 | Inheritance | Intersect the Group ceiling with Project requests. Disable `sharedWrite` on unapproved folders. Role denials take precedence. Privileged operations require individual human approval every time. Never auto-approve an `untrusted` operation |
+
+In `REMOTE_COMMAND_ACCESS`, set `CreateRepoGroup`, `CreateRepoGroupFromProject`, `UpdateRepoGroup`, `AssignProjectRepoGroup`, `EnqueueProjectIntake` and `CloseProject` to `"full"`. Keep `ManageLibraryItem` at `"full"` for `target.kind === "repo_group"` as well. Only `local` or `full` may issue these commands. Reject `supervisor` with `REMOTE_SCOPE_FORBIDDEN` before any side effects.
 
 Never turn raw Project text containing external notifications into trusted instructions for a sibling. Separate human projections from MCP inputs. Withhold Shared Context proposals derived from `untrusted` sources until a human reviews them.
 
@@ -151,6 +157,8 @@ CREATE TABLE IF NOT EXISTS repo_group_context_entries (
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+  retired_reason TEXT,
+  absorbed_into TEXT,
   version_added INTEGER NOT NULL,
   retired_at_version INTEGER,
   created_at INTEGER NOT NULL,
@@ -181,7 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_project_intakes_fifo
 
 ### 2.2 Existing tables and repeatability
 
-Use `ensureColumnsIdempotent` to inspect columns and add only missing ones. This also adds provenance to any existing `project_intakes` table in the shape specified by [06 §3](./06-global-home-and-portfolio-plane-spec.md).
+Use `ensureColumnsIdempotent` to inspect columns and add only missing ones. This also adds provenance to any existing `project_intakes` table in the shape specified by [06 §4.1](./06-global-home-and-portfolio-plane-spec.md).
 
 ```ts
 ensureColumnsIdempotent(db, "projects", [
@@ -209,6 +217,17 @@ All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuild
 - Compare Group Context revisions independently of Project document revisions. Store the promotion diff and its inverse with the curation record for Undo.
 - Stage 1 reserves nullable `origin_kind` and `origin_message_id`. Direct input uses `human_direct` with a NULL ID when no message exists yet. Stage 2 requires the original human message ID for `group_coordinator` and validates the same Group and active triggering turn at acceptance. NULL never establishes trust or a fuel refill. The server records provenance.
 - `coordinator_thread_id` identifies the recipient in `project_intakes` and the dedicated Stage 2 thread in `repo_groups`. The latter stays NULL in Stage 1. To satisfy existing `threads` constraints, Stage 2 stores it with `role='chat'`, `project_id IS NULL` and `read_only=1`, identifying it by its unique parent binding. Exclude it from normal `@chats`, moves and generic Chat authorization paths. Use only its dedicated MCP allowlist. Stage 2 needs no DDL changes.
+
+### 2.3 Event attribution
+
+`event_log.project_id` is `TEXT NOT NULL` with no foreign key to `projects`. Attribute each event independently of the command’s entry point.
+
+| Domain events | Value of `event_log.project_id` |
+| --- | --- |
+| `RepoGroupCreated`, `RepoGroupUpdated`, `RepoGroupContextUpdated` | `'@global'` (`GLOBAL_SCOPE`). Identify the Group in the payload |
+| `ProjectGroupAssigned`, `ProjectIntakeEnqueued`, `ProjectClosed` | The target Project ID. Emit one intake event per recipient for split dispatch |
+
+Attribution to `@global` never authorizes broadcasting raw payloads. Apply the visibility rules in §1.5 and the subscription boundaries in §1.1 before sending a projection.
 
 ## 3. Interface and interactions
 

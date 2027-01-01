@@ -137,13 +137,14 @@ SpaceSafety.spaceSafety_invariants は URI・範囲・骨格、local 限定、�
 
 ### 8. [`GroupIsolationAndDispatch.lean`](./GroupIsolationAndDispatch.lean) ([`out/group-isolation/`](./out/group-isolation/report.md))
 
-[仕様 08](../../docs/08-group-and-project-lifecycle-spec.md) §1.4〜1.6 の `GroupIsolation` 名前空間。主定理と 4 件の個別監査を登録する。
+[仕様 08](../../docs/08-group-and-project-lifecycle-spec.md) §1.4〜1.6 の `GroupIsolation` 名前空間。主定理と 5 件の個別監査を登録する。
 
 | 定理 | 検証内容 |
 | --- | --- |
-| `groupIsolationAndDispatch_invariants` | 以下の 4 条件の連言 |
+| `groupIsolationAndDispatch_invariants` | 以下の 5 条件の連言 |
 | `untrusted_never_dispatches_across_projects` | ターンまたは台帳が untrusted なら配送を拒否する |
-| `supervisor_cannot_mutate_or_dispatch_group` | 作成・設定・配送・クローズを拒否し、親子とも有効な行だけを返す |
+| `supervisor_cannot_mutate_or_dispatch_group` | 作成・所属変更・設定・配送・クローズ・昇格を拒否し、親子とも有効な行だけを返す |
+| `coordinator_redacts_untrusted_titles` | Group Coordinator の台帳には選択中のグループとその Project がともに有効で、出所を確認したタイトルだけを表示する。外部由来・出所不明は untrusted と扱う |
 | `inherited_permissions_never_exceed_group_or_grant_privilege` | 継承は権限を広げず、未承認フォルダへの共有書き込みと特権・untrusted の自動承認を許さない |
 | `group_worker_budget_and_sibling_conflict_safety` | 任意の兄弟の稼働数と予約数の合計を守り、同一リポジトリの変更パスが重なれば人間の判断を求める |
 

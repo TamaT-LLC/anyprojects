@@ -465,7 +465,7 @@ On `{ t: "subscribe", projectId: "@global", epoch?, lastSeq?, liveThreads: [] }`
 
 ### 6.3 Why Phase 10B is deferred and when to reconsider a stateless span extraction router
 
-Stage 2 in [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) leaves Phase 10B deferred. Its Group Coordinator uses a human-selected Group and the same non-interrupting delivery contract. See §2 there for the v30 extension to the §3 intake schema.
+Stage 2 in [08-group-and-project-lifecycle-spec.md](./08-group-and-project-lifecycle-spec.md) leaves Phase 10B deferred. Its Group Coordinator uses a human-selected Group and the same non-interrupting delivery contract. See §2 there for the v30 extension to the §4.1 intake schema.
 
 **Phase 10A deliberately excludes LLM-based destination inference.** Draft Phase 10B as a separate specification only if real usage shows persistent difficulty routing unaddressed natural-language input, especially mobile dictation, despite `@alias` and chips. The suggested threshold is `>= 20%` of Global Composer sends requiring manual splitting or destination reselection in environments with `>= 4` active projects. Any future proposal must meet all three conditions.
 

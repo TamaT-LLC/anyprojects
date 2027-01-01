@@ -10,9 +10,11 @@ export function state(v) {
   if (v.closed.P1) return "P1 クローズ済み";
   const mode =
     v.GroupCoordinator === "idle" ? "Group Coordinator 待機中" : "Group Coordinator 起動中";
-  const turn = v.workOpen.P1
-    ? "判断待ち"
-    : { idle: "待機", running_auto: "自律実行", running_intake: "指示を実行" }[v.turn.P1];
+  const turn = {
+    idle: v.workOpen.P1 ? "判断待ち" : "待機",
+    running_auto: "自律実行",
+    running_intake: v.workOpen.P1 ? "判断待ちで指示を実行" : "指示を実行",
+  }[v.turn.P1];
   return [mode, turn + (Object.keys(v.intakeQueue.P1).length ? "・未配達あり" : "")];
 }
 

@@ -20,7 +20,7 @@ TLC explores every reachable state in the bounded TLA+ models of AnyProjects orc
 | **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 430 states / 1328 steps | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (40 states, 116 arrows) | Generated single-parent audits (`INV-PLN-003`) and manual verified fan-in (`contract` → parallel `impl1` / `impl2` → `audit`). Reviewers can revise an approval before adoption. An audit waiting for a fix restarts only after a changed head passes reverification. Siblings continue during decisions. Crashes during `running` / `verifying` or denied verification lead to `blocked`, recovery or cancellation. For manual audits, a base advance during or after audit requires another audit, invalidates pending `adopt` and safely absorbs late `superseded_by_reverification` interruptions. |
 | **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 states / 94 steps | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 states, 21 arrows) | Phase 9 CAS (`absent` → `staging` → `published` → `evicted`). Order in-memory leases (`leaseCount`), streams (`activeStreams`), durable references (`dbRefCount` for `availability = "available"`) and `MediaArtifactsEvicted` recording (`evictionEventRecorded`). Reimporting a duplicate SHA-256 cancels eviction. Startup collects crash orphans. |
 | SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 states / 4,315 steps | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Single subscription, locks and render suspension in Space |
-| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 434 states / 2,202 steps | [out/chart.mmd](./group-project-intake/out/chart.mmd) (17 states, 52 arrows) | Non-interrupting FIFO, one-way routing, closure and autonomous fuel |
+| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 362 states / 1,889 steps | [out/chart.mmd](./group-project-intake/out/chart.mmd) (21 states, 71 arrows) | Non-interrupting FIFO, one-way routing, closure and autonomous fuel |
 
 Every model stays within the 500-state limit of `statechart`. TLC runs its standard `NoDeadlock` check with no nonterminal state hidden by `Done`.
 
@@ -123,6 +123,9 @@ Checks late P1 → P2 → P1 snapshots, one subscription, catalog retention, dec
 
 In [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md), the model uses two reusable intake IDs shared by P1 and P2 and one autonomous turn of fuel per Project. The chart focuses on P1. TLC checks both, including direct input and human-triggered single and split dispatch.
 
+`SYMMETRY IdSymmetry` merges only states that differ by renaming the two intake IDs. It preserves FIFO order and distinguishes P1 from P2.
+
+- `OpenDecisionAllowsIntake` checks that an idle Coordinator can take a queued reply with a Decision open. The Decision still blocks `BackgroundWake` and `CommitClose`.
 - `NoAutoTurnPreemption` checks that appends preserve turns and only an idle recipient can take the head ID.
 - `OneWayNoCoordinatorPingPong` limits Group Coordinator wakeups to `HumanGroupPrompt`. `AutonomousFuelResetOnlyOnHumanOrigin` requires a fresh human-origin intake for a fuel increase.
 - `CloseRequiresQuiescenceAndDrainedIntakes` and `CloseCommitGuard` check idle, empty and unblocked states before and after commit and prohibit reopening. Only two closed Projects with an idle parent allow `Done`.
