@@ -573,43 +573,28 @@ export function readOrchestratorStateImpl(
     }
   }
 
-  const checkpointPaths: Record<string, OrchestratorState["checkpointPaths"][string]> = {};
-  const refs = Object.values(threads)
-    .filter(
-      (t) =>
-        t.latestCheckpointRef &&
-        t.role === "worker" &&
-        !t.readOnly &&
-        t.status !== "archived" &&
-        projects[t.projectId]?.repoGroupId,
-    )
-    .map((t) => t.latestCheckpointRef);
-  if (refs.length)
-    for (const row of db
-      .prepareRead(
-        `SELECT e.payload_json FROM event_log e JOIN turns t ON e.aggregate_id=t.id WHERE e.event_type='TurnCompleted' AND t.end_checkpoint_ref IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(refs)) as { payload_json: string }[]) {
-      const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
-        row.payload_json,
-      );
-      const worker = threads[p.threadId];
-      if (
-        p.checkpointPaths &&
-        p.endCheckpointRef &&
-        worker?.latestCheckpointRef === p.endCheckpointRef &&
-        !worker.readOnly
-      )
-        checkpointPaths[p.threadId] = {
-          ref: p.endCheckpointRef,
-          paths: p.checkpointPaths,
-          ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
-        };
-    }
+  // 過去のターンからも分岐できる。作成元の最新参照やアーカイブ状態に依存しない。
+  const checkpointPathsByRef: Record<string, OrchestratorState["checkpointPathsByRef"][string]> =
+    {};
+  const checkpoints = db.prepareRead(
+    `SELECT payload_json FROM event_log
+     WHERE event_type = 'TurnCompleted' AND json_type(payload_json, '$.checkpointPaths') = 'array'
+     ORDER BY seq`,
+  );
+  for (const row of checkpoints.iterate() as Iterable<{ payload_json: string }>) {
+    const p: import("@anyprojects/contracts").TurnCompletedEvent["payload"] = JSON.parse(
+      row.payload_json,
+    );
+    if (p.endCheckpointRef && p.checkpointPaths)
+      checkpointPathsByRef[p.endCheckpointRef] = {
+        paths: p.checkpointPaths,
+        ...(p.checkpointDiffUnreadable ? { unreadable: true } : {}),
+      };
+  }
   return {
     projects,
     ...readGroupState(db),
-    checkpointPaths,
+    checkpointPathsByRef,
     repositories,
     detachedRepositories,
     threads,

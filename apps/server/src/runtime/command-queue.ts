@@ -30,13 +30,16 @@ import { migrateChatThreads } from "../db/chat-migration.js";
 import type { EventSink, EventSinkCommitResult } from "../db/event-sink.js";
 import { readIntakeBodies } from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
-import { normalizeBranchName } from "../git/worktree.js";
+import { CHECKPOINT_REF_PREFIX } from "../git/checkpoint.js";
+import { HEX_COMMIT_SHA_RE } from "../git/worktree/refs-and-paths.js";
+import { type GitWorktreeService, normalizeBranchName } from "../git/worktree.js";
 import { HtmlArtifactStore } from "../html-artifacts.js";
 import {
   assertGroupAdoption,
   checkRepeatedDispatch,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
 import {
+  type DecisionContext,
   decide,
   findPrimaryCoordinatorThread,
   getOrchestratorStateIndex,
@@ -2332,34 +2335,83 @@ export class CommandQueue {
     }
   }
 
-  private checkpointReader?: (
-    repoPath: string,
-    base: string,
-    ref: string,
-  ) => Promise<readonly string[]>;
+  private checkpointReader?: GitWorktreeService["getChangedFilesCached"];
+  private resolveCommit: GitWorktreeService["resolveCommit"] | undefined;
   setCheckpointReader(
-    reader: (repoPath: string, base: string, ref: string) => Promise<readonly string[]>,
+    reader: GitWorktreeService["getChangedFilesCached"],
+    resolveCommit?: GitWorktreeService["resolveCommit"],
   ) {
     this.checkpointReader = reader;
+    this.resolveCommit = resolveCommit;
   }
+
+  // Compare は作業用に SHA を固定する。作成元のチェックポイントと同じと確認できたときだけ
+  // 候補にその参照も引き継ぐ。別ブランチや別リポジトリの基点は対象にしない。
+  private async arenaCheckpoint(cmd: Extract<Command, { type: "StartArena" }>) {
+    const source = this.state.threads[cmd.sourceThreadId];
+    const repo = cmd.repoId && this.state.repositories[cmd.repoId];
+    if (
+      !this.resolveCommit ||
+      !repo ||
+      source?.projectId !== cmd.projectId ||
+      repo.projectId !== cmd.projectId ||
+      source.repoId !== repo.id
+    )
+      return;
+    const refs = new Set([source.latestCheckpointRef]);
+    if (cmd.sourceSeq < this.mainDb.readLatestSeq(cmd.projectId))
+      refs.add(
+        this.mainDb.resolveThreadCheckpointAtSeq(cmd.projectId, source.id, cmd.sourceSeq, repo.id),
+      );
+    let unresolved = false;
+    for (const ref of refs) {
+      if (!ref?.startsWith(`${CHECKPOINT_REF_PREFIX}/`)) continue;
+      const sha = await this.resolveCommit(repo.rootPath, ref);
+      if (sha === cmd.baseCommit) return ref;
+      if (!sha) unresolved = true;
+    }
+    // SHA 固定後に参照が消えた場合、通常の基点であることを確認できなければ開始しない。
+    if (
+      unresolved &&
+      (await this.resolveCommit(
+        repo.rootPath,
+        cmd.baseRemoteRef || cmd.baseBranch || repo.defaultBaseBranch,
+      )) !== cmd.baseCommit
+    )
+      throw new CommandQueueError(
+        "INVALID_STATE",
+        "Cannot verify the source checkpoint for Compare",
+      );
+  }
+
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
     // Git の参照はキューの外で解決し、確定時に最新の兄弟チェックポイント集合と照合する。
     const cmd = input.command;
-    if (
-      this.checkpointReader &&
-      cmd.type === "CompleteTurn" &&
-      cmd.endCheckpointRef &&
-      this.state.projects[cmd.projectId]?.repoGroupId
-    ) {
+    const group = this.state.projects[cmd.projectId]?.repoGroupId;
+    if (group && cmd.type === "StartArena" && HEX_COMMIT_SHA_RE.test(cmd.baseCommit))
+      return this.arenaCheckpoint(cmd).then((ref) =>
+        this.enqueuePrepared(input, ref ? { arenaCheckpointRef: ref } : undefined),
+      );
+    if (this.checkpointReader && cmd.type === "CompleteTurn" && cmd.endCheckpointRef && group) {
       const wt = this.state.worktrees[cmd.threadId];
       const repo = wt && this.state.repositories[wt.repoId];
       const thread = this.state.threads[cmd.threadId];
       if (wt && repo && thread?.role === "worker" && !thread.readOnly) {
         const read = this.checkpointReader;
         const ref = cmd.endCheckpointRef;
+        const resolve = this.resolveCommit;
+        const baseTarget = wt.baseRemoteRef || wt.baseBranch || wt.baseCommit;
         // 同期例外と Promise の失敗を同じく扱う。確定処理自体の失敗は再試行しない。
         return Promise.resolve()
-          .then(() => read(repo.rootPath, wt.baseCommit, ref))
+          .then(async () => {
+            // 移動するブランチ名でキャッシュしない。基準が未解決のときだけ作成時の SHA に戻す。
+            const base =
+              resolve && baseTarget !== wt.baseCommit
+                ? await resolve(repo.rootPath, baseTarget)
+                : baseTarget;
+            // getChangedFilesCached の git diff A...B は共通祖先から B への正味の差分を返す。
+            return read(repo.rootPath, base ?? wt.baseCommit, ref);
+          })
           .then(
             (paths) => this.enqueuePrepared(input, { checkpointPaths: paths }),
             () =>
@@ -2371,7 +2423,10 @@ export class CommandQueue {
   }
   private enqueuePrepared(
     input: EnqueueCommandInput,
-    checkpoint?: { checkpointPaths: readonly string[]; checkpointDiffUnreadable?: boolean },
+    checkpoint?: Pick<
+      DecisionContext,
+      "checkpointPaths" | "checkpointDiffUnreadable" | "arenaCheckpointRef"
+    >,
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
       if (input.source === "external" && this.rejectingExternal) {

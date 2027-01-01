@@ -1119,7 +1119,9 @@ interface GroupCheckpoint {
   readonly unreadable: boolean;
 }
 
-// Fork・Compare・/btw が継承した親の参照や基点 OID は除外し、Worker 自身の参照だけを照合する。
+const checkpointPrefix = "refs/anyprojects/checkpoints/";
+
+// Fork・Compare・/btw の子は初回の変更まで親と同じ参照を持つ。基点 OID は対象外。
 // quota や手動取得で参照だけが進んだ場合は、変更範囲が不明なまま採用させない。
 function groupCheckpoints(state: State, group: string) {
   const entries = new Map<string, GroupCheckpoint>();
@@ -1133,15 +1135,14 @@ function groupCheckpoints(state: State, group: string) {
         thread?.role !== "worker" ||
         thread.readOnly ||
         thread.status === "archived" ||
-        !ref?.startsWith(`refs/anyprojects/checkpoints/${thread.id}/`) ||
+        !ref?.startsWith(checkpointPrefix) ||
         isHidden(thread) ||
         isWorkerThreadAdopted(state, project.id, thread)
       )
         continue;
       const repo = state.repositories[state.worktrees[id]?.repoId ?? thread.repoId ?? ""];
       if (!repo) continue;
-      const saved = state.checkpointPaths[id];
-      const checkpoint = saved?.ref === ref ? saved : undefined;
+      const checkpoint = state.checkpointPathsByRef[ref];
       entries.set(id, {
         threadId: id,
         projectId: project.id,
@@ -1198,32 +1199,38 @@ export function checkGroupOverlap(
 ): DecisionResult {
   const group = state.projects[cmd.projectId]?.repoGroupId;
   if (!group) return result;
-  // 新しい参照を確定する同じコマンドで兄弟側も再判定する。
-  const update = result.events.find(
-    (e) =>
-      e.eventType === "TurnCompleted" ||
-      e.eventType === "TurnFailed" ||
-      e.eventType === "ManualCheckpointCaptured",
-  );
-  const worker =
-    update && (update.eventType === "ManualCheckpointCaptured" || update.payload.endCheckpointRef)
-      ? result.nextState.threads[update.payload.threadId]
-      : undefined;
-  const changed = worker?.role === "worker" && !worker.readOnly ? worker.id : undefined;
-  if (
-    !changed &&
-    !result.events.some(
-      (e) =>
-        e.eventType === "ProjectClosed" ||
-        (e.eventType === "ThreadStatusChanged" && e.payload.status === "archived"),
+  // 先に兄弟の変更が確定していれば、分岐した全候補も作成時点で採用を保留する。
+  const changed = new Set<string>();
+  let archived = false;
+  for (const event of result.events) {
+    if (
+      event.eventType === "ProjectClosed" ||
+      (event.eventType === "ThreadStatusChanged" && event.payload.status === "archived")
     )
-  )
-    return result;
+      archived = true;
+    if (event.eventType === "ThreadCreated") {
+      const { thread } = event.payload;
+      if (
+        thread.role === "worker" &&
+        !thread.readOnly &&
+        thread.latestCheckpointRef?.startsWith(checkpointPrefix)
+      )
+        changed.add(thread.id);
+    } else if (
+      event.eventType === "ManualCheckpointCaptured" ||
+      ((event.eventType === "TurnCompleted" || event.eventType === "TurnFailed") &&
+        event.payload.endCheckpointRef)
+    ) {
+      const worker = result.nextState.threads[event.payload.threadId];
+      if (worker?.role === "worker" && !worker.readOnly) changed.add(worker.id);
+    }
+  }
+  if (!changed.size && !archived) return result;
 
-  if (changed && cmd.type === "CompleteTurn" && ctx.checkpointPaths) {
+  if (cmd.type === "CompleteTurn" && changed.has(cmd.threadId) && ctx.checkpointPaths) {
     const files = [...new Set(ctx.checkpointPaths.map(normalized))];
     const recorded = result.events.map((e) =>
-      e.eventType === "TurnCompleted" && e.payload.threadId === changed
+      e.eventType === "TurnCompleted" && e.payload.threadId === cmd.threadId
         ? {
             ...e,
             payload: {
@@ -1253,21 +1260,18 @@ export function checkGroupOverlap(
     prior.push(d);
     pending.set(d.threadId, prior);
   }
-  if (!changed && !pending.size) return result;
+  if (!changed.size && !pending.size) return result;
   const checkpoints = groupCheckpoints(next, group);
-  const affected = new Set(pending.keys());
-  const current = changed ? checkpoints.get(changed) : undefined;
-  const currentMatches = current ? checkpointMatches(current, checkpoints) : [];
-  if (current && currentMatches.length) {
-    affected.add(current.threadId);
-    for (const match of currentMatches) affected.add(match.peer);
-  }
+  const affected = new Set([...pending.keys(), ...changed]);
   const events: DomainEvent[] = [];
   for (const threadId of affected) {
     // 兄弟が三件以上あれば、相手側の他の重複も含めて根拠を作り直す。
     const own = checkpoints.get(threadId);
-    const matches =
-      own === current ? currentMatches : own ? checkpointMatches(own, checkpoints) : [];
+    const matches = own ? checkpointMatches(own, checkpoints) : [];
+    // Set の反復中に追加した相手も、このトランザクションで一度ずつ照合する。
+    if (changed.has(threadId)) {
+      for (const match of matches) affected.add(match.peer);
+    }
     const sourceRefId =
       own && matches.length
         ? `group-conflict:${sha256Hex(own.checkoutIdentity || own.root)}:${sha256Hex(JSON.stringify(matches))}:${threadId}`

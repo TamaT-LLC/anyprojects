@@ -389,7 +389,7 @@ export function isArrayIndexKey(key: string): boolean {
 export function createEmptyOrchestratorState(): OrchestratorState {
   const state: OrchestratorState = {
     projects: {},
-    checkpointPaths: {},
+    checkpointPathsByRef: {},
     repoGroups: {},
     repoGroupRepositories: {},
     repoGroupContextDocs: {},

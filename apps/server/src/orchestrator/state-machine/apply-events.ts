@@ -248,10 +248,9 @@ export function applyEventsToState(
       case "TurnCompleted":
         applyTurnCompleted(draft, event);
         if (event.payload.checkpointPaths && event.payload.endCheckpointRef)
-          draft.checkpointPaths = {
-            ...draft.checkpointPaths,
-            [event.payload.threadId]: {
-              ref: event.payload.endCheckpointRef,
+          draft.checkpointPathsByRef = {
+            ...draft.checkpointPathsByRef,
+            [event.payload.endCheckpointRef]: {
               paths: event.payload.checkpointPaths,
               ...(event.payload.checkpointDiffUnreadable ? { unreadable: true } : {}),
             },

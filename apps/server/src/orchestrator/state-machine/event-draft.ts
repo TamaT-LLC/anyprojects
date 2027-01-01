@@ -45,7 +45,7 @@ import type {
  */
 export class EventDraft {
   changed = false;
-  checkpointPaths: OrchestratorState["checkpointPaths"];
+  checkpointPathsByRef: OrchestratorState["checkpointPathsByRef"];
   repoGroups: OrchestratorState["repoGroups"];
   repoGroupRepositories: OrchestratorState["repoGroupRepositories"];
   repoGroupContextDocs: OrchestratorState["repoGroupContextDocs"];
@@ -133,7 +133,7 @@ export class EventDraft {
   readonly idx: IndexDraft | null;
   constructor(private readonly state: OrchestratorState) {
     this.projects = state.projects;
-    this.checkpointPaths = state.checkpointPaths;
+    this.checkpointPathsByRef = state.checkpointPathsByRef;
     this.repoGroups = state.repoGroups;
     this.repoGroupRepositories = state.repoGroupRepositories;
     this.repoGroupContextDocs = state.repoGroupContextDocs;
@@ -677,7 +677,7 @@ export class EventDraft {
 
     const nextState: OrchestratorState = {
       projects: this.projects,
-      checkpointPaths: this.checkpointPaths,
+      checkpointPathsByRef: this.checkpointPathsByRef,
       repoGroups: this.repoGroups,
       repoGroupRepositories: this.repoGroupRepositories,
       repoGroupContextDocs: this.repoGroupContextDocs,

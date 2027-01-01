@@ -628,8 +628,21 @@ function decideCommand(
       return decideBtwRequested(state, command, ctx);
     case "ForkThread":
       return decideForkThread(state, command, ctx);
-    case "StartArena":
-      return decideStartArena(state, command, ctx);
+    case "StartArena": {
+      const result = decideStartArena(state, command, ctx);
+      const ref = ctx.arenaCheckpointRef;
+      if (!ref || !result.events.length) return result;
+      // Arena と Worktree には固定 SHA を残し、競合判定には元の参照を使う。
+      const events = result.events.map((e) =>
+        e.eventType === "ThreadCreated"
+          ? {
+              ...e,
+              payload: { ...e.payload, thread: { ...e.payload.thread, latestCheckpointRef: ref } },
+            }
+          : e,
+      );
+      return finalizeDecision(state, events, result.outboxEffects);
+    }
     case "AdoptArenaWinner":
     case "FinalizeArenaAdoption":
       assertGroupAdoption(state, command.projectId, [command.winnerThreadId]);

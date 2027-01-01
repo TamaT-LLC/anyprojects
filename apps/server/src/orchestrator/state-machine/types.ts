@@ -51,6 +51,7 @@ export const ENGINE_PRIORITY_ORDER: readonly EngineId[] = [
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
+  readonly arenaCheckpointRef?: string;
   readonly checkpointPaths?: readonly string[];
   readonly checkpointDiffUnreadable?: boolean;
   readonly intakeBodies?: ReadonlyMap<string, string>;
@@ -100,8 +101,8 @@ export interface SubscriptionDedupeState {
 }
 
 export interface OrchestratorState {
-  readonly checkpointPaths: Readonly<
-    Record<string, { ref: string; paths: readonly string[]; unreadable?: boolean }>
+  readonly checkpointPathsByRef: Readonly<
+    Record<string, { readonly paths: readonly string[]; readonly unreadable?: boolean }>
   >;
   readonly repoGroups: Readonly<Record<string, import("@anyprojects/contracts").RepoGroup>>;
   readonly repoGroupRepositories: Readonly<
