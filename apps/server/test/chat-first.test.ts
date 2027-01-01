@@ -2997,7 +2997,7 @@ describe("RepoGroup の直列化と権限", () => {
       (d) => d.reason === "group_checkpoint_conflict" && d.status === "pending",
     );
   const baseCommit = "a".repeat(40);
-  async function compare(h: Harness) {
+  async function compare(h: Harness, sourceThreadId = "a-main", fromCommit = baseCommit) {
     await h.queue.enqueue({
       source: "runtime",
       command: {
@@ -3005,11 +3005,11 @@ describe("RepoGroup の直列化と権限", () => {
         projectId: "a",
         repoId: groupRepo(h, "a"),
         arenaGroupId: "arena",
-        sourceThreadId: "a-main",
+        sourceThreadId,
         sourceSeq: 1,
         title: "比較",
         prompt: "実装",
-        baseCommit,
+        baseCommit: fromCommit,
         contextVersion: 1,
         engines: ["codex"],
         workerThreadIds: ["candidate"],
@@ -3073,6 +3073,68 @@ describe("RepoGroup の直列化と権限", () => {
     });
     expect(conflicts(h)).toEqual([]);
   });
+
+  it.each(["ForkThread", "BtwRequested", "StartArena"] as const)(
+    "%s が継承した親の参照は除外し、親子それぞれの変更だけを兄弟と照合する",
+    async (type) => {
+      const h = await setup(4);
+      const q = h.queue;
+      q.setCheckpointReader(async (_root, _base, ref) =>
+        ref.endsWith("/parent") || ref.endsWith("/overlap") ? ["parent.ts"] : ["other.ts"],
+      );
+      for (const id of ["a", "b"]) await createWorker(h, id);
+      await checkpoint(h, "a", "parent");
+      const sourceThreadId = "a-worker";
+      const parentRef = q.getState().threads[sourceThreadId]?.latestCheckpointRef;
+      if (!parentRef) throw new Error("親のチェックポイントなし");
+      // ID の前方一致だけでは親の参照を自分のものと誤認する。
+      const childId = type === "StartArena" ? "candidate" : "a-work";
+      if (type === "ForkThread") {
+        await q.enqueue({
+          source: "runtime",
+          command: { type, projectId: "a", sourceThreadId, newThreadId: childId },
+        });
+      } else if (type === "BtwRequested") {
+        await q.enqueue({
+          source: "runtime",
+          command: {
+            type,
+            projectId: "a",
+            coordinatorThreadId: "a-main",
+            fromThreadId: sourceThreadId,
+            workerThreadId: childId,
+            chipId: "chip",
+            initialTurnId: "side-turn",
+            initialUserMessageId: "side-msg",
+            text: "追加作業",
+            readOnly: false,
+          },
+        });
+      } else {
+        await compare(h, sourceThreadId, parentRef);
+      }
+      const child = q.getState().threads[childId];
+      expect(child?.latestCheckpointRef).toBe(parentRef);
+      expect(child?.readOnly).not.toBe(true);
+      expect(q.getState().checkpointPaths[childId]).toBeUndefined();
+      await checkpoint(h, "b", "disjoint");
+      expect(conflicts(h)).toEqual([]);
+
+      q.reloadStateFromDb();
+      await checkpoint(h, "a", "child", childId);
+      expect(
+        conflicts(h)
+          .map((d) => d.threadId)
+          .sort(),
+      ).toEqual([childId, "b-worker"].sort());
+      await checkpoint(h, "b", "overlap");
+      expect(
+        conflicts(h)
+          .map((d) => d.threadId)
+          .sort(),
+      ).toEqual([sourceThreadId, "b-worker"]);
+    },
+  );
 
   it("review スロットが基点を参照しても差分を取得せず、兄弟に確認を要求しない", async () => {
     const h = await setup(3);
@@ -3301,6 +3363,13 @@ describe("RepoGroup の直列化と権限", () => {
         }
         await expectAdoptionBlocked(h);
       }
+      const blocked = conflicts(h);
+      q.setCheckpointReader(async () => ["disjoint.ts"]);
+      await checkpoint(h, projectId, "disjoint");
+      expect(conflicts(h)).toEqual([]);
+      const restored = h.db.readOrchestratorState();
+      for (const decision of blocked)
+        expect(restored.decisions[decision.id]?.status).toBe("superseded");
     },
   );
 

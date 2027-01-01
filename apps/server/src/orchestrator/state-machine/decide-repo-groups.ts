@@ -1119,7 +1119,7 @@ interface GroupCheckpoint {
   readonly unreadable: boolean;
 }
 
-// 初回ターン前の Fork・Compare の基点 OID は除外する。
+// Fork・Compare・/btw が継承した親の参照や基点 OID は除外し、Worker 自身の参照だけを照合する。
 // quota や手動取得で参照だけが進んだ場合は、変更範囲が不明なまま採用させない。
 function groupCheckpoints(state: State, group: string) {
   const entries = new Map<string, GroupCheckpoint>();
@@ -1133,7 +1133,7 @@ function groupCheckpoints(state: State, group: string) {
         thread?.role !== "worker" ||
         thread.readOnly ||
         thread.status === "archived" ||
-        !ref?.startsWith("refs/anyprojects/checkpoints/") ||
+        !ref?.startsWith(`refs/anyprojects/checkpoints/${thread.id}/`) ||
         isHidden(thread) ||
         isWorkerThreadAdopted(state, project.id, thread)
       )
