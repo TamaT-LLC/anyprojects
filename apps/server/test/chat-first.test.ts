@@ -2957,8 +2957,9 @@ describe("RepoGroup の直列化と権限", () => {
   async function checkpoint(
     h: Harness,
     projectId: string,
-    ref: string,
+    name: string,
     threadId = `${projectId}-worker`,
+    endCheckpointRef = `refs/anyprojects/checkpoints/${threadId}/${name}`,
   ) {
     const q = h.queue;
     if (!q.getState().worktrees[threadId])
@@ -2978,7 +2979,7 @@ describe("RepoGroup の直列化と権限", () => {
         },
       });
     const active = q.getActiveTurnForThread(threadId);
-    const turnId = active?.id ?? `turn-${ref}`;
+    const turnId = active?.id ?? `turn-${name}`;
     if (!active) await h.send({ ...prompt(projectId, turnId), threadId });
     const ids = { projectId, threadId, turnId };
     await q.enqueue({
@@ -2988,7 +2989,7 @@ describe("RepoGroup の直列化と権限", () => {
     await q.enqueue({ source: "runtime", command: { type: "StartTurnStreaming", ...ids } });
     return q.enqueue({
       source: "runtime",
-      command: { type: "CompleteTurn", ...ids, endCheckpointRef: ref },
+      command: { type: "CompleteTurn", ...ids, endCheckpointRef },
     });
   }
   const conflicts = (h: Harness) =>
@@ -3110,7 +3111,7 @@ describe("RepoGroup の直列化と権限", () => {
         },
       },
     });
-    await checkpoint(h, "a", baseCommit, "audit");
+    await checkpoint(h, "a", "audit-turn", "audit", baseCommit);
     expect(read).not.toHaveBeenCalled();
     h.queue.reloadStateFromDb();
     expect(h.queue.getState().threads.audit).toMatchObject({
@@ -3126,7 +3127,7 @@ describe("RepoGroup の直列化と権限", () => {
     const projects = ["a", "b", "c"];
     const h = await setup(3, projects);
     h.queue.setCheckpointReader(async (_root, _base, ref) =>
-      ref === "clear" ? ["unrelated.ts"] : ["shared.ts"],
+      ref.endsWith("/clear") ? ["unrelated.ts"] : ["shared.ts"],
     );
     const peers = (id: string) => {
       const summary = conflicts(h).find((d) => d.projectId === id)?.evidence?.summary;
@@ -3159,7 +3160,7 @@ describe("RepoGroup の直列化と権限", () => {
     async (action) => {
       const h = await setup();
       h.queue.setCheckpointReader(async (_root, _base, ref) =>
-        ref === "clear" ? [] : ["shared.ts"],
+        ref.endsWith("/clear") ? [] : ["shared.ts"],
       );
       for (const id of ["a", "b"]) {
         await createWorker(h, id);
@@ -3192,16 +3193,152 @@ describe("RepoGroup の直列化と権限", () => {
         );
     },
   );
+
+  async function expectAdoptionBlocked(h: Harness) {
+    for (const id of ["a", "b"]) {
+      await expect(
+        h.queue.enqueue({
+          source: "runtime",
+          command: {
+            type: "AdoptArenaWinner",
+            projectId: id,
+            arenaGroupId: "arena",
+            winnerThreadId: `${id}-worker`,
+            strategy: "merge",
+          },
+        }),
+      ).rejects.toMatchObject({ details: { reason: "GROUP_CONFLICT_PENDING" } });
+    }
+  }
+
+  function configureVerification(h: Harness, repoId: string) {
+    return h.send({
+      type: "UpdateRepositoryVerificationSpec",
+      projectId: "a",
+      repoId,
+      commands: [{ id: "tests", label: "tests", executable: "pnpm", args: ["test"] }],
+      surfaceGlobs: ["**"],
+      testGlobs: ["*.test.ts"],
+    });
+  }
+
+  it.each(["quota", "manual"])(
+    "%s で差分未記録の参照に進んでも、再計算と DB 再読込を通じて両案件の採用を保留する",
+    async (mode) => {
+      const h = await setup(4);
+      const q = h.queue;
+      q.setCheckpointReader(async () => ["shared.ts"]);
+      await compare(h);
+      for (const id of ["a", "b"]) {
+        await createWorker(h, id);
+        await checkpoint(h, id, id);
+      }
+      const initial = conflicts(h);
+      expect(initial).toHaveLength(2);
+      for (const d of initial) expect(d.evidence?.summary).toContain("shared.ts");
+
+      const projectId = "a";
+      const threadId = "a-worker";
+      const ref = `refs/anyprojects/checkpoints/${threadId}/${mode === "quota" ? "next-quota" : "manual-run"}`;
+      if (mode === "quota") {
+        const ids = { projectId, threadId, turnId: "next" };
+        await h.send(prompt(projectId, ids.turnId));
+        await q.enqueue({
+          source: "runtime",
+          command: { type: "DispatchTurn", ...ids, engineSessionId: null },
+        });
+        await q.enqueue({
+          source: "runtime",
+          command: {
+            type: "FailTurn",
+            ...ids,
+            errorKind: "QuotaExceededError",
+            errorDetail: "quota",
+            endCheckpointRef: ref,
+          },
+        });
+      } else {
+        const repoId = groupRepo(h, projectId);
+        const ids = { projectId, threadId, repoId, runId: "run" };
+        await configureVerification(h, repoId);
+        await q.enqueue({ source: "runtime", command: { type: "RunVerification", ...ids } });
+        await q.enqueue({
+          source: "runtime",
+          command: {
+            type: "RecordVerificationStarted",
+            ...ids,
+            manualCheckpointCaptured: true,
+            checkpointRef: ref,
+            baseRef: "refs/heads/main",
+            baseSha: baseCommit,
+            headTreeHash: "b".repeat(40),
+          },
+        });
+      }
+      expect(q.getState().threads[threadId]?.latestCheckpointRef).toBe(ref);
+      expect(q.getState().checkpointPaths[threadId]?.ref).toBe(
+        "refs/anyprojects/checkpoints/a-worker/a",
+      );
+      for (const stage of ["captured", "live", "reload"]) {
+        if (stage === "reload") {
+          q.reloadStateFromDb();
+          expect(q.getState().checkpointPaths[threadId]).toBeUndefined();
+        }
+        if (stage !== "captured") await checkpoint(h, "b", stage);
+        const pending = conflicts(h);
+        expect(pending.map((d) => d.threadId).sort()).toEqual(["a-worker", "b-worker"]);
+        for (const d of pending) {
+          expect(JSON.parse(d.evidence?.summary ?? "null")).toMatchObject({
+            matches: [
+              {
+                checkpoints: expect.arrayContaining([ref]),
+                unreadable: true,
+                count: null,
+                paths: [],
+              },
+            ],
+          });
+        }
+        await expectAdoptionBlocked(h);
+      }
+    },
+  );
+
+  it("基点 OID には差分の記録があっても競合判定を適用しない", async () => {
+    const h = await setup();
+    h.queue.setCheckpointReader(async () => ["shared.ts"]);
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    await checkpoint(h, "a", "base", "a-worker", baseCommit);
+    await checkpoint(h, "b", "actual");
+    expect(conflicts(h)).toEqual([]);
+  });
+
+  it("CompleteTurn に差分がなくても実チェックポイントなら新規競合を保留し、差分判明後に解消する", async () => {
+    const h = await setup();
+    for (const id of ["a", "b"]) await createWorker(h, id);
+    await checkpoint(h, "a", "no-reader");
+    expect(h.queue.getState().checkpointPaths["a-worker"]).toBeUndefined();
+    h.queue.setCheckpointReader(async () => []);
+    await checkpoint(h, "b", "known");
+    expect(conflicts(h)).toHaveLength(2);
+    await expectAdoptionBlocked(h);
+    await checkpoint(h, "a", "known-again");
+    expect(conflicts(h)).toEqual([]);
+  });
+
   it.each(["通常", "先発で読取失敗", "後発で読取失敗"])(
     "兄弟のチェックポイントを照合し、読めない場合も双方の採用を止める（%s）",
     async (mode) => {
       const h = await setup();
       const q = h.queue;
       q.setCheckpointReader((_root, _base, ref) => {
-        if (mode === "先発で読取失敗" && ref === "ref-a") throw new Error("rev-parse failed");
-        if (mode === "後発で読取失敗" && ref === "ref-b")
+        if (mode === "先発で読取失敗" && ref.endsWith("/ref-a"))
+          throw new Error("rev-parse failed");
+        if (mode === "後発で読取失敗" && ref.endsWith("/ref-b"))
           return Promise.reject(new Error("diff failed"));
-        return Promise.resolve(ref === "ref-a" ? ["./src/file.ts", "unique.ts"] : ["src/file.ts"]);
+        return Promise.resolve(
+          ref.endsWith("/ref-a") ? ["./src/file.ts", "unique.ts"] : ["src/file.ts"],
+        );
       });
       for (const id of ["a", "b"]) await createWorker(h, id);
       await h.send(prompt("a"));
@@ -3218,20 +3355,7 @@ describe("RepoGroup の直列化と権限", () => {
         const failed = mode === "先発で読取失敗" ? "a-worker" : "b-worker";
         expect(state.checkpointPaths[failed]).toMatchObject({ unreadable: true });
         expect(decisions[0]?.evidence?.summary).toContain("unreadable");
-        for (const id of ["a", "b"]) {
-          await expect(
-            q.enqueue({
-              source: "runtime",
-              command: {
-                type: "AdoptArenaWinner",
-                projectId: id,
-                arenaGroupId: "arena",
-                winnerThreadId: `${id}-worker`,
-                strategy: "merge",
-              },
-            }),
-          ).rejects.toMatchObject({ details: { reason: "GROUP_CONFLICT_PENDING" } });
-        }
+        await expectAdoptionBlocked(h);
       }
       expect(decisions[0]?.evidence?.summary).not.toContain("unique.ts");
       expect(Object.keys(state.checkpointPaths)).toHaveLength(2);
@@ -3248,14 +3372,7 @@ describe("RepoGroup の直列化と権限", () => {
       const d = pending.find((item) => item.projectId === "a");
       const repoId = state.worktrees["a-worker"]?.repoId;
       if (!d || !repoId) throw new Error("競合の証拠がありません");
-      await h.send({
-        type: "UpdateRepositoryVerificationSpec",
-        projectId: "a",
-        repoId,
-        commands: [{ id: "tests", label: "tests", executable: "pnpm", args: ["test"] }],
-        surfaceGlobs: ["**"],
-        testGlobs: ["*.test.ts"],
-      });
+      await configureVerification(h, repoId);
       const reviewed = await h.send({
         type: "ResolveDecision",
         projectId: "a",

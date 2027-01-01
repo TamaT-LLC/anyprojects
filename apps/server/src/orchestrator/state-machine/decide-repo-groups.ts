@@ -1119,34 +1119,39 @@ interface GroupCheckpoint {
   readonly unreadable: boolean;
 }
 
-// 初回ターン前の Fork・Compare の基点や過去の参照は除外する。
-// 現在の参照と一致する書き込み可能な Worker の記録だけを比較する。
+// 初回ターン前の Fork・Compare の基点 OID は除外する。
+// quota や手動取得で参照だけが進んだ場合は、変更範囲が不明なまま採用させない。
 function groupCheckpoints(state: State, group: string) {
   const entries = new Map<string, GroupCheckpoint>();
-  for (const [id, checkpoint] of Object.entries(state.checkpointPaths)) {
-    const thread = state.threads[id];
-    if (
-      thread?.role !== "worker" ||
-      thread.readOnly ||
-      thread.status === "archived" ||
-      thread.latestCheckpointRef !== checkpoint.ref ||
-      state.projects[thread.projectId]?.repoGroupId !== group ||
-      isHidden(thread) ||
-      isHidden(state.projects[thread.projectId]) ||
-      isWorkerThreadAdopted(state, thread.projectId, thread)
-    )
-      continue;
-    const repo = state.repositories[state.worktrees[id]?.repoId ?? thread.repoId ?? ""];
-    if (!repo) continue;
-    entries.set(id, {
-      threadId: id,
-      projectId: thread.projectId,
-      ref: checkpoint.ref,
-      checkoutIdentity: repo.checkoutIdentity,
-      root: normalized(repo.rootPath),
-      files: new Set(checkpoint.paths.map(normalized)),
-      unreadable: checkpoint.unreadable === true,
-    });
+  const index = getStateIndex(state);
+  for (const project of Object.values(state.projects)) {
+    if (project.repoGroupId !== group || isHidden(project)) continue;
+    for (const id of index.threadIdsByProject.get(project.id) ?? []) {
+      const thread = state.threads[id];
+      const ref = thread?.latestCheckpointRef;
+      if (
+        thread?.role !== "worker" ||
+        thread.readOnly ||
+        thread.status === "archived" ||
+        !ref?.startsWith("refs/anyprojects/checkpoints/") ||
+        isHidden(thread) ||
+        isWorkerThreadAdopted(state, project.id, thread)
+      )
+        continue;
+      const repo = state.repositories[state.worktrees[id]?.repoId ?? thread.repoId ?? ""];
+      if (!repo) continue;
+      const saved = state.checkpointPaths[id];
+      const checkpoint = saved?.ref === ref ? saved : undefined;
+      entries.set(id, {
+        threadId: id,
+        projectId: project.id,
+        ref,
+        checkoutIdentity: repo.checkoutIdentity,
+        root: normalized(repo.rootPath),
+        files: new Set(checkpoint?.paths.map(normalized)),
+        unreadable: !checkpoint || checkpoint.unreadable === true,
+      });
+    }
   }
   return entries;
 }
@@ -1193,15 +1198,20 @@ export function checkGroupOverlap(
 ): DecisionResult {
   const group = state.projects[cmd.projectId]?.repoGroupId;
   if (!group) return result;
-  const completed =
-    cmd.type === "CompleteTurn" &&
-    cmd.endCheckpointRef &&
-    state.threads[cmd.threadId]?.role === "worker" &&
-    !state.threads[cmd.threadId]?.readOnly
-      ? cmd.threadId
+  // 新しい参照を確定する同じコマンドで兄弟側も再判定する。
+  const update = result.events.find(
+    (e) =>
+      e.eventType === "TurnCompleted" ||
+      e.eventType === "TurnFailed" ||
+      e.eventType === "ManualCheckpointCaptured",
+  );
+  const worker =
+    update && (update.eventType === "ManualCheckpointCaptured" || update.payload.endCheckpointRef)
+      ? result.nextState.threads[update.payload.threadId]
       : undefined;
+  const changed = worker?.role === "worker" && !worker.readOnly ? worker.id : undefined;
   if (
-    !completed &&
+    !changed &&
     !result.events.some(
       (e) =>
         e.eventType === "ProjectClosed" ||
@@ -1210,10 +1220,10 @@ export function checkGroupOverlap(
   )
     return result;
 
-  if (completed && ctx.checkpointPaths) {
+  if (changed && cmd.type === "CompleteTurn" && ctx.checkpointPaths) {
     const files = [...new Set(ctx.checkpointPaths.map(normalized))];
     const recorded = result.events.map((e) =>
-      e.eventType === "TurnCompleted" && e.payload.threadId === completed
+      e.eventType === "TurnCompleted" && e.payload.threadId === changed
         ? {
             ...e,
             payload: {
@@ -1243,10 +1253,10 @@ export function checkGroupOverlap(
     prior.push(d);
     pending.set(d.threadId, prior);
   }
-  if (!completed && !pending.size) return result;
+  if (!changed && !pending.size) return result;
   const checkpoints = groupCheckpoints(next, group);
   const affected = new Set(pending.keys());
-  const current = completed ? checkpoints.get(completed) : undefined;
+  const current = changed ? checkpoints.get(changed) : undefined;
   const currentMatches = current ? checkpointMatches(current, checkpoints) : [];
   if (current && currentMatches.length) {
     affected.add(current.threadId);
