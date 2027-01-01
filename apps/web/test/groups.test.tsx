@@ -18,7 +18,8 @@ interface Harness {
   store: WorkspaceStore;
   frames: ClientFrame[];
   update: (frame: unknown) => void;
-  details: (threads: number, version?: number) => void;
+  details: (threads: number, version?: number, updatedAt?: number) => void;
+  setUnread: (turnId: string | undefined) => void;
   resync: () => void;
   switchScope: (limited: boolean) => void;
   setReady: (ready: boolean) => void;
@@ -35,6 +36,7 @@ beforeAll(async () => {
  import {createWorkspaceStore} from "/src/store.ts";
  import {createWorkspaceWsClient} from "/src/ws-client.ts";
  import {GroupHome,createDispatchDrafts} from "/src/components/GroupHome.tsx";
+ import {LibraryDialog} from "/src/components/LibraryDialog.tsx";
  import {LeftSidebar} from "/src/components/LeftSidebar.tsx";
  import {CloseProjectDialog} from "/src/components/CloseProjectDialog.tsx";
  import {setLocalePreference} from "/src/i18n/index.ts";
@@ -42,37 +44,43 @@ beforeAll(async () => {
   setLocalePreference("en");
   const root=createElement("div"),frames=[],noop=()=>{};
   const [ready,setReady]=createSignal(true);
+  const [unread,setUnread]=createSignal("report");
   const socket={readyState:1,close:noop,send(raw){frames.push(JSON.parse(raw))}};
   const store=createWorkspaceStore({requestBody:noop,resubscribe:noop});
   const ws=createWorkspaceWsClient({store,initialProjectId:"a",createSocket:()=>socket});
   socket.onopen({});
   const update=frame=>socket.onmessage({data:JSON.stringify(frame)});
   const group={id:"g",name:"Studio",version:3,maxConcurrentWorkers:4};
-  const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret"};
+  const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret",excerptTurnId:"report"};
   const switchScope=limited=>update({t:"snapshot",epoch:"e",seq:1,state:{
     authContext:limited?{mode:"remote",scope:"supervisor",deviceId:"x"}:{mode:"local",scope:"local"},
     projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta"}},
     threads:{},turns:{},timeline:{},items:{},permissions:{},repositories:{},repoGroups:{g:group},
     groupClosedCounts:{g:3},repoGroupRepositories:{r:{id:"r",rootPath:"secret",repoGroupId:"g"}},
-    projectIntakes:{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"",createdAt:1}}
+    projectIntakes:{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"late response",excerptTurnId:"late",createdAt:1}}
   }});
   switchScope(false);
   const state=store.state;
   const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
     request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent)settle()}};
-  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,drafts:createDispatchDrafts(),unread:new Set(["t"]),focus:0,leftOpen:true}):
+  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
+  panel==="trash"?createComponent(LibraryDialog,{
+    initial:{kind:"list",status:"trashed"},connected:true,onClose:noop,projects:[],
+    groups:{g:{...group,library:{status:"trashed",version:1,changedAt:1}}},
+    items:[{name:"Project A",projectId:"a",target:{kind:"project"},library:{status:"trashed",version:1,changedAt:1}}]
+  }):
   panel==="sidebar"?createComponent(LeftSidebar,{groups:state.repoGroups,groupClosedCounts:state.groupClosedCounts,canEdit:true,
     projects:Object.values(state.projects),activeProjectId:"a",threads:[],threadsById:{},threadSummaries:{},arenas:[],libraryItems:[],
     repositories:[],worktreesByThread:{},conflictsByThread:{},pendingPermissionCountByThread:{},visible:true,isConnected:true,
     onSelectProject:()=>{throw Error("selection changed")}}):
     createComponent(CloseProjectDialog,{id:"a",actions,onClose:noop}),root);
-  function details(threads,version=7){
+  function details(threads,version=7,updatedAt=1){
     const req=frames.findLast(f=>f.t==="requestGroupDetails");
     update({t:"groupDetails",requestId:req.requestId,details:{architecture:{docName:"architecture",repoGroupId:"g",version,sections:[]},
-      project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt:1}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
+      project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
       blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
   }
-  return {root,frames,setReady,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+  return {root,frames,setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -125,6 +133,15 @@ const fire = (n: TestNode, name = "onClick", value = "") =>
   });
 const by = (prop: string, value?: string) => findOne(ui.root, (n) => hasProp(n, prop, value));
 const commands = () => ui.frames.filter((f) => f.t === "command").map((f) => f.payload);
+it("グループとプロジェクトが混在するゴミ箱では両方の復元期限を案内する", () => {
+  ui = mount("trash");
+  expect(getText(ui.root)).toContain(
+    "Groups have no restore deadline. Projects and chats can be restored for 30 days.",
+  );
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-library-action", "restore"))).toHaveLength(
+    2,
+  );
+});
 it("折りたたんでも別の列に移動せず選択も購読も変えない", () => {
   ui = mount("sidebar");
   const before = ui.frames.length;
@@ -173,6 +190,18 @@ it("作成と直通返信を分け、IME と再同期中は下書きを宛先別
     targets: [{ projectId: "a", text: "Reply" }],
   });
   expect(ui.frames.filter((f) => f.t === "subscribe")).toHaveLength(1);
+});
+it("新しい通常会話では既読の抜粋を出さず、先に配送した依頼の遅い報告を表示する", () => {
+  ui = mount("home");
+  const excerpts = () =>
+    collectNodes(ui.root, (n) => hasProp(n, "data-dispatch-excerpt")).map((n) => getText(n));
+  expect(excerpts()).toEqual(["secret"]);
+  ui.setUnread(undefined);
+  expect(excerpts()).toEqual([]);
+  ui.setUnread("regular");
+  expect(excerpts()).toEqual([]);
+  ui.setUnread("late");
+  expect(excerpts()).toEqual(["late response"]);
 });
 it("全量の再取得中は配送カード差分だけで送信を再開しない", () => {
   ui = mount("home");
@@ -250,22 +279,31 @@ it("停止同意と阻害条件を照合し、昇格後の版でだけ逆差分�
   const input = () => collectNodes(ui.root, (n) => n.tag === "input");
   fire(input()[0] as TestNode, "onChange");
   expect(confirm.props.disabled).toBeTruthy();
-  ui.details(0);
+  ui.details(0, 7, 2);
+  expect(confirm.props.disabled).toBeTruthy();
+  fire(input()[0] as TestNode, "onChange");
   fire(input()[1] as TestNode, "onChange");
   expect(confirm.props.disabled).toBeFalsy();
   fire(confirm);
   expect(commands()[0]).toMatchObject({
     type: "CloseProject",
     disableSubscriptionIds: ["s"],
+    expectedSubscriptionUpdatedAt: { s: 2 },
     repoGroupId: "g",
     expectedGroupVersion: 3,
     promotion: { expectedDocVersion: 7, sections: [{ heading: "Rule", body: "Keep" }] },
+  });
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    repoGroups: { g: { id: "g", name: "Renamed", version: 4 } },
   });
   fire(findOne(ui.root, (n) => n.tag === "button" && getText(n) === "Undo"));
   expect(commands()[1]).toMatchObject({
     type: "UpdateRepoGroup",
     repoGroupId: "g",
-    expectedVersion: 3,
+    expectedVersion: 4,
     contextEdit: { docName: "architecture", expectedDocVersion: 8, sections: [] },
   });
 });

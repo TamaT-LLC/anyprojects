@@ -85,11 +85,16 @@ export function CloseProjectDialog(props: {
   const close = () => {
     if (blocked()) return;
     const selected = promotion();
-    const repoGroupId = project()?.repoGroupId;
+    const current = project();
+    if (!current) return;
+    const { repoGroupId, subscriptions } = current;
     const base = {
       type: "CloseProject",
       projectId: id,
-      disableSubscriptionIds: project()?.subscriptions.map((s) => s.id) ?? [],
+      disableSubscriptionIds: subscriptions.map((s) => s.id),
+      expectedSubscriptionUpdatedAt: Object.fromEntries(
+        subscriptions.map((s) => [s.id, s.updatedAt]),
+      ),
     } as const;
     submit(
       selected
@@ -109,15 +114,17 @@ export function CloseProjectDialog(props: {
       },
     );
   };
+  const undoGroup = () => activeGroup(actions.state, promotion()?.groupId);
   const undo = () => {
     const applied = promotion();
-    if (!closed() || !applied) return;
+    const current = undoGroup();
+    if (!closed() || !applied || !current) return;
     submit(
       {
         type: "UpdateRepoGroup",
         projectId: GLOBAL_SCOPE,
         repoGroupId: applied.groupId,
-        expectedVersion: applied.groupVersion,
+        expectedVersion: current.version,
         contextEdit: {
           docName: "architecture",
           expectedDocVersion: applied.docVersion + 1,
@@ -230,7 +237,7 @@ export function CloseProjectDialog(props: {
             {tr("Decisions added to Shared Context. Undo only removes this addition.")}
           </Notice>
           <div class="flex justify-end gap-2">
-            <Button disabled={disabled()} onClick={undo}>
+            <Button disabled={disabled() || !undoGroup()} onClick={undo}>
               {tr("Undo")}
             </Button>
             <Button variant="primary" disabled={busy()} onClick={props.onClose}>

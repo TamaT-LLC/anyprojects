@@ -216,7 +216,7 @@ export function LibraryDialog(props: {
                 <p>
                   {entries().some((entry) => entry.target.kind === "repo_group")
                     ? tr(
-                        "The 30-day restore limit does not apply to Groups. Repositories and files stay on disk.",
+                        "Groups have no restore deadline. Projects and chats can be restored for 30 days. Repositories and files stay on disk.",
                       )
                     : tr("Items can be restored for 30 days. Repositories and files stay on disk.")}
                 </p>

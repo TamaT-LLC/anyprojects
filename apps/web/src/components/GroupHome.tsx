@@ -31,7 +31,7 @@ interface HomeProps {
   id: string;
   actions: GroupActions;
   drafts: ReturnType<typeof createDispatchDrafts>;
-  unread: ReadonlySet<string>;
+  unreadTurnId: (id: string) => string | null | undefined;
   focus: number;
   leftOpen: boolean;
   onProjects: () => void;
@@ -100,15 +100,6 @@ function GroupWorkspace(props: HomeProps) {
           b.createdAt - a.createdAt,
       ),
   );
-  const newest = createMemo(() => {
-    const result = new Map<string, string>();
-    for (const [key, c] of cards()) {
-      const prior = result.get(c.projectId);
-      if (c.excerpt && (!prior || c.createdAt > (state.projectIntakes[prior]?.createdAt ?? 0)))
-        result.set(c.projectId, key);
-    }
-    return result;
-  });
   const labels = {
     pending: "Pending delivery",
     running: "Running",
@@ -339,8 +330,8 @@ function GroupWorkspace(props: HomeProps) {
                       </div>
                       <Show
                         when={
-                          props.unread.has(c().coordinatorThreadId) &&
-                          newest().get(c().projectId) === key &&
+                          c().excerptTurnId &&
+                          props.unreadTurnId(c().coordinatorThreadId) === c().excerptTurnId &&
                           c().excerpt
                         }
                       >

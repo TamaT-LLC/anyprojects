@@ -138,7 +138,7 @@ function broadcastGroupChanges(
         for (const [projectId, change] of changes) {
           if (projectId === own) continue;
           for (const card of Object.values(change.projectIntakes ?? {})) {
-            const { excerpt, ...safe } = card;
+            const { excerpt, excerptTurnId, ...safe } = card;
             cards[card.id] = global ? safe : card;
           }
           if (change.removedIntakeIds) removed.push(...change.removedIntakeIds);

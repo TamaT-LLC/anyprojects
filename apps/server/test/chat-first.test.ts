@@ -2001,6 +2001,7 @@ describe("RepoGroup の保存と配送", () => {
       projectId: "a",
       worktreeCopyPaths: ["a.txt"],
       alsoUpdateGroupDefault: true,
+      expectedRepoGroupId: "g",
       expectedGroupVersion: 1,
     } as const;
     await h.send(settings);
@@ -2008,6 +2009,85 @@ describe("RepoGroup の保存と配送", () => {
     expect(h.db.readOrchestratorState().repoGroups.g?.worktreeCopyPaths).toEqual(["a.txt"]);
     await h.send({ type: "AssignProjectRepoGroup", projectId: "a", repoGroupId: null });
     expect(h.db.readOrchestratorState().projects.a?.repoGroupId).toBeFalsy();
+  });
+  it("同じ版の別グループに移動した後は設定と検証仕様の反映を両方拒否する", async () => {
+    const h = open();
+    const repository = {
+      kind: "git",
+      rootPath: "/src",
+      defaultBaseBranch: "main",
+      isPrimary: true,
+    } as const;
+    await h.send({ ...group, repositories: [{ ...repository, id: "r1" }] });
+    await h.send({ ...group, repoGroupId: "other", repositories: [{ ...repository, id: "r2" }] });
+    const created = await h.send(child);
+    const repoId = Object.values(created.state.repositories)[0]?.id;
+    if (!repoId) throw new Error("複製先なし");
+    const checked = {
+      projectId: "a",
+      alsoUpdateGroupDefault: true,
+      expectedRepoGroupId: "g",
+      expectedGroupVersion: 1,
+    } as const;
+    const settings = {
+      ...checked,
+      type: "UpdateProjectSettings",
+      worktreeSetupScript: "echo original",
+    } as const;
+    const spec = {
+      ...checked,
+      type: "UpdateRepositoryVerificationSpec",
+      repoId,
+      commands: [{ id: "test", label: "test", executable: "pnpm", args: ["test"] }],
+      surfaceGlobs: ["**"],
+      testGlobs: ["*.test.ts"],
+    } as const;
+    await h.send({
+      type: "AssignProjectRepoGroup",
+      projectId: "a",
+      repoGroupId: "other",
+      expectedGroupVersion: 1,
+      repositoryLinks: { [repoId]: "r2" },
+    });
+    for (const cmd of [settings, spec])
+      await expect(h.send(cmd)).rejects.toMatchObject({ details: { reason: "GROUP_CHANGED" } });
+    const unchanged = h.db.readOrchestratorState();
+    expect(unchanged.repoGroups.other?.version).toBe(1);
+    expect(unchanged.projects.a?.worktreeSetupScript).not.toBe(settings.worktreeSetupScript);
+    expect(unchanged.verificationSpecs[repoId]).toBeUndefined();
+    expect(unchanged.repoGroupRepositories.r2?.verificationSpec).toBeUndefined();
+    await h.send({ ...spec, expectedRepoGroupId: "other" });
+    expect(
+      h.db.readOrchestratorState().repoGroupRepositories.r2?.verificationSpec?.commands,
+    ).toEqual(spec.commands);
+  });
+  it("文書更新にグループ設定が混在したら全体を拒否する", async () => {
+    const h = open();
+    await h.send(group);
+    const edit = {
+      type: "UpdateRepoGroup",
+      projectId: "@global",
+      repoGroupId: "g",
+      expectedVersion: 1,
+      contextEdit: {
+        docName: "architecture",
+        expectedDocVersion: 1,
+        sections: [{ sectionId: "one", heading: "方針", body: "本文" }],
+      },
+    } as const;
+    for (const settings of [{ name: "別名" }, { maxConcurrentWorkers: 3 }, { repositories: [] }]) {
+      const malformed: unknown = { ...edit, ...settings };
+      await expect(h.send(malformed as ClientCommandPayload)).rejects.toMatchObject({
+        details: { reason: "MIXED_GROUP_UPDATE" },
+      });
+    }
+    const state = h.db.readOrchestratorState();
+    expect(state.repoGroups.g).toMatchObject({ name: group.name, version: 1 });
+    expect(state.repoGroupContextDocs["g:architecture"]).toMatchObject({
+      version: 1,
+      sections: [],
+    });
+    await h.send(edit);
   });
   it("宛先順は無視し、宛先増減・経路変更・重複・単体の上限超過を一括拒否する", async () => {
     const h = open();
@@ -2578,7 +2658,8 @@ describe("RepoGroup の保存と配送", () => {
     expect(db.readSharedContextState("b").snapshotText).toBeNull();
   });
   it("完了時に明示した Subscription 停止と昇格を一括確定する", async () => {
-    const h = open();
+    let now = 1000;
+    const h = open(undefined, () => now);
     await h.send(group);
     await h.send(child);
     await h.queue.enqueue({
@@ -2605,15 +2686,33 @@ describe("RepoGroup の保存と配送", () => {
     await expect(h.send(close)).rejects.toMatchObject({
       details: { blockers: { subscriptions: 1 } },
     });
+    const selected = { ...close, disableSubscriptionIds: ["s"] };
+    await expect(h.send(selected)).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    const consent = { ...selected, expectedSubscriptionUpdatedAt: { s: now } };
+    now++;
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "UpdateSubscription",
+        projectId: "a",
+        subscriptionId: "s",
+        name: "別の監視",
+      },
+    });
+    await expect(h.send(consent)).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+    const unchanged = h.db.readOrchestratorState();
+    expect(unchanged.projects.a?.library?.status).not.toBe("archived");
+    expect(unchanged.subscriptions.s).toMatchObject({ enabled: true, name: "別の監視" });
+    expect(unchanged.repoGroupContextDocs["g:architecture"]?.version).toBe(1);
+    const confirmed = { ...selected, expectedSubscriptionUpdatedAt: { s: now } };
     await expect(
       h.send({
-        ...close,
-        disableSubscriptionIds: ["s"],
+        ...confirmed,
         promotion: { ...close.promotion, expectedDocVersion: 2 },
       }),
     ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
     expect(h.db.readOrchestratorState().subscriptions.s?.enabled).toBe(true);
-    await h.send({ ...close, disableSubscriptionIds: ["s"] });
+    await h.send(confirmed);
     const state = h.db.readOrchestratorState();
     expect(state.subscriptions.s?.enabled).toBe(false);
     expect(state.projects.a?.library?.status).toBe("archived");
@@ -2997,6 +3096,11 @@ describe("RepoGroup の直列化と権限", () => {
         ["a", "running", "応答"],
         ["a", "completed", "応答"],
       ]);
+      expect(cards.map((c) => c.excerptTurnId)).toEqual([undefined, turn.id, turn.id]);
+      const globalCards = groupProjection(h.queue.getState(), false, "@global").projectIntakes;
+      expect(Object.values(globalCards ?? {}).some((c) => c.excerpt || c.excerptTurnId)).toBe(
+        false,
+      );
       frames.length = 0;
       limited.length = 0;
       await h.send({ ...group, repoGroupId: "otherGroup", name: "別グループ" });

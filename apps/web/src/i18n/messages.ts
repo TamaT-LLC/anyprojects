@@ -31,8 +31,8 @@ export const ja = {
   "Change Group": "所属グループを変更",
   "Also update Group default": "グループの既定値も更新",
   "Rename Group": "グループ名を変更",
-  "The 30-day restore limit does not apply to Groups. Repositories and files stay on disk.":
-    "グループには30日間の復元期限はありません。リポジトリとファイルはディスクに残ります。",
+  "Groups have no restore deadline. Projects and chats can be restored for 30 days. Repositories and files stay on disk.":
+    "プロジェクトとチャットは 30 日以内なら復元できます。グループの復元期限はありません。リポジトリとファイルはディスクに残ります。",
   "Move Group to trash?": "グループをゴミ箱に移しますか？",
   "Projects and files stay in place. You can restore the Group from Trash.":
     "プロジェクトとファイルはそのまま残ります。グループはゴミ箱から復元できます。",
@@ -78,7 +78,7 @@ export const ja = {
   "Close project": "プロジェクトを完了",
   "Closing archives this project. Clear all outstanding items first.":
     "完了するとプロジェクトをアーカイブします。先に未処理の項目をすべて解消してください。",
-  "Disable subscription {p0}": "「{p0}」の購読を停止する",
+  "Disable subscription {p0}": "自動トリガー「{p0}」を停止する",
   "Add these decisions to Group architecture": "次の決定事項をグループのアーキテクチャに追加",
   "Review the updated decisions and select again.":
     "内容が更新されました。選択を解除し、差分を確認してから選び直してください。",

@@ -4224,7 +4224,9 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function updateRepositoryVerificationSpec(input: {
-    readonly expectedGroupVersion?: number;
+    readonly groupDefaults?:
+      | { readonly expectedRepoGroupId: string; readonly expectedGroupVersion: number }
+      | undefined;
     readonly projectId: string;
     readonly repoId?: string;
     readonly commands: readonly VerificationCommandSpec[];
@@ -4239,9 +4241,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     return sendCommand(
       {
         type: "UpdateRepositoryVerificationSpec",
-        ...(input.expectedGroupVersion !== undefined
-          ? { alsoUpdateGroupDefault: true, expectedGroupVersion: input.expectedGroupVersion }
-          : {}),
+        ...(input.groupDefaults ? { alsoUpdateGroupDefault: true, ...input.groupDefaults } : {}),
         projectId: input.projectId,
         ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
         commands: input.commands.map((cmd) => ({

@@ -770,7 +770,7 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
         createdAt,
         deliveredTurnId,
         status,
-        ...(excerpt ? { excerpt } : {}),
+        ...(excerpt && reply ? { excerpt, excerptTurnId: reply } : {}),
       };
     }
   }
@@ -835,6 +835,7 @@ export function changedIntakeCards(
         !prior ||
         prior.status !== card.status ||
         prior.deliveredTurnId !== card.deliveredTurnId ||
+        prior.excerptTurnId !== card.excerptTurnId ||
         prior.excerpt !== card.excerpt
       );
     });

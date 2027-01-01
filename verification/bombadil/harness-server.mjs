@@ -1687,6 +1687,7 @@ function createInitialState(origin) {
           deliveredTurnId: `turn${i}`,
           status,
           excerpt: "Studio reply",
+          excerptTurnId: `turn${i}`,
         },
       ]),
     ),

@@ -303,6 +303,7 @@ export function createUnreadReplies(
   const selected = () => unread().has(state.selectedThreadId ?? "");
   return {
     unread,
+    unreadTurnId: (id: string) => (unread().has(id) ? latest().get(id)?.turnId : undefined),
     selected,
     others: () => unread().size > Number(selected()),
     view,

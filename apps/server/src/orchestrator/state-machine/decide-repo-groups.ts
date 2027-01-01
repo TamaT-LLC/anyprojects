@@ -294,6 +294,7 @@ export function withGroupDefaults(
   if (!command.alsoUpdateGroupDefault) return result;
   const id = state.projects[command.projectId]?.repoGroupId;
   if (!id) invalid("NOT_GROUPED");
+  if (id !== command.expectedRepoGroupId) invalid("GROUP_CHANGED");
   const current = activeGroup(state, id);
   checkVersion(current.version, command.expectedGroupVersion);
   let group = { ...current, version: current.version + 1, updatedAt: ctx.now };
@@ -843,11 +844,30 @@ function closeProject(
   const enabled = Object.values(state.subscriptions).filter((s) => s.projectId === id && s.enabled);
   if (cmd.disableSubscriptionIds !== undefined && !Array.isArray(cmd.disableSubscriptionIds))
     invalid("INVALID_SUBSCRIPTIONS");
+  const consented = new Set(cmd.disableSubscriptionIds);
+  const versions = cmd.expectedSubscriptionUpdatedAt;
+  if (
+    versions !== undefined &&
+    (!versions || typeof versions !== "object" || Array.isArray(versions))
+  )
+    invalid("INVALID_SUBSCRIPTIONS");
   const counts = {
     ...projectBlockers(state, id),
-    subscriptions: enabled.filter((s) => !cmd.disableSubscriptionIds?.includes(s.id)).length,
+    subscriptions: enabled.filter((s) => !consented.has(s.id)).length,
   };
   if (Object.values(counts).some(Boolean)) invalid("PROJECT_CLOSE_BLOCKED", { blockers: counts });
+  // 同意の後に変更、停止、削除された自動トリガーがあれば完了全体を中止する。
+  if (
+    consented.size !== enabled.length ||
+    Object.keys(versions ?? {}).length !== enabled.length ||
+    enabled.some(
+      (s) => !versions || !Object.hasOwn(versions, s.id) || versions[s.id] !== s.updatedAt,
+    )
+  )
+    throw new OrchestratorError(
+      "VERSION_CONFLICT",
+      "自動トリガーが変更されました。停止対象を再確認してください。",
+    );
   for (const sub of enabled)
     events.push({
       ...base(ctx, id, sub.id),
@@ -974,6 +994,14 @@ export function decideGroup(state: State, cmd: RepoGroupCommand, ctx: Context): 
     const current = activeGroup(state, id);
     checkVersion(current.version, cmd.expectedVersion);
     if (cmd.contextEdit !== undefined) {
+      const documentKeys = new Set([
+        "type",
+        "projectId",
+        "repoGroupId",
+        "expectedVersion",
+        "contextEdit",
+      ]);
+      if (Object.keys(cmd).some((key) => !documentKeys.has(key))) invalid("MIXED_GROUP_UPDATE");
       const edit = cmd.contextEdit;
       if (
         !edit ||

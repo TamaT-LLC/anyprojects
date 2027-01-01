@@ -542,7 +542,10 @@ function Workspace(props: {
   const [selectedGroup, setSelectedGroup] = createSignal<string>();
   const [groupFocus, setGroupFocus] = createSignal(0);
   const [groupDialog, setGroupDialog] = createSignal<GroupDialogTarget>();
-  const [updateDefaults, setUpdateDefaults] = createSignal<number>();
+  const [updateDefaults, setUpdateDefaults] = createSignal<{
+    expectedRepoGroupId: string;
+    expectedGroupVersion: number;
+  }>();
   const dispatchDrafts = createMemo(() => {
     props.runtime.hostId();
     return createDispatchDrafts();
@@ -2336,7 +2339,7 @@ function Workspace(props: {
 
   const handleUpdateProjectSettings = (
     input: ProjectSettingsUpdateInput,
-    groupVersion?: number,
+    groupDefaults?: ReturnType<typeof updateDefaults>,
   ) => {
     const projectId = store.state.projectId;
     if (!projectId) {
@@ -2354,9 +2357,7 @@ function Workspace(props: {
         ...settings,
         type: "UpdateProjectSettings",
         projectId,
-        ...(groupVersion !== undefined
-          ? { alsoUpdateGroupDefault: true, expectedGroupVersion: groupVersion }
-          : {}),
+        ...(groupDefaults ? { alsoUpdateGroupDefault: true, ...groupDefaults } : {}),
       },
       commandId,
     );
@@ -2381,9 +2382,8 @@ function Workspace(props: {
     if (!projectId) {
       return;
     }
-    const version = updateDefaults();
     wsClient?.updateRepositoryVerificationSpec({
-      ...(version !== undefined ? { expectedGroupVersion: version } : {}),
+      groupDefaults: updateDefaults(),
       projectId,
       repoId: input.repoId,
       commands: input.commands,
@@ -3073,7 +3073,7 @@ function Workspace(props: {
                       actions={groupActions}
                       drafts={dispatchDrafts()}
                       focus={groupFocus()}
-                      unread={replies.unread()}
+                      unreadTurnId={replies.unreadTurnId}
                       leftOpen={panels.left()}
                       onProjects={panels.toggleLeft}
                       onClose={leaveGroup}
@@ -3389,8 +3389,14 @@ function Workspace(props: {
                 groupActions.allowed() && settingsGroup()
                   ? {
                       checked: updateDefaults() !== undefined,
-                      toggle: (checked) =>
-                        setUpdateDefaults(checked ? settingsGroup()?.version : undefined),
+                      toggle: (checked) => {
+                        const group = settingsGroup();
+                        setUpdateDefaults(
+                          checked && group
+                            ? { expectedRepoGroupId: group.id, expectedGroupVersion: group.version }
+                            : undefined,
+                        );
+                      },
                     }
                   : undefined
               }
