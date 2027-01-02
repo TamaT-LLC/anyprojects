@@ -1208,6 +1208,14 @@ export class UdsMcpServer {
       });
       return { projects };
     }
+    // 予約の公開は次段。ツール定義にない引数を直接送っても予約できない。
+    if (
+      [args, ...(Array.isArray(args.targets) ? args.targets : [])].some(
+        (t) =>
+          t && typeof t === "object" && ("after" in t || "releaseGate" in t || "release_gate" in t),
+      )
+    )
+      throw new OrchestratorError("FORBIDDEN", "forbidden");
     const ledger = this.groupLedgers.get(grant);
     const originMessageId = args.originMessageId;
     if (

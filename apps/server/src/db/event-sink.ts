@@ -24,6 +24,8 @@ import {
   type ThreadStatus,
   type ToolCallItem,
   type Turn,
+  upcastGroupDispatchV1,
+  upcastProjectIntakeV1,
   type VerificationRun,
   type WorkerRoutingMetadata,
   type WorkspaceVerificationRun,
@@ -291,7 +293,19 @@ export class EventSink {
           toVersion: 2,
           upcast: (payload) => payload,
         }),
-      new EventUpcasterRegistry(),
+      new EventUpcasterRegistry()
+        .register({
+          eventType: "RepoGroupDispatchAccepted",
+          fromVersion: 1,
+          toVersion: 2,
+          upcast: upcastGroupDispatchV1,
+        })
+        .register({
+          eventType: "ProjectIntakeEnqueued",
+          fromVersion: 1,
+          toVersion: 2,
+          upcast: upcastProjectIntakeV1,
+        }),
     ),
   ) {
     this.db = mainDb;
@@ -1400,6 +1414,9 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
       case "GroupProjectCloseProposed":
       case "RepoGroupDispatchAccepted":
       case "RepoGroupContextUpdated":
+      case "ProjectIntakeSettled":
+      case "ProjectIntakeReleased":
+      case "ProjectIntakeReservationCancelled":
       case "ProjectIntakeEnqueued":
       case "ProjectGroupAssigned":
       case "ProjectClosed":
@@ -2494,7 +2511,7 @@ WHERE id = ? AND project_id = ? AND library_version = ?`);
           this.stmtDeliverInboxItem.run(turnId, id);
           this.db.writer
             .prepare(
-              "UPDATE project_intakes SET delivered_turn_id=? WHERE id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL",
+              "UPDATE project_intakes SET delivered_turn_id=? WHERE id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL AND COALESCE(hold_status,'ready') IN ('ready','released')",
             )
             .run(turnId, id, threadId);
         }
@@ -3445,11 +3462,29 @@ export function persistGroupEvent(db: Database.Database, event: RepoGroupEvent) 
       ).run(p.id);
       return;
     }
+    case "ProjectIntakeSettled":
+    case "ProjectIntakeReleased":
+    case "ProjectIntakeReservationCancelled": {
+      const { intakeId, dispatchId } = event.payload;
+      const key = [intakeId, event.projectId, dispatchId];
+      const updated =
+        event.eventType === "ProjectIntakeSettled"
+          ? db
+              .prepare(`UPDATE project_intakes SET settled_outcome=?,settled_at=?
+          WHERE id=? AND project_id=? AND dispatch_id=? AND settled_outcome IS NULL AND settled_at IS NULL`)
+              .run(event.payload.settledOutcome, event.payload.settledAt, ...key)
+          : db
+              .prepare(`UPDATE project_intakes SET hold_status=?
+          WHERE id=? AND project_id=? AND dispatch_id=? AND hold_status='held' AND delivered_turn_id IS NULL`)
+              .run(event.eventType === "ProjectIntakeReleased" ? "released" : "cancelled", ...key);
+      if (updated.changes !== 1) throw new Error("INTAKE_TRANSITION_CONFLICT");
+      return;
+    }
     case "ProjectIntakeEnqueued": {
       const { intake: i } = event.payload;
       if (!i.id) throw new Error("MISSING_INTAKE_ID");
       db.prepare(
-        `INSERT INTO project_intakes(id,dispatch_id,project_id,coordinator_thread_id,wire_body_sha256,body_text,created_at,origin_kind,origin_message_id) VALUES(?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO project_intakes(id,dispatch_id,project_id,coordinator_thread_id,wire_body_sha256,body_text,created_at,origin_kind,origin_message_id,hold_status,after_intake_ids_json,release_gate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         i.id,
         i.dispatchId,
@@ -3460,6 +3495,9 @@ export function persistGroupEvent(db: Database.Database, event: RepoGroupEvent) 
         i.createdAt,
         i.originKind,
         i.originMessageId,
+        i.holdStatus,
+        JSON.stringify(i.afterIntakeIds),
+        i.releaseGate,
       );
       return;
     }

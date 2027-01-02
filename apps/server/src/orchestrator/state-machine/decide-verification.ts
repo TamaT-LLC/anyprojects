@@ -36,6 +36,7 @@ import {
   maybeReopenReadyArenaForThread,
 } from "./adoption.js";
 import { applyEventsToState, finalizeDecision } from "./apply-events.js";
+import { landingCandidates } from "./intake-reservations.js";
 import { launchReadyPlanNodes } from "./plan-execution.js";
 import { auditChangeRequest, resumePlanNode, retainAuditSteer } from "./plan-recovery.js";
 import { generatedAudit, reviewNodeUpdate } from "./review-baton.js";
@@ -459,7 +460,14 @@ export function decideObserveRepositoryBase(
     throw new OrchestratorError("NOT_FOUND", `Repository ${command.repoId} not found`);
   }
   const previousBaseSha = state.repoBaseShaByRepoId[repo.id] ?? null;
-  if (previousBaseSha === command.currentBaseSha) {
+  const candidates = landingCandidates(state, command);
+  const landedCheckpoints = [...candidates]
+    .filter(
+      ([key, commits]) =>
+        commits.has(command.currentBaseSha) || ctx.landedCheckpoints?.includes(key),
+    )
+    .map(([key]) => key);
+  if (previousBaseSha === command.currentBaseSha && !landedCheckpoints.length) {
     return finalizeDecision(state, events, outboxEffects);
   }
   const observedAt = command.observedAt ?? ctx.now;
@@ -478,10 +486,15 @@ export function decideObserveRepositoryBase(
       baseBranch: command.baseBranch,
       baseRef: command.baseRef,
       previousBaseSha,
+      ...(landedCheckpoints.length ? { landedCheckpoints } : {}),
       currentBaseSha: command.currentBaseSha,
       observedAt,
     },
   });
+
+  // 同一 SHA の追加証拠だけを記録した場合は既存の検証を再起動しない。
+  if (previousBaseSha === command.currentBaseSha)
+    return finalizeDecision(state, events, outboxEffects);
 
   const invalidated = new Set<string>();
   for (const train of Object.values(state.integrationTrains)) {

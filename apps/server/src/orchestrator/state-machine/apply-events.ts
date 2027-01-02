@@ -186,6 +186,32 @@ export function applyEventsToState(
         draft.changed = true;
         break;
       }
+      case "ProjectIntakeSettled":
+      case "ProjectIntakeReleased":
+      case "ProjectIntakeReservationCancelled": {
+        const key = JSON.stringify([event.projectId, event.payload.dispatchId]);
+        const item = draft.projectIntakeReceipts[key];
+        if (!item || item.id !== event.payload.intakeId) throw new Error("UNKNOWN_INTAKE");
+        if (event.eventType === "ProjectIntakeSettled") {
+          if (item.settledOutcome) break;
+          const { settledOutcome, settledAt } = event.payload;
+          draft.projectIntakeReceipts = {
+            ...draft.projectIntakeReceipts,
+            [key]: { ...item, settledOutcome, settledAt },
+          };
+        } else {
+          if (item.holdStatus !== "held") break;
+          draft.projectIntakeReceipts = {
+            ...draft.projectIntakeReceipts,
+            [key]: {
+              ...item,
+              holdStatus: event.eventType === "ProjectIntakeReleased" ? "released" : "cancelled",
+            },
+          };
+        }
+        draft.changed = true;
+        break;
+      }
       case "ProjectIntakeEnqueued": {
         const { bodyText, ...intake } = event.payload.intake;
         const key = JSON.stringify([intake.projectId, intake.dispatchId]);
@@ -489,6 +515,12 @@ export function applyEventsToState(
         break;
       case "RepositoryBaseAdvanced":
         applyRepositoryBaseAdvanced(draft, event);
+        if (event.payload.landedCheckpoints?.length) {
+          const landed = { ...draft.landedCheckpoints };
+          for (const key of event.payload.landedCheckpoints)
+            landed[key] = event.payload.currentBaseSha;
+          draft.landedCheckpoints = landed;
+        }
         break;
       case "ManualCheckpointCaptured":
         pruneCheckpoints = true;

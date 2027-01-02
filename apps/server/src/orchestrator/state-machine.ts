@@ -157,6 +157,7 @@ import {
   decideRecordWorktreeRemoved,
   decideUpdateConflicts,
 } from "./state-machine/decide-worktrees.js";
+import { isDeliverable, settleIntakes } from "./state-machine/intake-reservations.js";
 import {
   launchReadyPlanNodes,
   launchReadyPlansForProject,
@@ -271,6 +272,14 @@ function pruneDeliveredPrWatches(
  * Strictly pure Orchestrator decision function: no I/O, no timers, no SQLite, no Git.
  */
 export function decide(
+  state: OrchestratorState,
+  command: Command,
+  ctx: DecisionContext,
+): DecisionResult {
+  return settleIntakes(decideWithEffects(state, command, ctx), ctx);
+}
+
+function decideWithEffects(
   state: OrchestratorState,
   command: Command,
   ctx: DecisionContext,
@@ -470,6 +479,8 @@ function decideCommand(
     case "CreateRepoGroup":
     case "UpdateRepoGroup":
     case "AssignProjectRepoGroup":
+    case "ReleaseProjectIntake":
+    case "CancelProjectIntakeReservation":
     case "CloseProject":
     case "CreateRepoGroupFromProject":
       return decideGroup(state, command, ctx);
@@ -493,7 +504,7 @@ function decideCommand(
         (command.triggerKind === "inbox" || command.triggerKind === "subscription") &&
         state.threads[command.threadId]?.role === "coordinator" &&
         (Object.values(state.projectIntakeReceipts).some(
-          (i) => i.coordinatorThreadId === command.threadId && !i.deliveredTurnId,
+          (i) => i.coordinatorThreadId === command.threadId && isDeliverable(i),
         ) ||
           (state.projects[command.projectId]?.repoGroupId &&
             Object.values(state.decisions).some(

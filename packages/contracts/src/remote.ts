@@ -106,6 +106,8 @@ export const REMOTE_COMMAND_ACCESS: Readonly<Record<ClientCommandType, RemoteCom
   SendGroupPrompt: "full",
   CancelGroupCoordinatorTurn: "full",
   EnqueueProjectIntake: "full",
+  ReleaseProjectIntake: "full",
+  CancelProjectIntakeReservation: "full",
   CloseProject: "full",
   AttachRepository: "full",
   DetachRepository: "full",
@@ -325,6 +327,7 @@ export function isClientFrameAllowedForAuthContext(
       return context.mode === "local"
         ? transport === undefined || transport === "local"
         : context.scope === "full" && transport === "e2ee";
+    case "requestGroupDispatchReceipt":
     case "requestGroupDetails":
     case "requestEngineBinaryUpdate":
     case "resolveMcpReadiness":

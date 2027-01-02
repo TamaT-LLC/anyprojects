@@ -15,7 +15,7 @@ import { parseSlotProfileOverrides } from "./row-mappers.js";
 
 export type { Database };
 
-export const MAIN_DB_SCHEMA_VERSION = 30;
+export const MAIN_DB_SCHEMA_VERSION = 31;
 export class Phase10MigrationError extends Error {
   constructor(reason: string) {
     super(
@@ -60,7 +60,7 @@ function backfillSlotRouteOverrides(db: Database.Database): void {
   }
 }
 
-function ensureColumns(
+function ensureColumnsIdempotent(
   db: Database.Database,
   table: string,
   columns: ReadonlyArray<readonly [string, string]>,
@@ -76,6 +76,43 @@ function ensureColumns(
     }
   }
   return added;
+}
+
+const reservationColumns = [
+  ["hold_status", "TEXT CHECK (hold_status IN ('ready','held','released','cancelled'))"],
+  ["after_intake_ids_json", "TEXT"],
+  ["release_gate", "TEXT CHECK (release_gate IN ('landed','work_completed'))"],
+  [
+    "settled_outcome",
+    "TEXT CHECK (settled_outcome IN ('succeeded','failed','cancelled','blocked_untrusted'))",
+  ],
+  ["settled_at", "INTEGER"],
+] as const;
+
+function hasReservationColumns(db: Database.Database) {
+  const columns = db.pragma("table_info(project_intakes)") as Array<{
+    name: string;
+    type: string;
+    notnull: number;
+    dflt_value: unknown;
+    pk: number;
+  }>;
+  return reservationColumns.every(([name, def]) =>
+    columns.some(
+      (c) =>
+        c.name === name &&
+        c.type === def.split(" ")[0] &&
+        c.notnull === 0 &&
+        c.pk === 0 &&
+        c.dflt_value === null,
+    ),
+  );
+}
+
+function migrateReservations(db: Database.Database) {
+  ensureColumnsIdempotent(db, "project_intakes", reservationColumns);
+  if (!hasReservationColumns(db)) throw new Error("予約配送の列定義が一致しません");
+  db.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
 }
 
 /** 読み取り専用のクエリは同じ Reader のステートメントキャッシュを使う。 */
@@ -121,8 +158,8 @@ export function openDatabase(dbPath: string): DbHandles {
   writer.pragma("cache_size = -8000");
 
   const currentSchemaVersion = Number(writer.pragma("user_version", { simple: true }) ?? 0);
-  const hasRequiredSchema =
-    currentSchemaVersion >= MAIN_DB_SCHEMA_VERSION &&
+  const hasGroupSchema =
+    currentSchemaVersion >= 30 &&
     Number(
       (writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get() as { cnt: number } | undefined)?.cnt ?? 0,
     ) === 123 &&
@@ -138,7 +175,11 @@ export function openDatabase(dbPath: string): DbHandles {
     writer
       .prepare("SELECT 1 FROM pragma_table_info('pending_v21_wakeups') WHERE name='project_id'")
       .get() !== undefined;
-  if (!hasRequiredSchema) {
+  if (
+    !hasGroupSchema ||
+    currentSchemaVersion < MAIN_DB_SCHEMA_VERSION ||
+    !hasReservationColumns(writer)
+  ) {
     try {
       if (currentSchemaVersion < 29) {
         writer.transaction(() => preflight(writer)).immediate();
@@ -149,34 +190,38 @@ export function openDatabase(dbPath: string): DbHandles {
       writer
         .transaction(() => {
           preflight(writer);
+          if (hasGroupSchema) {
+            migrateReservations(writer);
+            return;
+          }
           if (currentSchemaVersion >= 29) {
             writer.exec(MAIN_DB_SCHEMA_SQL);
             migratePhase7Schema(writer);
           }
           writer.exec(REPO_GROUP_SQL);
-          ensureColumns(writer, "projects", [
+          ensureColumnsIdempotent(writer, "projects", [
             ["repo_group_id", "TEXT REFERENCES repo_groups(id) ON DELETE SET NULL"],
             ["alias", "TEXT"],
           ]);
-          ensureColumns(writer, "project_repositories", [
+          ensureColumnsIdempotent(writer, "project_repositories", [
             ["group_repo_id", "TEXT REFERENCES repo_group_repositories(id) ON DELETE SET NULL"],
           ]);
-          ensureColumns(writer, "project_intakes", [
+          ensureColumnsIdempotent(writer, "project_intakes", [
             ["origin_kind", "TEXT CHECK (origin_kind IN ('human_direct','group_coordinator'))"],
             ["origin_message_id", "TEXT"],
           ]);
-          ensureColumns(writer, "threads", [
+          ensureColumnsIdempotent(writer, "threads", [
             ["queued_prompt_json", "TEXT"],
             ["startup_json", "TEXT"],
           ]);
-          ensureColumns(writer, "tool_calls", [["failure_attribution_json", "TEXT"]]);
-          ensureColumns(writer, "shared_context_entries", [
+          ensureColumnsIdempotent(writer, "tool_calls", [["failure_attribution_json", "TEXT"]]);
+          ensureColumnsIdempotent(writer, "shared_context_entries", [
             ["status", "TEXT NOT NULL DEFAULT 'active'"],
             ["retired_reason", "TEXT"],
             ["absorbed_into", "TEXT"],
             ["retired_at_version", "INTEGER"],
           ]);
-          ensureColumns(writer, "html_artifacts", [
+          ensureColumnsIdempotent(writer, "html_artifacts", [
             ["kind", "TEXT NOT NULL DEFAULT 'html' CHECK (kind IN ('html','interactive'))"],
             ["surface_id", "TEXT"],
             ["revision", "INTEGER"],
@@ -186,11 +231,11 @@ export function openDatabase(dbPath: string): DbHandles {
           writer.exec(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_html_artifacts_surface_rev ON html_artifacts(thread_id,surface_id,revision) WHERE surface_id IS NOT NULL",
           );
-          ensureColumns(writer, "messages", [
+          ensureColumnsIdempotent(writer, "messages", [
             ["attachments_json", "TEXT"],
             ["model", "TEXT"],
           ]);
-          ensureColumns(writer, "projects", [
+          ensureColumnsIdempotent(writer, "projects", [
             ["worktree_copy_paths", "TEXT NOT NULL DEFAULT '[]'"],
             ["max_autonomous_turns", "INTEGER NOT NULL DEFAULT 0"],
             ...libraryEntries,
@@ -205,13 +250,13 @@ export function openDatabase(dbPath: string): DbHandles {
               "INTEGER NOT NULL DEFAULT 2 CHECK (max_repair_attempts BETWEEN 1 AND 3)",
             ],
           ]);
-          ensureColumns(writer, "project_repositories", [
+          ensureColumnsIdempotent(writer, "project_repositories", [
             ["attached", "INTEGER NOT NULL DEFAULT 1"],
             ["shared_write", "INTEGER NOT NULL DEFAULT 0"],
             ["checkout_identity", "TEXT"],
             ["kind", "TEXT NOT NULL DEFAULT 'git'"],
           ]);
-          const addedThreadCols = ensureColumns(writer, "threads", [
+          const addedThreadCols = ensureColumnsIdempotent(writer, "threads", [
             ["arena_group_id", "TEXT"],
             ...libraryEntries,
             ["repo_id", "TEXT REFERENCES project_repositories(id)"],
@@ -245,7 +290,7 @@ export function openDatabase(dbPath: string): DbHandles {
               OR id IN (SELECT worker_thread_id FROM pending_worker_launches WHERE reason = 'untrusted_approval')
             )`);
           }
-          const addedArenaCols = ensureColumns(writer, "arenas", [
+          const addedArenaCols = ensureColumnsIdempotent(writer, "arenas", [
             ...libraryEntries,
             ["repo_id", "TEXT REFERENCES project_repositories(id)"],
             ["dedup_key", "TEXT"],
@@ -256,16 +301,16 @@ export function openDatabase(dbPath: string): DbHandles {
             WHERE project_id = arenas.project_id AND arena_group_id = arenas.id AND repo_id IS NOT NULL
             ORDER BY id LIMIT 1)`);
           }
-          ensureColumns(writer, "thread_worktrees", [["base_remote_ref", "TEXT"]]);
-          ensureColumns(writer, "pending_worker_launches", [["base_remote_ref", "TEXT"]]);
-          ensureColumns(writer, "failover_suggestions", [
+          ensureColumnsIdempotent(writer, "thread_worktrees", [["base_remote_ref", "TEXT"]]);
+          ensureColumnsIdempotent(writer, "pending_worker_launches", [["base_remote_ref", "TEXT"]]);
+          ensureColumnsIdempotent(writer, "failover_suggestions", [
             ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
           ]);
-          ensureColumns(writer, "turns", [
+          ensureColumnsIdempotent(writer, "turns", [
             ["attention_json", "TEXT"],
             ["ordinal", "INTEGER"],
           ]);
-          const sessionColumns = ensureColumns(writer, "engine_sessions", [
+          const sessionColumns = ensureColumnsIdempotent(writer, "engine_sessions", [
             ["model", "TEXT"],
             ["account_id", "TEXT NOT NULL DEFAULT 'default'"],
           ]);
@@ -274,7 +319,7 @@ export function openDatabase(dbPath: string): DbHandles {
             writer.exec(
               "UPDATE engine_sessions SET status='superseded' WHERE status='active' AND engine <> 'antigravity'",
             );
-          ensureColumns(writer, "engine_circuits", [
+          ensureColumnsIdempotent(writer, "engine_circuits", [
             [
               "limit_kind",
               "TEXT CHECK (limit_kind IS NULL OR limit_kind IN ('quota', 'rate_limit', 'overloaded'))",
@@ -282,18 +327,18 @@ export function openDatabase(dbPath: string): DbHandles {
             ["provider_resets_at", "INTEGER"],
           ]);
           // Phase 5: untrusted approval metadata, subscription columns, persisted inbox summaries.
-          ensureColumns(writer, "permissions", [
+          ensureColumnsIdempotent(writer, "permissions", [
             ["privileged", "INTEGER NOT NULL DEFAULT 0 CHECK (privileged IN (0,1))"],
             ["trust_level", "TEXT CHECK (trust_level IN ('trusted', 'untrusted'))"],
             ["origin", "TEXT"],
             ["subscription_id", "TEXT"],
             ["escalation_reason_json", "TEXT"],
           ]);
-          ensureColumns(writer, "coordinator_inbox", [
+          ensureColumnsIdempotent(writer, "coordinator_inbox", [
             ["trigger_json", "TEXT"],
             ["summary", "TEXT"],
           ]);
-          ensureColumns(writer, "subscriptions", [
+          ensureColumnsIdempotent(writer, "subscriptions", [
             ["name", "TEXT NOT NULL DEFAULT ''"],
             [
               "trust_level",
@@ -304,11 +349,11 @@ export function openDatabase(dbPath: string): DbHandles {
             ["dedupe_accepted_count", "INTEGER NOT NULL DEFAULT 0"],
             ["created_at", "INTEGER NOT NULL DEFAULT 0"],
           ]);
-          ensureColumns(writer, "subscription_trigger_dedupe", [
+          ensureColumnsIdempotent(writer, "subscription_trigger_dedupe", [
             ["event_seq", "INTEGER NOT NULL DEFAULT 0"],
           ]);
           // Phase 6: E2EE device key metadata columns on device_tokens.
-          ensureColumns(writer, "device_tokens", [
+          ensureColumnsIdempotent(writer, "device_tokens", [
             [
               "auth_method",
               "TEXT NOT NULL DEFAULT 'token' CHECK (auth_method IN ('token', 'e2ee_key'))",
@@ -336,7 +381,7 @@ export function openDatabase(dbPath: string): DbHandles {
       CREATE INDEX IF NOT EXISTS idx_project_repositories_group_repo ON project_repositories(group_repo_id);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_active_alias ON projects(alias) WHERE alias IS NOT NULL AND library_status='active';`);
           writer.exec(MAIN_DB_INDEXES_SQL);
-          writer.pragma(`user_version = ${MAIN_DB_SCHEMA_VERSION}`);
+          migrateReservations(writer);
         })
         .immediate();
     } catch (err) {

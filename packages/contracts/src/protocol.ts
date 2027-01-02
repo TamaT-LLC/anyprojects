@@ -493,7 +493,36 @@ export type VerificationReply =
       readonly truncated?: boolean;
       readonly error?: string;
     };
+/** 新規起票の照合には採番された Project ID を要求しない。 */
+export type GroupDispatchQuery =
+  | (Omit<import("./domain.js").RepoGroupDispatchReceipt, "deliveries"> & {
+      readonly originKind: "human_direct";
+    })
+  | {
+      readonly dispatchId: string;
+      readonly repoGroupId: string;
+      readonly route: "create" | "existing";
+      readonly originKind: "group_coordinator";
+      readonly originMessageId: string;
+      readonly allocation: {
+        readonly sharedEndOffset: number;
+        readonly spans: readonly (import("./domain.js").IntakeRange & {
+          readonly projectId: string | null;
+          readonly wireBodySha256: string;
+          readonly after?: readonly import("./domain.js").IntakeRange[];
+          readonly releaseGate?: import("./domain.js").IntakeReleaseGate;
+        })[];
+      };
+    };
+
 export type ServerFrame =
+  | ({ readonly t: "groupDispatchReceipt"; readonly requestId: string } & (
+      | {
+          readonly ok: true;
+          readonly deliveries: import("./domain.js").RepoGroupDispatchReceipt["deliveries"] | null;
+        }
+      | { readonly ok: false; readonly code: "DISPATCH_ID_CONFLICT" | "REMOTE_SCOPE_FORBIDDEN" }
+    ))
   | { readonly t: "groupDetails"; readonly requestId: string; readonly details: GroupDetails }
   | {
       readonly t: "space.folderLocks";
@@ -711,6 +740,11 @@ export type ServerFrame =
     };
 
 export type ClientFrame =
+  | {
+      readonly t: "requestGroupDispatchReceipt";
+      readonly requestId: string;
+      readonly request: GroupDispatchQuery;
+    }
   | {
       readonly t: "requestGroupDetails";
       readonly requestId: string;

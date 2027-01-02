@@ -92,6 +92,8 @@ export async function handleClientCommand(
         "SendGroupPrompt",
         "CancelGroupCoordinatorTurn",
         "EnqueueProjectIntake",
+        "ReleaseProjectIntake",
+        "CancelProjectIntakeReservation",
         "CloseProject",
       ].includes(payload.type) ||
       (payload.type === "CreateProject" && payload.repoGroupId !== undefined) ||

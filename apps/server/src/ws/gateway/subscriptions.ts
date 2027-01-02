@@ -864,6 +864,11 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
       coordinatorThreadId,
       createdAt,
       deliveredTurnId,
+      holdStatus,
+      afterIntakeIds,
+      releaseGate,
+      settledOutcome,
+      settledAt,
     } of receipts) {
       const project = state.projects[projectId];
       if (!project || isHidden(project)) continue;
@@ -925,6 +930,11 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
         coordinatorThreadId,
         createdAt,
         deliveredTurnId,
+        holdStatus,
+        afterIntakeIds,
+        releaseGate,
+        settledOutcome,
+        settledAt,
         status,
         originMessageId: inConversation ? originMessageId : null,
         ...(inConversation && isIntakeTerminalStatus(status)
@@ -980,6 +990,9 @@ export function changedIntakeCards(
       case "LibraryItemChanged":
         if (e.payload.target.kind !== "project") continue;
         break;
+      case "ProjectIntakeSettled":
+      case "ProjectIntakeReleased":
+      case "ProjectIntakeReservationCancelled":
       case "ProjectIntakeEnqueued":
       case "ProjectGroupAssigned":
       case "ProjectClosed":
@@ -1006,6 +1019,9 @@ export function changedIntakeCards(
       return (
         !prior ||
         prior.status !== card.status ||
+        prior.holdStatus !== card.holdStatus ||
+        prior.settledOutcome !== card.settledOutcome ||
+        prior.settledAt !== card.settledAt ||
         prior.originMessageId !== card.originMessageId ||
         prior.terminalAt !== card.terminalAt ||
         JSON.stringify(prior.result) !== JSON.stringify(card.result) ||

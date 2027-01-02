@@ -1,6 +1,7 @@
 import {
   isEngineAccountOverridesPatch,
   isWorkRequestOutcome,
+  MAX_GLOBAL_INTAKE_TARGETS,
   normalizeWorktreeCopyPaths,
 } from "@anyprojects/contracts";
 import { CommandQueueError } from "../../runtime/command-queue.js";
@@ -50,6 +51,15 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
     );
   }
   switch (payload.type) {
+    case "ReleaseProjectIntake":
+    case "CancelProjectIntakeReservation":
+      if (
+        ![payload.projectId, payload.repoGroupId, payload.intakeId].every(
+          (id) => isNonEmptyString(id) && id.length <= 256 && !Object.hasOwn(Object.prototype, id),
+        )
+      )
+        throw new CommandQueueError("INVALID_COMMAND", "予約の識別子が不正です");
+      break;
     case "HandoffChatToCoordinator": {
       const { projectId, threadId, destination, expectedRevision, turnId, userMessageId } = payload;
       if (
@@ -567,6 +577,48 @@ export function isClientFrame(value: unknown): value is ClientFrame {
       obj.requestId.length > 0 &&
       obj.requestId.length <= 128 &&
       (threadId === undefined || (typeof threadId === "string" && threadId.length <= 256))
+    );
+  }
+  if (obj.t === "requestGroupDispatchReceipt") {
+    if (
+      !isValidMediaRequestId(obj.requestId) ||
+      !("request" in value) ||
+      !value.request ||
+      typeof value.request !== "object"
+    )
+      return false;
+    const q = value.request as Record<string, unknown>;
+    if (
+      ![q.dispatchId, q.repoGroupId].every((id) => isNonEmptyString(id) && id.length <= 256) ||
+      (q.route !== "existing" && q.route !== "create") ||
+      !(q.originMessageId === null || isNonEmptyString(q.originMessageId))
+    )
+      return false;
+    if (q.originKind !== "human_direct" && q.originKind !== "group_coordinator") return false;
+    if (!("allocation" in q))
+      return (
+        Array.isArray(q.targets) &&
+        q.targets.length <= MAX_GLOBAL_INTAKE_TARGETS &&
+        (q.createBodySha256 === null || isNonEmptyString(q.createBodySha256)) &&
+        q.targets.every((t) => isNonEmptyString(t?.projectId) && isNonEmptyString(t.wireBodySha256))
+      );
+    if (
+      !q.allocation ||
+      typeof q.allocation !== "object" ||
+      !("spans" in q.allocation) ||
+      !Array.isArray(q.allocation.spans)
+    )
+      return false;
+    return (
+      q.allocation.spans.length <= MAX_GLOBAL_INTAKE_TARGETS &&
+      q.allocation.spans.every(
+        (s) =>
+          s &&
+          Number.isSafeInteger(s.startOffset) &&
+          Number.isSafeInteger(s.endOffset) &&
+          (s.projectId === null || isNonEmptyString(s.projectId)) &&
+          isNonEmptyString(s.wireBodySha256),
+      )
     );
   }
   if (obj.t === "requestGroupDetails") {

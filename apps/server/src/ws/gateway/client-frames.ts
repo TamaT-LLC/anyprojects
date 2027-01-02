@@ -1,4 +1,5 @@
-import { hiddenThread, isClientStillAuthorized } from "./auth.js";
+import { lookupGroupDispatch } from "../../orchestrator/state-machine/dispatch-receipts.js";
+import { fullDevice, hiddenThread, isClientStillAuthorized } from "./auth.js";
 import { releasePreview } from "./client-index.js";
 import type { ClientSubscriptionState } from "./client-state.js";
 import type { GatewayState } from "./gateway-state.js";
@@ -106,6 +107,13 @@ export function handleClientRawMessage(
         commandId: parsed.commandId,
         code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
         message: `Command ${parsed.payload.type} is not allowed for remote scope "${client.authContext.scope}"`,
+      });
+    } else if (parsed.t === "requestGroupDispatchReceipt") {
+      gateway.hooks.sendFrame(client.ws, {
+        t: "groupDispatchReceipt",
+        requestId: parsed.requestId,
+        ok: false,
+        code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
       });
     } else if (parsed.t === "saveSurfaceDraft") {
       gateway.hooks.sendFrame(client.ws, {
@@ -241,6 +249,28 @@ export function handleClientRawMessage(
     case "requestCommandCatalog":
       void handleCommandCatalog(gateway, client, parsed);
       break;
+    case "requestGroupDispatchReceipt": {
+      const frame = { t: "groupDispatchReceipt", requestId: parsed.requestId } as const;
+      if (
+        client.authContext.mode === "remote" &&
+        !fullDevice(gateway, client.authContext.deviceId)
+      ) {
+        gateway.hooks.sendFrame(client.ws, {
+          ...frame,
+          ok: false,
+          code: REMOTE_SCOPE_FORBIDDEN_ERROR_CODE,
+        });
+        return;
+      }
+      const result = lookupGroupDispatch(gateway.commandQueue.getState(), parsed.request);
+      gateway.hooks.sendFrame(
+        client.ws,
+        result === "DISPATCH_ID_CONFLICT"
+          ? { ...frame, ok: false, code: result }
+          : { ...frame, ok: true, deliveries: result },
+      );
+      return;
+    }
     case "requestGroupDetails":
       setGroupView(gateway, client, parsed);
       return;

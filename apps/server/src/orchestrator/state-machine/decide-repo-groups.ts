@@ -53,6 +53,19 @@ import {
   decideUpdateRepositoryVerificationSpec,
 } from "./decide-verification.js";
 import {
+  hasReservationTerms,
+  matchesAllocation,
+  rangeKey,
+  reservationTerms,
+  validateDependencies,
+} from "./dispatch-receipts.js";
+import {
+  intakeInbox,
+  isDeliverable,
+  isPredecessor,
+  manualReservation,
+} from "./intake-reservations.js";
+import {
   countGroupWorkers,
   findPrimaryCoordinatorThread,
   validateRepository,
@@ -62,7 +75,6 @@ import {
   createEmptyOrchestratorState,
   getStateIndex,
 } from "./state-index.js";
-import { countPendingInboxForThread } from "./subscriptions.js";
 import {
   type DecisionContext as Context,
   type DecisionResult,
@@ -378,6 +390,12 @@ function inspectDispatch(
   if (createText !== undefined) validateText(createText);
   for (const t of targets) {
     if (!validId(t?.projectId)) invalid("INVALID_INTAKE_TARGET");
+    if (hasReservationTerms(t))
+      invalid(
+        state.groupDispatchReceipts[dispatchId]
+          ? "DISPATCH_ID_CONFLICT"
+          : "INVALID_INTAKE_DEPENDENCIES",
+      );
     validateText(t.text);
   }
   if (new Set(targets.map((t) => t.projectId)).size !== targets.length)
@@ -421,7 +439,9 @@ function inspectDispatch(
 }
 // commandId の再利用でも配送内容の検証を省略しない。
 export function checkRepeatedDispatch(state: State, command: Command) {
-  if (command.type === "EnqueueProjectIntake") {
+  if (command.type === "GroupCoordinatorAction") {
+    if (inspectGroupAction(state, command).kind === "new") invalid("DISPATCH_ID_CONFLICT");
+  } else if (command.type === "EnqueueProjectIntake") {
     if (!inspectDispatch(state, command.dispatchId, command.repoGroupId, command.targets).duplicate)
       invalid("DISPATCH_ID_CONFLICT");
   } else if (command.type === "CreateProject" && command.initialIntake) {
@@ -471,13 +491,31 @@ function accept(
   });
   const events: DomainEvent[] = [];
   const deliveries = [];
-  for (const target of items) {
+  const spans = request.allocation?.spans;
+  const assigned = items.map((target) => ({ ...target, id: ctx.nextId() }));
+  const intakeIds = new Map(
+    assigned.map((t, index) => {
+      const span = spans?.[index];
+      return [span ? rangeKey(span) : t.projectId, t.id];
+    }),
+  );
+  for (const [index, target] of assigned.entries()) {
     const { projectId, coordinatorThreadId: threadId } = target;
-    const id = ctx.nextId();
+    const { id } = target;
+    const span = spans?.[index];
+    const afterIntakeIds = (span?.after ?? []).map((ref) => {
+      const predecessor = intakeIds.get(rangeKey(ref));
+      if (!predecessor) invalid("INVALID_INTAKE_DEPENDENCIES");
+      return predecessor;
+    });
     if (!validId(id) || state.inboxItems[id]) invalid("MISSING_INTAKE_ID");
-    const intake = {
+    const intake: import("@anyprojects/contracts").ProjectIntake = {
       ...target,
-      id,
+      holdStatus: afterIntakeIds.length ? "held" : "ready",
+      afterIntakeIds,
+      releaseGate: span?.releaseGate ?? "landed",
+      settledAt: null,
+      settledOutcome: null,
       dispatchId: request.dispatchId,
       originKind: request.originKind,
       originMessageId: request.originMessageId,
@@ -488,6 +526,7 @@ function accept(
     events.push({
       ...base(ctx, projectId, id),
       eventType: "ProjectIntakeEnqueued",
+      eventVersion: 2,
       payload: { intake },
     });
     if (
@@ -499,34 +538,14 @@ function accept(
         eventType: "AutonomousLoopResumed",
         payload: { threadId, consecutiveTurns: 0 },
       });
-    events.push({
-      ...base(ctx, projectId, threadId),
-      aggregateKind: "thread",
-      eventType: "InboxItemEnqueued",
-      payload: {
-        item: {
-          id,
-          threadId,
-          projectId,
-          kind: "user_message",
-          refId: id,
-          refRev: 1,
-          trustLevel: "trusted",
-          status: "pending",
-          wakes: true,
-          deliveredTurnId: null,
-          createdSeq: 0,
-          summary: intake.bodyText.slice(0, 240),
-        },
-        supersededItemIds: [],
-        pendingCount: countPendingInboxForThread(state, threadId) + 1,
-      },
-    });
+    if (intake.holdStatus === "ready")
+      events.push(intakeInbox(state, ctx, intake, intake.bodyText.slice(0, 240)));
   }
   if (request.repoGroupId)
     events.push({
       ...base(ctx, GLOBAL_SCOPE, request.repoGroupId),
       eventType: "RepoGroupDispatchAccepted",
+      eventVersion: 2,
       payload: { receipt: { ...request, deliveries } },
     });
   return events;
@@ -672,12 +691,14 @@ export function decideStartIntake(
     return finalizeDecision(state, [], []);
   const pending = Object.values(state.projectIntakeReceipts)
     .filter(
-      (i) => i.coordinatorThreadId === threadId && i.projectId === projectId && !i.deliveredTurnId,
+      (i) => i.coordinatorThreadId === threadId && i.projectId === projectId && isDeliverable(i),
     )
     .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   const itemIds: string[] = [];
   let text = "";
   for (const i of pending) {
+    const solo = isPredecessor(state, i);
+    if (solo && itemIds.length) break;
     const item = state.inboxItems[i.id];
     if (
       item?.status !== "pending" ||
@@ -693,6 +714,7 @@ export function decideStartIntake(
     if (joined.length > MAX_PROJECT_INTAKE_TEXT_LENGTH) break;
     text = joined;
     itemIds.push(i.id);
+    if (solo) break;
   }
   // 既存のトリアージで人間が「対応する」を選んだ回答も user_message。
   // 配送本文と混ぜず、決定時にサーバーが作った参照と人間の回答だけを渡す。
@@ -773,12 +795,17 @@ export function projectBlockers(state: State, projectId: string) {
   const index = getStateIndex(state);
   const ongoing = (x: { projectId: string; status: string }) =>
     own(x) && ["queued", "running", "awaiting_approval"].includes(x.status);
+  const intakes = Object.values(state.projectIntakeReceipts);
+  const held = intakes.filter((i) => i.holdStatus === "held");
+  const unsettled = new Set(intakes.filter((i) => own(i) && !i.settledOutcome).map((i) => i.id));
   return {
+    heldIntakes: held.filter(own).length,
+    dependentReservations: held.filter((i) => i.afterIntakeIds.some((id) => unsettled.has(id)))
+      .length,
     openArenas: Object.values(state.arenas).filter(
       (a) => a.projectId === projectId && (a.status === "running" || a.status === "ready"),
     ).length,
-    intakes: Object.values(state.projectIntakeReceipts).filter((i) => own(i) && !i.deliveredTurnId)
-      .length,
+    intakes: intakes.filter((i) => own(i) && isDeliverable(i)).length,
     workRequests: Object.values(state.workRequests).filter((r) => own(r) && !r.closure).length,
     threads: Object.values(state.threads).filter(
       (t) => own(t) && (t.queuedPrompt || isThreadUnfinished(state, index, t)),
@@ -812,7 +839,14 @@ function assign(
   links: Readonly<Record<string, string>> = {},
 ): DomainEvent {
   const counts = projectBlockers(state, p.id);
-  if (counts.threads || counts.intakes || counts.verifications || counts.plans)
+  if (
+    counts.threads ||
+    counts.intakes ||
+    counts.heldIntakes ||
+    counts.dependentReservations ||
+    counts.verifications ||
+    counts.plans
+  )
     invalid("PROJECT_BUSY", { blockers: counts });
   const repositories = Object.values(state.repositories)
     .filter((r) => r.projectId === p.id)
@@ -1057,6 +1091,23 @@ export function safeTitle(state: State, p: Project) {
 export function ledgerProjectId(id: string) {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : `ref.${sha256Hex(id)}`;
 }
+// 予約配送は担当境界を原文に連結しない。固定 ID だけから別枠の案内を作る。
+export function reservationBoundary(state: State, projectId: string, turnId: string) {
+  const lines: string[] = [];
+  for (const key of getStateIndex(state).intakeKeysByProject.get(projectId) ?? []) {
+    const item = state.projectIntakeReceipts[key];
+    if (item?.deliveredTurnId !== turnId) continue;
+    const receipt = state.groupDispatchReceipts[item.dispatchId];
+    if (!receipt?.allocation?.spans.some((s) => s.after.length)) continue;
+    const label = (id: string) => `Project ${sha256Hex(id).slice(0, 10)}`;
+    const others = receipt.deliveries
+      .filter((d) => d.projectId !== projectId)
+      .map((d) => label(d.projectId));
+    lines.push(`担当は「${label(projectId)}」。${others.join("、")} は別の Project の担当です。`);
+  }
+  return lines.join("\n");
+}
+
 export function groupProjects(state: State, groupId: string) {
   const g = state.repoGroups[groupId];
   if (!g || isHidden(g)) forbidden();
@@ -1087,7 +1138,7 @@ export function groupProjects(state: State, groupId: string) {
   }
   for (const i of Object.values(state.projectIntakeReceipts)) {
     const row = rows.get(i.projectId);
-    if (row && !i.deliveredTurnId) row.intakes++;
+    if (row && !i.deliveredTurnId && i.holdStatus !== "cancelled") row.intakes++;
   }
   for (const t of Object.values(state.threads)) {
     const row = rows.get(t.projectId);
@@ -1119,12 +1170,7 @@ function span(text: string, start: unknown, end: unknown) {
   return { start, end, text: text.slice(start, end) };
 }
 
-export function decideGroupAction(
-  state: State,
-  cmd: GroupCoordinatorAction,
-  ctx: Context,
-  decide: import("./types.js").Decide,
-) {
+function inspectGroupAction(state: State, cmd: GroupCoordinatorAction) {
   const { repoGroupId, threadId, turnId, originMessageId, args, tool } = cmd;
   const group = state.repoGroups[repoGroupId];
   const root = state.threads[threadId];
@@ -1167,17 +1213,7 @@ export function decideGroupAction(
   };
   if (tool === "propose_project_close") {
     const projectId = destination(args.projectId).id;
-    return finalizeDecision(
-      state,
-      [
-        {
-          ...base(ctx, GLOBAL_SCOPE, repoGroupId),
-          eventType: "GroupProjectCloseProposed",
-          payload: { repoGroupId, projectId, originMessageId },
-        },
-      ],
-      [],
-    );
+    return { kind: "close", projectId } as const;
   }
   const { dispatchId } = args;
   if (
@@ -1187,7 +1223,7 @@ export function decideGroupAction(
     invalid("INVALID_DISPATCH");
   const createOnly = tool === "create_project_and_dispatch";
   const input = createOnly
-    ? [{ createProject: true, startOffset: args.startOffset, endOffset: args.endOffset }]
+    ? [{ ...args, createProject: true, startOffset: args.startOffset, endOffset: args.endOffset }]
     : args.targets;
   if (
     !Array.isArray(input) ||
@@ -1208,7 +1244,10 @@ export function decideGroupAction(
     .map((t: unknown) => {
       if (!t || typeof t !== "object" || !("startOffset" in t) || !("endOffset" in t))
         invalid("INVALID_INTAKE_RANGE");
-      const range = span(message.text, t.startOffset, t.endOffset);
+      const range = {
+        ...span(message.text, t.startOffset, t.endOffset),
+        ...reservationTerms(t, repoGroupId, originMessageId),
+      };
       if ("createProject" in t) {
         if (t.createProject !== true || "projectId" in t) invalid("INVALID_INTAKE_TARGET");
         return { ...range, projectId: null };
@@ -1224,29 +1263,45 @@ export function decideGroupAction(
     if (range.start < (ranges[i - 1]?.end ?? common.length)) invalid("OVERLAPPING_INTAKE_RANGES");
   }
 
+  const checked = ranges.map((r) => ({
+    ...r,
+    project: r.projectId === null ? null : destination(r.projectId),
+  }));
+  const requestedSpans = ranges.map((r) => ({
+    startOffset: r.start,
+    endOffset: r.end,
+    projectId: r.projectId,
+    after: r.after,
+    releaseGate: r.releaseGate,
+    wireBodySha256: sha256Hex(common + r.text),
+  }));
   // 再送は採番・再作成より先に照合する。見出しに使う表示名が変わっても元の結果を返す。
   const prior = state.groupDispatchReceipts[dispatchId];
   if (prior) {
-    const allocation = prior.allocation;
+    if (prior.repoGroupId === repoGroupId)
+      for (const d of prior.deliveries) destination(ledgerProjectId(d.projectId));
+    const route = createOnly ? "create" : "existing";
     if (
       prior.originKind !== "group_coordinator" ||
       prior.originMessageId !== originMessageId ||
       prior.repoGroupId !== repoGroupId ||
-      prior.route !== (createOnly ? "create" : "existing") ||
-      allocation?.sharedEndOffset !== common.length ||
-      allocation.spans.length !== ranges.length ||
-      !allocation.spans.every((saved, i) => {
-        const r = ranges[i];
-        return (
-          r &&
-          r.start === saved.startOffset &&
-          r.end === saved.endOffset &&
-          r.projectId === (saved.createProject ? null : ledgerProjectId(saved.projectId))
-        );
-      })
+      prior.route !== route ||
+      !matchesAllocation(
+        prior,
+        {
+          repoGroupId,
+          dispatchId,
+          originKind: "group_coordinator",
+          originMessageId,
+          route,
+          allocation: { sharedEndOffset: common.length, spans: requestedSpans },
+        },
+        ledgerProjectId,
+        true,
+      )
     )
       invalid("DISPATCH_ID_CONFLICT");
-    return finalizeDecision(state, [], []);
+    return { kind: "duplicate" } as const;
   }
 
   // 先に届いた担当境界は後から書き換えられない。新規起票を含む全宛先を一度に確定する。
@@ -1271,10 +1326,43 @@ export function decideGroupAction(
   if (Object.values(state.projectIntakeReceipts).some((i) => i.dispatchId === dispatchId))
     invalid("DISPATCH_ID_CONFLICT");
 
-  const checked = ranges.map((r) => ({
-    ...r,
-    project: r.projectId === null ? null : destination(r.projectId),
-  }));
+  validateDependencies(ranges);
+  return {
+    kind: "new",
+    group,
+    checked,
+    ranges,
+    requestedSpans,
+    common,
+    dispatchId,
+    createOnly,
+  } as const;
+}
+
+export function decideGroupAction(
+  state: State,
+  cmd: GroupCoordinatorAction,
+  ctx: Context,
+  decide: import("./types.js").Decide,
+) {
+  const inspected = inspectGroupAction(state, cmd);
+  const { repoGroupId, originMessageId } = cmd;
+  if (inspected.kind === "duplicate") return finalizeDecision(state, [], []);
+  if (inspected.kind === "close") {
+    const { projectId } = inspected;
+    return finalizeDecision(
+      state,
+      [
+        {
+          ...base(ctx, GLOBAL_SCOPE, repoGroupId),
+          eventType: "GroupProjectCloseProposed",
+          payload: { repoGroupId, projectId, originMessageId },
+        },
+      ],
+      [],
+    );
+  }
+  const { group, checked, ranges, requestedSpans, common, dispatchId, createOnly } = inspected;
   let next = state;
   const events: DomainEvent[] = [];
   const assignments = checked.map(({ start, end, text, project }) => {
@@ -1305,11 +1393,13 @@ export function decideGroupAction(
     const title = safeTitle(next, p);
     return title === "untrusted" ? `Project ${sha256Hex(p.id).slice(0, 10)}` : title;
   };
+  const reserved = ranges.some((r) => r.after.length);
   const targets = assignments.map(({ text, project }) => {
     const others = assignments.filter((r) => r.project !== project).map((r) => label(r.project));
-    const header = others.length
-      ? `担当は「${label(project)}」。${others.join("、")} は別の Project に配送済み。\n`
-      : "";
+    const header =
+      !reserved && others.length
+        ? `担当は「${label(project)}」。${others.join("、")} は別の Project に配送済み。\n`
+        : "";
     return { projectId: project.id, text: common + header + text };
   });
   const { request } = inspectDispatch(
@@ -1322,12 +1412,11 @@ export function decideGroupAction(
   );
   const allocation = {
     sharedEndOffset: common.length,
-    spans: assignments.map(({ startOffset, endOffset, project, createProject }) => ({
-      startOffset,
-      endOffset,
-      projectId: project.id,
-      createProject,
-    })),
+    spans: assignments.map(({ startOffset, endOffset, project, createProject }, index) => {
+      const terms = requestedSpans[index];
+      if (!terms) invalid("INVALID_INTAKE_RANGE");
+      return { ...terms, startOffset, endOffset, projectId: project.id, createProject };
+    }),
   };
   events.push(...accept(next, ctx, { ...request, allocation }, targets));
   return finalizeDecision(state, events, []);
@@ -1339,6 +1428,8 @@ export function decideGroup(
   ctx: Context,
 ): DecisionResult {
   if (cmd.type === "SendGroupPrompt") return groupPrompt(state, cmd, ctx);
+  if (cmd.type === "ReleaseProjectIntake" || cmd.type === "CancelProjectIntakeReservation")
+    return manualReservation(state, cmd, ctx);
   if (cmd.type === "EnqueueProjectIntake") {
     if (
       ("originKind" in cmd && cmd.originKind !== "human_direct") ||

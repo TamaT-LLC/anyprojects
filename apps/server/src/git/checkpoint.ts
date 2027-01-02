@@ -2854,6 +2854,31 @@ export class GitCheckpointService {
     });
   }
 
+  /** 固定参照そのもの、または同一ツリーの親コミットが既定ブランチに入ったかを検査する。 */
+  async containsChange(repoPath: string, ref: string, baseSha: string) {
+    if (
+      !HEX_OID_RE.test(baseSha) ||
+      !(HEX_OID_RE.test(ref) || ref.startsWith(`${CHECKPOINT_REF_PREFIX}/`))
+    )
+      return false;
+    const git = (args: string[]) =>
+      runGit(repoPath, ["--no-replace-objects", ...args], undefined, true, true, undefined, 5000);
+    const ancestor = async (commit: string) =>
+      (await git(["merge-base", "--is-ancestor", commit, baseSha])).exitCode === 0;
+    if (HEX_OID_RE.test(ref)) return ancestor(ref);
+    // 参照は一度だけ解決し、以降は固定したコミット同士で照合する。
+    if ((await git(["check-ref-format", ref])).exitCode !== 0) return false;
+    const resolved = await git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
+    const commit = resolved.stdout;
+    if (resolved.exitCode !== 0 || !HEX_OID_RE.test(commit)) return false;
+    if (await ancestor(commit)) return true;
+    // 自動チェックポイントは HEAD を親に持つ。未コミットの差分を含むときは親の着地では足りない。
+    const parent = `${commit}^1`;
+    const trees = await git(["rev-parse", `${commit}^{tree}`, `${parent}^{tree}`]);
+    const [current, previous] = trees.stdout.split("\n");
+    return trees.exitCode === 0 && !!current && current === previous && (await ancestor(parent));
+  }
+
   /**
    * Lists changed file paths between baseCommit and checkpointRef.
    */

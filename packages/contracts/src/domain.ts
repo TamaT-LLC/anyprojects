@@ -1178,7 +1178,20 @@ export interface RepoGroupContextEntry extends Omit<SharedContextEntry, "docName
 export const MAX_GLOBAL_INTAKE_TARGETS = 8;
 export const MAX_PROJECT_INTAKE_TEXT_LENGTH = 32768;
 export type ProjectIntakeOriginKind = "human_direct" | "group_coordinator";
-export interface ProjectIntake {
+export interface IntakeRange {
+  readonly startOffset: number;
+  readonly endOffset: number;
+}
+export type IntakeReleaseGate = "landed" | "work_completed";
+export type IntakeSettlement = "succeeded" | "failed" | "cancelled" | "blocked_untrusted";
+export interface IntakeReservation {
+  readonly holdStatus: "ready" | "held" | "released" | "cancelled";
+  readonly afterIntakeIds: readonly string[];
+  readonly releaseGate: IntakeReleaseGate;
+  readonly settledOutcome: IntakeSettlement | null;
+  readonly settledAt: number | null;
+}
+export interface ProjectIntake extends IntakeReservation {
   readonly id: string;
   readonly dispatchId: string;
   readonly projectId: string;
@@ -1216,10 +1229,11 @@ export function isSafeGroupTitle(value: unknown): value is string {
 }
 
 export interface ProjectIntakeCard
-  extends Pick<
-    ProjectIntake,
-    "id" | "dispatchId" | "projectId" | "coordinatorThreadId" | "createdAt" | "deliveredTurnId"
-  > {
+  extends Partial<IntakeReservation>,
+    Pick<
+      ProjectIntake,
+      "id" | "dispatchId" | "projectId" | "coordinatorThreadId" | "createdAt" | "deliveredTurnId"
+    > {
   readonly status: "pending" | "running" | "waiting_on_user" | IntakeTerminalStatus;
   readonly originMessageId?: string | null;
   readonly terminalAt?: number;
