@@ -2,7 +2,7 @@
 
 [日本語](../08-group-and-project-lifecycle-spec.md) · [Specification index](./README.md)
 
-This document defines the design contract for AnyProjects. PR-0 and PR-S3-0 establish the specification and formal checks for their respective stages. The database, server and UI follow the sequence in §4.
+This document defines the design contract for AnyProjects. PR-0 and PR-S3-0 establish the specification and formal checks for their respective stages. Section 4 defines the rollout order.
 
 ## 1. Architecture and invariants
 
@@ -59,13 +59,14 @@ Serialize both routes by `dispatchId` within the Host. After authorization (§1.
 
 | Receipt field | Value on first acceptance |
 | --- | --- |
-| Group and mode | Original `repoGroupId` and `create` or `existing` |
-| Requested targets and text | For `create`, an empty target set and the prompt hash. For `existing`, pairs of Project ID and body hash sorted by Project ID. Hash the exact wire text before unescaping with SHA-256 as in 06 §3.3 |
+| Group and mode | Original `repoGroupId` and `create` or `existing`. Record the mode per target for Stage 3 split dispatch |
+| Requested targets and text | For `create`, an empty target set and the prompt hash. For `existing`, pairs of Project ID and body hash sorted by Project ID. For each new Project in a split dispatch, pair its source span with its body hash before assigning an ID. Hash the exact wire text before unescaping with SHA-256 as in 06 §3.3 |
+| Stage 3 reservation terms | Record the UTF-16 source span, `after` predecessor set and `release_gate` per target. Identify each target, including new Projects, by its span in the same message before allocating IDs. Normalize the predecessor set in source order. Default to no dependencies and `landed` |
 | Provenance | Server-verified `originKind` and `originMessageId`, including NULL where allowed |
-| Result | The created Project and Coordinator IDs for `create`, plus the accepted Project and Intake IDs for every delivery. Keep generated IDs separate from the request |
+| Result | Project and Coordinator IDs for new Projects and the accepted Project and Intake IDs for each target. Retain the mapping to source spans for split dispatch. Keep generated IDs separate from the request |
 
-- An exact match returns the stored result without creating a Project, emitting new events, queuing work or refilling fuel. A change to any request field rejects the whole batch with `INVALID_STATE` and `details.reason = "DISPATCH_ID_CONFLICT"`. Never deliver just the added recipients. The same conflict applies when switching between Group dispatch and Global Home under one ID. A recipient receipt without a Group receipt belongs to the Global Home route.
-- On first acceptance record one versioned `RepoGroupDispatchAccepted` event with the ID and receipt above in `event_log` (§2.3). Omit raw text. Before accepting commands after restart, replay these events into `OrchestratorState.groupDispatchReceipts` alongside the recipient receipts from 06. Preserve the original Group and result through membership changes. A crash before commit leaves no receipt or effects. A lost acknowledgement after commit returns the recorded result on retry.
+- An exact match returns the stored result without creating a Project, emitting new events, queuing work or refilling fuel. A change to any request field, even just `after` or `release_gate`, rejects the whole batch with `INVALID_STATE` and `details.reason = "DISPATCH_ID_CONFLICT"`. Never deliver just the added recipients. The same conflict applies when switching between Group dispatch and Global Home under one ID. A recipient receipt without a Group receipt belongs to the Global Home route.
+- On first acceptance record one versioned `RepoGroupDispatchAccepted` event with the ID and receipt above in `event_log` (§2.3). Omit raw text. Before accepting commands after restart, replay these events in `seq` order into `OrchestratorState.groupDispatchReceipts`, restoring the original request, reservation terms and result. Apply the defaults to older receipts. Also restore the per-target receipts in 06 from `project_intakes`. Compare retries against the original terms even after release or cancellation. Preserve the original Group and result through membership changes. A crash before commit leaves no receipt or effects. A lost acknowledgement after commit returns the recorded result on retry.
 
 ### 1.4 One-way Group Coordinator (INV-GRP-004)
 
@@ -125,7 +126,7 @@ Fix each predecessor intake’s `release_gate` at acceptance. Default to `landed
 | All other cases, including closure with changes only in an unmerged worktree | Unsettled pending evidence or a human decision |
 
 - Release automatically only when all predecessors have settled as `succeeded`, remained `trusted` and met their gates. The pure `Orchestrator` decides from recorded facts. Commit that settlement, each eligible `held → released` transition and a single Inbox insertion per release in one transaction. Keep Git observation and database writes outside the decision function.
-- Leave other reservations `held`. One human click on “Send now (manual release)” commits `released` and one Inbox entry in the same transaction. “Cancel reservation” sets `cancelled`. Both require `local` or `full`. Reject `supervisor` with `REMOTE_SCOPE_FORBIDDEN`. Recheck authorization, membership and hold status at commit to allow just one transition even under races. Never deliver cancelled rows.
+- Leave other reservations `held`. Both actions are available during predecessor work and after failure, cancellation or a trust block. One human click on “Send now (manual release)” commits `released` and one Inbox entry in the same transaction. “Cancel reservation” sets `cancelled`. Both require `local` or `full`. Reject `supervisor` with `REMOTE_SCOPE_FORBIDDEN`. Recheck authorization, membership and hold status at commit to allow just one transition even under races. Later success of all predecessors cannot revive a cancelled reservation or enqueue a manually released intake again.
 - Both release paths use zero relay LLM tokens. The successor body consists only of the `trusted` human source slice fixed at first acceptance. Exclude predecessor outputs and summaries. Keep the scope header in §1.4 separate from the body. Refill fuel only once at first acceptance.
 - Reject `CloseProject` while a `held` intake targets the Project or any `held` intake depends on an unsettled intake in that Project. Recheck all of §1.6 after release or cancellation.
 
@@ -278,10 +279,18 @@ All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuild
 
 `event_log.project_id` is `TEXT NOT NULL` with no foreign key to `projects`. Attribute each event independently of the command’s entry point.
 
-| Domain events | Value of `event_log.project_id` |
-| --- | --- |
-| `RepoGroupCreated`, `RepoGroupUpdated`, `RepoGroupContextUpdated`, `RepoGroupDispatchAccepted` | `'@global'` (`GLOBAL_SCOPE`). Identify the Group in the payload |
-| `ProjectGroupAssigned`, `ProjectIntakeEnqueued`, `ProjectClosed` | The target Project ID. Emit one intake event per recipient for split dispatch |
+| Domain events | Value of `event_log.project_id` | State restored on restart |
+| --- | --- | --- |
+| `RepoGroupCreated`, `RepoGroupUpdated`, `RepoGroupContextUpdated` | `'@global'` (`GLOBAL_SCOPE`). Identify the Group in the payload | Group catalog, settings, Shared Context and revisions |
+| `RepoGroupDispatchAccepted` | `'@global'` | Replay the §1.3 receipt by `dispatchId` to recover each source span, `after`, `release_gate` and assigned IDs |
+| `ProjectGroupAssigned`, `ProjectClosed` | The target Project ID | Membership and archive status |
+| `WorkRequestUpserted` (PR-S3-1 adds `outcome`) | The Project ID owning the work | Restore the latest revision including `closure.outcome` from `work_requests.data_json`. Missing legacy outcomes never imply success |
+| `ProjectIntakeEnqueued` | Each recipient Project ID | Original text, provenance, predecessor IDs, gate, hold and delivery status from `project_intakes`. An initially `held` intake has no Inbox entry |
+| `ProjectIntakeSettled` | The predecessor intake’s Project ID | Its `settled_outcome` and `settled_at`, which persist even if work reopens |
+| `ProjectIntakeReleased` (automatic or manual) and `InboxItemEnqueued` | The successor intake’s Project ID | Match `released` to the Inbox entry with the same intake ID. Keep the release reason in the event and never requeue a delivered row |
+| `ProjectIntakeReservationCancelled` | The successor intake’s Project ID | Preserve `cancelled` and exclude the intake from Inbox insertion and future release |
+
+PR-S3-2 adds the settlement, release and reservation cancellation events. Commit events and ledger updates atomically as specified in §1.7. Before accepting commands on restart, complete the §1.3 replay and load `project_intakes`, `coordinator_inbox` and the work ledger. Upcast older events by version. Recovery alone never reissues release commands or refills fuel.
 
 Attribution to `@global` never authorizes broadcasting raw payloads. Apply the visibility rules in §1.5 and the subscription boundaries in §1.1 before sending a projection.
 
@@ -333,10 +342,10 @@ On mobile select a Group from the list and check target and status in a single c
 | Stage 1 / PR-1 | DB v30, grouping, inherited creation, dispatch, budget, conflict Decisions and server-side closure | Test repeated migration, retries, restart, concurrent arrivals, competing reservations, authorization failures and Ungrouped compatibility |
 | Stage 1 / PR-2 | Sidebar, Group Home, Space, mobile, Group Shared Context, closure and promotion UI | Verify CAS and Undo, direct replies, reconnects and visibility. Run Bombadil in both languages at three widths |
 | Stage 2 / PR-3 | Optional Group Coordinator and Project orchestration MCP | Check prompt origin, scope slicing, tool restrictions and zero reverse wakeups |
-| Stage 3 / PR-S3-0 | Bilingual specification, TLA+ and Lean 4 | Zero artifact drift. Mutations detect premature release and text injection |
-| Stage 3 / PR-S3-1 | DB v31 and server handling of holds, settlement, release and closure | Check legacy rows, repeat migration, solo delivery, restart, concurrent settlement and races with manual actions |
-| Stage 3 / PR-S3-2 | Inline projections, index and consultation drafts | Check requests outside the 40-message window, reconnects, zero reverse wakeups and free-text exclusion |
-| Stage 3 / PR-S3-3 | Reservation MCP and controls, manual release and cancellation | Check whole-batch DAG validation, multiple predecessors, scope denial and end-to-end delivery in both languages at three widths |
+| Stage 3 / PR-S3-0 | Bilingual specification, TLA+ and Lean 4 | Zero artifact drift. Mutations detect premature release, missing manual actions and text injection |
+| Stage 3 / PR-S3-1 | `WorkRequest.closure.outcome`, ① inline cards beneath the original human messages in the Group Coordinator conversation, the needs attention and recent completions strip and a “Consult with result” button that inserts structured references into a draft | Check requests outside the 40-message window, reconnects, zero reverse wakeups, free-text exclusion and human submission |
+| Stage 3 / PR-S3-2 | Online DB v31 migration and ②-A backend. Validate the `after` DAG, deliver predecessors alone, settle under `landed` / `untrusted` rules, release automatically in the same transaction and support manual release and cancellation | Check legacy rows, repeat migration, restart, multiple predecessors, races between manual actions and late settlement, and closure blockers |
+| Stage 3 / PR-S3-3 | Group Coordinator MCP batch split reservations with `after` and held card controls in Group Home | Verify scope denial and end-to-end delivery with Bombadil in both languages at three widths |
 
 **PR-1 regression cases**
 
@@ -344,4 +353,8 @@ On mobile select a Group from the list and check target and status in a single c
 - Lose the acknowledgement for a targetless creation, restart and retry the same `dispatchId` with a new `commandId`. Require the original IDs, exactly one Project, Coordinator, Intake and Inbox entry, and no second fuel reset.
 - Verify that an existing `@global` Project or a pre-existing NULL intake ID stops migration without advancing the version. After successful migration, reject reserved Project IDs and both insertion and update of NULL intake IDs.
 
-[GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, reservation release, wakeups, fuel and closure for two Projects. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget, conflicts, gates across all predecessors, source preservation, FIFO and closure predicates. Later PRs test SQL atomicity, real authentication and UI behavior.
+**PR-S3-2 regression cases**
+
+- Restart after accepting a reservation that creates a Project. Retry with the same `dispatchId` and change only `after` or only `release_gate`. Both changes must reject the entire batch with `DISPATCH_ID_CONFLICT`. Retrying the original terms returns the original IDs without requeuing, even after manual release or cancellation.
+
+[GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, reservation release, wakeups, fuel and closure for two Projects. [GroupStage3Baton](../../verification/tla/group-stage3-baton/GroupStage3Baton.tla) checks races between two predecessor settlements and manual actions. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget, conflicts, gates across all predecessors, source preservation, FIFO and closure predicates. Later PRs test SQL atomicity, real authentication and UI behavior.

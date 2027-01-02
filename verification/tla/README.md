@@ -6,7 +6,7 @@ TLC explores every reachable state in the bounded TLA+ models of AnyProjects orc
 
 ---
 
-## 1. Models Under Verification (11)
+## 1. Models Under Verification (12)
 
 | Model | Specification | Reachable states / steps | State diagram | Coverage |
 | :--------------------- | :--------------------------------------------------------------------------------------------- | :--------------------: | :------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -20,7 +20,8 @@ TLC explores every reachable state in the bounded TLA+ models of AnyProjects orc
 | **ExecutionPlanBarrier** | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 430 states / 1328 steps | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (40 states, 116 arrows) | Generated single-parent audits (`INV-PLN-003`) and manual verified fan-in (`contract` → parallel `impl1` / `impl2` → `audit`). Reviewers can revise an approval before adoption. An audit waiting for a fix restarts only after a changed head passes reverification. Siblings continue during decisions. Crashes during `running` / `verifying` or denied verification lead to `blocked`, recovery or cancellation. For manual audits, a base advance during or after audit requires another audit, invalidates pending `adopt` and safely absorbs late `superseded_by_reverification` interruptions. |
 | **MediaCasLifecycle** | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 states / 94 steps | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 states, 21 arrows) | Phase 9 CAS (`absent` → `staging` → `published` → `evicted`). Order in-memory leases (`leaseCount`), streams (`activeStreams`), durable references (`dbRefCount` for `availability = "available"`) and `MediaArtifactsEvicted` recording (`evictionEventRecorded`). Reimporting a duplicate SHA-256 cancels eviction. Startup collects crash orphans. |
 | SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 states / 4,315 steps | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Single subscription, locks and render suspension in Space |
-| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 497 states / 2,122 steps | [out/chart.mmd](./group-project-intake/out/chart.mmd) (28 states, 88 arrows) | Non-interrupting FIFO, gated release, one-way routing, closure and autonomous fuel |
+| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 463 states / 2,125 steps | [out/chart.mmd](./group-project-intake/out/chart.mmd) (25 states, 78 arrows) | Non-interrupting FIFO, reservations alongside ordinary deliveries, one-way routing, closure and autonomous fuel |
+| GroupStage3Baton | [GroupStage3Baton.tla](./group-stage3-baton/GroupStage3Baton.tla) | 320 states / 1,313 steps | [out/chart.mmd](./group-stage3-baton/out/chart.mmd) (11 states, 30 arrows) | Two predecessor settlements, automatic release and races between human decisions and late success |
 
 Every model stays within the 500-state limit of `statechart`. TLC runs its standard `NoDeadlock` check with no nonterminal state hidden by `Done`.
 
@@ -132,13 +133,21 @@ In [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md), the model us
 - `OneWayNoCoordinatorPingPong` limits Group Coordinator wakeups to `HumanGroupPrompt`. `AutonomousFuelResetOnlyOnHumanOrigin` requires a fresh human-origin intake for a fuel increase.
 - `CloseRequiresQuiescenceAndDrainedIntakes` and `CloseCommitGuard` check idle, empty and unblocked states before and after commit and prohibit reopening. Only two closed Projects with an idle parent allow `Done`.
 
-Stage 3 reserves a separate fixed ID `Reserved` for P1 in the same batch as one predecessor intake for P2. After solo delivery and turn completion at P2, the model checks the default `landed` gate for Git changes.
+Stage 3 reserves a separate fixed ID `Reserved` for P1 in the same batch as one predecessor intake for P2. After solo delivery and turn completion at P2, the model distinguishes success from a result that blocks automatic release.
 
-- `HeldNeverBlocksFIFO` excludes held and cancelled IDs from queues and running work and checks that an idle recipient can take the eligible head. Release restores the older reservation ahead of newer undelivered items.
-- `AtomicTrustedRelease` checks irreversible settlement, automatic release on the same observation of trusted landed success, Inbox insertion and unchanged fuel. `ManualChoiceAvailable` checks that a human can release or cancel after failure, cancellation, missing landing evidence or an `untrusted` result.
-- `HeldBlocksClose` blocks closing the recipient and the unsettled predecessor Project. `ZeroReverseWakes` counts parent wakeups outside human prompts and requires zero.
+- `HeldNeverBlocksFIFO` excludes held and cancelled IDs from queues and running work. It checks that an idle recipient can take the eligible head through `Next`.
+- `ReservationChoices` checks both release and cancellation while the predecessor is running or P1 has running or queued intakes. `ReservationDelivery` checks that release puts the older reservation ahead of newer undelivered items and preserves fuel.
+- `HeldBlocksClose` blocks closure of P1 while held and P2 while the dependency is unresolved (`pendingGate`). `ZeroReverseWakes` counts parent wakeups outside human prompts and requires zero.
 
-`workOpen` represents blockers such as open Decisions. P1 can receive ordinary deliveries or start autonomous work while the predecessor runs. Automatic release includes busy and queued P1 cases. Manual decisions use an idle P1 with an empty queue. Delivery is one item at a time. Fairness, database locking, restarts and batching are outside the model. Lean covers multiple predecessors.
+`workOpen` represents blockers such as open Decisions. Delivery is one item at a time. Fairness, database locking, restarts and batching are outside the model.
+
+### 2.12 `GroupStage3Baton`
+
+The model starts with two predecessors delivered separately and one held successor from the same human message. It covers the default `landed` gate for Git changes. Lean covers arbitrary predecessor lists and explicit `work_completed` gates.
+
+- `ManualChoiceAvailable` checks actual `Next` successors in every `held` state. Both `local` and `full` must allow manual release and cancellation without changing predecessor settlements. Cases include running, unmerged, failed, cancelled and `blocked_untrusted` predecessors.
+- `SettlementMatchesEvidence` and `AtomicTrustedRelease` check automatic release in the same step that both trusted predecessors have completed, landed and settled as `succeeded`, and only then. `AuthorizedOnce` excludes `supervisor` actions and duplicate Inbox insertion.
+- `ObservationsAvailable` keeps predecessor observations possible after a human decision. `Finality` checks that later success of both predecessors cannot revive a cancelled reservation or requeue a manual release. Mutation tests remove a manual action from `Next` during predecessor work or allow automatic release after cancellation to expose counterexamples.
 
 ## 3. Running the Checks
 

@@ -14,16 +14,12 @@ IdSymmetry == Permutations(Ids)
 Batches == {{"P1"}, {"P2"}, Projects}
 VARIABLES GroupCoordinator, turn, intakeQueue, current, workOpen, closed, autonomousFuel
 projectVars == <<turn, intakeQueue, current, workOpen, closed, autonomousFuel>>
-VARIABLES hold, evidence, settled, reverseWakes
-reservation == <<hold, evidence, settled>>
+VARIABLES hold, pendingGate, reverseWakes
+reservation == <<hold, pendingGate>>
 vars == <<GroupCoordinator, projectVars, reservation, reverseWakes>>
 
-Evidence(outcome, landed, trusted) ==
-  [outcome |-> outcome, landed |-> landed, trusted |-> trusted]
-Pending == Evidence("pending", FALSE, TRUE)
-
 Init ==
-  /\ hold = "none" /\ evidence = Pending /\ settled = "none"
+  /\ hold = "none" /\ pendingGate = FALSE
   /\ reverseWakes = 0
   /\ GroupCoordinator = "idle"
   /\ turn = [p \in Projects |-> "idle"]
@@ -41,7 +37,7 @@ CountWake ==
 OrdinaryStep == UNCHANGED reservation /\ CountWake
 
 \* 通常配送は両 Project、先行処理中の競合は P1 の通常配送と自律起動に絞る。
-Competing(p) == hold = "held" /\ evidence = Pending /\ p = "P1"
+Competing(p) == hold = "held" /\ p = "P1"
 
 HumanGroupPrompt ==
   /\ hold = "none"
@@ -91,39 +87,27 @@ ReserveAfter(i) ==
        ~closed[p] /\ turn[p] = "idle" /\ ~workOpen[p] /\ intakeQueue[p] = <<>>
   /\ GroupCoordinator' = "idle" /\ hold' = "held"
   /\ Enqueue({"P2"}, i, Projects)
-  /\ UNCHANGED <<evidence, settled>>
+  /\ pendingGate' = TRUE
   /\ CountWake
 
 \* 予約は競合する通常配送よりも古い。解禁時に配達可能な行を受理順に並べる。
 ResolveHold(status) ==
-  /\ hold' = status
+  /\ hold' = status /\ pendingGate' = FALSE
   /\ intakeQueue' = IF status = "released"
        THEN [intakeQueue EXCEPT !["P1"] = <<Reserved>> \o @] ELSE intakeQueue
   /\ UNCHANGED <<GroupCoordinator, turn, current, workOpen, closed, autonomousFuel>>
   /\ CountWake
 
-\* Git 変更あり、既定 landed。着地済みでも決済までの untrusted を優先する。
-Observations == {Evidence("completed", FALSE, TRUE), Evidence("completed", TRUE, TRUE),
-                 Evidence("completed", TRUE, FALSE), Evidence("failed", FALSE, TRUE),
-                 Evidence("cancelled", FALSE, TRUE)}
-Settlement(obs) ==
-  CASE ~obs.trusted -> "blocked_untrusted"
-    [] obs.trusted /\ obs.outcome /= "completed" -> obs.outcome
-    [] OTHER -> IF obs.landed THEN "succeeded" ELSE "none"
-
-ObserveClosure(obs) ==
-  /\ hold = "held" /\ settled = "none"
+\* pendingGate は P2 のクローズを妨げる未決済の依存。手動操作でも依存が外れる。
+\* 先行の決済内容と解禁・取消後の遅延決済は GroupStage3Baton で検査する。
+SettlePredecessor(result) ==
+  /\ hold = "held" /\ pendingGate
   /\ intakeQueue["P2"] = <<>> /\ turn["P2"] = "idle"
-  \* 自動解禁は P1 の実行中・未配達中も調べる。人間の判断は P1 の待機時で代表する。
-  /\ (obs.landed /\ obs.trusted) \/ (turn["P1"] = "idle" /\ intakeQueue["P1"] = <<>>)
-  /\ evidence = Pending \/ obs.landed
-  /\ evidence' = obs /\ settled' = Settlement(obs)
-  /\ ResolveHold(IF Settlement(obs) = "succeeded" THEN "released" ELSE "held")
+  /\ ResolveHold(IF result = "succeeded" THEN "released" ELSE "held")
 
 HumanResolve(status) ==
-  /\ hold = "held" /\ evidence /= Pending
+  /\ hold = "held"
   /\ ResolveHold(status)
-  /\ UNCHANGED <<evidence, settled>>
 
 StartIntake(p) ==
   /\ ~closed[p] /\ turn[p] = "idle"
@@ -167,7 +151,7 @@ ResolveDecision(p) ==
 
 \* Only the commit observes authoritative state. An earlier preview holds no lock.
 CommitClose(p) ==
-  /\ ~(hold = "held" /\ (p = "P1" \/ settled = "none"))
+  /\ ~(hold = "held" /\ (p = "P1" \/ pendingGate))
   /\ ~closed[p] /\ turn[p] = "idle" /\ ~workOpen[p]
   /\ intakeQueue[p] = <<>>
   /\ closed' = [closed EXCEPT ![p] = TRUE]
@@ -185,7 +169,7 @@ Next ==
   \/ \E p \in Projects, i \in Ids : HumanDirect(p, i)
   \/ \E t \in Batches, i \in Ids : GroupDispatch(t, i)
   \/ \E i \in Ids : ReserveAfter(i)
-  \/ \E obs \in Observations : ObserveClosure(obs)
+  \/ \E result \in {"succeeded", "blocked"} : SettlePredecessor(result)
   \/ \E status \in {"released", "cancelled"} : HumanResolve(status)
   \/ \E p \in Projects : StartIntake(p)
   \/ \E p \in Projects : BackgroundWake(p)
@@ -199,8 +183,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
   /\ hold \in {"none", "held", "released", "cancelled"}
-  /\ evidence \in Observations \cup {Pending}
-  /\ settled \in {"none", "succeeded", "failed", "cancelled", "blocked_untrusted"}
+  /\ pendingGate \in BOOLEAN
   /\ GroupCoordinator \in {"idle", "human_turn"}
   /\ turn \in [Projects -> {"idle", "running_auto", "running_intake"}]
   /\ current \in [Projects -> Ids \cup {0, Reserved}]
@@ -259,7 +242,7 @@ CloseCommitGuard ==
     /\ (closed[p] => closed'[p])
     /\ (~closed[p] /\ closed'[p] =>
           /\ turn[p] = "idle" /\ intakeQueue[p] = <<>> /\ ~workOpen[p]
-          /\ (hold = "held" => p /= "P1" /\ settled /= "none"))
+          /\ (hold = "held" => p /= "P1" /\ ~pendingGate))
   ]_vars
 
 OneWayNoCoordinatorPingPong ==
@@ -284,33 +267,32 @@ ZeroReverseWakes == reverseWakes = 0
 HeldNeverBlocksFIFO ==
   /\ (hold /= "released" => Free(Reserved))
   /\ \A p \in Projects :
-       (turn[p] = "idle" /\ intakeQueue[p] /= <<>>) => ENABLED StartIntake(p)
+       (turn[p] = "idle" /\ intakeQueue[p] /= <<>>) =>
+         ENABLED (Next /\ turn'[p] = "running_intake" /\ current'[p] = Head(intakeQueue[p]))
+
+\* 宛先の実行中やキュー滞留中も選択できる。権限ごとの検査は GroupStage3Baton で行う。
+ReservationChoices ==
+  hold = "held" =>
+    /\ ENABLED (Next /\ hold' = "cancelled" /\ UNCHANGED projectVars)
+    /\ ENABLED (Next /\ hold' = "released"
+                     /\ intakeQueue'["P1"] = <<Reserved>> \o intakeQueue["P1"]
+                     /\ UNCHANGED <<turn, current, autonomousFuel>>)
 
 HeldBlocksClose ==
-  hold = "held" => ~closed["P1"] /\ (settled = "none" => ~closed["P2"])
+  hold = "held" => ~closed["P1"] /\ (pendingGate => ~closed["P2"])
 
-ManualChoiceAvailable ==
-  hold = "held" /\ evidence /= Pending =>
-    (ENABLED HumanResolve("released")) /\ (ENABLED HumanResolve("cancelled"))
-
-\* 検査側では決済関数を再利用せず、観測と確定結果を照合する。
-AtomicTrustedRelease ==
+ReservationDelivery ==
   [][
-    /\ (settled /= "none" => UNCHANGED <<settled, evidence>>)
+    /\ (hold = "none" /\ hold' = "held" => pendingGate')
+    /\ (hold = "held" /\ ~pendingGate => ~pendingGate')
     /\ (hold \in {"released", "cancelled"} => UNCHANGED hold)
     /\ (hold = "held" =>
          /\ hold' \in {"held", "released", "cancelled"}
          /\ (hold' = "released" =>
               /\ intakeQueue'["P1"] = <<Reserved>> \o intakeQueue["P1"]
               /\ UNCHANGED autonomousFuel
-              /\ (HumanResolve("released") \/
-                  (settled' = "succeeded" /\ evidence'.outcome = "completed"
-                    /\ evidence'.landed /\ evidence'.trusted)))
+              /\ (HumanResolve("released") \/ SettlePredecessor("succeeded")))
          /\ (hold' = "cancelled" => HumanResolve("cancelled"))
-         /\ (evidence' /= evidence =>
-              /\ (evidence'.landed /\ evidence'.trusted <=> hold' = "released")
-              /\ (evidence'.outcome = "completed" /\ ~evidence'.landed => settled' = "none")
-              /\ (~evidence'.trusted => settled' = "blocked_untrusted")
-              /\ (evidence'.outcome \in {"failed", "cancelled"} => settled' = evidence'.outcome)))
+         /\ (pendingGate' => hold' = "held"))
   ]_vars
 =============================================================================

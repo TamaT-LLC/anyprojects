@@ -2,7 +2,7 @@
 
 [English](./en/08-group-and-project-lifecycle-spec.md) · [仕様索引](./README.md)
 
-本書は AnyProjects の設計上の契約を定める。PR-0 と PR-S3-0 でそれぞれ仕様と形式検証を先に確定し、DB、サーバー、画面は §4 の順に導入する。
+本書は AnyProjects の設計上の契約を定める。PR-0 と PR-S3-0 でそれぞれ仕様と形式検証を先に確定する。各段階の導入順は §4 に従う。
 
 ## 1. 構成と不変条件
 
@@ -59,13 +59,14 @@ flowchart TD
 
 | 記録項目 | 初回受理時の値 |
 | --- | --- |
-| グループと種別 | 元の `repoGroupId` と、新規起票 `create` または既存宛先 `existing` |
-| 指定宛先と本文 | `create` は空の宛先集合と入力文のハッシュ。`existing` は Project ID と本文ハッシュの組を Project ID 順に並べる。06 §3.3 と同じくエスケープ解除前の送信文字列をそのまま SHA-256 でハッシュ化する |
+| グループと種別 | 元の `repoGroupId` と、新規起票 `create` または既存宛先 `existing`。Stage 3 の分割配送では宛先ごとに種別を記録する |
+| 指定宛先と本文 | `create` は空の宛先集合と入力文のハッシュ。`existing` は Project ID と本文ハッシュの組を Project ID 順に並べる。分割配送の新規起票分は採番前の ID に代えて原文範囲と本文ハッシュを組にする。06 §3.3 と同じくエスケープ解除前の送信文字列をそのまま SHA-256 でハッシュ化する |
+| Stage 3 の予約条件 | 宛先ごとに UTF-16 原文範囲、`after` の先行集合、`release_gate` を記録する。新規起票も含め、採番前に同じ発話内の原文範囲で各宛先を識別し、先行集合を原文順に正規化する。省略時は依存なし、ゲートは `landed` とする |
 | 出所 | サーバーが確認した `originKind` と `originMessageId`。許容される NULL も区別する |
-| 結果 | `create` で作成した Project と Coordinator の ID、および各配送先の Project ID と Intake ID。採番結果は依頼内容と分けて記録する |
+| 結果 | 新規起票分の Project と Coordinator の ID、および各宛先の Project ID と Intake ID。分割時は原文範囲との対応を残す。採番結果は依頼内容と分けて記録する |
 
-- 依頼内容が一致すれば保存した結果を返す。Project の作成、イベント発行、キュー投入、燃料補充は繰り返さない。1 項目でも異なれば `INVALID_STATE`（`details.reason = "DISPATCH_ID_CONFLICT"`）で全件を拒否し、追加宛先だけに配送することもない。同じ ID でグループ配送と Global Home を切り替えた場合も同じ競合とする。宛先別の記録だけが存在する ID は Global Home 経由として扱う。
-- 初回受理時に ID と上表の値を含む版付きイベント `RepoGroupDispatchAccepted` を `event_log`（§2.3）に 1 件記録する。本文は含めない。再起動時はコマンド受付前にこのイベントを再生し、06 の宛先別の記録とともに `OrchestratorState.groupDispatchReceipts` を復元する。所属が変わっても元のグループと結果を保持する。確定前の異常終了では記録も副作用も残らず、確定後に応答を失った場合は再送時に記録済みの結果を返す。
+- 依頼内容が一致すれば保存した結果を返す。Project の作成、イベント発行、キュー投入、燃料補充は繰り返さない。`after` や `release_gate` だけの変更を含め、依頼内容が 1 項目でも異なれば `INVALID_STATE`（`details.reason = "DISPATCH_ID_CONFLICT"`）で全件を拒否し、追加宛先だけに配送することもない。同じ ID でグループ配送と Global Home を切り替えた場合も同じ競合とする。宛先別の記録だけが存在する ID は Global Home 経由として扱う。
+- 初回受理時に ID と上表の値を含む版付きイベント `RepoGroupDispatchAccepted` を `event_log`（§2.3）に 1 件記録する。本文は含めない。再起動時はコマンド受付前にこのイベントを `seq` 順に再生し、予約条件を含む初回の依頼内容と結果を `OrchestratorState.groupDispatchReceipts` に復元する。旧版の予約条件は省略時の値に変換する。06 の宛先別の記録も `project_intakes` から復元する。解禁・取消後も再送は初回の条件と照合する。所属が変わっても元のグループと結果を保持する。確定前の異常終了では記録も副作用も残らず、確定後に応答を失った場合は再送時に記録済みの結果を返す。
 
 ### 1.4 一方向の Group Coordinator（INV-GRP-004）
 
@@ -125,7 +126,7 @@ flowchart TD
 | それ以外（未マージの worktree だけで完了した場合を含む） | 未決済。証拠の到着または人間の判断を待つ |
 
 - 先行 Intake がすべて `trusted` のまま各条件を満たし、全件が `succeeded` になった時だけ自動解禁する。純粋な `Orchestrator` が記録済みの事実から判断し、最後の決済、対象の `held → released`、Inbox への 1 回の投入を同一トランザクションで確定する。Git の観測と DB 書き込みは判断の外で行う。
-- 条件がそろわない予約は `held` に保つ。人間がカードの「今すぐ送る（手動解禁）」を 1 クリックすると、`released` への更新と Inbox への 1 回の投入を同時に確定する。「予約を取り消す」を選ぶと `cancelled` になる。両操作は `local` / `full` 限定で、`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。確定時に権限・所属・予約状態を再検査し、競合しても一度しか遷移させない。取消済みの行は配達しない。
+- 条件がそろわない予約は `held` に保つ。先行作業中も、失敗・取消・信頼未確認の場合も、次の両操作を選べる。人間がカードの「今すぐ送る（手動解禁）」を 1 クリックすると、`released` への更新と Inbox への 1 回の投入を同時に確定する。「予約を取り消す」を選ぶと `cancelled` になる。両操作は `local` / `full` 限定で、`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。確定時に権限・所属・予約状態を再検査し、競合しても一度しか遷移させない。後から全先行が成功しても取消済みの予約は復活させず、手動解禁済みの行を再投入しない。
 - 自動・手動とも中継 LLM は 0 トークン。後続の本文は初回受理時に固定した `trusted` な人間の原文スライスだけとし、先行の出力や要約を加えない。§1.4 の担当境界は本文と分けて扱う。燃料補充は初回受理時の 1 回に限る。
 - `CloseProject` は、対象 Project 宛ての `held` または対象 Project の未決済 Intake を先行条件とする `held` が 1 件でも残る間は拒否する。解禁・取消後も §1.6 の全条件を再検査する。
 
@@ -278,10 +279,18 @@ PRAGMA user_version = 30;
 
 `event_log.project_id` は `TEXT NOT NULL` で、`projects` への外部キー制約はない。コマンドの受付経路にかかわらず、イベントごとに帰属先を決める。
 
-| ドメインイベント | `event_log.project_id` の値 |
-| --- | --- |
-| `RepoGroupCreated`、`RepoGroupUpdated`、`RepoGroupContextUpdated`、`RepoGroupDispatchAccepted` | `'@global'`（`GLOBAL_SCOPE`）。対象グループはペイロードで識別する |
-| `ProjectGroupAssigned`、`ProjectIntakeEnqueued`、`ProjectClosed` | 対象の Project ID。分割配送では宛先ごとに Intake イベントを記録する |
+| ドメインイベント | `event_log.project_id` の値 | 再起動時に復元する内容 |
+| --- | --- | --- |
+| `RepoGroupCreated`、`RepoGroupUpdated`、`RepoGroupContextUpdated` | `'@global'`（`GLOBAL_SCOPE`）。ペイロードでグループを識別 | グループ台帳、設定、Shared Context とその版 |
+| `RepoGroupDispatchAccepted` | `'@global'` | §1.3 の受理記録を `dispatchId` ごとに再生し、宛先別の原文範囲、`after`、`release_gate` と採番結果を復元 |
+| `ProjectGroupAssigned`、`ProjectClosed` | 対象の Project ID | 所属とアーカイブ状態 |
+| `WorkRequestUpserted`（PR-S3-1 で `outcome` を追加） | 作業を持つ Project ID | `work_requests.data_json` から `closure.outcome` を含む最新版を復元。旧版の結果欠落を成功扱いしない |
+| `ProjectIntakeEnqueued` | 各宛先の Project ID | `project_intakes` の原文、出所、依存先 ID、ゲート、予約・配達状態。初回 `held` には Inbox 項目を作らない |
+| `ProjectIntakeSettled` | 先行 Intake の Project ID | 当該 Intake の `settled_outcome` と `settled_at`。作業の再開後も確定値を維持 |
+| `ProjectIntakeReleased`（自動・手動）と `InboxItemEnqueued` | 後続 Intake の Project ID | `released` と同じ Intake ID の Inbox 項目を照合。解禁理由はイベントに残し、配達済みの行は再投入しない |
+| `ProjectIntakeReservationCancelled` | 後続 Intake の Project ID | `cancelled` を維持し、Inbox 投入と以後の解禁対象から除外 |
+
+PR-S3-2 では決済・解禁・予約取消のイベントを追加する。イベントと台帳の更新は §1.7 の単位で同時に確定する。再起動時は §1.3 の再生と、`project_intakes`、`coordinator_inbox`、作業台帳の読み込みをコマンド受付前に終える。旧版のイベントは版ごとに変換する。復元だけで解禁コマンドを再発行したり、燃料を補充したりしない。
 
 `@global` に帰属してもペイロードをそのまま一斉配信しない。§1.5 の閲覧制限と §1.1 の購読範囲を適用してから投影を配信する。
 
@@ -333,10 +342,10 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 | Stage 1 / PR-1 | DB v30、グループ化、継承作成、配送、予算、競合 Decision、クローズのサーバー処理 | 移行の再実行、再送、再起動、同時到着、予約の競合、権限拒否と未所属の互換性を検査する |
 | Stage 1 / PR-2 | サイドバー、Group Home、Space、モバイル、グループの Shared Context、完了と昇格 UI | CAS と Undo、直通返信、再接続、表示制限を確認する。日英 × 3 画面幅で Bombadil を実行する |
 | Stage 2 / PR-3 | 任意の Group Coordinator と Project 編成 MCP | 発話の起点、担当範囲の分割、ツール制限、逆方向の起動が 0 件であることを検査する |
-| Stage 3 / PR-S3-0 | 日英正本、TLA+、Lean 4 | 生成差分ゼロ、誤解禁と本文混入を変異検査で検出する |
-| Stage 3 / PR-S3-1 | DB v31、予約・決済・解禁とクローズのサーバー処理 | 旧行互換、移行再実行、単独配達、再起動、同時決済、手動操作との競合を検査する |
-| Stage 3 / PR-S3-2 | 会話への投影、索引、相談下書き | 40 件の範囲外、再接続、逆方向起動ゼロ、自由記述の除外を確認する |
-| Stage 3 / PR-S3-3 | 依存予約の MCP と操作画面、手動解禁・取消 | DAG 全件検査、複数先行、権限拒否、一連の配送を日英 × 3 画面幅で検査する |
+| Stage 3 / PR-S3-0 | 日英正本、TLA+、Lean 4 | 生成差分ゼロ。誤解禁、手動操作の欠落と本文混入を変異検査で検出する |
+| Stage 3 / PR-S3-1 | `WorkRequest.closure.outcome`、① Group Coordinator の会話で元の人間発話直下に固定する配送カード、要対応・最新完了ストリップ、「結果をもとに相談」で下書きに構造化参照を挿入する UI | 直近 40 件の範囲外、再接続、逆方向起動ゼロ、自由記述の除外と人間による送信を確認する |
+| Stage 3 / PR-S3-2 | DB v31 無停止移行、②-A のサーバー処理。`after` DAG 検証、単独配達、`landed` / `untrusted` の決済、同一トランザクションでの自動解禁、手動解禁・取消 | 旧行互換、移行再実行、再起動、複数先行、手動操作と遅延決済の競合、クローズ阻害を検査する |
+| Stage 3 / PR-S3-3 | Group Coordinator MCP の `after` 付き一括分割予約、Group Home の保留カード操作 | 権限拒否と一連の配送を日英 × 3 画面幅で Bombadil 検証する |
 
 **PR-1 の回帰検査**
 
@@ -344,4 +353,8 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 - 宛先未指定の起票で応答を失い、再起動後に同じ `dispatchId` と新しい `commandId` で再送する。元の ID が返り、Project、Coordinator、Intake、Inbox 項目が各 1 件のまま、燃料の再補充もないことを確認する。
 - 既存 Project の `@global` 衝突や既存 Intake の NULL ID で版を進めず移行を中止する。移行成功後も予約 ID による Project 作成と、Intake ID が NULL になる挿入・更新を拒否する。
 
-[GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、予約解禁、起動、燃料とクローズを有限範囲で検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算、競合判定、全先行の解禁条件、原文の保全、FIFO とクローズ条件を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。
+**PR-S3-2 の回帰検査**
+
+- 起票を含む予約の受理後に再起動し、同じ `dispatchId` で `after` だけ、または `release_gate` だけを変えて再送する。どちらも `DISPATCH_ID_CONFLICT` で全件拒否する。元の条件なら手動解禁・取消後でも初回の ID を返し、再投入しない。
+
+[GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、予約解禁、起動、燃料とクローズを有限範囲で検査する。[GroupStage3Baton](../verification/tla/group-stage3-baton/GroupStage3Baton.tla) は先行 2 件の決済と手動操作の競合を検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算、競合判定、全先行の解禁条件、原文の保全、FIFO とクローズ条件を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。

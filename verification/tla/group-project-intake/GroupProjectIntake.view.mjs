@@ -11,13 +11,7 @@ export function group(v) {
 export function state(v) {
   if (v.closed.P1) return "P1 クローズ済み";
   if (v.hold === "held") {
-    const reason = {
-      pending: "先行作業中",
-      completed: v.evidence.trusted ? "着地待ち" : "信頼を確認できず",
-      failed: "先行作業が失敗",
-      cancelled: "先行作業を取消",
-    }[v.evidence.outcome];
-    return ["P1 予約中", reason];
+    return ["P1 予約中", v.pendingGate ? "先行未決済" : "人間の判断待ち"];
   }
   if (v.hold === "cancelled") return "予約取消済み";
   if (v.hold === "released") return "解禁済み";
@@ -39,7 +33,7 @@ export function step(action, _from, to) {
       HumanDirect: "直接配送",
       GroupDispatch: "取り次ぎ",
       ReserveAfter: "P2 に配送し P1 を予約",
-      ObserveClosure: to.hold === "released" ? "着地して自動解禁" : "先行結果を確認",
+      SettlePredecessor: to.hold === "released" ? "自動解禁" : "先行結果を確認",
       HumanResolve: to.hold === "released" ? "手動解禁" : "予約を取消",
       StartIntake: "先頭を配達",
       BackgroundWake: "自律起動",
