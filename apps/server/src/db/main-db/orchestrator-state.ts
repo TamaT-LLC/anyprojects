@@ -6,7 +6,11 @@ import type {
   RepoGroupContextEntry,
   RepoGroupRepository,
 } from "@anyprojects/contracts";
-import { MAX_PROJECT_INTAKE_TEXT_LENGTH, upcastGroupDispatchV1 } from "@anyprojects/contracts";
+import {
+  isGitOid,
+  MAX_PROJECT_INTAKE_TEXT_LENGTH,
+  upcastGroupDispatchV1,
+} from "@anyprojects/contracts";
 import { retainedCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
 import type {
   OrchestratorState,
@@ -562,16 +566,29 @@ export function readOrchestratorStateImpl(
 
   const landedCheckpoints: Record<string, string> = {};
   const repoBaseShaByRepoId: Record<string, string> = {};
-  const baseAdvancedRows = db
+  const landingRows = db
     .prepareRead(
-      `SELECT payload_json
+      `SELECT event_type, payload_json
        FROM event_log
-       WHERE event_type = 'RepositoryBaseAdvanced'
+       WHERE event_type IN ('RepositoryBaseAdvanced','PullRequestMerged')
        ORDER BY seq ASC`,
     )
-    .all() as Array<{ payload_json: string }>;
-  for (const row of baseAdvancedRows) {
+    .all() as Array<{ event_type: string; payload_json: string }>;
+  for (const row of landingRows) {
     const parsed = parseJsonRecord(row.payload_json);
+    if (row.event_type === "PullRequestMerged") {
+      const proof = parsed?.landing;
+      if (
+        proof &&
+        typeof proof === "object" &&
+        "key" in proof &&
+        "headOid" in proof &&
+        typeof proof.key === "string" &&
+        isGitOid(proof.headOid)
+      )
+        landedCheckpoints[proof.key] = proof.headOid;
+      continue;
+    }
     if (
       parsed &&
       typeof parsed["repoId"] === "string" &&
@@ -948,6 +965,28 @@ export function readGroupState(db: DbReader) {
     projectIntakeReceipts,
     groupDispatchReceipts,
   };
+}
+
+// command_receipts の targetKey は既存の Arena 操作と同様に確定イベントから復元する。
+export function readManualIntakeTarget(
+  db: import("better-sqlite3").Database,
+  commandId: string,
+  resultSeq: number,
+  type: "ReleaseProjectIntake" | "CancelProjectIntakeReservation",
+) {
+  return db
+    .prepare(
+      `SELECT project_id projectId, aggregate_id intakeId, json_extract(payload_json, '$.dispatchId') dispatchId
+     FROM event_log WHERE command_id=? AND seq<=? AND event_type=?
+       AND json_extract(payload_json, '$.actor')='user' ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(
+      commandId,
+      resultSeq,
+      type === "ReleaseProjectIntake"
+        ? "ProjectIntakeReleased"
+        : "ProjectIntakeReservationCancelled",
+    ) as { projectId: string; intakeId: string; dispatchId: string } | undefined;
 }
 
 export function readIntakeBodies(

@@ -157,7 +157,11 @@ import {
   decideRecordWorktreeRemoved,
   decideUpdateConflicts,
 } from "./state-machine/decide-worktrees.js";
-import { isDeliverable, settleIntakes } from "./state-machine/intake-reservations.js";
+import {
+  isDeliverable,
+  recordPrLanding,
+  settleIntakes,
+} from "./state-machine/intake-reservations.js";
 import {
   launchReadyPlanNodes,
   launchReadyPlansForProject,
@@ -730,9 +734,9 @@ function decideCommand(
     case "DeleteSubscription":
       return decideDeleteSubscription(state, command, ctx);
     case "RecordSubscriptionTrigger":
-      return decideRecordSubscriptionTrigger(state, command, ctx);
+      return recordPrLanding(state, decideRecordSubscriptionTrigger(state, command, ctx), ctx);
     case "RecordSubscriptionPollState":
-      return decideRecordSubscriptionPollState(state, command, ctx);
+      return recordPrLanding(state, decideRecordSubscriptionPollState(state, command, ctx), ctx);
     case "UpdateRepositoryVerificationSpec":
       return withGroupDefaults(
         state,

@@ -376,9 +376,10 @@ function inspectDispatch(
   dispatchId: string,
   repoGroupId: string | undefined,
   targets: readonly Target[],
-  createText?: string,
+  initialIntake?: { readonly text: string },
   originMessageId: string | null = null,
 ) {
+  const createText = initialIntake?.text;
   if (
     !validId(dispatchId) ||
     !Array.isArray(targets) ||
@@ -387,9 +388,8 @@ function inspectDispatch(
   )
     invalid("INVALID_DISPATCH");
   if (targets.length > MAX_GLOBAL_INTAKE_TARGETS) invalid("TOO_MANY_INTAKE_TARGETS");
-  if (createText !== undefined) validateText(createText);
-  for (const t of targets) {
-    if (!validId(t?.projectId)) invalid("INVALID_INTAKE_TARGET");
+  // 新規起票も直接配送と同じく、本文を取り出す前の依頼全体で予約条件を検査する。
+  const validateIntake = (t: { readonly text: string }) => {
     if (hasReservationTerms(t))
       invalid(
         state.groupDispatchReceipts[dispatchId]
@@ -397,6 +397,11 @@ function inspectDispatch(
           : "INVALID_INTAKE_DEPENDENCIES",
       );
     validateText(t.text);
+  };
+  if (initialIntake) validateIntake(initialIntake);
+  for (const t of targets) {
+    if (!validId(t?.projectId)) invalid("INVALID_INTAKE_TARGET");
+    validateIntake(t);
   }
   if (new Set(targets.map((t) => t.projectId)).size !== targets.length)
     invalid("DUPLICATE_INTAKE_TARGET");
@@ -445,8 +450,8 @@ export function checkRepeatedDispatch(state: State, command: Command) {
     if (!inspectDispatch(state, command.dispatchId, command.repoGroupId, command.targets).duplicate)
       invalid("DISPATCH_ID_CONFLICT");
   } else if (command.type === "CreateProject" && command.initialIntake) {
-    const { dispatchId, text } = command.initialIntake;
-    if (!inspectDispatch(state, dispatchId, command.repoGroupId, [], text).duplicate)
+    const first = command.initialIntake;
+    if (!inspectDispatch(state, first.dispatchId, command.repoGroupId, [], first).duplicate)
       invalid("DISPATCH_ID_CONFLICT");
   }
 }
@@ -572,9 +577,7 @@ export function decideGroupedProject(
     (!first && !cmd.name?.trim())
   )
     invalid("INVALID_GROUP_PROJECT");
-  const dispatch = first
-    ? inspectDispatch(state, first.dispatchId, repoGroupId, [], first.text)
-    : null;
+  const dispatch = first ? inspectDispatch(state, first.dispatchId, repoGroupId, [], first) : null;
   if (dispatch?.duplicate) return finalizeDecision(state, [], []);
   const g = activeGroup(state, repoGroupId);
   checkVersion(g.version, cmd.expectedGroupVersion);
@@ -1407,7 +1410,7 @@ export function decideGroupAction(
     dispatchId,
     repoGroupId,
     createOnly ? [] : targets,
-    createOnly ? targets[0]?.text : undefined,
+    createOnly ? targets[0] : undefined,
     originMessageId,
   );
   const allocation = {

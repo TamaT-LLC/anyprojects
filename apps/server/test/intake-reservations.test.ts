@@ -474,14 +474,17 @@ function socket(h: Harness, scope: "local" | RemoteScope) {
       frame({ t: "requestGroupDispatchReceipt", requestId, request });
       return frames.find((f) => f.t === "groupDispatchReceipt" && f.requestId === requestId);
     },
-    async send(payload: ClientCommandPayload) {
-      const commandId = randomUUID();
+    async send(payload: ClientCommandPayload, commandId: string = randomUUID()) {
+      const start = frames.length;
       frame({ t: "command", commandId, payload });
       return vi.waitFor(
         () => {
-          const f = frames.find(
-            (f) => (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
-          );
+          const f = frames
+            .slice(start)
+            .find(
+              (f) =>
+                (f.t === "command.ack" || f.t === "command.error") && f.commandId === commandId,
+            );
           if (!f) throw Error("応答なし");
           return f;
         },
@@ -660,6 +663,98 @@ it.each([true, false])("supervisor と確定前の降格を WS で拒否する�
   expect(await socket(h, "local").send(action)).toMatchObject({ t: "command.ack" });
 });
 
+it.each([true, false])(
+  "手動操作の再送は同じグループ・Project・予約だけに限る（取消 %s）",
+  async (cancel) => {
+    const h = await setup();
+    await h.accept();
+    await h.run({ type: "CompleteTurn", ...h.ids });
+    await h.send(prompt);
+    const m = h.db.listMessagesForThread(h.ids.threadId).at(-1);
+    if (!m) throw Error("元発話なし");
+    await h.run({ type: "DispatchTurn", ...h.ids, turnId: m.turnId, engineSessionId: null });
+    const action = h.action();
+    await h.run({
+      ...action,
+      turnId: m.turnId,
+      originMessageId: m.id,
+      args: { ...action.args, dispatchId: "next", originMessageId: m.id },
+    });
+    const target = h.manual("b", cancel);
+    const id = "manual";
+    const ack = await socket(h, "local").send(target, id);
+    expect(ack).toMatchObject({ t: "command.ack" });
+    const r = open(h.dir);
+    const ws = socket(r, "local");
+    const otherKey = JSON.stringify(["b", "next"]);
+    const other = r.state().projectIntakeReceipts[otherKey];
+    if (!other) throw Error("2 件目の予約なし");
+    const before = r.state();
+    expect(await ws.send(target, id)).toEqual(ack);
+    for (const patch of [{ intakeId: other.id }, { projectId: "a" }, { repoGroupId: "g2" }]) {
+      const changed = { ...target, ...patch };
+      expect(await ws.send(changed, id)).toMatchObject({
+        t: "command.error",
+        code: "INVALID_STATE",
+      });
+      await expect(
+        r.queue.enqueue({ source: "runtime", commandId: id, command: changed }),
+      ).rejects.toMatchObject({ code: "INVALID_STATE" });
+    }
+    expect(await socket(r, "supervisor").send(target, id)).toMatchObject({
+      code: "REMOTE_SCOPE_FORBIDDEN",
+    });
+    expect(r.state()).toBe(before);
+    expect(other.holdStatus).toBe("held");
+    expect(r.state().inboxItems[other.id]).toBeUndefined();
+    expect(
+      (await r.queue.enqueue({ source: "runtime", commandId: id, command: target })).duplicate,
+    ).toBe(true);
+  },
+);
+
+it.each(["after", "releaseGate", "release_gate"])(
+  "直接起票の initialIntake に %s を混入させた初回と再送を拒否する",
+  async (field) => {
+    const h = await setup();
+    const ws = socket(h, "local");
+    const initialIntake = { dispatchId: "new", text: "原文" };
+    const cmd = {
+      type: "CreateProject",
+      repoGroupId: "g",
+      expectedGroupVersion: h.state().repoGroups.g?.version ?? 0,
+      initialIntake,
+    } as const;
+    const invalid = {
+      ...cmd,
+      initialIntake: { ...initialIntake, [field]: field === "after" ? [a] : "work_completed" },
+    };
+    const before = h.state();
+    expect(await ws.send(invalid, "bad")).toMatchObject({
+      t: "command.error",
+      code: "INVALID_STATE",
+      details: { reason: "INVALID_INTAKE_DEPENDENCIES" },
+    });
+    expect(h.state()).toBe(before);
+    expect(h.db.getCommandReceipt("bad")).toBeNull();
+    const ack = await ws.send(cmd, "once");
+    expect(ack).toMatchObject({ t: "command.ack" });
+    const r = open(h.dir);
+    const retry = socket(r, "local");
+    const after = r.state();
+    for (const id of ["once", "another"])
+      expect(await retry.send(invalid, id)).toMatchObject({
+        t: "command.error",
+        code: "INVALID_STATE",
+        details: { reason: "DISPATCH_ID_CONFLICT" },
+      });
+    expect(await retry.send(cmd, "once")).toEqual(ack);
+    expect(r.state()).toBe(after);
+    expect(Object.values(after.inboxItems)).toHaveLength(1);
+    expect(Object.values(after.projects)).toHaveLength(3);
+  },
+);
+
 async function gitWork(gate: "work_completed" | "landed" = "landed") {
   const h = await setup();
   const git = (...args: string[]) =>
@@ -762,7 +857,7 @@ it("先に観測した着地を再起動後の作業完了で決済する", asyn
   await r.send({ type: "CloseWorkRequest", projectId: "a", workRequestId: h.request.id });
   expect(r.item("a").settledOutcome).toBe("succeeded");
 });
-it("対象 PR のマージ観測時だけ自動解禁する", async () => {
+async function prWork() {
   const h = await gitWork();
   const projectId = "a";
   await h.run({
@@ -777,8 +872,11 @@ it("対象 PR のマージ観測時だけ自動解禁する", async () => {
       createdAt: Date.now(),
     },
   });
-  await h.close();
-  for (const prNumber of [8, 7]) {
+  const observeMerge = async (
+    prNumber: number,
+    headOid?: string,
+    mode: "trigger" | "poll" | "unchanged" = "poll",
+  ) => {
     const subscriptionId = `watch-${prNumber}`;
     await h.run({
       type: "CreateSubscription",
@@ -794,16 +892,132 @@ it("対象 PR のマージ観測時だけ自動解禁する", async () => {
         oneShot: { prNumber, expiresAt: Date.now() + 3600000 },
       },
     });
-    const result = await h.run({
+    const cursorStateJson = headOid
+      ? JSON.stringify({
+          baseline: {
+            prState: "OPEN",
+            totalReviews: 0,
+            totalComments: 0,
+            totalReviewThreads: 0,
+            checksPending: 0,
+            checksTotal: 0,
+            headOid: h.git("rev-parse", "feature"),
+          },
+          head: { oid: headOid, seenAt: Date.now() },
+        })
+      : null;
+    if (mode === "trigger")
+      return h.run({
+        type: "RecordSubscriptionTrigger",
+        projectId,
+        coordinatorThreadId: "a-main",
+        inboxItemId: "merge-event",
+        prMerged: true,
+        cursorStateJson,
+        trigger: {
+          subscriptionId,
+          source: "github_pr",
+          dedupeKey: "merge",
+          summary: "マージ",
+          body: "",
+          trustLevel: "trusted",
+          prNumber,
+          ...(headOid ? { headOid } : {}),
+        },
+      });
+    const poll = {
       type: "RecordSubscriptionPollState",
       projectId,
       subscriptionId,
       lastError: null,
-      prMerged: true,
-    });
+    } as const;
+    if (mode === "unchanged") {
+      await h.run({ ...poll, cursorStateJson });
+      return h.run({ ...poll, prMerged: true, expectedCursorStateJson: cursorStateJson });
+    }
+    return h.run({ ...poll, prMerged: true, cursorStateJson });
+  };
+  return { ...h, observeMerge };
+}
+
+it("対象 PR のマージ観測時だけ自動解禁する", async () => {
+  const h = await prWork();
+  await h.close();
+  for (const prNumber of [8, 7]) {
+    const result = await h.observeMerge(prNumber, h.git("rev-parse", "feature"));
     expect(result.events.some((e) => e.eventType === "PullRequestMerged")).toBe(prNumber === 7);
     expect(h.item("b").holdStatus).toBe(prNumber === 7 ? "released" : "held");
   }
+});
+
+it.each(["trigger", "poll"] as const)(
+  "PR 作成後の未 push 変更を遅いマージ観測で解禁しない（%s）",
+  async (mode) => {
+    const h = await prWork();
+    const pushed = h.git("rev-parse", "feature");
+    h.git("switch", "-q", "feature");
+    writeFileSync(join(h.dir, "repo", "file"), "未 push");
+    h.git("commit", "-qam", "unpublished");
+    const ref = "refs/anyprojects/checkpoints/worker/second-turn";
+    h.git("update-ref", ref, "HEAD");
+    h.git("switch", "-q", "main");
+    const worker = { projectId: "a", threadId: "worker", turnId: "second-turn" };
+    await h.run({ type: "SendPrompt", ...worker, userMessageId: "second-msg", text: "追記" });
+    await h.run({ type: "DispatchTurn", ...worker, engineSessionId: null });
+    await h.run({ type: "CompleteTurn", ...worker, endCheckpointRef: ref });
+    expect(h.state().threads.worker?.latestCheckpointRef).toBe(ref);
+    await h.close();
+    const r = await h.observeMerge(7, pushed, mode);
+    expect(r.events.some((e) => e.eventType === "PullRequestMerged")).toBe(true);
+    expect(h.item("a").settledOutcome).toBeNull();
+    expect(open(h.dir).item("b").holdStatus).toBe("held");
+    h.merge();
+    await h.observe();
+    expect(h.item("b").holdStatus).toBe("released");
+  },
+);
+
+it.each([undefined, "f".repeat(40)])(
+  "PR の HEAD が欠落またはローカルにない場合は既定ブランチへの着地を待つ（%s）",
+  async (head) => {
+    const h = await prWork();
+    await h.observeMerge(7, head);
+    await h.close();
+    expect(h.item("a").settledOutcome).toBeNull();
+    expect(h.item("b").holdStatus).toBe("held");
+    h.merge();
+    await h.observe();
+    expect(h.item("b").holdStatus).toBe("released");
+  },
+);
+
+it("ポーリングでカーソルが変わらない場合も同じ監視の HEAD で照合する", async () => {
+  const h = await prWork();
+  await h.close();
+  const head = h.git("rev-parse", "feature");
+  const result = await h.observeMerge(7, head, "unchanged");
+  expect(
+    result.events.find((e) => e.eventType === "PullRequestMerged")?.payload.landing?.headOid,
+  ).toBe(head);
+  expect(h.item("b").holdStatus).toBe("released");
+});
+
+it("マージ済み HEAD と同一ツリーの証拠を再起動後の決済でも使う", async () => {
+  const h = await prWork();
+  const sameTree = h.git("commit-tree", "feature^{tree}", "-p", "main", "-m", "published");
+  await h.observeMerge(7, sameTree, "trigger");
+  const r = open(h.dir);
+  const replay = r.sink
+    .readUpcastedEvents(null)
+    .reduce(
+      (state, e) => applyEventToState(state, e as DomainEvent),
+      createEmptyOrchestratorState(),
+    );
+  expect(Object.values(replay.landedCheckpoints ?? {})).toEqual([sameTree]);
+  expect(r.state().landedCheckpoints).toEqual(replay.landedCheckpoints);
+  await r.send({ type: "CloseWorkRequest", projectId: "a", workRequestId: h.request.id });
+  expect(r.item("a").settledOutcome).toBe("succeeded");
+  expect(r.item("b").holdStatus).toBe("released");
 });
 
 it("v1 の受理・配送イベントは復元と全イベント再生で同じ既定値を得る", async () => {

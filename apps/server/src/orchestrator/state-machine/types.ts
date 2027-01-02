@@ -53,6 +53,11 @@ export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 export interface DecisionContext {
   readonly arenaCheckpointRef?: string;
   readonly landedCheckpoints?: readonly string[];
+  readonly mergedPr?: {
+    readonly prUrl: string;
+    readonly headOid: string;
+    readonly keys: ReadonlySet<string>;
+  };
   readonly checkpointPaths?: readonly string[];
   readonly checkpointDiffUnreadable?: boolean;
   readonly intakeBodies?: ReadonlyMap<string, string>;

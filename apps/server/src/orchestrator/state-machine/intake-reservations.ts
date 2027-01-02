@@ -196,26 +196,10 @@ function allChangesLanded(state: State, request: WorkRequest) {
     const wt = state.worktrees[id];
     const repoId = wt?.repoId ?? t.repoId;
     const ref = t.latestCheckpointRef;
-    const prs = (state.prs[id] ?? []).filter(
-      (p) => p.threadId === id && p.repoId === repoId && (!wt || p.branchName === wt.branchName),
-    );
-    if (
-      prs.length &&
-      prs.every(
-        (p) =>
-          p.mergedAt !== undefined && p.mergedAt >= p.createdAt && p.createdAt >= request.createdAt,
-      ) &&
-      !Object.values(state.turns).some(
-        (turn) =>
-          turn.threadId === id &&
-          turn.endCheckpointRef &&
-          turn.endCheckpointRef === ref &&
-          prs.every((p) => (p.mergedAt ?? 0) < (turn.endedAt ?? turn.startedAt)),
-      )
-    )
-      continue;
+    // mergedAt は観測時刻。PR の存在や時刻だけでは最新の変更が含まれると判断できない。
     if (repoId && ref && state.landedCheckpoints?.[landingKey(repoId, id, ref)]) continue;
-    if (prs.length) return false;
+    if (state.prs[id]?.some((p) => p.repoId === repoId && (!wt || p.branchName === wt.branchName)))
+      return false;
     if (t.readOnly || (!repoId && !t.requiresWorktree && !ref)) continue;
     if (repoId && state.repositories[repoId]?.kind === "folder") continue;
     const diff = ref && state.checkpointPathsByRef[ref];
@@ -321,6 +305,71 @@ export function settleIntakes(result: DecisionResult, ctx: Context): DecisionRes
     : result;
 }
 
+function* pendingLandingRequests(state: State, projectId: string) {
+  for (const key of getStateIndex(state).intakeKeysByProject.get(projectId) ?? []) {
+    const item = state.projectIntakeReceipts[key];
+    if (
+      !item ||
+      item.settledOutcome ||
+      item.releaseGate !== "landed" ||
+      !isPredecessor(state, item)
+    )
+      continue;
+    const request = linkedRequest(state, item);
+    if (request) yield request;
+  }
+}
+
+// 監視対象の PR と、未決済の先行作業に紐づいた Worker の組だけを Git で検査する。
+export function prLandingCandidates(state: State, projectId: string, prUrl: string) {
+  const candidates = new Map<string, { rootPath: string; ref: string }>();
+  for (const request of pendingLandingRequests(state, projectId)) {
+    for (const id of requestThreads(state, request)) {
+      const thread = state.threads[id];
+      const ref = thread?.latestCheckpointRef;
+      const wt = state.worktrees[id];
+      const repoId = wt?.repoId ?? thread?.repoId;
+      const repo = repoId && state.repositories[repoId];
+      if (
+        !ref ||
+        !repo ||
+        repo.projectId !== projectId ||
+        thread?.projectId !== projectId ||
+        ref === wt?.baseCommit ||
+        !state.prs[id]?.some(
+          (p) =>
+            p.repoId === repo.id &&
+            p.threadId === id &&
+            p.createdAt >= request.createdAt &&
+            p.mergedAt === undefined &&
+            (!wt || p.branchName === wt.branchName) &&
+            p.prUrl.replace(/\/$/, "").toLowerCase() === prUrl,
+        )
+      )
+        continue;
+      candidates.set(landingKey(repo.id, id, ref), { rootPath: repo.rootPath, ref });
+    }
+  }
+  return candidates;
+}
+
+// 非同期照合中にチェックポイントや監視対象が変わった場合、古い証拠を引き継がない。
+export function recordPrLanding(state: State, result: DecisionResult, ctx: Context) {
+  const proof = ctx.mergedPr;
+  if (!proof) return result;
+  const events = result.events.map((e): DomainEvent => {
+    if (e.eventType !== "PullRequestMerged") return e;
+    const { pr } = e.payload;
+    const ref = state.threads[pr.threadId]?.latestCheckpointRef;
+    if (!ref || pr.prUrl.replace(/\/$/, "").toLowerCase() !== proof.prUrl) return e;
+    const key = landingKey(pr.repoId, pr.threadId, ref);
+    if (!proof.keys.has(key) || !prLandingCandidates(state, e.projectId, proof.prUrl).has(key))
+      return e;
+    return { ...e, payload: { pr, landing: { key, headOid: proof.headOid } } };
+  });
+  return finalizeDecision(state, events, result.outboxEffects);
+}
+
 // Git の照合対象を、未決済の先行に対応する Worker と固定チェックポイントに限定する。
 export function landingCandidates(
   state: State,
@@ -337,17 +386,7 @@ export function landingCandidates(
     !isGitOid(cmd.currentBaseSha)
   )
     return candidates;
-  for (const key of getStateIndex(state).intakeKeysByProject.get(cmd.projectId) ?? []) {
-    const item = state.projectIntakeReceipts[key];
-    if (
-      !item ||
-      item.settledOutcome ||
-      item.releaseGate !== "landed" ||
-      !isPredecessor(state, item)
-    )
-      continue;
-    const request = linkedRequest(state, item);
-    if (!request) continue;
+  for (const request of pendingLandingRequests(state, cmd.projectId)) {
     for (const id of requestThreads(state, request)) {
       const t = state.threads[id];
       const ref = t?.latestCheckpointRef;

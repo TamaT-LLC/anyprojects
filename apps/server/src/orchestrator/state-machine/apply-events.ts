@@ -417,9 +417,14 @@ export function applyEventsToState(
         applyCoordinatorPromptIntakeUpserted(draft, event);
         break;
       case "PullRequestMerged":
-      case "PullRequestCreated":
+      case "PullRequestCreated": {
         applyPullRequest(draft, event);
+        if (event.eventType === "PullRequestMerged" && event.payload.landing) {
+          const { key, headOid } = event.payload.landing;
+          draft.landedCheckpoints = { ...draft.landedCheckpoints, [key]: headOid };
+        }
         break;
+      }
       case "TaskUpserted":
         applyTaskUpserted(draft, event);
         break;

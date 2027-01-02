@@ -508,7 +508,11 @@ export type PullRequestCreatedEvent = DomainEventBase<
 
 export type PullRequestMergedEvent = DomainEventBase<
   "PullRequestMerged",
-  { readonly pr: PullRequestInfo }
+  {
+    readonly pr: PullRequestInfo;
+    /** 監視した PR の HEAD と固定チェックポイントの対応を確認できた場合だけ記録する。 */
+    readonly landing?: { readonly key: string; readonly headOid: string };
+  }
 >;
 export type WorkRequestUpsertedEvent = DomainEventBase<
   "WorkRequestUpserted",
