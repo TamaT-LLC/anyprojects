@@ -11,13 +11,15 @@ export function prefersNewlineOnEnter(): boolean {
   );
 }
 
-export function shouldSubmitOnComposerEnter(
-  ev: Pick<
-    KeyboardEvent,
-    "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey" | "isComposing" | "keyCode" | "repeat"
-  >,
-  composing = false,
-): boolean {
+type ComposerKey = Pick<
+  KeyboardEvent,
+  "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey" | "isComposing" | "keyCode" | "repeat"
+>;
+
+function composerEnterAction(
+  ev: ComposerKey,
+  composing: boolean,
+): "native" | "suppress" | "submit" {
   if (
     ev.key !== "Enter" ||
     composing ||
@@ -25,9 +27,25 @@ export function shouldSubmitOnComposerEnter(
     ev.keyCode === 229 ||
     ev.shiftKey ||
     ev.altKey ||
-    ev.repeat
+    (!ev.metaKey && !ev.ctrlKey && prefersNewlineOnEnter())
   ) {
-    return false;
+    return "native";
   }
-  return ev.metaKey || ev.ctrlKey || !prefersNewlineOnEnter();
+  // 送信キーの長押しで、送信後の空の入力欄に改行が残るのを防ぐ。
+  return ev.repeat ? "suppress" : "submit";
+}
+
+export function shouldSubmitOnComposerEnter(ev: ComposerKey, composing = false): boolean {
+  return composerEnterAction(ev, composing) === "submit";
+}
+
+export function handleComposerEnterKeyDown(
+  ev: ComposerKey & Pick<KeyboardEvent, "preventDefault">,
+  composing: boolean,
+  onSubmit: () => void,
+): void {
+  const action = composerEnterAction(ev, composing);
+  if (action === "native") return;
+  ev.preventDefault();
+  if (action === "submit") onSubmit();
 }

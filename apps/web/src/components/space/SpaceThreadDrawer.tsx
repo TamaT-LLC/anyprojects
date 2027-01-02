@@ -13,7 +13,7 @@ import {
   Show,
   useContext,
 } from "solid-js";
-import { prefersNewlineOnEnter, shouldSubmitOnComposerEnter } from "../../composer-input.js";
+import { handleComposerEnterKeyDown, prefersNewlineOnEnter } from "../../composer-input.js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
 import { isLiveTurn } from "../../running-turn.js";
@@ -925,12 +925,7 @@ export function SpaceThreadDrawer(props: {
                   onBlur={() => {
                     composing = false;
                   }}
-                  onKeyDown={(e) => {
-                    if (shouldSubmitOnComposerEnter(e, composing)) {
-                      e.preventDefault();
-                      send();
-                    }
-                  }}
+                  onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
                 />
                 <Show when={blocked()}>
                   <Notice>

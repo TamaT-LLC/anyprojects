@@ -46,14 +46,19 @@ export function testComposerEnter(name: string, mount: (mobile: boolean) => Comp
       for (const modifiers of [
         { shiftKey: true },
         { altKey: true },
-        { repeat: true },
+        { shiftKey: true, repeat: true },
+        { altKey: true, repeat: true },
         { isComposing: true },
         { keyCode: 229 },
       ]) {
         expect(enter(modifiers)).toBe(0);
       }
+      expect(enter({ repeat: true })).toBe(mobile ? 0 : 1);
+      expect(enter({ metaKey: true, repeat: true })).toBe(1);
+      expect(enter({ ctrlKey: true, repeat: true })).toBe(1);
       fire("onCompositionStart");
       expect(enter()).toBe(0);
+      expect(enter({ ctrlKey: true, repeat: true })).toBe(0);
       expect(enter({ ctrlKey: true })).toBe(0);
       fire("onCompositionEnd");
       expect(sent()).toEqual([]);

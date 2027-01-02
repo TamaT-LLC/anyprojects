@@ -729,13 +729,18 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
   expect(await evaluate(draftValue)).toBe("/diagram-foo");
   expect(await evaluate(active)).toBe(true);
   const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
-  await chrome.call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r" });
-  await chrome.call("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
-  expect(await evaluate(draftValue)).toBe("/diagram-foo\n");
+  const holdEnter = async () => {
+    const down = { ...enter, type: "keyDown", text: "\r" };
+    await chrome.call("Input.dispatchKeyEvent", down);
+    await chrome.call("Input.dispatchKeyEvent", { ...down, autoRepeat: true });
+    await chrome.call("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+  };
+  await holdEnter();
+  expect(await evaluate(draftValue)).toBe("/diagram-foo\n\n");
   expect(await evaluate("window.sent")).toEqual([]);
   await chrome.call("Input.insertText", { text: "続き" });
   await click(".ap-send");
-  expect(await evaluate("window.sent")).toEqual(["/diagram-foo\n続き"]);
+  expect(await evaluate("window.sent")).toEqual(["/diagram-foo\n\n続き"]);
   await evaluate('window.sent=[];window.typeCompare("/diagram")');
   expect(await evaluate(draftValue)).toBe("/diagram");
   expect(await evaluate(active)).toBe(true);
@@ -916,6 +921,12 @@ async function assertLearning(chrome: ChromeCdpSession, snap: (name: string) => 
     await evaluate('document.querySelector("[data-learn-mode-toggle]").offsetWidth'),
   ).toBeGreaterThan(0);
   await snap("learn-desktop");
+  await evaluate('document.querySelector(".ap-composer textarea").focus()');
+  await chrome.call("Input.insertText", { text: "長押し" });
+  const sentBefore = await chrome.evaluate<string[]>("window.sent");
+  await holdEnter();
+  expect(await evaluate("window.sent")).toEqual([...sentBefore, "長押し"]);
+  expect(await evaluate(draftValue)).toBe("");
   await evaluate(`window.typeCompare("/learn")`);
   await chrome.waitFor(() => "!!document.querySelector('[data-command-trigger=\"/learn\"]')");
   await evaluate("window.enterCommand()");

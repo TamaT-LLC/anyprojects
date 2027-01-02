@@ -18,7 +18,7 @@ import {
   filterComposerCommandOptions,
   prioritizeRecentCommands,
 } from "../../command-options.js";
-import { shouldSubmitOnComposerEnter } from "../../composer-input.js";
+import { handleComposerEnterKeyDown, shouldSubmitOnComposerEnter } from "../../composer-input.js";
 import { t as tr } from "../../i18n/index.js";
 import { getLiveSlashValidationError, matchLeadingSlashCommand } from "../../slash-commands.js";
 import { Button } from "../ui/index.js";
@@ -441,10 +441,7 @@ export function createComposerCommands(
         return;
       }
     }
-    if (shouldSubmitOnComposerEnter(ev, composing)) {
-      ev.preventDefault();
-      actions.submitPrompt();
-    }
+    handleComposerEnterKeyDown(ev, composing, actions.submitPrompt);
   };
   const handleInput = (ev: InputEvent & { currentTarget: HTMLTextAreaElement }) => {
     const prevTrigger = triggerQuery()?.token ?? null;

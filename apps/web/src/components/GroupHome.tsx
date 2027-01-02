@@ -24,7 +24,7 @@ import {
 } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ulid } from "ulid";
-import { prefersNewlineOnEnter, shouldSubmitOnComposerEnter } from "../composer-input.js";
+import { handleComposerEnterKeyDown, prefersNewlineOnEnter } from "../composer-input.js";
 import { t as tr } from "../i18n/index.js";
 import {
   activeGroup,
@@ -396,12 +396,7 @@ function CoordinatorPanel(
             onCompositionEnd={() => {
               composing = false;
             }}
-            onKeyDown={(e) => {
-              if (shouldSubmitOnComposerEnter(e, composing)) {
-                e.preventDefault();
-                send();
-              }
-            }}
+            onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
           />
         </FieldLabel>
         <div class="flex items-center justify-end gap-2">
@@ -640,12 +635,7 @@ function GroupWorkspace(props: HomeProps) {
                 error: undefined,
               })
             }
-            onKeyDown={(e) => {
-              if (shouldSubmitOnComposerEnter(e, composing)) {
-                e.preventDefault();
-                send();
-              }
-            }}
+            onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
           />
         </FieldLabel>
         <div class="flex items-center justify-end gap-2">
