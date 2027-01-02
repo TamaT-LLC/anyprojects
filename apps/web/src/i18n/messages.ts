@@ -20,6 +20,11 @@ export const enOverrides = {
 export const ja = {
   Group: "グループ",
   "Group Coordinator": "グループの Coordinator",
+  "Needs attention and recent results": "要対応・最新完了",
+  "Consult with result": "結果をもとに相談",
+  "Outcome unknown": "結果不明",
+  "Project name hidden": "プロジェクト名は非公開",
+  "Shorten the draft to add this result.": "下書きを短くしてから結果を追加してください。",
   "Ask the Group Coordinator": "グループの Coordinator に相談",
   "Stop the Group Coordinator": "グループの Coordinator を停止",
   "The Group Coordinator stopped because the engine reached its usage limit.":

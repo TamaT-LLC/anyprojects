@@ -37,7 +37,9 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 3. 一文で新規起票する。既存の宛先を選ぶと配達待ちになる。モバイルでは各返信欄の直上の宛先、宛先を切り替えたときの下書き、IME 変換中と再同期中の Enter を確認する。失敗・中断のカードから履歴を開く。未読抜粋は閲覧権限がある場合だけ表示し、supervisor には有効なグループ名だけを表示する。
 4. **グループの共有資産** を開いて Shared Context を編集する。発見事項は明示的に読み込む。**プロジェクトを完了** で `[data-blocker]` の残件を確認し、購読ごとに停止に同意する。追加差分を確認し `[data-close-confirm]` で確定する。元に戻すときは反映後の版を照合し、プロジェクトはアーカイブしたままにする。
 5. `[data-group-talk]` で **グループの Coordinator に相談** を開く。初回の `[data-group-send]` で専用の会話が始まる。実行中だけ表示される `[data-group-stop]` で停止し、途中までの返信を残したまま次の発話を送れることを確認する。応答が始まる前に失敗した場合も、会話を開き直すと `[data-group-turn-failed]` に失敗の通知が表示される。会話を閉じると配信が止まり、子の購読は変わらない。完了提案は `[data-group-review-close]` で確認画面を開き、人間が確定する。supervisor には会話と提案を表示しない。
-6. Bombadil は日英の各 3 画面幅で Space から戻った後に Studio を開き、会話パネルで実行中のターンを停止し、停止ボタンが消えることと完了提案を確認する。`exercisesGroupHome` でカードへの到達、`groupDispatchIntegrity` で開閉ボタン、配送キーの一意性、回答待ちの優先、状態、履歴、返信先を検査する。
+6. 人間の発話 `[data-group-message]` 直下の配送カード `[data-inline-key]` は、再接続しても同じ位置で更新される。`[data-dispatch-history]` で履歴に移り、返信は宛先の Coordinator に直接届く。`[data-dispatch-close]` で完了条件を確認する。**要対応・最新完了** `[data-group-strip]` には、直近 40 件から外れた依頼も `[data-strip-key]` で表示する。失敗、取消、中断、結果不明は成功と区別する。
+7. 終端項目の **結果をもとに相談** `[data-group-consult]` は、確認済みのプロジェクト名（未確認なら伏せ字）、結果、マージ確認済みの PR 番号、検証済みの着地 SHA だけを `[data-group-draft]` に追記する。抜粋は含めない。送信するまでグループの Coordinator は起動しない。supervisor には会話・カード・索引・相談操作を配信しない。
+8. Bombadil は日英の各 3 画面幅で Space から Studio を開き、実行中のターンを停止して完了提案を確認する。`groupDispatchIntegrity` で開閉、配送キーの一意性、元発話直下の位置、回答待ちの優先、状態、履歴、返信先と下書きの内容を検査する。`exercisesGroupHome` は停止ボタンが消え、索引から範囲外の結果を下書きに追加できたときに成立する。
 
 ## HTML の確認
 

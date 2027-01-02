@@ -20,9 +20,10 @@ interface Harness {
   update: (frame: unknown) => void;
   details: (threads: number, version?: number, updatedAt?: number) => void;
   review: string[];
+  opened: string[][];
   setUnread: (turnId: string | undefined) => void;
   resync: () => void;
-  switchScope: (limited: boolean) => void;
+  switchScope: (limited: boolean, cards?: Record<string, unknown>) => void;
   setReady: (ready: boolean) => void;
   loseNextAck: () => void;
   dispose: () => void;
@@ -54,20 +55,20 @@ beforeAll(async () => {
   const update=frame=>socket.onmessage({data:JSON.stringify(frame)});
   const group={id:"g",name:"Studio",version:3,maxConcurrentWorkers:4};
   const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret",excerptTurnId:"report"};
-  const switchScope=limited=>update({t:"snapshot",epoch:"e",seq:1,state:{
+  const switchScope=(limited,cards)=>update({t:"snapshot",epoch:"e",seq:1,state:{
     authContext:limited?{mode:"remote",scope:"supervisor",deviceId:"x"}:{mode:"local",scope:"local"},
     projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta"}},
     threads:{},turns:{},timeline:{},items:{},permissions:{},repositories:{},repoGroups:{g:group},
     groupClosedCounts:{g:3},repoGroupRepositories:{r:{id:"r",rootPath:"secret",repoGroupId:"g"}},
-    projectIntakes:{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"late response",excerptTurnId:"late",createdAt:1}}
+    projectIntakes:cards??{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"late response",excerptTurnId:"late",createdAt:1}}
   }});
   switchScope(false);
   const state=store.state;
   let loseAck=false;
   const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
     request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent){settle(loseAck?"Disconnected":undefined);loseAck=false}}};
-  const review=[];
-  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,onReviewClose:id=>review.push(id),drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
+  const review=[],opened=[];
+  const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,onOpen:(...args)=>opened.push(args),onReviewClose:id=>review.push(id),drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
   panel==="trash"?createComponent(LibraryDialog,{
     initial:{kind:"list",status:"trashed"},connected:true,onClose:noop,projects:[],
     groups:{g:{...group,library:{status:"trashed",version:1,changedAt:1}}},
@@ -84,7 +85,7 @@ beforeAll(async () => {
       project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
       blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
   }
-  return {root,frames,review,loseNextAck:()=>{loseAck=true},setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+  return {root,frames,review,opened,loseNextAck:()=>{loseAck=true},setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -156,6 +157,163 @@ function openConversation(initial: unknown = null) {
   refresh(initial);
   return refresh;
 }
+
+it("40 件の会話では元発話直下のカードを再接続でも保ち、範囲外の要対応と最新完了を索引で開く", () => {
+  ui = mount("home");
+  const key = JSON.stringify(["d", "a"]);
+  const initial = ui.store.state.projectIntakes[key];
+  const result = { projectName: "請求", mergedPrNumbers: [12], landedShas: ["a".repeat(40)] };
+  const i = { ...initial, originMessageId: "msg-1", status: "running" };
+  const cards = {
+    i,
+    j: {
+      ...i,
+      id: "j",
+      dispatchId: "older",
+      originMessageId: "msg-0",
+      createdAt: 0,
+      status: "waiting_on_user",
+    },
+    k: {
+      ...i,
+      id: "k",
+      dispatchId: "old",
+      originMessageId: "old",
+      createdAt: 1,
+      terminalAt: 20,
+      status: "completed",
+      result,
+    },
+    l: { ...i, id: "l", dispatchId: "direct", originMessageId: null, status: "completed" },
+    m: { ...i, id: "m", dispatchId: "assistant", originMessageId: "msg-2" },
+  };
+  ui.switchScope(false, cards);
+  fire(by("data-group-talk"));
+  const refresh = () =>
+    ui.update({
+      t: "groupDetails",
+      requestId: ui.frames.findLast((f) => f.t === "requestGroupDetails")?.requestId,
+      details: {
+        coordinator: {
+          busy: false,
+          activeTurnId: null,
+          latestTurn: null,
+          messages: Array.from({ length: 40 }, (_, idx) => ({
+            id: `msg-${idx + 1}`,
+            role: idx % 2 ? "assistant" : "user",
+            status: "complete",
+            text: String(idx + 1),
+          })),
+        },
+      },
+    });
+  refresh();
+  const panel = by("data-group-conversation");
+  const inline = () => collectNodes(panel, (n) => typeof n.props["data-inline-key"] === "string");
+  const strip = () => collectNodes(by("data-group-strip"), (n) => hasProp(n, "data-strip-key"));
+  const entries = () => strip().map((n) => n.props["data-dispatch-status"]);
+  const within = (parent: TestNode, attr: string) => findOne(parent, (n) => hasProp(n, attr));
+  const card = by("data-inline-key", key);
+  expect(inline()).toHaveLength(1);
+  expect(by("data-group-message", "msg-1").children.at(-1)).toBe(card);
+  expect(entries()).toEqual(["waiting_on_user", "completed"]);
+  const reply = findOne(card, (n) => n.tag === "textarea");
+  fire(reply, "onInput", "直通");
+  const updated = { ...cards, i: { ...i, status: "cancelled", terminalAt: 10, result } };
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { i: updated.i },
+  });
+  expect(card.props["data-dispatch-status"]).toBe("cancelled");
+  expect(entries()).toEqual(["waiting_on_user", "completed", "cancelled"]);
+  ui.setReady(false);
+  expect(within(card, "data-group-consult").props.disabled).toBe(true);
+  ui.switchScope(false, updated);
+  ui.setReady(true);
+  refresh();
+  expect(inline()).toHaveLength(1);
+  expect(inline()[0]).toBe(card);
+  expect(findOne(card, (n) => n.tag === "textarea")).toBe(reply);
+  expect(reply.props.value).toBe("直通");
+  expect(strip()).toHaveLength(3);
+  fire(within(by("data-strip-key", JSON.stringify(["older", "a"])), "data-dispatch-history"));
+  expect(ui.opened).toEqual([["a", "t"]]);
+  fire(within(card, "data-dispatch-close"));
+  expect(ui.review).toEqual(["a"]);
+  fire(within(by("data-strip-key", JSON.stringify(["old", "a"])), "data-group-consult"));
+  expect(JSON.parse(String(by("data-group-draft").props.value))).toEqual({
+    project: "請求",
+    outcome: "completed",
+    mergedPRs: [12],
+    landedShas: result.landedShas,
+  });
+  expect(commands()).toHaveLength(0);
+  fire(reply, "onKeyDown");
+  expect(commands()).toMatchObject([
+    { type: "EnqueueProjectIntake", targets: [{ projectId: "a", text: "直通" }] },
+  ]);
+  ui.switchScope(true, updated);
+  ui.update({ t: "threadSummaries", summaries: [], groupPatch: true, projectIntakes: updated });
+  expect(ui.store.state.projectIntakes).toEqual({});
+  for (const attr of [
+    "data-group-conversation",
+    "data-inline-key",
+    "data-group-strip",
+    "data-group-consult",
+    "data-group-draft",
+  ])
+    expect(collectNodes(ui.root, (n) => hasProp(n, attr))).toHaveLength(0);
+});
+
+it("相談は既存の下書きに安全な項目だけを追加し、人間が追記・送信するまで何も送らない", () => {
+  ui = mount("home");
+  const key = JSON.stringify(["d", "a"]);
+  const sha = "b".repeat(40);
+  const i = {
+    ...ui.store.state.projectIntakes[key],
+    originMessageId: "question",
+    status: "failed",
+    result: {
+      projectName: null,
+      mergedPrNumbers: [32, -1, "#999 secret"],
+      landedShas: [sha, "bad sha"],
+      summary: "untrusted secret",
+    },
+  };
+  ui.switchScope(false, { i });
+  openConversation();
+  const input = by("data-group-draft");
+  const card = by("data-inline-key", key);
+  expect(getText(card)).toContain("secret");
+  fire(input, "onInput", "既存");
+  const insert = findOne(card, (n) => hasProp(n, "data-group-consult"));
+  fire(insert);
+  const expected = `既存\n${JSON.stringify({ project: "Project name hidden", outcome: "failed", mergedPRs: [32], landedShas: [sha] })}`;
+  expect(input.props.value).toBe(expected);
+  expect(input.props.value).not.toMatch(/secret|Alpha|untrusted/);
+  expect(commands()).toEqual([]);
+  fire(input, "onInput", `${expected}\n次は？`);
+  fire(by("data-group-send"));
+  expect(commands()).toMatchObject([
+    {
+      type: "SendGroupPrompt",
+      projectId: "@global",
+      repoGroupId: "g",
+      text: `${expected}\n次は？`,
+    },
+  ]);
+  expect(input.props.value).toBe("");
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { i: { ...i, status: "running" } },
+  });
+  expect(collectNodes(card, (n) => hasProp(n, "data-group-consult"))).toHaveLength(0);
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-group-strip"))).toHaveLength(0);
+});
 
 it("会話の ACK 消失後は未編集の再送だけが同じコマンド ID を使う", () => {
   ui = mount("home");

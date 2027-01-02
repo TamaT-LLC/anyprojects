@@ -426,6 +426,12 @@ export function normalizeClientCommand(
         hold: payload.hold,
       };
     case "CloseWorkRequest":
+      return {
+        type: payload.type,
+        projectId: payload.projectId,
+        workRequestId: payload.workRequestId,
+        ...(payload.outcome !== undefined ? { outcome: payload.outcome } : {}),
+      };
     case "ReopenWorkRequest":
       return {
         type: payload.type,

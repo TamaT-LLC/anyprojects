@@ -8,9 +8,11 @@ import {
   type WorkRequestUpdate,
 } from "@anyprojects/contracts";
 import { describe, expect, it } from "vitest";
+import { buildQueuedVerificationRun } from "../src/orchestrator/evidence.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
 import { deriveWorkRequestView, workRequestViews } from "../src/orchestrator/work-request-view.js";
 import { composeTurnPrompt } from "../src/prompt/composer.js";
+import { indexLandings, intakeResult } from "../src/ws/gateway/intake-results.js";
 
 const projectId = "p";
 const coord = { projectId, threadId: "c" };
@@ -529,6 +531,74 @@ describe("依頼の所属と状態", () => {
     expect(h.state().threads["old"]?.status).toBe("running");
   });
 
+  it("相談の参照は担当 Worker の観測済みマージと検証した着地だけに絞る", () => {
+    const h = setup();
+    h.prompt("start");
+    h.spawn("start", "worker");
+    h.spawn("start", "another", { newWorkRequestTitle: "別件" });
+    const request = h.get("依頼 start");
+    const project = h.state().projects.p;
+    if (!project) throw Error("プロジェクトなし");
+    const sha = "a".repeat(40);
+    const pr = {
+      threadId: "worker",
+      repoId: "r",
+      prUrl: "https://github.com/acme/repo/pull/42",
+      branchName: "private",
+      title: "外部由来",
+      createdAt: 1,
+    };
+    const verified = {
+      ...buildQueuedVerificationRun({
+        id: "v",
+        projectId,
+        repoId: "r",
+        threadId: "worker",
+        turnId: null,
+        checkpointRef: "ref",
+        specHash: "spec",
+        requestedScope: "full_adoptable",
+        startedAt: 2,
+      }),
+      status: "passed" as const,
+      adoptable: true,
+      verifiedCommitSha: sha,
+      baseSha: "b".repeat(40),
+    };
+    const base = {
+      ...h.state(),
+      verificationRuns: { v: verified },
+      prs: { worker: [pr], another: [{ ...pr, threadId: "another", mergedAt: 5 }] },
+    };
+    const result = (state: ReturnType<typeof h.state>) =>
+      intakeResult(state, project, [request], () => indexLandings(state));
+    expect(result(base)).toEqual({ projectName: null, mergedPrNumbers: [], landedShas: [] });
+    const observed = {
+      ...base,
+      repoBaseShaByRepoId: { r: sha },
+      prs: {
+        worker: [
+          { ...pr, mergedAt: 5 },
+          { ...pr, mergedAt: 6, prUrl: "https://github.com/acme/repo/pull/42/" },
+          { ...pr, mergedAt: 7, prUrl: "https://example.org/acme/repo/pull/99" },
+          { ...pr, mergedAt: 8, prUrl: "https://github.com/acme/repo/pull/3" },
+          { ...pr, prUrl: "https://github.com/acme/repo/pull/12" },
+        ],
+      },
+    };
+    expect(result(observed)).toEqual({
+      projectName: null,
+      mergedPrNumbers: [3, 42],
+      landedShas: [sha],
+    });
+    expect(
+      result({ ...observed, verificationRuns: { v: { ...verified, status: "failed" } } })
+        .landedShas,
+    ).toEqual([]);
+    expect(result({ ...observed, repoBaseShaByRepoId: { r: "c".repeat(40) } }).landedShas).toEqual(
+      [],
+    );
+  });
   it("計画だけで紐付いた統合検証も採用判断まで追跡する", () => {
     const h = setup();
     h.prompt("start");

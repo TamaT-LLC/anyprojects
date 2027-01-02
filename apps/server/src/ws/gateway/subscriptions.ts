@@ -1,9 +1,10 @@
-import type {
-  GroupDetails,
-  GroupProjection,
-  Project,
-  ProjectIntakeCard,
-  ProjectionOp,
+import {
+  type GroupDetails,
+  type GroupProjection,
+  isIntakeTerminalStatus,
+  type Project,
+  type ProjectIntakeCard,
+  type ProjectionOp,
 } from "@anyprojects/contracts";
 import { projectBlockers } from "../../orchestrator/state-machine/decide-repo-groups.js";
 import { countGroupWorkers } from "../../orchestrator/state-machine/state-helpers.js";
@@ -28,6 +29,7 @@ import type {
 } from "./client-state.js";
 import { getClientBufferedAmount, sendSerializedFrame } from "./delivery.js";
 import type { GatewayState } from "./gateway-state.js";
+import { indexLandings, intakeResult } from "./intake-results.js";
 import { WebSocket } from "./platform.js";
 import {
   CHAT_SCOPE,
@@ -852,15 +854,28 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
       if (!previous || previous.createdAt <= item.createdAt)
         latest.set(item.projectId, item.userMessageId);
     }
+    let landings: ReturnType<typeof indexLandings> | undefined;
+    const getLandings = () => (landings ??= indexLandings(state));
     for (const {
       id,
+      originKind,
+      originMessageId,
       dispatchId,
       projectId,
       coordinatorThreadId,
       createdAt,
       deliveredTurnId,
     } of receipts) {
-      if (isHidden(state.projects[projectId])) continue;
+      const project = state.projects[projectId];
+      if (!project || isHidden(project)) continue;
+      const receipt = state.groupDispatchReceipts[dispatchId];
+      const inConversation =
+        originKind === "group_coordinator" &&
+        originMessageId &&
+        receipt?.originKind === originKind &&
+        receipt.originMessageId === originMessageId &&
+        project.repoGroupId === receipt.repoGroupId &&
+        receipt.deliveries.some((d) => d.projectId === projectId && d.intakeId === id);
       const turn = deliveredTurnId ? state.turns[deliveredTurnId] : null;
       const linked = turn
         ? [...(requests.get(turn.id) ?? [])].filter((r) => r.projectId === projectId)
@@ -873,6 +888,15 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
             turn?.status !== "completed" ||
             (!linked.length &&
               state.promptIntakes[latest.get(projectId) ?? ""]?.turnId === deliveredTurnId)));
+      // 複数の作業を配達した場合は全件の終端を待ち、失敗・取消・旧版の結果欠落を優先する。
+      const outcome = linked.some((r) => r.closure?.outcome === "failed")
+        ? "failed"
+        : linked.some((r) => r.closure?.outcome === "cancelled")
+          ? "cancelled"
+          : (inConversation && !linked.length) ||
+              linked.some((r) => r.closure?.outcome !== "completed")
+            ? "outcome_unknown"
+            : "completed";
       const status = !deliveredTurnId
         ? "pending"
         : !turn
@@ -882,7 +906,7 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
             : waiting
               ? "waiting_on_user"
               : turn.status === "completed" && !open.length
-                ? "completed"
+                ? outcome
                 : "running";
       const reply = linked.find((r) => r.latestReportTurnId)?.latestReportTurnId ?? deliveredTurnId;
       let excerpt: string | undefined;
@@ -903,6 +927,16 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
         createdAt,
         deliveredTurnId,
         status,
+        originMessageId: inConversation ? originMessageId : null,
+        ...(inConversation && isIntakeTerminalStatus(status)
+          ? {
+              terminalAt: linked.reduce(
+                (time, r) => Math.max(time, r.closure?.closedAt ?? 0),
+                turn?.endedAt ?? createdAt,
+              ),
+              result: intakeResult(state, project, linked, getLandings),
+            }
+          : {}),
         ...(excerpt && reply ? { excerpt, excerptTurnId: reply } : {}),
       };
     }
@@ -948,6 +982,12 @@ export function changedIntakeCards(
         if (e.payload.target.kind !== "project") continue;
         break;
       case "ProjectIntakeEnqueued":
+      case "ProjectGroupAssigned":
+      case "ProjectClosed":
+      case "PullRequestMerged":
+      case "RepositoryBaseAdvanced":
+      case "IntegrationTrainUpdated":
+      case "VerificationRecorded":
       case "WorkRequestUpserted":
       case "CoordinatorPromptIntakeUpserted":
       case "DecisionUpserted":
@@ -967,6 +1007,9 @@ export function changedIntakeCards(
       return (
         !prior ||
         prior.status !== card.status ||
+        prior.originMessageId !== card.originMessageId ||
+        prior.terminalAt !== card.terminalAt ||
+        JSON.stringify(prior.result) !== JSON.stringify(card.result) ||
         prior.deliveredTurnId !== card.deliveredTurnId ||
         prior.excerptTurnId !== card.excerptTurnId ||
         prior.excerpt !== card.excerpt

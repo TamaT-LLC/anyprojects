@@ -32,6 +32,7 @@ import type {
   TurnExecutionRoute,
   TurnTriggerKind,
   WorkerFinishStatus,
+  WorkRequestOutcome,
 } from "./domain.js";
 import type {
   ElicitationAction,
@@ -329,6 +330,7 @@ export interface WorkRequestUpdate {
   readonly title?: string;
   readonly next?: string | null;
   readonly awaitReply?: boolean | string | null;
+  readonly outcome?: WorkRequestOutcome;
   readonly summary?: string;
 }
 
@@ -350,6 +352,7 @@ export interface SetExecutionPlanHoldCommand {
 
 export interface CloseWorkRequestCommand {
   readonly type: "CloseWorkRequest";
+  readonly outcome?: WorkRequestOutcome;
   readonly projectId: string;
   readonly workRequestId: string;
 }

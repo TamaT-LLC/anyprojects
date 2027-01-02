@@ -2,6 +2,7 @@ import {
   ALL_ROUTING_SLOTS,
   ALL_WORKER_WORK_CLASSES,
   type ThreadRole,
+  WORK_REQUEST_OUTCOMES,
   type WorkerIntentRole,
 } from "@anyprojects/contracts";
 
@@ -1046,6 +1047,12 @@ export const COORDINATOR_TOOLS: readonly McpToolDefinition[] = [
                   "True or a short note to request a human reply, false or null to clear.",
               },
               summary: { type: "string", description: "Summary required on close." },
+              outcome: {
+                type: "string",
+                enum: WORK_REQUEST_OUTCOMES,
+                description:
+                  "Close only. Defaults to completed. Report cancellation or failure explicitly.",
+              },
             },
           },
         },

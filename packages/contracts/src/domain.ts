@@ -788,6 +788,13 @@ export type WorkRequestWait =
       readonly requestedInTurnId?: string;
     };
 
+export const WORK_REQUEST_OUTCOMES = ["completed", "cancelled", "failed"] as const;
+export type WorkRequestOutcome = (typeof WORK_REQUEST_OUTCOMES)[number];
+
+export function isWorkRequestOutcome(value: unknown): value is WorkRequestOutcome {
+  return WORK_REQUEST_OUTCOMES.some((outcome) => value === outcome);
+}
+
 export interface WorkRequest {
   readonly id: string;
   readonly projectId: string;
@@ -805,6 +812,8 @@ export interface WorkRequest {
   readonly closure: {
     readonly closedAt: number;
     readonly closedBy: "coordinator" | "user";
+    /** 旧版のクローズは結果不明のまま復元する。 */
+    readonly outcome?: WorkRequestOutcome | null;
     readonly summary?: string | null;
     readonly closedAfterUserMessageId?: string | null;
   } | null;
@@ -1196,18 +1205,30 @@ export interface RepoGroupDispatchReceipt {
     readonly intakeId: string;
   }[];
 }
+export type IntakeTerminalStatus = WorkRequestOutcome | "interrupted" | "outcome_unknown";
+
+export function isIntakeTerminalStatus(value: unknown): value is IntakeTerminalStatus {
+  return isWorkRequestOutcome(value) || value === "interrupted" || value === "outcome_unknown";
+}
+
+export function isSafeGroupTitle(value: unknown): value is string {
+  return typeof value === "string" && /^[\p{L}\p{N}\p{M} _()（）-]{1,64}$/u.test(value);
+}
+
 export interface ProjectIntakeCard
   extends Pick<
     ProjectIntake,
     "id" | "dispatchId" | "projectId" | "coordinatorThreadId" | "createdAt" | "deliveredTurnId"
   > {
-  readonly status:
-    | "pending"
-    | "running"
-    | "waiting_on_user"
-    | "completed"
-    | "failed"
-    | "interrupted";
+  readonly status: "pending" | "running" | "waiting_on_user" | IntakeTerminalStatus;
+  readonly originMessageId?: string | null;
+  readonly terminalAt?: number;
+  /** 相談用の許可リスト。人間向けの抜粋や表示名とは別に扱う。 */
+  readonly result?: {
+    readonly projectName: string | null;
+    readonly mergedPrNumbers: readonly number[];
+    readonly landedShas: readonly string[];
+  };
   readonly excerpt?: string;
   readonly excerptTurnId?: string;
 }

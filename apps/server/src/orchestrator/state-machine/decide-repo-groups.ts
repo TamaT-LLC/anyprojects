@@ -11,6 +11,7 @@ import {
   isHidden,
   isPermissionMode,
   isReservedScope,
+  isSafeGroupTitle,
   LIBRARY_NAME_MAX_LENGTH,
   MAX_GLOBAL_INTAKE_TARGETS,
   MAX_INITIAL_REPOSITORIES,
@@ -1047,11 +1048,9 @@ function groupPrompt(
   return finalizeDecision(state, [...events, ...result.events], result.outboxEffects);
 }
 
-function safeTitle(state: State, p: Project) {
+export function safeTitle(state: State, p: Project) {
   const title = state.groupLedger?.[p.id]?.confirmedTitle;
-  return title && title === p.name && /^[\p{L}\p{N}\p{M} _()（）-]{1,64}$/u.test(title)
-    ? title
-    : "untrusted";
+  return title === p.name && isSafeGroupTitle(title) ? title : "untrusted";
 }
 
 // 旧データなどで ID にパスや自由文が混ざっても、台帳には識別子だけを出す。

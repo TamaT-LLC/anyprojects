@@ -1,12 +1,25 @@
 import {
+  GITHUB_PR_NUMBER_MAX,
   GLOBAL_SCOPE,
   type GroupDetails,
+  isGitOid,
   isHidden,
+  isIntakeTerminalStatus,
+  isSafeGroupTitle,
   MAX_PROJECT_INTAKE_TEXT_LENGTH,
+  type ProjectIntakeCard,
   type RepoGroupContextDoc,
   type SharedContextSection,
 } from "@anyprojects/contracts";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+  type Component,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ulid } from "ulid";
 import { t as tr } from "../i18n/index.js";
@@ -84,7 +97,34 @@ export function GroupHome(props: HomeProps) {
   );
 }
 
-function CoordinatorPanel(props: HomeProps) {
+interface DispatchCardProps {
+  cardKey: string;
+  position: "home" | "inline" | "strip";
+  consult?: {
+    disabled: () => boolean;
+    insert: (card: ProjectIntakeCard) => void;
+  };
+}
+
+// 人間向けの表示名や抜粋を下書きに流用しない。許可した値だけで組み立て直す。
+function resultDraft(card: ProjectIntakeCard) {
+  const { status, result } = card;
+  if (!isIntakeTerminalStatus(status) || !result) return;
+  const numbers = result.mergedPrNumbers.filter(
+    (n) => Number.isInteger(n) && n > 0 && n <= GITHUB_PR_NUMBER_MAX,
+  );
+  const shas = result.landedShas.filter(isGitOid);
+  return JSON.stringify({
+    project: isSafeGroupTitle(result.projectName) ? result.projectName : tr("Project name hidden"),
+    outcome: status,
+    ...(numbers.length ? { mergedPRs: numbers } : {}),
+    ...(shas.length ? { landedShas: shas } : {}),
+  });
+}
+
+function CoordinatorPanel(
+  props: HomeProps & { cardKeys: readonly string[]; DispatchCard: Component<DispatchCardProps> },
+) {
   const {
     actions,
     drafts: { drafts, setDrafts },
@@ -96,6 +136,32 @@ function CoordinatorPanel(props: HomeProps) {
     activeTurnId: null,
     latestTurn: null,
     messages: [],
+  });
+  const DispatchCard = props.DispatchCard;
+  const index = createMemo(() => {
+    const inline = new Map<string, string[]>();
+    const strip: string[] = [];
+    const cards = actions.state.projectIntakes;
+    for (const key of props.cardKeys) {
+      const card = cards[key];
+      if (!card?.originMessageId) continue;
+      const list = inline.get(card.originMessageId) ?? [];
+      list.push(key);
+      inline.set(card.originMessageId, list);
+      if (card.status === "waiting_on_user" || isIntakeTerminalStatus(card.status)) strip.push(key);
+    }
+    // 状態が変わっても元発話内の順番は動かさない。索引だけを要対応・終端時刻順に並べる。
+    for (const list of inline.values()) list.sort();
+    strip.sort((a, b) => {
+      const left = cards[a],
+        right = cards[b];
+      if (!left || !right) return 0;
+      return (
+        Number(right.status === "waiting_on_user") - Number(left.status === "waiting_on_user") ||
+        (right.terminalAt ?? right.createdAt) - (left.terminalAt ?? left.createdAt)
+      );
+    });
+    return { inline, strip };
   });
   const stop = createGroupSubmission(actions);
   const cancel = () => {
@@ -132,6 +198,24 @@ function CoordinatorPanel(props: HomeProps) {
     );
   });
   let composing = false;
+  let input: HTMLTextAreaElement | undefined;
+  const edit = (text: string) =>
+    setDrafts(key, { text, pending: false, dispatchId: ulid(), error: undefined });
+  const consult = {
+    disabled: () => !actions.ready() || !actions.allowed() || !synced() || !!draft()?.pending,
+    insert(card: ProjectIntakeCard) {
+      if (consult.disabled() || composing) return;
+      const ref = resultDraft(card);
+      if (!ref) return;
+      const before = draft()?.text ?? "";
+      const text = before ? `${before}\n${ref}` : ref;
+      if (text.length > MAX_PROJECT_INTAKE_TEXT_LENGTH) {
+        setDrafts(key, { error: tr("Shorten the draft to add this result.") });
+      } else edit(text);
+      input?.focus?.();
+      input?.scrollIntoView?.({ block: "center" });
+    },
+  };
   const disabled = () => !actions.ready() || !synced() || conversation.busy || !!draft()?.pending;
   const send = () => {
     const item = draft();
@@ -153,13 +237,31 @@ function CoordinatorPanel(props: HomeProps) {
     );
   };
   return (
-    <Card tone="inset">
+    <Card tone="inset" disableBodyContainment>
       <div
         class="grid min-w-0 gap-3"
         data-group-conversation=""
         data-group-running={String(conversation.busy)}
       >
-        <div role="log" aria-label={tr("Group Coordinator")} class="grid gap-3">
+        <Show when={index().strip.length > 0}>
+          <nav
+            class="sticky top-0 z-10 min-w-0"
+            data-group-strip=""
+            aria-label={tr("Needs attention and recent results")}
+          >
+            <Card padding="sm">
+              <strong>{tr("Needs attention and recent results")}</strong>
+              <div class="ap-scroll grid max-h-40 gap-2 overflow-auto pt-2">
+                <For each={index().strip}>
+                  {(cardKey) => (
+                    <DispatchCard cardKey={cardKey} position="strip" consult={consult} />
+                  )}
+                </For>
+              </div>
+            </Card>
+          </nav>
+        </Show>
+        <div role="log" aria-label={tr("Group Coordinator")} class="grid min-w-0 gap-3">
           <For
             each={conversation.messages}
             fallback={
@@ -171,11 +273,18 @@ function CoordinatorPanel(props: HomeProps) {
             }
           >
             {(message) => (
-              <div class="grid min-w-0 gap-1">
+              <div class="grid min-w-0 gap-1" data-group-message={message.id}>
                 <strong>{message.role === "user" ? tr("You") : tr("Group Coordinator")}</strong>
                 <p class="whitespace-pre-wrap wrap-anywhere">{message.text}</p>
                 <Show when={message.status === "interrupted"}>
                   <Badge>{tr("Interrupted")}</Badge>
+                </Show>
+                <Show when={message.role === "user"}>
+                  <For each={index().inline.get(message.id)}>
+                    {(cardKey) => (
+                      <DispatchCard cardKey={cardKey} position="inline" consult={consult} />
+                    )}
+                  </For>
                 </Show>
               </div>
             )}
@@ -191,18 +300,13 @@ function CoordinatorPanel(props: HomeProps) {
         <FieldLabel class="grid min-w-0 gap-1">
           {tr("Ask the Group Coordinator")}
           <Textarea
+            ref={input}
+            data-group-draft=""
             rows={3}
             maxLength={MAX_PROJECT_INTAKE_TEXT_LENGTH}
             value={draft()?.text ?? ""}
             disabled={draft()?.pending}
-            onInput={(e) =>
-              setDrafts(key, {
-                text: e.currentTarget.value,
-                pending: false,
-                dispatchId: ulid(),
-                error: undefined,
-              })
-            }
+            onInput={(e) => edit(e.currentTarget.value)}
             onCompositionStart={() => {
               composing = true;
             }}
@@ -283,6 +387,8 @@ function GroupWorkspace(props: HomeProps) {
     waiting_on_user: "Waiting for your response",
     completed: "Completed",
     failed: "Failed",
+    cancelled: "Cancelled",
+    outcome_unknown: "Outcome unknown",
     interrupted: "Interrupted",
   } as const;
   let composer: HTMLTextAreaElement | undefined;
@@ -398,6 +504,98 @@ function GroupWorkspace(props: HomeProps) {
       </div>
     );
   }
+  function DispatchCard(p: DispatchCardProps) {
+    const compact = p.position === "strip";
+    return (
+      <Show when={state.projectIntakes[p.cardKey]}>
+        {(card) => {
+          const project = () => state.projects[card().projectId];
+          const status = () => card().status;
+          const heading = (
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <strong class="min-w-16 flex-1 truncate" title={project()?.name}>
+                {project()?.name}
+              </strong>
+              <Badge
+                tone={
+                  status() === "completed"
+                    ? "success"
+                    : status() === "failed" || status() === "interrupted"
+                      ? "danger"
+                      : status() === "waiting_on_user"
+                        ? "privileged"
+                        : "accent"
+                }
+              >
+                {tr(labels[status()])}
+              </Badge>
+              <Button
+                size="sm"
+                data-dispatch-history=""
+                onClick={() => props.onOpen(card().projectId, card().coordinatorThreadId)}
+              >
+                {tr("Open history")}
+              </Button>
+              <Show when={p.consult && isIntakeTerminalStatus(status()) && card().result}>
+                <Button
+                  size="sm"
+                  disabled={p.consult?.disabled()}
+                  data-group-consult=""
+                  onClick={() => p.consult?.insert(card())}
+                >
+                  {tr("Consult with result")}
+                </Button>
+              </Show>
+              <Show when={p.position === "inline" && project() && !isHidden(project())}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-dispatch-close=""
+                  disabled={!props.actions.ready()}
+                  onClick={() => props.onReviewClose(card().projectId)}
+                >
+                  {tr("Review before closing")}
+                </Button>
+              </Show>
+            </div>
+          );
+          if (compact)
+            return (
+              <div data-strip-key={p.cardKey} data-dispatch-status={status()}>
+                {heading}
+              </div>
+            );
+          return (
+            <Card
+              data-dispatch-key={p.position === "home" ? p.cardKey : undefined}
+              data-inline-key={p.position === "inline" ? p.cardKey : undefined}
+              data-dispatch-status={status()}
+            >
+              <div class="grid min-w-0 gap-3">
+                {heading}
+                <Show
+                  when={
+                    card().excerptTurnId &&
+                    props.unreadTurnId(card().coordinatorThreadId) === card().excerptTurnId &&
+                    card().excerpt
+                  }
+                >
+                  {(text) => (
+                    <p class="wrap-anywhere" data-dispatch-excerpt="">
+                      {text()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={project() && !isHidden(project())}>
+                  <DispatchInput projectId={card().projectId} cardKey={p.cardKey} />
+                </Show>
+              </div>
+            </Card>
+          );
+        }}
+      </Show>
+    );
+  }
   return (
     <>
       <Card>
@@ -423,7 +621,11 @@ function GroupWorkspace(props: HomeProps) {
           {tr("Ask the Group Coordinator")}
         </Button>
         <Show when={talk()}>
-          <CoordinatorPanel {...props} />
+          <CoordinatorPanel
+            {...props}
+            cardKeys={cards().map(([key]) => key)}
+            DispatchCard={DispatchCard}
+          />
         </Show>
         <For each={details()?.closeProposals}>
           {(id) => (
@@ -503,62 +705,7 @@ function GroupWorkspace(props: HomeProps) {
         each={cards().map(([key]) => key)}
         fallback={<Notice>{tr("No dispatches yet.")}</Notice>}
       >
-        {(key) => {
-          const card = () => state.projectIntakes[key];
-          return (
-            <Show when={card()}>
-              {(c) => {
-                const project = () => state.projects[c().projectId];
-                const status = () => c().status;
-                return (
-                  <Card data-dispatch-key={key} data-dispatch-status={status()}>
-                    <div class="grid min-w-0 gap-3">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <strong class="min-w-0 flex-1 truncate">{project()?.name}</strong>
-                        <Badge
-                          tone={
-                            status() === "completed"
-                              ? "success"
-                              : status() === "failed" || status() === "interrupted"
-                                ? "danger"
-                                : status() === "waiting_on_user"
-                                  ? "privileged"
-                                  : "accent"
-                          }
-                        >
-                          {tr(labels[status()])}
-                        </Badge>
-                        <Button
-                          size="sm"
-                          data-dispatch-history=""
-                          onClick={() => props.onOpen(c().projectId, c().coordinatorThreadId)}
-                        >
-                          {tr("Open history")}
-                        </Button>
-                      </div>
-                      <Show
-                        when={
-                          c().excerptTurnId &&
-                          props.unreadTurnId(c().coordinatorThreadId) === c().excerptTurnId &&
-                          c().excerpt
-                        }
-                      >
-                        {(text) => (
-                          <p class="wrap-anywhere" data-dispatch-excerpt="">
-                            {text()}
-                          </p>
-                        )}
-                      </Show>
-                      <Show when={project() && !isHidden(project())}>
-                        <DispatchInput projectId={c().projectId} cardKey={key} />
-                      </Show>
-                    </div>
-                  </Card>
-                );
-              }}
-            </Show>
-          );
-        }}
+        {(cardKey) => <DispatchCard cardKey={cardKey} position="home" />}
       </For>
     </>
   );

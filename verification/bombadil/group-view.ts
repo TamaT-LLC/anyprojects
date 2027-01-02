@@ -34,6 +34,40 @@ export function inspectGroup(doc: Document) {
     });
   const toggle = home?.querySelector("[data-group-talk]");
   const panel = home?.querySelector("[data-group-conversation]");
+  const inline = Array.from(doc.querySelectorAll<HTMLElement>("[data-inline-key]"));
+  const strip = Array.from(doc.querySelectorAll<HTMLElement>("[data-strip-key]"));
+  const draft = panel?.querySelector<HTMLTextAreaElement>("[data-group-draft]");
+  const current = panel?.querySelector('[data-group-message="studio-user"]');
+  const expectedDraft = JSON.stringify({
+    project: "Release planning",
+    outcome: "completed",
+    mergedPRs: [42],
+    landedShas: ["a".repeat(40)],
+  });
+  const inserted = draft?.value === expectedDraft;
+  const validProjection =
+    (!limited || (!inline.length && !strip.length && !doc.querySelector("[data-group-consult]"))) &&
+    (!current ||
+      locked ||
+      visited.has(doc) ||
+      (inline.length === 1 &&
+        current.lastElementChild === inline[0] &&
+        inline[0]?.dataset.inlineKey === JSON.stringify(["dispatch1", "proj-studio"]) &&
+        inline[0].dataset.dispatchStatus === "failed" &&
+        !!inline[0].querySelector("[data-group-consult]") &&
+        !!inline[0].querySelector("[data-dispatch-close]") &&
+        !!inline[0].querySelector('[data-dispatch-target="proj-studio"]') &&
+        !!inline[0].querySelector("[data-dispatch-history]") &&
+        strip.map((c) => c.dataset.dispatchStatus).join(",") ===
+          "waiting_on_user,completed,cancelled,interrupted,failed" &&
+        new Set(strip.map((c) => c.dataset.stripKey)).size === strip.length &&
+        strip.every(
+          (c) =>
+            !!c.querySelector("[data-dispatch-history]") &&
+            !!c.querySelector("[data-group-consult]") ===
+              (c.dataset.dispatchStatus !== "waiting_on_user"),
+        ) &&
+        (!draft?.value || inserted)));
   const running = panel?.getAttribute("data-group-running") === "true";
   const stop = panel?.querySelector<HTMLButtonElement>("[data-group-stop]");
   const coordinatorValid =
@@ -52,6 +86,7 @@ export function inspectGroup(doc: Document) {
             (!locked || !panel.querySelector("[data-group-send]:enabled")))));
   const valid =
     coordinatorValid &&
+    validProjection &&
     validHeaders &&
     (!locked || !home?.querySelector("[data-dispatch-send]:enabled")) &&
     validCards &&
@@ -69,6 +104,9 @@ export function inspectGroup(doc: Document) {
     home.querySelector("[data-group-review-close]") &&
     valid &&
     runningSeen.has(doc) &&
+    inserted &&
+    current &&
+    panel.querySelector("[data-group-send]:enabled") &&
     !running
   )
     visited.add(doc);
@@ -78,7 +116,9 @@ export function inspectGroup(doc: Document) {
       : panel
         ? running
           ? "[data-group-stop]"
-          : "[data-group-conversation]"
+          : inserted
+            ? "[data-group-conversation]"
+            : '[data-strip-key][data-dispatch-status="completed"] [data-group-consult]'
         : "[data-group-talk]"
     : doc.querySelector("#ap-left[hidden]")
       ? 'button[aria-controls="ap-left"]'
