@@ -14,6 +14,12 @@ const EXPECTED_OUT_FILES = ["chart.mmd", "report.md"];
 
 const MODELS = [
   {
+    name: "group-stage3-baton",
+    spec: "GroupStage3Baton.tla",
+    config: "GroupStage3Baton.cfg",
+    view: "GroupStage3Baton.view.mjs",
+  },
+  {
     name: "group-project-intake",
     spec: "GroupProjectIntake.tla",
     config: "GroupProjectIntake.cfg",
