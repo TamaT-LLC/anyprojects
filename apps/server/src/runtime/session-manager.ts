@@ -1563,6 +1563,15 @@ export class SessionManager {
             ? { recordToDecisionsDoc: payload.recordToDecisionsDoc }
             : {}),
           gitActionCompleted: true,
+          ...(adoptRes.verificationRunId
+            ? {
+                verifiedAdoption: {
+                  repoId: repo.id,
+                  verificationRunId: adoptRes.verificationRunId,
+                  adoptedCommit: adoptRes.adoptedCommit,
+                },
+              }
+            : {}),
         },
       });
       await observeRepositoryLocalBase(

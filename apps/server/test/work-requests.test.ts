@@ -8,10 +8,14 @@ import {
   type WorkRequestUpdate,
 } from "@anyprojects/contracts";
 import { describe, expect, it } from "vitest";
-import { buildQueuedVerificationRun } from "../src/orchestrator/evidence.js";
+import {
+  buildAdoptDecisionForVerification,
+  buildQueuedVerificationRun,
+} from "../src/orchestrator/evidence.js";
 import { createEmptyOrchestratorState, decide } from "../src/orchestrator/state-machine.js";
 import { deriveWorkRequestView, workRequestViews } from "../src/orchestrator/work-request-view.js";
 import { composeTurnPrompt } from "../src/prompt/composer.js";
+import { normalizeClientCommand } from "../src/runtime/command-queue.js";
 import { indexLandings, intakeResult } from "../src/ws/gateway/intake-results.js";
 
 const projectId = "p";
@@ -539,7 +543,8 @@ describe("依頼の所属と状態", () => {
     const request = h.get("依頼 start");
     const project = h.state().projects.p;
     if (!project) throw Error("プロジェクトなし");
-    const sha = "a".repeat(40);
+    const verifiedCommitSha = "a".repeat(40);
+    const adoptedCommit = "d".repeat(40);
     const pr = {
       threadId: "worker",
       repoId: "r",
@@ -562,7 +567,7 @@ describe("依頼の所属と状態", () => {
       }),
       status: "passed" as const,
       adoptable: true,
-      verifiedCommitSha: sha,
+      verifiedCommitSha,
       baseSha: "b".repeat(40),
     };
     const base = {
@@ -573,9 +578,30 @@ describe("依頼の所属と状態", () => {
     const result = (state: ReturnType<typeof h.state>) =>
       intakeResult(state, project, [request], () => indexLandings(state));
     expect(result(base)).toEqual({ projectName: null, mergedPrNumbers: [], landedShas: [] });
+    // 検証用コミットそのものにベースが進んでも、採用の証拠にはならない。
+    expect(result({ ...base, repoBaseShaByRepoId: { r: verifiedCommitSha } }).landedShas).toEqual(
+      [],
+    );
+    const worker = base.threads.worker;
+    if (!worker) throw Error("担当なし");
+    const ctx = { now: 2000, commandId: "adopt", nextId: () => "decision" };
+    const decision = buildAdoptDecisionForVerification(base, ctx, worker, verified, "trusted");
+    const pending = { ...base, decisions: { [decision.id]: decision } };
+    const command = {
+      type: "ResolveDecision",
+      projectId,
+      decisionId: decision.id,
+      optionId: "merge",
+      gitActionCompleted: true,
+      verifiedAdoption: { repoId: "r", verificationRunId: verified.id, adoptedCommit },
+    } as const;
+    expect(normalizeClientCommand(command, pending, ctx.nextId)).not.toHaveProperty(
+      "verifiedAdoption",
+    );
+    const adopted = decide(pending, command, ctx).nextState;
     const observed = {
-      ...base,
-      repoBaseShaByRepoId: { r: sha },
+      ...adopted,
+      repoBaseShaByRepoId: { r: adoptedCommit },
       prs: {
         worker: [
           { ...pr, mergedAt: 5 },
@@ -589,15 +615,20 @@ describe("依頼の所属と状態", () => {
     expect(result(observed)).toEqual({
       projectName: null,
       mergedPrNumbers: [3, 42],
-      landedShas: [sha],
+      landedShas: [adoptedCommit],
     });
     expect(
       result({ ...observed, verificationRuns: { v: { ...verified, status: "failed" } } })
         .landedShas,
     ).toEqual([]);
-    expect(result({ ...observed, repoBaseShaByRepoId: { r: "c".repeat(40) } }).landedShas).toEqual(
-      [],
-    );
+    expect(
+      result({ ...observed, verificationRuns: { v: { ...verified, threadId: "another" } } })
+        .landedShas,
+    ).toEqual([]);
+    // 無関係のベース前進は、それまでの着地を消したり新しい着地を作ったりしない。
+    expect(result({ ...observed, repoBaseShaByRepoId: { r: "c".repeat(40) } }).landedShas).toEqual([
+      adoptedCommit,
+    ]);
   });
   it("計画だけで紐付いた統合検証も採用判断まで追跡する", () => {
     const h = setup();

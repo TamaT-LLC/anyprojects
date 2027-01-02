@@ -171,6 +171,9 @@ export async function tryReadMatchingAdoptionReceipt(
     }
     const matchedResult: AdoptWorktreeBranchResult = {
       adoptedCommit: rec.adoptedCommit,
+      ...(typeof rec.verificationRunId === "string"
+        ? { verificationRunId: rec.verificationRunId }
+        : {}),
       mergedIntoBranch: baseBranch,
       fastForward: rec.fastForward === true,
       committedWorktreeChanges: rec.committedWorktreeChanges === true,

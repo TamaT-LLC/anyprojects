@@ -10,7 +10,7 @@ import type { OrchestratorState } from "../../orchestrator/state-machine.js";
 import { requestThreads } from "../../orchestrator/work-request-view.js";
 
 // 検証を通っただけの worktree や、無関係なベース前進は着地の証拠にしない。
-// 全件投影時も検証履歴の走査は一度だけ。履歴本文、PR タイトル、URL は返さない。
+// 全件投影時も採用履歴の走査は一度だけ。履歴本文、PR タイトル、URL は返さない。
 export function indexLandings(state: OrchestratorState) {
   const byThread = new Map<string, Set<string>>();
   function add(projectId: string, threadId: string, sha: string) {
@@ -19,16 +19,21 @@ export function indexLandings(state: OrchestratorState) {
     list.add(sha);
     byThread.set(threadId, list);
   }
-  for (const run of Object.values(state.verificationRuns)) {
-    const sha = run.verifiedCommitSha;
+  for (const decision of Object.values(state.decisions)) {
+    const adoption = decision.evidence?.verifiedAdoption;
+    if (decision.kind !== "adopt" || decision.status !== "resolved" || !adoption) continue;
+    const run = state.verificationRuns[adoption.verificationRunId];
     if (
-      run.status === "passed" &&
+      run?.status === "passed" &&
       run.adoptable &&
-      isGitOid(sha) &&
-      state.repoBaseShaByRepoId[run.repoId] === sha &&
-      run.baseSha !== sha
+      run.requestedScope === "full_adoptable" &&
+      run.projectId === decision.projectId &&
+      run.threadId === decision.threadId &&
+      run.repoId === adoption.repoId &&
+      isGitOid(adoption.adoptedCommit) &&
+      run.baseSha !== adoption.adoptedCommit
     )
-      add(run.projectId, run.threadId, sha);
+      add(run.projectId, run.threadId, adoption.adoptedCommit);
   }
   for (const train of Object.values(state.integrationTrains)) {
     if (

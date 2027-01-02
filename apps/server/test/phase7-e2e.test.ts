@@ -24,6 +24,7 @@ import { hasInflightVerificationForThread } from "../src/orchestrator/evidence.j
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
 import { type AnyProjectsServerHandle, startAnyProjectsServer } from "../src/server.js";
 import { buildVerifyScopeRoot, resolveSandboxBackend } from "../src/verification/sandbox.js";
+import { indexLandings } from "../src/ws/gateway/intake-results.js";
 
 const sandboxBackend = await resolveSandboxBackend();
 const tempDirs: string[] = [];
@@ -1350,6 +1351,13 @@ describe("Phase 7 Evidence & Decision Plane E2E Acceptance (AC-701 – AC-705)",
       expect(runGit(repoPath, ["status", "--porcelain"])).toBe("");
       const newMainSha = runGit(repoPath, ["rev-parse", "refs/heads/main"]);
       expect(newMainSha).not.toBe(runA2.baseSha);
+      expect(runA2.verifiedCommitSha).toBeTruthy();
+      expect(newMainSha).not.toBe(runA2.verifiedCommitSha);
+      for (const state of [server.commandQueue.getState(), server.mainDb.readOrchestratorState()]) {
+        const landings = indexLandings(state);
+        expect(landings.get("wa-702")).toEqual(new Set([newMainSha]));
+        expect(landings.has("wb-702")).toBe(false);
+      }
 
       // ObserveRepositoryBase は前回の sandboxMode が os_sandbox なら自動で再検証する。
       if (runB1.sandboxMode === "human_approved_unsandboxed") {

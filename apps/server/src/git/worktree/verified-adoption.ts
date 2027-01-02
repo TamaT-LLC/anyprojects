@@ -387,6 +387,13 @@ export async function adoptVerifiedWorktreeBranchLocked(
     );
   }
 
+  const result: AdoptWorktreeBranchResult = {
+    adoptedCommit: newCommit,
+    verificationRunId: run.id,
+    mergedIntoBranch: baseBranch,
+    fastForward: false,
+    committedWorktreeChanges: false,
+  };
   if (adoptionId && adoptionReceiptPath) {
     await persistAdoptionReceipt(adoptionReceiptPath, {
       adoptionId,
@@ -394,10 +401,7 @@ export async function adoptVerifiedWorktreeBranchLocked(
       winnerBranch,
       status: "pending",
       previousBaseCommit: run.baseSha,
-      adoptedCommit: newCommit,
-      mergedIntoBranch: baseBranch,
-      fastForward: false,
-      committedWorktreeChanges: false,
+      ...result,
     });
   }
 
@@ -418,10 +422,5 @@ export async function adoptVerifiedWorktreeBranchLocked(
     gitExecOpts,
   );
 
-  return await finishWithReceipt({
-    adoptedCommit: newCommit,
-    mergedIntoBranch: baseBranch,
-    fastForward: false,
-    committedWorktreeChanges: false,
-  });
+  return await finishWithReceipt(result);
 }

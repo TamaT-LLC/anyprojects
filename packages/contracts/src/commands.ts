@@ -58,6 +58,7 @@ import type {
   VerificationRun,
   VerificationRunStatus,
   VerificationSandboxMode,
+  VerifiedAdoption,
   WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
@@ -1158,6 +1159,8 @@ export interface ResolveDecisionCommand {
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
   /** Internal runtime-only flag set after side-effecting Git adopt/PR/merge succeeded. */
   readonly gitActionCompleted?: boolean;
+  /** Git 採用が成功した後にランタイムだけが付与する。 */
+  readonly verifiedAdoption?: VerifiedAdoption;
 }
 
 export interface ObserveRepositoryBaseCommand {

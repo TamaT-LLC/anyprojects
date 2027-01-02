@@ -831,7 +831,7 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
         .filter((d) => d.status === "pending")
         .map((d) => d.projectId),
     );
-    // 配送後の会話で紐づいた依頼も、起点のターンから追跡する。
+    // 配送への所属は起点と発話の明示リンクで判定する。同じターンで別件も更新できる。
     type Request = OrchestratorState["workRequests"][string];
     const requests = new Map<string, Set<Request>>();
     const link = (turnId: string | null | undefined, request: Request | undefined) => {
@@ -843,7 +843,6 @@ function intakeCards(state: OrchestratorState, scope: string, projectId?: string
     for (const request of Object.values(state.workRequests)) {
       if (projectId !== undefined && request.projectId !== projectId) continue;
       link(request.originTurnId, request);
-      link(request.latestCoordinatorTurnId, request);
     }
     const latest = new Map<string, string>();
     for (const item of Object.values(state.promptIntakes)) {

@@ -573,6 +573,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     expect(runGitSync(repoPath, ["rev-parse", `${adoptRes.adoptedCommit}^{tree}`])).toBe(
       fullRun.mergedTreeHash,
     );
+    expect(adoptRes.verificationRunId).toBe(fullRun.id);
     expect(readFileSync(join(repoPath, "app.ts"), "utf8")).toBe("export const value = 99;\n");
 
     // Idempotent retry with same adoptionId succeeds even though main advanced
@@ -588,6 +589,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
       verificationRun: fullRun,
     });
     expect(retryRes.adoptedCommit).toBe(adoptRes.adoptedCommit);
+    expect(retryRes.verificationRunId).toBe(fullRun.id);
 
     // Gate rejects STALE_BASE for a new adoptionId after main moved
     await expect(
@@ -1527,6 +1529,7 @@ describe("Phase 7 Git Verification, Adopt/PR Gates, and OS Sandbox Runner", () =
     });
     expect(readFileSync(join(repoPath, "worker-only.txt"), "utf8")).toBe("from worker\n");
     expect(unconfiguredAdopt.adoptedCommit).toMatch(/^[0-9a-f]{40}$/);
+    expect(unconfiguredAdopt.verificationRunId).toBeUndefined();
   });
 
   it("cross-review regressions: merge markers/abort, untracked overwrite, symlink escape, runner scopes/approval snapshot, and UDS isolation", async () => {
