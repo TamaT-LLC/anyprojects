@@ -12,7 +12,12 @@ export function state(v) {
   if (v.hold === "cancelled") return succeeded ? "全件成功後も取消を維持" : "予約取消";
   if (v.actor === "auto") return "全件成功で自動解禁";
   if (v.hold === "released") return succeeded ? "全件成功後も再投入なし" : "手動解禁";
-  if (results.includes("blocked_untrusted")) return "信頼を確認できず";
+  if (results.includes("blocked_untrusted")) {
+    const external = Object.values(v.evidence).filter((e) => !e.trusted);
+    if (external.some((e) => e.outcome === "failed")) return "未信頼の失敗で保留";
+    if (external.some((e) => e.outcome === "cancelled")) return "未信頼の取消で保留";
+    return "信頼を確認できず";
+  }
   if (results.includes("failed")) return "先行作業が失敗";
   if (results.includes("cancelled")) return "先行作業を取消";
   if (results.includes("succeeded")) return "先行 1 件が成功";

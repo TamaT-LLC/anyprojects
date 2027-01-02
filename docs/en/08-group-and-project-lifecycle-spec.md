@@ -55,7 +55,7 @@ Live Dispatch Cards project SQLite state at zero tokens. An eligible row without
 
 #### Group dispatch receipts
 
-Serialize both routes by `dispatchId` within the Host. After authorization (§1.5) and input validation, reject duplicate recipients with `DUPLICATE_INTAKE_TARGET`. Before allocating a Project ID, resolving aliases or checking any `(dispatchId, projectId)` pair, the pure `decide()` compares the following request fields against the Group receipt keyed solely by `dispatchId`, even if `commandId` changes.
+Serialize dispatches from Group Home and the Group Coordinator by `dispatchId` within the Host. After authorization (§1.5) and input validation, reject duplicate recipients with `DUPLICATE_INTAKE_TARGET`. Before allocating a Project ID, resolving aliases or checking any `(dispatchId, projectId)` pair, the pure `decide()` compares the following request fields against the Group receipt keyed solely by `dispatchId`, even if `commandId` changes.
 
 | Receipt field | Value on first acceptance |
 | --- | --- |
@@ -66,7 +66,13 @@ Serialize both routes by `dispatchId` within the Host. After authorization (§1.
 | Result | Project and Coordinator IDs for new Projects and the accepted Project and Intake IDs for each target. Retain the mapping to source spans for split dispatch. Keep generated IDs separate from the request |
 
 - An exact match returns the stored result without creating a Project, emitting new events, queuing work or refilling fuel. A change to any request field, even just `after` or `release_gate`, rejects the whole batch with `INVALID_STATE` and `details.reason = "DISPATCH_ID_CONFLICT"`. Never deliver just the added recipients. The same conflict applies when switching between Group dispatch and Global Home under one ID. A recipient receipt without a Group receipt belongs to the Global Home route.
-- On first acceptance record one versioned `RepoGroupDispatchAccepted` event with the ID and receipt above in `event_log` (§2.3). Omit raw text. Before accepting commands after restart, replay these events in `seq` order into `OrchestratorState.groupDispatchReceipts`, restoring the original request, reservation terms and result. Apply the defaults to older receipts. Also restore the per-target receipts in 06 from `project_intakes`. Compare retries against the original terms even after release or cancellation. Preserve the original Group and result through membership changes. A crash before commit leaves no receipt or effects. A lost acknowledgement after commit returns the recorded result on retry.
+- On first acceptance record one versioned `RepoGroupDispatchAccepted` event with the ID and receipt above in `event_log` (§2.3). Omit raw text. Before accepting commands after restart, replay these events in `seq` order into `OrchestratorState.groupDispatchReceipts`, restoring the original request, reservation terms and result. Apply the defaults to older receipts. Also restore the per-target receipts in 06 from `project_intakes`. Compare retries against the original terms even after release or cancellation. Preserve the original Group and result through membership changes. A crash before commit leaves no receipt or effects.
+
+#### Stage 3 dispatch and receipt lookup
+
+- **Dispatch MCP** checks §1.5 before looking up a receipt, including on retries. If no receipt exists, only an authorized turn bound to the current human message may dispatch through MCP. Under [02 §1.3](./02-backend-and-data-spec.md), never resend a turn interrupted by restart or let a new turn reuse the original `originMessageId`.
+- **If the acknowledgement is lost after commit**, a human can use a read-only WS query in Group Home on the original Host. After reconnecting, the client can also recover `dispatchId` from the §3.1 card. The server checks the caller’s scope, looks up the restored receipt by that ID and rechecks read access under §1.5. Compare the submitted request against all original request fields above, including `repoGroupId`, `originKind` and `originMessageId`. The stored receipt establishes provenance without a live turn. Return only the original IDs on a match and `DISPATCH_ID_CONFLICT` on a mismatch.
+- For both missing and inaccessible receipts, return “no receipt” and stop. No lookup result can trigger dispatch, Project creation, event emission, Inbox insertion, a fuel reset or an LLM wakeup.
 
 ### 1.4 One-way Group Coordinator (INV-GRP-004)
 
@@ -83,7 +89,8 @@ Each split requires a shared preamble, the target’s verbatim user span and an 
 | Path | Conditions and rejection behavior |
 | --- | --- |
 | Group Coordinator ledger reads | Return only status enums, counts and safe human-confirmed titles for active Projects in the same Group. Treat external titles and titles of unknown origin as `untrusted` and omit them. Omit excerpts, questions, logs, paths and free text |
-| Dispatch MCP | Require `trustLevel === "trusted"`, trusted ledger provenance, a binding to the current human prompt and an active target in the same Group. Missing or `untrusted` inputs yield `forbidden`. Preserve sticky `untrusted` at the recipient |
+| Dispatch MCP | Require `trustLevel === "trusted"`, trusted ledger provenance and an active target in the same Group. Verify that the current turn in its dedicated thread has `triggerKind === "user"` and status `dispatched` or `streaming`, and that the message matches the human prompt for that turn. Missing or `untrusted` inputs yield `forbidden`. Preserve sticky `untrusted` at the recipient |
+| Receipt lookup (§1.3) | Only humans with `local` or `full` access. Recheck read access to the original Group and every recipient. Never disclose even the existence of inaccessible receipts. Reject `supervisor` with `REMOTE_SCOPE_FORBIDDEN`. Do not expose this query through MCP |
 | Creation, membership, settings, dispatch, closure and promotion | Require `local` or `full`. Return `REMOTE_SCOPE_FORBIDDEN` to `supervisor`. The server checks at command admission and commit |
 | `supervisor` view | Return only minimal Group metadata attached to Projects where both parent and child are `active`. Exclude `archived` / `trashed` rows even from counts and titles on snapshots, deltas and reconnects |
 | Inheritance | Intersect the Group ceiling with Project requests. Disable `sharedWrite` on unapproved folders. Role denials take precedence. Privileged operations require individual human approval every time. Never auto-approve an `untrusted` operation |
@@ -344,7 +351,7 @@ On mobile select a Group from the list and check target and status in a single c
 | Stage 2 / PR-3 | Optional Group Coordinator and Project orchestration MCP | Check prompt origin, scope slicing, tool restrictions and zero reverse wakeups |
 | Stage 3 / PR-S3-0 | Bilingual specification, TLA+ and Lean 4 | Zero artifact drift. Mutations detect premature release, missing manual actions and text injection |
 | Stage 3 / PR-S3-1 | `WorkRequest.closure.outcome`, ① inline cards beneath the original human messages in the Group Coordinator conversation, the needs attention and recent completions strip and a “Consult with result” button that inserts structured references into a draft | Check requests outside the 40-message window, reconnects, zero reverse wakeups, free-text exclusion and human submission |
-| Stage 3 / PR-S3-2 | Online DB v31 migration and ②-A backend. Validate the `after` DAG, deliver predecessors alone, settle under `landed` / `untrusted` rules, release automatically in the same transaction and support manual release and cancellation | Check legacy rows, repeat migration, restart, multiple predecessors, races between manual actions and late settlement, and closure blockers |
+| Stage 3 / PR-S3-2 | Online DB v31 migration and ②-A backend. Validate the `after` DAG, support receipt lookup, deliver predecessors alone, settle under `landed` / `untrusted` rules, release automatically in the same transaction and support manual release and cancellation | Check legacy rows, repeat migration, restart, multiple predecessors, races between manual actions and late settlement, and closure blockers |
 | Stage 3 / PR-S3-3 | Group Coordinator MCP batch split reservations with `after` and held card controls in Group Home | Verify scope denial and end-to-end delivery with Bombadil in both languages at three widths |
 
 **PR-1 regression cases**
@@ -355,6 +362,7 @@ On mobile select a Group from the list and check target and status in a single c
 
 **PR-S3-2 regression cases**
 
-- Restart after accepting a reservation that creates a Project. Retry with the same `dispatchId` and change only `after` or only `release_gate`. Both changes must reject the entire batch with `DISPATCH_ID_CONFLICT`. Retrying the original terms returns the original IDs without requeuing, even after manual release or cancellation.
+- Lose the acknowledgement immediately after committing a reservation that creates a Project. Restart so the original turn ends with `TurnInterrupted`. A human with `local` or `full` access must recover the original IDs through the §1.3 lookup with the original request, even after manual release or cancellation. With the same `dispatchId`, changing only `after` or only `release_gate` must yield `DISPATCH_ID_CONFLICT`.
+- Looking up an unaccepted ID must never dispatch new work. Deny lookup to `supervisor`. With or without a receipt, dispatch MCP must return `forbidden` both for the interrupted turn and for a different turn presenting the original `originMessageId`. Check that none of these cases creates a Project, requeues work, refills fuel or wakes a Coordinator.
 
 [GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, reservation release, wakeups, fuel and closure for two Projects. [GroupStage3Baton](../../verification/tla/group-stage3-baton/GroupStage3Baton.tla) checks races between two predecessor settlements and manual actions. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget, conflicts, gates across all predecessors, source preservation, FIFO and closure predicates. Later PRs test SQL atomicity, real authentication and UI behavior.

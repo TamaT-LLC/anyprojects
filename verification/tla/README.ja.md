@@ -20,8 +20,8 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 | ExecutionPlanBarrier | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 430 状態 / 1328 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (40 状態・116 矢印) | 単親の合成監査（`INV-PLN-003`）と、手動監査を含む静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、採用前の承認撤回、差し戻し中の Base 追従と上流修正後の再監査、判断待ち中の兄弟ブランチ継続、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
 | MediaCasLifecycle | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 状態 / 94 ステップ | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 状態・21 矢印) | Phase 9 Media Artifact CAS ライフサイクル (`absent` → `staging` → `published` → `evicted`)、メモリ上 Lease (`leaseCount`)・アクティブ配信ストリーム (`activeStreams`)・永続 DB 参照数 (`dbRefCount`, `availability = "available"`)・`MediaArtifactsEvicted` イベント記録 (`evictionEventRecorded`) の順序制約、重複 SHA-256 取り込み時の退避キャンセル、および起動時孤立ファイル回収・クラッシュ耐性 |
 | SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 状態 / 4,315 ステップ | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Space の単一購読・ロック・描画停止 |
-| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 463 状態 / 2,125 ステップ | [out/chart.mmd](./group-project-intake/out/chart.mmd)（25 状態・78 矢印） | 非割り込み FIFO、予約と通常配送の競合、一方向の取り次ぎ、クローズと自律ターン燃料 |
-| GroupStage3Baton | [GroupStage3Baton.tla](./group-stage3-baton/GroupStage3Baton.tla) | 320 状態 / 1,313 ステップ | [out/chart.mmd](./group-stage3-baton/out/chart.mmd)（11 状態・30 矢印） | 先行 2 件の決済、自動解禁、手動解禁・取消と遅れて届く成功の競合 |
+| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 489 状態 / 2,163 ステップ | [out/chart.mmd](./group-project-intake/out/chart.mmd)（26 状態・79 矢印） | 非割り込み FIFO、予約と通常配送の競合、一方向の取り次ぎ、クローズと自律ターン燃料 |
+| GroupStage3Baton | [GroupStage3Baton.tla](./group-stage3-baton/GroupStage3Baton.tla) | 275 状態 / 1,129 ステップ | [out/chart.mmd](./group-stage3-baton/out/chart.mmd)（13 状態・47 矢印） | 先行 2 件の決済、自動解禁、手動解禁・取消と遅れて届く成功の競合 |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -136,18 +136,20 @@ P1 → P2 → P1 の遅延受信、単一購読、カタログ保持、決裁、
 Stage 3 では、通常配送とは別に P1 の予約 ID `Reserved` を固定し、P2 の先行 Intake 1 件と同時に受理する。P2 の単独配達とターン完了を経て、成功か自動解禁を阻む結果かを判定する。
 
 - `HeldNeverBlocksFIFO` は予約中・取消済みの ID をキューと実行中の作業から除外し、待機中に `Next` で配達可能な先頭を取り出せることを検査する。
-- `ReservationChoices` は先行作業中も、P1 に実行中や未配達の Intake がある間も、解禁と取消の両方が可能なことを検査する。`ReservationDelivery` は解禁時に古い予約を未配達分の先頭に戻し、燃料を維持することを検査する。
+- `ReservationChoices` は、先行作業中や P1 に実行中・未配達の Intake がある間も手動解禁と取消を選べること、P2 の配達完了後に成功とブロックの両方を観測できることを検査する。
+- `decision` に直近の判断主体（`gate` / `human`）とその結果を記録する。`ReservationDelivery` はブロック決済なら `held` とキューを維持し、成功なら同時に解禁することを検査する。解禁時は手動でも古い予約を未配達分の先頭に戻し、燃料を維持する。成功とブロックの分岐を入れ替える変異で反例を確認する。
 - `HeldBlocksClose` は予約中の P1 と、未決済の依存が残る間（`pendingGate`）の P2 のクローズを阻む。`ZeroReverseWakes` は人間の発話以外で親が起きた回数を 0 に保つ。
 
 `workOpen` は未決 Decision などを代表する。配達は 1 件単位で、公平性、実 DB の排他、再起動、バッチ分割は対象外とする。
 
 ### 2.12 `GroupStage3Baton`
 
-同じ人間発話から先行 2 件を単独配達し、後続 1 件を予約した状態から始める。Git 変更を伴う既定の `landed` を扱う。任意の長さの先行リストと明示指定の `work_completed` は Lean で扱う。
+同じ人間発話から先行 2 件を単独配達し、後続 1 件を予約した状態から始める。Git 変更を伴う既定の `landed` を扱う。任意の長さの先行リストと明示指定の `work_completed` は Lean で扱う。 `SYMMETRY PredecessorSymmetry` は先行 ID の入れ替えだけを同一視し、信頼状態・結果・操作権限の違いを保つ。
 
 - `ManualChoiceAvailable` は全 `held` 状態で、`local` と `full` のそれぞれが先行の決済を変えずに手動解禁と予約取消を選べるか、実際の `Next` の遷移先を検査する。先行作業中、未着地、失敗、取消、`blocked_untrusted` も含む。
 - `SettlementMatchesEvidence` と `AtomicTrustedRelease` は両方の先行が信頼を保ち、完了・着地して `succeeded` になった時だけ、その遷移で自動解禁することを検査する。`AuthorizedOnce` は `supervisor` の操作と Inbox への重複投入を禁じる。
-- `ObservationsAvailable` は手動操作後も先行の結果を観測できることを検査する。`Finality` は後から全件が成功しても取消済みの予約が復活せず、手動解禁済みの行が再投入されないことを検査する。変異検査では先行作業中の手動操作を `Next` から外すか、取消後に自動解禁させて反例を確認する。
+- `ObservationsAvailable` は手動操作後も観測が続き、`Tainted` から失敗・取消のどちらにも進めることを検査する。未信頼の終端結果はすべて `blocked_untrusted` が優先し、信頼を保った場合だけ `failed` / `cancelled` で決済する。
+- `Finality` は後から全件が成功しても取消済みの予約が復活せず、手動解禁済みの行が再投入されないことを検査する。変異検査では先行作業中の手動操作を `Next` から外すか、取消後に自動解禁させて反例を確認する。
 
 ## 3. 実行方法
 

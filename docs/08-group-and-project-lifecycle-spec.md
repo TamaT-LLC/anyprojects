@@ -55,7 +55,7 @@ flowchart TD
 
 #### グループ配送の受理記録
 
-同じ Host 内で両経路の処理を `dispatchId` ごとに直列化する。認可（§1.5）と入力検査を行い、重複宛先は `DUPLICATE_INTAKE_TARGET` で拒否する。Project ID の採番、エイリアスの解決、`(dispatchId, projectId)` ごとの照合より先に、純粋関数 `decide()` が `dispatchId` だけをキーにグループの受理記録を引く。`commandId` が変わっても以下の依頼内容を照合する。
+同じ Host 内で Group Home と Group Coordinator からの配送を `dispatchId` ごとに直列化する。認可（§1.5）と入力検査を行い、重複宛先は `DUPLICATE_INTAKE_TARGET` で拒否する。Project ID の採番、エイリアスの解決、`(dispatchId, projectId)` ごとの照合より先に、純粋関数 `decide()` が `dispatchId` だけをキーにグループの受理記録を引く。`commandId` が変わっても以下の依頼内容を照合する。
 
 | 記録項目 | 初回受理時の値 |
 | --- | --- |
@@ -66,7 +66,13 @@ flowchart TD
 | 結果 | 新規起票分の Project と Coordinator の ID、および各宛先の Project ID と Intake ID。分割時は原文範囲との対応を残す。採番結果は依頼内容と分けて記録する |
 
 - 依頼内容が一致すれば保存した結果を返す。Project の作成、イベント発行、キュー投入、燃料補充は繰り返さない。`after` や `release_gate` だけの変更を含め、依頼内容が 1 項目でも異なれば `INVALID_STATE`（`details.reason = "DISPATCH_ID_CONFLICT"`）で全件を拒否し、追加宛先だけに配送することもない。同じ ID でグループ配送と Global Home を切り替えた場合も同じ競合とする。宛先別の記録だけが存在する ID は Global Home 経由として扱う。
-- 初回受理時に ID と上表の値を含む版付きイベント `RepoGroupDispatchAccepted` を `event_log`（§2.3）に 1 件記録する。本文は含めない。再起動時はコマンド受付前にこのイベントを `seq` 順に再生し、予約条件を含む初回の依頼内容と結果を `OrchestratorState.groupDispatchReceipts` に復元する。旧版の予約条件は省略時の値に変換する。06 の宛先別の記録も `project_intakes` から復元する。解禁・取消後も再送は初回の条件と照合する。所属が変わっても元のグループと結果を保持する。確定前の異常終了では記録も副作用も残らず、確定後に応答を失った場合は再送時に記録済みの結果を返す。
+- 初回受理時に ID と上表の値を含む版付きイベント `RepoGroupDispatchAccepted` を `event_log`（§2.3）に 1 件記録する。本文は含めない。再起動時はコマンド受付前にこのイベントを `seq` 順に再生し、予約条件を含む初回の依頼内容と結果を `OrchestratorState.groupDispatchReceipts` に復元する。旧版の予約条件は省略時の値に変換する。06 の宛先別の記録も `project_intakes` から復元する。解禁・取消後も再送は初回の条件と照合する。所属が変わっても元のグループと結果を保持する。確定前に異常終了すれば記録も副作用も残らない。
+
+#### Stage 3 の配送と受理記録の照会
+
+- **配送 MCP** は再送でも受理記録を引く前に §1.5 を検査する。記録がなければ、現在の人間発話に紐づく認可済みのターンだけが MCP で新規配送できる。[02 §1.3](./02-backend-and-data-spec.md) に従い再起動で中断されたターンを再送せず、新しいターンに元の `originMessageId` を引き継がせない。
+- **確定後に応答を失った場合**は、元の Host の Group Home から人間が読み取り専用の WS 照会を行う。再接続後は §3.1 の配送カードからも `dispatchId` を得られる。サーバーは照会権限を確認してからこの ID で復元済みの受理記録を引き、§1.5 の閲覧権限を再確認する。照会に添えた依頼と初回の記録を、`repoGroupId`、`originKind`、`originMessageId` を含む上表の全依頼項目で照合する。出所の根拠は保存済みの記録とし、実行中のターンは要求しない。一致すれば初回の ID だけを返し、不一致なら `DISPATCH_ID_CONFLICT` とする。
+- 記録がない場合も閲覧権限がない場合も「受理記録なし」で照会を終える。照会から配送処理に移らず、どの結果でも起票、イベント発行、Inbox 投入、燃料補充、LLM 起動を行わない。
 
 ### 1.4 一方向の Group Coordinator（INV-GRP-004）
 
@@ -83,7 +89,8 @@ flowchart TD
 | 経路 | 許可条件と拒否時の動作 |
 | --- | --- |
 | Group Coordinator の台帳参照 | 同じグループの有効な Project に限り、状態の列挙値、件数、人間が確定した安全なタイトルだけを返す。外部由来・出所不明のタイトルは `untrusted` として伏せる。抜粋、質問、ログ、パス、自由記述を返さない |
-| 配送 MCP | `trustLevel === "trusted"`、台帳の出所も trusted、現在の人間発話との紐付け、同一グループの有効な宛先をすべて要求する。欠落または `untrusted` なら `forbidden`。受信側の粘着 `untrusted` は維持する |
+| 配送 MCP | `trustLevel === "trusted"`、信頼済みの台帳、同一グループの有効な宛先を要求する。専用スレッドの現在のターンが `triggerKind === "user"` かつ `dispatched` / `streaming` で、指定の発話がそのターンの人間発話と一致することも検証する。欠落または `untrusted` なら `forbidden`。受信側の粘着 `untrusted` は維持する |
+| 受理記録の照会（§1.3） | `local` / `full` の人間に限る。元のグループと全宛先の閲覧権限を再確認する。権限外の記録の有無も明かさない。`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。MCP には公開しない |
 | 作成・所属変更・設定・配送・クローズ・昇格 | `local` または `full` に限る。`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。サーバーがコマンド受付と確定の両方で検査する |
 | `supervisor` の表示 | 親子ともに `active` の Project に付随するグループの最小メタデータだけを返す。初期表示、差分、再接続のすべてで `archived` / `trashed` を件数やタイトルからも除く |
 | 権限の継承 | グループの上限と Project の要求の共通部分に限る。未承認フォルダの `sharedWrite` は無効。ロールによる拒否を優先し、特権操作は毎回人間が個別承認する。`untrusted` に自動承認を与えない |
@@ -344,7 +351,7 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 | Stage 2 / PR-3 | 任意の Group Coordinator と Project 編成 MCP | 発話の起点、担当範囲の分割、ツール制限、逆方向の起動が 0 件であることを検査する |
 | Stage 3 / PR-S3-0 | 日英正本、TLA+、Lean 4 | 生成差分ゼロ。誤解禁、手動操作の欠落と本文混入を変異検査で検出する |
 | Stage 3 / PR-S3-1 | `WorkRequest.closure.outcome`、① Group Coordinator の会話で元の人間発話直下に固定する配送カード、要対応・最新完了ストリップ、「結果をもとに相談」で下書きに構造化参照を挿入する UI | 直近 40 件の範囲外、再接続、逆方向起動ゼロ、自由記述の除外と人間による送信を確認する |
-| Stage 3 / PR-S3-2 | DB v31 無停止移行、②-A のサーバー処理。`after` DAG 検証、単独配達、`landed` / `untrusted` の決済、同一トランザクションでの自動解禁、手動解禁・取消 | 旧行互換、移行再実行、再起動、複数先行、手動操作と遅延決済の競合、クローズ阻害を検査する |
+| Stage 3 / PR-S3-2 | DB v31 無停止移行、②-A のサーバー処理。`after` DAG 検証、受理記録の照会、単独配達、`landed` / `untrusted` の決済、同一トランザクションでの自動解禁、手動解禁・取消 | 旧行互換、移行再実行、再起動、複数先行、手動操作と遅延決済の競合、クローズ阻害を検査する |
 | Stage 3 / PR-S3-3 | Group Coordinator MCP の `after` 付き一括分割予約、Group Home の保留カード操作 | 権限拒否と一連の配送を日英 × 3 画面幅で Bombadil 検証する |
 
 **PR-1 の回帰検査**
@@ -355,6 +362,7 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 
 **PR-S3-2 の回帰検査**
 
-- 起票を含む予約の受理後に再起動し、同じ `dispatchId` で `after` だけ、または `release_gate` だけを変えて再送する。どちらも `DISPATCH_ID_CONFLICT` で全件拒否する。元の条件なら手動解禁・取消後でも初回の ID を返し、再投入しない。
+- 新規起票を含む予約の確定直後に応答を失い、再起動で元のターンが `TurnInterrupted` になった状態を作る。`local` / `full` の人間が §1.3 の照会で元の依頼を指定すると、手動解禁・取消後も初回の ID が返る。同じ `dispatchId` で `after` だけ、または `release_gate` だけを変えると、どちらも `DISPATCH_ID_CONFLICT` になる。
+- 未受理の ID を照会しても新規配送されず、`supervisor` には照会を許さない。記録の有無を問わず、中断したターンや、元の `originMessageId` を指定した別ターンからの配送 MCP は `forbidden` とする。いずれも起票・再投入・燃料補充・起動がないことを確認する。
 
 [GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、予約解禁、起動、燃料とクローズを有限範囲で検査する。[GroupStage3Baton](../verification/tla/group-stage3-baton/GroupStage3Baton.tla) は先行 2 件の決済と手動操作の競合を検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算、競合判定、全先行の解禁条件、原文の保全、FIFO とクローズ条件を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。

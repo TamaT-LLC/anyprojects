@@ -11,10 +11,10 @@ export function group(v) {
 export function state(v) {
   if (v.closed.P1) return "P1 クローズ済み";
   if (v.hold === "held") {
-    return ["P1 予約中", v.pendingGate ? "先行未決済" : "人間の判断待ち"];
+    return ["P1 予約中", v.decision.actor === "none" ? "先行未決済" : "人間の判断待ち"];
   }
   if (v.hold === "cancelled") return "予約取消済み";
-  if (v.hold === "released") return "解禁済み";
+  if (v.hold === "released") return v.decision.actor === "gate" ? "自動解禁済み" : "手動解禁済み";
   const mode =
     v.GroupCoordinator === "idle" ? "Group Coordinator 待機中" : "Group Coordinator 起動中";
   const turn = {

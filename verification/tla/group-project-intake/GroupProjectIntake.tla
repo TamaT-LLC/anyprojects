@@ -14,12 +14,16 @@ IdSymmetry == Permutations(Ids)
 Batches == {{"P1"}, {"P2"}, Projects}
 VARIABLES GroupCoordinator, turn, intakeQueue, current, workOpen, closed, autonomousFuel
 projectVars == <<turn, intakeQueue, current, workOpen, closed, autonomousFuel>>
-VARIABLES hold, pendingGate, reverseWakes
-reservation == <<hold, pendingGate>>
+VARIABLES hold, decision, reverseWakes
+reservation == <<hold, decision>>
+\* 直近の予約判断。手動操作で直前の観測を置き換えても、決済した遷移自体は区別する。
+Decision(actor, result) == [actor |-> actor, result |-> result]
+NoDecision == Decision("none", "none")
+pendingGate == hold = "held" /\ decision = NoDecision
 vars == <<GroupCoordinator, projectVars, reservation, reverseWakes>>
 
 Init ==
-  /\ hold = "none" /\ pendingGate = FALSE
+  /\ hold = "none" /\ decision = NoDecision
   /\ reverseWakes = 0
   /\ GroupCoordinator = "idle"
   /\ turn = [p \in Projects |-> "idle"]
@@ -87,26 +91,28 @@ ReserveAfter(i) ==
        ~closed[p] /\ turn[p] = "idle" /\ ~workOpen[p] /\ intakeQueue[p] = <<>>
   /\ GroupCoordinator' = "idle" /\ hold' = "held"
   /\ Enqueue({"P2"}, i, Projects)
-  /\ pendingGate' = TRUE
+  /\ UNCHANGED decision
   /\ CountWake
 
 \* 予約は競合する通常配送よりも古い。解禁時に配達可能な行を受理順に並べる。
 ResolveHold(status) ==
-  /\ hold' = status /\ pendingGate' = FALSE
+  /\ hold' = status
   /\ intakeQueue' = IF status = "released"
        THEN [intakeQueue EXCEPT !["P1"] = <<Reserved>> \o @] ELSE intakeQueue
   /\ UNCHANGED <<GroupCoordinator, turn, current, workOpen, closed, autonomousFuel>>
   /\ CountWake
 
-\* pendingGate は P2 のクローズを妨げる未決済の依存。手動操作でも依存が外れる。
-\* 先行の決済内容と解禁・取消後の遅延決済は GroupStage3Baton で検査する。
+\* 解禁の有無から逆算せず、先行の決済結果と判断主体を記録する。
+\* 解禁・取消後の遅延決済は GroupStage3Baton で検査する。
 SettlePredecessor(result) ==
-  /\ hold = "held" /\ pendingGate
+  /\ pendingGate
   /\ intakeQueue["P2"] = <<>> /\ turn["P2"] = "idle"
+  /\ decision' = Decision("gate", result)
   /\ ResolveHold(IF result = "succeeded" THEN "released" ELSE "held")
 
 HumanResolve(status) ==
   /\ hold = "held"
+  /\ decision' = Decision("human", status)
   /\ ResolveHold(status)
 
 StartIntake(p) ==
@@ -183,7 +189,8 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
   /\ hold \in {"none", "held", "released", "cancelled"}
-  /\ pendingGate \in BOOLEAN
+  /\ decision \in {NoDecision, Decision("gate", "succeeded"), Decision("gate", "blocked"),
+                    Decision("human", "released"), Decision("human", "cancelled")}
   /\ GroupCoordinator \in {"idle", "human_turn"}
   /\ turn \in [Projects -> {"idle", "running_auto", "running_intake"}]
   /\ current \in [Projects -> Ids \cup {0, Reserved}]
@@ -273,10 +280,14 @@ HeldNeverBlocksFIFO ==
 \* 宛先の実行中やキュー滞留中も選択できる。権限ごとの検査は GroupStage3Baton で行う。
 ReservationChoices ==
   hold = "held" =>
-    /\ ENABLED (Next /\ hold' = "cancelled" /\ UNCHANGED projectVars)
-    /\ ENABLED (Next /\ hold' = "released"
+    /\ ENABLED (Next /\ decision' = Decision("human", "cancelled")
+                     /\ hold' = "cancelled" /\ UNCHANGED projectVars)
+    /\ ENABLED (Next /\ decision' = Decision("human", "released") /\ hold' = "released"
                      /\ intakeQueue'["P1"] = <<Reserved>> \o intakeQueue["P1"]
                      /\ UNCHANGED <<turn, current, autonomousFuel>>)
+    /\ (pendingGate /\ turn["P2"] = "idle" /\ intakeQueue["P2"] = <<>> =>
+         \A result \in {"succeeded", "blocked"} :
+           ENABLED (Next /\ decision' = Decision("gate", result)))
 
 HeldBlocksClose ==
   hold = "held" => ~closed["P1"] /\ (pendingGate => ~closed["P2"])
@@ -284,15 +295,18 @@ HeldBlocksClose ==
 ReservationDelivery ==
   [][
     /\ (hold = "none" /\ hold' = "held" => pendingGate')
-    /\ (hold = "held" /\ ~pendingGate => ~pendingGate')
-    /\ (hold \in {"released", "cancelled"} => UNCHANGED hold)
+    /\ (hold \in {"released", "cancelled"} => UNCHANGED reservation)
     /\ (hold = "held" =>
-         /\ hold' \in {"held", "released", "cancelled"}
-         /\ (hold' = "released" =>
-              /\ intakeQueue'["P1"] = <<Reserved>> \o intakeQueue["P1"]
-              /\ UNCHANGED autonomousFuel
-              /\ (HumanResolve("released") \/ SettlePredecessor("succeeded")))
-         /\ (hold' = "cancelled" => HumanResolve("cancelled"))
-         /\ (pendingGate' => hold' = "held"))
+         /\ (decision' = decision => hold' = "held")
+         /\ (decision' /= decision =>
+              /\ UNCHANGED <<turn, current, workOpen, closed, autonomousFuel>>
+              /\ IF decision'.actor = "gate"
+                    THEN /\ pendingGate /\ turn["P2"] = "idle" /\ intakeQueue["P2"] = <<>>
+                         /\ (decision'.result = "blocked" => hold' = "held")
+                         /\ (decision'.result = "succeeded" => hold' = "released")
+                    ELSE decision'.actor = "human" /\ hold' = decision'.result
+              /\ IF hold' = "released"
+                    THEN intakeQueue' = [intakeQueue EXCEPT !["P1"] = <<Reserved>> \o @]
+                    ELSE UNCHANGED intakeQueue))
   ]_vars
 =============================================================================
