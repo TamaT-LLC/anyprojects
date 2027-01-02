@@ -16,8 +16,11 @@ import type {
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { projectActivity } from "../src/project-activity.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+import { testComposerEnter } from "./composer-enter.js";
+import { makeStubBridge } from "./stub-mobile-bridge.js";
 import {
   collectNodes,
   findOne,
@@ -989,6 +992,125 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     };
     mountChatTimeline = mod.mountChatTimeline;
   });
+
+  function mountComposer(role: "coordinator" | "chat") {
+    let action: ((name: "commands" | "compare") => void) | undefined;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const thread = { ...makeThread("composer"), role };
+    const onSendPrompt = vi.fn((_text: string) => true);
+    const { root, dispose } = mountChatTimeline({
+      thread,
+      threads: { [thread.id]: thread },
+      activity: projectActivity({
+        projectId: thread.projectId,
+        threads: [thread],
+        tasks: [],
+        arenas: [],
+        proposals: [],
+        permissions: [],
+        failovers: [],
+      }),
+      itemIds: [],
+      items: {},
+      pendingMessageIds: new Set(),
+      safeMode: { active: false },
+      engineCircuits: {},
+      isConnected: true,
+      repositories: [],
+      onSendPrompt,
+      registerAction: (fn: typeof action) => {
+        action = fn;
+      },
+    });
+    cleanupMount = dispose;
+    const input = findOne(
+      root,
+      (node) => node.tag === "textarea" && node.props["aria-label"] === "Message",
+    );
+    Object.assign(input, { focus: vi.fn(), setSelectionRange: vi.fn() });
+    return {
+      root,
+      input,
+      openCommands: () => action?.("commands"),
+      send: () => {
+        const button = findOne(root, (node) => node.props["data-send-mode"] === "send");
+        (button.props.onClick as () => void)();
+      },
+      sent: () => onSendPrompt.mock.calls.map(([text]) => text),
+    };
+  }
+
+  for (const role of ["coordinator", "chat"] as const) {
+    testComposerEnter(`ChatTimeline ${role}`, () => mountComposer(role));
+  }
+
+  it.each(["desktop", "touch", "ios", "android"])(
+    "コマンド候補の Enter は本文と検索欄で改行・確定を区別する (%s)",
+    (device) => {
+      const mobile = device !== "desktop";
+      vi.stubGlobal("window", {
+        matchMedia: (query: string) => ({
+          matches: device === "touch" && query === "(pointer: coarse)",
+        }),
+        __ANYPROJECTS_MOBILE__:
+          device === "ios" || device === "android"
+            ? makeStubBridge({ platform: device })
+            : undefined,
+      });
+      const { root, input, openCommands, sent } = mountComposer("coordinator");
+      const fire = (node: TestNode, name: string, event = {}) =>
+        (node.props[name] as (event: unknown) => void)(event);
+      const type = (node: TestNode, value: string) =>
+        fire(node, "onInput", { currentTarget: { value } });
+      const enter = (node: TestNode, modifiers: KeyboardEventInit = {}) => {
+        const preventDefault = vi.fn();
+        fire(node, "onKeyDown", { key: "Enter", keyCode: 13, preventDefault, ...modifiers });
+        return preventDefault.mock.calls.length;
+      };
+      const active = () =>
+        findOne(
+          root,
+          (node) => node.props["data-active"] === "true" && node.props.role === "option",
+        ).props["data-command-trigger"];
+      const checkGuards = (node: TestNode, reset: "onCompositionEnd" | "onBlur") => {
+        const draft = input.props.value;
+        expect(active()).toBe("/ask");
+        expect(enter(node, { isComposing: true })).toBe(0);
+        expect(enter(node, { keyCode: 229 })).toBe(0);
+        expect(enter(node, { repeat: true })).toBe(node === input && mobile ? 0 : 1);
+        fire(node, "onCompositionStart");
+        expect(enter(node)).toBe(0);
+        fire(node, reset);
+        expect(input.props.value).toBe(draft);
+        expect(active()).toBe("/ask");
+      };
+
+      type(input, "/as");
+      checkGuards(input, "onCompositionEnd");
+      expect(enter(input)).toBe(mobile ? 0 : 1);
+      expect(input.props.value).toBe(mobile ? "/as" : "/ask ");
+
+      for (const reset of ["onCompositionEnd", "onBlur"] as const) {
+        type(input, "");
+        openCommands();
+        const search = findOne(
+          root,
+          (node) => node.tag === "input" && node.props.type === "search",
+        );
+        type(search, "ask");
+        checkGuards(search, reset);
+        expect(enter(search)).toBe(1);
+        expect(input.props.value).toBe("/ask ");
+      }
+      expect(sent()).toEqual([]);
+    },
+  );
 
   it("renders Load earlier history / loading / error retry controls and preserves scrollTop from real DOM child count at both scrollTop === 0 and scrollTop > 0", async () => {
     vi.stubGlobal(

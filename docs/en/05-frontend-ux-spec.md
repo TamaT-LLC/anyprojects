@@ -6,7 +6,7 @@ Press ⌘K or Ctrl+K or tap Quick actions to open Decisions, Evidence, Shared Co
 
 Blocking requests use amber and suggestions use a neutral tone. Expand asynchronous questions to answer them. Evidence lets you choose a target and inspect the plan, verification results, changes and formal verification in order. Work opens Evidence on mobile. Use the gear for management views. Subscriptions lists existing watches before the collapsed manual setup form.
 
-In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board. Formal verification loads when first expanded in Evidence or when opened through a direct verification link.
+In Coordinator and Worker threads, confirming `/compare` with **Send** or, on desktop, Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board. Formal verification loads when first expanded in Evidence or when opened through a direct verification link.
 
 ## Hold and resume a plan
 

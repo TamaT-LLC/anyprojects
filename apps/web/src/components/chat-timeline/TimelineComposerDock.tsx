@@ -31,6 +31,7 @@ import {
   Show,
   useContext,
 } from "solid-js";
+import { prefersNewlineOnEnter } from "../../composer-input.js";
 import { HostLabelContext } from "../../host-label.js";
 import { t as tr } from "../../i18n/index.js";
 import { createAttachments, createAttachmentView } from "../Attachments.js";
@@ -208,6 +209,7 @@ export function createTimelineComposer(
 
   const appliedConfigByKey = () => props.appliedConfigByKey ?? localAppliedConfigByKey();
 
+  let composing = false;
   let composerTextarea: HTMLTextAreaElement | undefined;
   const learnMode = () => isChat() && props.learnMode === true;
   const changeLearn = (active: boolean) => {
@@ -727,7 +729,17 @@ export function createTimelineComposer(
             disabled={!props.thread || !props.isConnected || isComposerBlocked()}
             value={draft()}
             onInput={handleInput}
-            onKeyDown={handleKeyDown}
+            enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+            onCompositionStart={() => {
+              composing = true;
+            }}
+            onCompositionEnd={() => {
+              composing = false;
+            }}
+            onBlur={() => {
+              composing = false;
+            }}
+            onKeyDown={(ev) => handleKeyDown(ev, composing)}
             placeholder={
               !props.isConnected
                 ? tr("Waiting for daemon connection…")
@@ -905,7 +917,11 @@ export function createTimelineComposer(
                 aria-label={tr("Send")}
                 data-send-mode={queueMode() ? "queue" : "send"}
                 title={
-                  queueMode() ? tr("Send next") : tr("Send (Enter) · New line (Shift + Enter)")
+                  queueMode()
+                    ? tr("Send next")
+                    : prefersNewlineOnEnter()
+                      ? tr("Send")
+                      : tr("Send (Enter) · New line (Shift + Enter)")
                 }
                 disabled={
                   !props.thread ||

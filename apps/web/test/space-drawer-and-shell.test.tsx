@@ -12,6 +12,7 @@ import type { HostRuntime } from "../src/host-runtime.js";
 import type { createHostSessionPool } from "../src/host-session-pool.js";
 import type { SpaceController } from "../src/space/controller.js";
 import type { WorkspaceStore } from "../src/store.js";
+import { testComposerEnter } from "./composer-enter.js";
 import {
   collectNodes,
   findOne,
@@ -1037,6 +1038,21 @@ it("初回取得失敗後も設定を開くたびに再取得し最新の割当�
     space.setAvatarsOpen(false);
   }
   expect(get).toHaveBeenCalledTimes(3);
+});
+
+testComposerEnter("Space 短文返信", (mobile) => {
+  const { space, agent, by, calls } = setup();
+  space.enter();
+  agent("a");
+  const input = by("data-space-reply-input");
+  expect(input.props.placeholder).toBe(
+    mobile ? "Quick reply" : "Quick reply (Enter to send, Shift+Enter for newline)",
+  );
+  return {
+    input,
+    send: () => click(by("data-space-reply-send")),
+    sent: () => calls.map((call) => call[3]),
+  };
 });
 
 it("返信の宛先と下書きを維持し、コマンドと IME 確定では送信しない", () => {

@@ -24,6 +24,7 @@ import {
 } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ulid } from "ulid";
+import { handleComposerEnterKeyDown, prefersNewlineOnEnter } from "../composer-input.js";
 import { t as tr } from "../i18n/index.js";
 import {
   activeGroup,
@@ -385,24 +386,17 @@ function CoordinatorPanel(
             value={draft()?.text ?? ""}
             disabled={draft()?.pending}
             onInput={(e) => edit(e.currentTarget.value)}
+            enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+            onBlur={() => {
+              composing = false;
+            }}
             onCompositionStart={() => {
               composing = true;
             }}
             onCompositionEnd={() => {
               composing = false;
             }}
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !composing &&
-                !e.isComposing &&
-                e.keyCode !== 229
-              ) {
-                e.preventDefault();
-                send();
-              }
-            }}
+            onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
           />
         </FieldLabel>
         <div class="flex items-center justify-end gap-2">
@@ -622,6 +616,10 @@ function GroupWorkspace(props: HomeProps) {
             }
             value={draft()?.text ?? ""}
             disabled={!valid() || draft()?.pending}
+            enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+            onBlur={() => {
+              composing = false;
+            }}
             onCompositionStart={() => {
               composing = true;
             }}
@@ -637,18 +635,7 @@ function GroupWorkspace(props: HomeProps) {
                 error: undefined,
               })
             }
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.isComposing &&
-                e.keyCode !== 229 &&
-                !composing
-              ) {
-                e.preventDefault();
-                send();
-              }
-            }}
+            onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
           />
         </FieldLabel>
         <div class="flex items-center justify-end gap-2">

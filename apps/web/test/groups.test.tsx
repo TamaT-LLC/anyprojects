@@ -2,8 +2,9 @@ import { resolve } from "node:path";
 import { type ClientFrame, sha256Hex } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
-import { afterEach, beforeAll, expect, it } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { WorkspaceStore } from "../src/store.js";
+import { testComposerEnter } from "./composer-enter.js";
 import {
   collectNodes,
   findOne,
@@ -146,7 +147,10 @@ beforeAll(async () => {
     `data:text/javascript;base64,${Buffer.from(chunk.code).toString("base64")}`
   ));
 }, 20000);
-afterEach(() => ui?.dispose());
+afterEach(() => {
+  ui?.dispose();
+  vi.unstubAllGlobals();
+});
 const fire = (n: TestNode, name = "onClick", value = "") =>
   (n.props[name] as (e: unknown) => void)({
     detail: 1,
@@ -174,6 +178,33 @@ function openConversation(initial: unknown = null) {
     });
   refresh(initial);
   return refresh;
+}
+
+testComposerEnter("Group Coordinator", () => {
+  ui = mount("home");
+  openConversation();
+  return {
+    input: by("data-group-draft"),
+    send: () => fire(by("data-group-send")),
+    sent: () => commands().map((cmd) => cmd.type === "SendGroupPrompt" && cmd.text),
+  };
+});
+
+for (const target of ["new", "reply"]) {
+  testComposerEnter(`Group Home ${target}`, () => {
+    ui = mount("home");
+    const panel = by("data-dispatch-input", target);
+    return {
+      input: findOne(panel, (node) => node.tag === "textarea"),
+      send: () => fire(findOne(panel, (node) => hasProp(node, "data-dispatch-send"))),
+      sent: () =>
+        commands().map((cmd) =>
+          target === "new"
+            ? cmd.type === "CreateProject" && cmd.initialIntake?.text
+            : cmd.type === "EnqueueProjectIntake" && cmd.targets[0]?.text,
+        ),
+    };
+  });
 }
 
 const reservations = (settledOutcome: string | null, holdStatus = "held") => {

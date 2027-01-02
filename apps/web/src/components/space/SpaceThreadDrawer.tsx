@@ -13,6 +13,7 @@ import {
   Show,
   useContext,
 } from "solid-js";
+import { handleComposerEnterKeyDown, prefersNewlineOnEnter } from "../../composer-input.js";
 import type { ElicitationDraftManager } from "../../elicitation-form.js";
 import { locale, t as tr } from "../../i18n/index.js";
 import { isLiveTurn } from "../../running-turn.js";
@@ -856,6 +857,7 @@ export function SpaceThreadDrawer(props: {
         </Show>
         <Show keyed when={space.selectedThreadId()}>
           {(tid) => {
+            let composing = false;
             let mounted = true;
             onCleanup(() => {
               mounted = false;
@@ -903,18 +905,27 @@ export function SpaceThreadDrawer(props: {
                 <Textarea
                   data-space-reply-input="true"
                   aria-label={tr("Quick reply")}
-                  placeholder={tr("Quick reply (Enter to send, Shift+Enter for newline)")}
+                  enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+                  placeholder={
+                    prefersNewlineOnEnter()
+                      ? tr("Quick reply")
+                      : tr("Quick reply (Enter to send, Shift+Enter for newline)")
+                  }
                   rows={2}
                   class="min-w-0 w-full"
                   style={{ "max-height": "7.5rem" }}
                   value={draft()}
                   onInput={(e) => props.setDraft(tid, e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-                      e.preventDefault();
-                      if (!e.repeat) send();
-                    }
+                  onCompositionStart={() => {
+                    composing = true;
                   }}
+                  onCompositionEnd={() => {
+                    composing = false;
+                  }}
+                  onBlur={() => {
+                    composing = false;
+                  }}
+                  onKeyDown={(e) => handleComposerEnterKeyDown(e, composing, send)}
                 />
                 <Show when={blocked()}>
                   <Notice>
