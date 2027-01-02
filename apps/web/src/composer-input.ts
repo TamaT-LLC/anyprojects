@@ -16,9 +16,10 @@ type ComposerKey = Pick<
   "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey" | "isComposing" | "keyCode" | "repeat"
 >;
 
-function composerEnterAction(
+export function composerEnterAction(
   ev: ComposerKey,
   composing: boolean,
+  field: "message" | "search" = "message",
 ): "native" | "suppress" | "submit" {
   if (
     ev.key !== "Enter" ||
@@ -27,7 +28,7 @@ function composerEnterAction(
     ev.keyCode === 229 ||
     ev.shiftKey ||
     ev.altKey ||
-    (!ev.metaKey && !ev.ctrlKey && prefersNewlineOnEnter())
+    (field === "message" && !ev.metaKey && !ev.ctrlKey && prefersNewlineOnEnter())
   ) {
     return "native";
   }

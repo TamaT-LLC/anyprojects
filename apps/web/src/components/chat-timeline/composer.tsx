@@ -18,7 +18,7 @@ import {
   filterComposerCommandOptions,
   prioritizeRecentCommands,
 } from "../../command-options.js";
-import { handleComposerEnterKeyDown, shouldSubmitOnComposerEnter } from "../../composer-input.js";
+import { composerEnterAction, handleComposerEnterKeyDown } from "../../composer-input.js";
 import { t as tr } from "../../i18n/index.js";
 import { getLiveSlashValidationError, matchLeadingSlashCommand } from "../../slash-commands.js";
 import { Button } from "../ui/index.js";
@@ -380,8 +380,12 @@ export function createComposerCommands(
     actions.textarea()?.setSelectionRange(endPos, endPos);
   };
 
-  const handleCommandPopoverKeyDown = (ev: KeyboardEvent): boolean => {
-    if (!showCommandPopover() || ev.isComposing || ev.keyCode === 229) {
+  const handleCommandPopoverKeyDown = (
+    ev: KeyboardEvent,
+    field: "message" | "search",
+    composing: boolean,
+  ): boolean => {
+    if (!showCommandPopover() || composing || ev.isComposing || ev.keyCode === 229) {
       return false;
     }
     const options = filteredCommandOptions();
@@ -410,7 +414,12 @@ export function createComposerCommands(
         return true;
       }
     }
-    if (shouldSubmitOnComposerEnter(ev)) {
+    const action = composerEnterAction(ev, composing, field);
+    if (action === "suppress") {
+      ev.preventDefault();
+      return true;
+    }
+    if (action === "submit") {
       if (diagramDraft() && activeCommandIndex() === 0) return false;
       const chosen = options[activeCommandIndex()];
       const tq = triggerQuery();
@@ -429,7 +438,7 @@ export function createComposerCommands(
   const handleKeyDown = (ev: KeyboardEvent, composing: boolean) => {
     if (composing || ev.isComposing || ev.keyCode === 229) return;
     const explicitSend = ev.key === "Enter" && (ev.metaKey || ev.ctrlKey);
-    if (!explicitSend && handleCommandPopoverKeyDown(ev)) {
+    if (!explicitSend && handleCommandPopoverKeyDown(ev, "message", composing)) {
       return;
     }
     if (ev.key === "Tab" && !ev.shiftKey && showCommands()) {
@@ -463,6 +472,29 @@ export function createComposerCommands(
     setShowCommands(undefined);
     setManualFilter("");
     setActiveCommandIndex(0);
+  };
+  const CommandSearch = () => {
+    let composing = false;
+    return (
+      <input
+        type="search"
+        class="ap-command-search"
+        aria-label={tr("Filter commands and skills")}
+        placeholder={tr("Filter commands or skills…")}
+        value={manualFilter()}
+        onInput={(ev) => setManualFilter(ev.currentTarget.value)}
+        onCompositionStart={() => {
+          composing = true;
+        }}
+        onCompositionEnd={() => {
+          composing = false;
+        }}
+        onBlur={() => {
+          composing = false;
+        }}
+        onKeyDown={(ev) => handleCommandPopoverKeyDown(ev, "search", composing)}
+      />
+    );
   };
   const CommandHints = () => (
     <Show when={canControlThread() && showCommands()}>
@@ -523,17 +555,7 @@ export function createComposerCommands(
                   </button>
                 </Show>
                 <Show when={triggerQuery() === null}>
-                  <input
-                    type="search"
-                    class="ap-command-search"
-                    aria-label={tr("Filter commands and skills")}
-                    placeholder={tr("Filter commands or skills…")}
-                    value={manualFilter()}
-                    onInput={(ev) => setManualFilter(ev.currentTarget.value)}
-                    onKeyDown={(ev) => {
-                      handleCommandPopoverKeyDown(ev);
-                    }}
-                  />
+                  <CommandSearch />
                 </Show>
                 <Show when={commandsLoading()}>
                   <span class="ap-command-loading">{tr("Loading…")}</span>
