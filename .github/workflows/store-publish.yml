@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.2)"
+        description: "Release tag (e.g. v0.6.3)"
         required: true
         type: string
-        default: "v0.6.2"
+        default: "v0.6.3"
       target:
         description: 送信先
         type: choice

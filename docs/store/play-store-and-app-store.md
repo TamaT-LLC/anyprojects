@@ -1,4 +1,4 @@
-# AnyProjects モバイルストア提出キット v0.6.2（ビルド 12）
+# AnyProjects モバイルストア提出キット v0.6.3（ビルド 13）
 
 対象は `com.tamat.anyprojects.mobile`（iOS・Android 共通）、運営は TamaT, LLC。日英の原稿は枠内だけを貼り付ける。文字数は空白・改行込み、末尾改行を除く。申告表はリポジトリの構成を基にした入力案で、最終バイナリと運用の確認事項は末尾にまとめた。
 
@@ -71,14 +71,14 @@ Coordinator に状況を聞き、各 Worker が何を進めているかを確認
 実際の作業には、起動中の AnyProjects デスクトップ、接続可能なネットワーク、デスクトップ側で設定した対応エージェントが必要です。指示を送るには Full 権限が必要です。
 ```
 
-### Play リリースノート / Apple 新機能（284/500 文字）
+### Play リリースノート / Apple 新機能（349/500 文字）
 
 ```text
-v0.6.2
-・通常のチャットで /diagram を選ぶと、図解付きの説明を頼めます。回答の気になる箇所を選択して「これについて質問」を押すと、その部分を引用して質問できます。
-・Coordinator の状態復元と起動時の画面表示が速くなり、回答が少しずつ表示されるときの動きも滑らかになりました。
-・デスクトップの通知先に公式の中継サーバーを設定しました。環境変数を設定しなくても、モバイルでプッシュ通知を受け取れます。
-・エンジン使用量の画面でコントラストを高め、モバイルで残量を読みやすくしました。画面上部にバナーが出ると余白が二重になる問題も修正しました。
+v0.6.3
+・グループ内の複数のプロジェクトでリポジトリと Context を共有し、作業が済んだものから個別に閉じられます。
+・グループの Coordinator から各プロジェクトへ依頼を振り分けられます。完了しても Coordinator は自動で起動しません。進捗をリアルタイムで確認し、完了カードから「結果をもとに相談」を選べます。after で次のプロジェクトへの引き継ぎも予約できます。
+・Claude、Codex、Antigravity、Grok の CLI を自動更新します。設定で現在のバージョンをリアルタイムに確認し、手動でも更新できます。
+・モバイルやタッチ端末の複数行入力欄では、Enter を押すと改行します。「送信」または ⌘/Ctrl+Enter で送信できます。
 ```
 
 ### Play App access / Apple App Review Notes（297/500 文字）
@@ -135,14 +135,14 @@ Choose Try Demo Workspace to explore a sample shop project without an account or
 Live work requires a running AnyProjects desktop, a reachable network and a supported agent configured on the desktop. Sending prompts requires Full access.
 ```
 
-### Play リリースノート / Apple 新機能（496/500 文字）
+### Play リリースノート / Apple 新機能（499/500 文字）
 
 ```text
-v0.6.2
-• In regular chats, use /diagram for visual explanations. Select text in a reply to quote it in a follow-up question.
-• Coordinator now restores its state faster, screens load sooner at startup, and replies appear more smoothly as they stream in.
-• Desktop now uses the official relay for mobile push notifications by default. No environment variables are needed.
-• The engine usage panel has better contrast and clearer quota displays. We also fixed extra spacing below banners on mobile.
+v0.6.3
+• Groups let Projects share repositories and Context. Close each Project when done.
+• The Group Coordinator assigns work to Projects and stays idle on completion. Choose “Consult with result” on live completion cards. Use “after” to schedule cross-project handoffs.
+• Claude, Codex, Antigravity and Grok CLIs update automatically. Check versions live or update manually in Settings.
+• On mobile and touchscreens, Enter adds a new line in multiline fields. To submit, use Send or ⌘/Ctrl+Enter.
 ```
 
 ### Play App access / Apple App Review Notes（444/500 文字）
@@ -245,6 +245,6 @@ node tools/capture-store-screenshots.mjs release/store-assets release/store-asse
 
 - [ ] Pages の Source を GitHub Actions にし、main への反映後に上記 HTTPS URL をログインなしで確認。後から有効にした場合は Store website を main で実行。公開先の事業者名・連絡先を確認する。「ホスト」下部のポリシーリンクから日英それぞれのページを開けることを確認する。
 - [ ] 署名済み AAB と IPA で通知、ペアリング、権限の拒否、デモ、鍵削除を確認。実機と掲載画像の相違、Play の SDK 一覧、iOS の APNs 本番 entitlement、プライバシー集計、ストア側の年齢・暗号・データ申告を確認する。
-- [ ] バージョン 0.6.2、ビルド番号 12 の重複がないか確認。送信前に権限と輸出申告を確認する。
+- [ ] バージョン 0.6.3、ビルド番号 13 の重複がないか確認。送信前に権限と輸出申告を確認する。
 - [ ] [TestFlight の自動送信条件](../07-mobile-store-release-guide.md#testflight-への自動送信)を確認。`IOS_EXPORT_METHOD=app-store-connect` で署名済み IPA と API キー設定が揃うと、`upload-ios-testflight` は非ドラフト指定時に自動送信する。ドラフト指定時は手動実行で `upload_testflight=true` を選んだ場合だけ送信する。`publish-release` とは独立しており、macOS の公証状況に伴うドラフト化は送信条件に影響しない。
 - [ ] Xcode の Validate App、Play の事前チェック、[Apple 入力制限](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information/) を確認する。アイコンを再生成したときは全 18 枚を再度 `sips -g hasAlpha` で点検する。

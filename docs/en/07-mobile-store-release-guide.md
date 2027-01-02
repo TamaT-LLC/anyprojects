@@ -38,7 +38,7 @@ Enable Push Notifications and Time Sensitive Notifications for the explicit Appl
 
 ### Xcode verification
 
-Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The build number for v0.6.2 is 12. Increment the build number for subsequent uploads.
+Install Xcode and CocoaPods, then run `pnpm build:ios --sync-only`. Minimum deployment is iOS 15.5. Compile unsigned with `pnpm build:ios` for devices or `pnpm build:ios --simulator` for Simulator. The build number for v0.6.3 is 13. Increment the build number for subsequent uploads.
 
 `build-ios` and `upload-ios-testflight` run on the GitHub-hosted `xcode-27` runner. `build-ios` selects the latest stable Xcode installed on the runner and logs the Xcode and iOS SDK versions. If no stable Xcode is found or either version is older than 27, the job fails before archiving. App Store Connect requires builds with the iOS 27 SDK or later starting April 2027 (ITMS-90725). Check the archive’s Privacy Report against [PrivacyInfo.xcprivacy](../../apps/mobile/ios/App/App/PrivacyInfo.xcprivacy), SDK declarations, actual data collection and API use.
 
@@ -60,7 +60,7 @@ Create an App Store Connect record with the same Bundle ID. If you skip automati
 
 ## Manual submission with Store Publish
 
-In GitHub Actions, run **Store Publish** (`.github/workflows/store-publish.yml`, `workflow_dispatch`) from `main`. Choose a release tag (for example, `v0.6.2`) and a target (`both`, `ios` or `android`). Check the release notes in `docs/store/play-store-and-app-store.md` against the tag. The defaults request App Review with automatic release after approval and a completed Google Play production release.
+In GitHub Actions, run **Store Publish** (`.github/workflows/store-publish.yml`, `workflow_dispatch`) from `main`. Choose a release tag (for example, `v0.6.3`) and a target (`both`, `ios` or `android`). Check the release notes in `docs/store/play-store-and-app-store.md` against the tag. The defaults request App Review with automatic release after approval and a completed Google Play production release.
 
 - **iOS** — `tools/publish-app-store.mjs` uses the existing `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID` secrets to create or update the App Store Connect version, set What’s New for `ja` and `en-US` from the kit on updates only, and attach the processed TestFlight build. Turn off `ios_submit_for_review` to save without submitting, or select `MANUAL` for manual release after approval. Leave `ios_uses_non_exempt_encryption` at `unset` to preserve the export declaration.
   - `ios_supersede_pending_review` (on by default) withdraws a pending or ongoing review of an earlier version or another build of the same version only if the submission contains no other items, then reuses the editable draft. To keep the current review when saving, turn off both `ios_submit_for_review` and this option.
