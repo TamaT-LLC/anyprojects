@@ -21,7 +21,7 @@
 
 スレッドをスクロールしても、ドロワーの上端にナビゲーションとスレッド名、下端に短文返信欄が残る。
 判断ボタンを表示する高さが足りない場合は、上下の固定を解除する。
-短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。Enter で送信し、Shift+Enter で改行する。IME 変換中は送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
+短文返信 `[data-space-reply-input]` は全画面と下書きを共有し、再同期中も入力とフォーカスを保つ。デスクトップでは Enter で送信し、Shift+Enter で改行する。タッチ端末やモバイルでは Enter で改行する。送信するには **送信** をタップするか、⌘+Enter または Ctrl+Enter を押す。IME 変換中は Enter で送信しない。添付や Chat 以外の / コマンドは全画面で扱う。送信、停止 `[data-space-reply-stop]`、再開 `[data-space-reply-resume]` は同期後のみ実行できる。停止は表示中の最新ターンに限り、再開は再起動で中断された待機中の Worker に限る。
 
 2D と 3D の Compare ブース `[data-space-booth-id]` を選ぶと候補のモデル、状態、競合を確認できる。部屋の同期後に「Compare を開く」`[data-space-open-compare]` を選ぶ。ここから Compare またはドロワーから全画面へ移った場合だけ、「Space に戻る」`[data-focus-in-space]` で選択、ドロワー、2D のスクロール位置または 3D の YOU 座標・カメラ中心・倍率を新しい購読世代で復元する。Host や移動先を変えると記憶を破棄する。
 

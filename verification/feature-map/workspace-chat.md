@@ -24,7 +24,7 @@ Check that unsent attachments, Worker form input and ordinary question drafts su
 For projects that are not loaded, notifications for `untrusted` approval requests use the standard approval heading.
 
 1. Open `/` to start an unfiled draft. Use **Toggle projects** to open the sidebar.
-2. Enter text in **Message**. Shift+Enter adds a newline. Enter sends after IME composition ends.
+2. Enter text in **Message**. On desktop, Enter sends and Shift+Enter inserts a line break. On touch and mobile devices, Enter inserts a line break. Tap **Send** or press ⌘+Enter or Ctrl+Enter to send. Enter never sends during IME composition. With slash suggestions open on mobile, Enter still inserts a line break. Tap a suggestion to select it.
 3. Scroll up while streaming. The timeline holds the reading position until **Latest** or scrolling to the bottom resumes following.
 4. Choose **Add to project**, select a project and click **Add chat**. Check history, open the Coordinator and type a draft. Switching the review target in Evidence must preserve the draft and `main[data-thread-id]`.
 5. Use **New worker** under Workers, fill `#new-worker-title` and add a thread. The count in `[data-worker-count]` matches the Worker rows in `section[aria-label="Workers"]` and the new conversation receives focus.
@@ -34,7 +34,7 @@ For projects that are not loaded, notifications for `untrusted` approval request
 
 1. Choose **Create Group** or **Create Group from this Project** in a project menu. Use **Change Group** after work and delivery finish. **Also update Group default** starts unchecked in project settings. Archive and Trash support restoring a Group.
 2. Toggle `[data-group-toggle]` and check `aria-expanded` without changing the selected thread or subscription. Open `[data-open-group]` or use **+** to focus the new project composer. In Space, changing `[data-space-group]` leaves desks and slots in place.
-3. Send one sentence to create a project. Choose an existing target to enqueue instead. On mobile, check the destination above each reply, switch targets with a draft, and try Enter during IME composition or resync. Open history from failed or interrupted cards. Only authorized users can see unread excerpts. Supervisor sees the active Group name only.
+3. Send one sentence to create a project. Choose an existing target to enqueue instead. On touch and mobile devices, verify that Enter inserts a line break in Group Coordinator messages, new projects and direct replies. Send with **Send**, ⌘+Enter or Ctrl+Enter. On mobile, check the destination above each reply, switch targets with a draft, and try Enter during IME composition or resync. Open history from failed or interrupted cards. Only authorized users can see unread excerpts. Supervisor sees the active Group name only.
 4. Expand **Group assets** to edit Shared Context. Load discoveries explicitly. In **Close project**, check `[data-blocker]`, consent to each subscription stop, review the additions and confirm via `[data-close-confirm]`. Undo uses the resulting architecture version and keeps the project archived.
 5. Open **Ask the Group Coordinator** with `[data-group-talk]`. The first `[data-group-send]` starts a dedicated conversation. Use `[data-group-stop]` during a turn and check that the partial reply stays visible and a new message can be sent. If the turn fails before a reply starts, reopening the panel shows a failure notice at `[data-group-turn-failed]`. Closing the panel stops the stream and leaves child subscriptions unchanged. Use `[data-group-review-close]` to review a proposed closure and confirm it manually. Supervisors see neither the conversation nor proposals.
 6. Each dispatch card `[data-inline-key]` stays below its original user message `[data-group-message]` through reconnections. Open history with `[data-dispatch-history]`, reply directly to the destination Coordinator or review closure with `[data-dispatch-close]`. **Needs attention and recent results** `[data-group-strip]` includes entries `[data-strip-key]` whose messages have left the last 40. Failed, cancelled, interrupted and unknown outcomes are distinct from success.
@@ -120,7 +120,7 @@ Interactive Surfaces in the Inbox lists only the latest unsubmitted revision of 
 
 1. Use `button[aria-label="Attach files"]` to attach multiple files to a new chat and existing Coordinator and Worker threads. At 390 px check chips and removal buttons fit.
 2. Drop files onto desktop history and paste an image into the composer. Plain text goes into the body. SVG files have no image preview.
-3. Remove one file with `button[aria-label^="Remove "]` and send the rest with an empty body after upload using Enter or Send. Reload and check image and file chips in `[data-message-role="user"]`.
+3. Remove one file with `button[aria-label^="Remove "]` and send the rest with an empty body after upload using **Send** or, on desktop, Enter. Reload and check image and file chips in `[data-message-role="user"]`.
 4. Selecting 11 files or over 50 MiB in total shows a composer error. Supervisor mode blocks attachments.
 
 - Background inputs appear in collapsed `details[data-background-trigger]`. Expand to inspect the original text.
@@ -144,7 +144,7 @@ Check for at most one `[data-next-action-card]` immediately before `.ap-composer
 
 ### How to get to it (user POV)
 
-1. In the Coordinator composer, open **Commands** and choose a slash command (`/btw`, `/ask`, `/fork`, `/arena`) or type `/btw --engine codex --read-only Check token expiry` and press `Enter`.
+1. In the Coordinator composer, open **Commands** and choose a slash command (`/btw`, `/ask`, `/fork`, `/arena`) or type `/btw --engine codex --read-only Check token expiry` and use **Send** or, on desktop, `Enter`.
 2. Observe a compact `btwChip` card appear directly in the Coordinator timeline (without starting a Coordinator turn); click the chip to open the `/btw` worker thread.
 3. Select any Worker thread in `LeftSidebar`, open the **Inbox** tab in `RightInspector`, and click `+15m`, `+1h`, or `Tomorrow 9:00` under `"Remind Later"`.
 4. Confirm the worker moves from `Workers` into `Reminders` in `LeftSidebar`, then click `"Wake"` to return it to Active Workers immediately.
@@ -168,7 +168,7 @@ Check for at most one `[data-next-action-card]` immediately before `.ap-composer
 - **No Coordinator wake on `/btw`**: `BtwRequested` never dispatches a Coordinator turn or inserts a `user` message into the Coordinator timeline; only `btwChip` is appended.
 - **Safe reminder timestamp formatting**: `formatReminderTime` guards against `null` and `NaN`, returning `"Scheduled"` so `noNaNOrUndefinedText` never trips.
 - **Inline slash syntax errors**: Malformed slash commands show a local inline hint (`[data-slash-error="true"]`) near the composer without emitting a server `command.error` banner.
-- In Coordinator and Worker threads, confirming `/compare` with Send or Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board.
+- In Coordinator and Worker threads, confirming `/compare` with **Send** or, on desktop, Enter opens Compare with any prompt following the command prefilled. The built-in option takes precedence over matching engine commands regardless of case. Review actions without a target thread open the Task Board.
 
 ## Saved images
 

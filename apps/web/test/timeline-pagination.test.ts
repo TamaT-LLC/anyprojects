@@ -16,8 +16,10 @@ import type {
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { projectActivity } from "../src/project-activity.js";
 import { createWorkspaceStore } from "../src/store.js";
 import { createWorkspaceWsClient, type WebSocketLike } from "../src/ws-client.js";
+import { testComposerEnter } from "./composer-enter.js";
 import {
   collectNodes,
   findOne,
@@ -989,6 +991,53 @@ describe("ChatTimeline pagination UI & scroll preservation", () => {
     };
     mountChatTimeline = mod.mountChatTimeline;
   });
+
+  for (const role of ["coordinator", "chat"] as const) {
+    testComposerEnter(`ChatTimeline ${role}`, () => {
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          observe() {}
+          disconnect() {}
+        },
+      );
+      const thread = { ...makeThread("composer"), role };
+      const onSendPrompt = vi.fn((_text: string) => true);
+      const { root, dispose } = mountChatTimeline({
+        thread,
+        threads: { [thread.id]: thread },
+        activity: projectActivity({
+          projectId: thread.projectId,
+          threads: [thread],
+          tasks: [],
+          arenas: [],
+          proposals: [],
+          permissions: [],
+          failovers: [],
+        }),
+        itemIds: [],
+        items: {},
+        pendingMessageIds: new Set(),
+        safeMode: { active: false },
+        engineCircuits: {},
+        isConnected: true,
+        repositories: [],
+        onSendPrompt,
+      });
+      cleanupMount = dispose;
+      return {
+        input: findOne(
+          root,
+          (node) => node.tag === "textarea" && node.props["aria-label"] === "Message",
+        ),
+        send: () => {
+          const button = findOne(root, (node) => node.props["data-send-mode"] === "send");
+          (button.props.onClick as () => void)();
+        },
+        sent: () => onSendPrompt.mock.calls.map(([text]) => text),
+      };
+    });
+  }
 
   it("renders Load earlier history / loading / error retry controls and preserves scrollTop from real DOM child count at both scrollTop === 0 and scrollTop > 0", async () => {
     vi.stubGlobal(

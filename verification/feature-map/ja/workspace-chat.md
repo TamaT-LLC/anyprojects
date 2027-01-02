@@ -24,7 +24,7 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 未読込のプロジェクトでは、信頼されていない（`untrusted`）承認依頼も通常の承認通知と同じ見出しで表示する。
 
 1. `/` を開いて未所属の下書きを作る。「プロジェクトの切り替え」でサイドバーを開く。
-2. 「メッセージ」に入力する。Shift+Enter で改行し、IME の変換が終わってから Enter で送信する。
+2. 「メッセージ」に入力する。デスクトップでは Enter で送信し、Shift+Enter で改行する。タッチ端末やモバイルでは Enter で改行する。送信するには **送信** をタップするか、⌘+Enter または Ctrl+Enter を押す。IME 変換中は Enter で送信しない。モバイルではスラッシュコマンドの候補が出ていても Enter で改行し、候補はタップして選ぶ。
 3. 配信中に上へスクロールする。「最新」を選ぶか末尾までスクロールして自動追従を再開するまで、読んでいる位置を維持する。
 4. 「プロジェクトに追加」で対象を選び、「チャットを追加」を押す。履歴を確認して Coordinator を開き、下書きを入力する。変更の確認対象を切り替えても下書きと `main[data-thread-id]` は変わらない。
 5. Worker 一覧の「新規 Worker」から `#new-worker-title` を入力して会話を追加する。`[data-worker-count]` の件数が `section[aria-label="Workers"]` 内の Worker 行数と一致し、新しい会話にフォーカスが移る。
@@ -34,7 +34,7 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 
 1. **グループを作成**、またはプロジェクトのメニューから **このプロジェクトからグループを作成** を選ぶ。作業と配達が終わったら **所属グループを変更** できる。設定の **グループの既定値も更新** は初期状態でオフ。グループはアーカイブやゴミ箱から復元できる。
 2. `[data-group-toggle]` で開閉し、選択中のスレッドと購読が変わらず `aria-expanded` が切り替わることを確認する。`[data-open-group]` で開くか、**+** で新規起票欄に移動する。Space では `[data-space-group]` が変わっても机とスロットの位置を保つ。
-3. 一文で新規起票する。既存の宛先を選ぶと配達待ちになる。モバイルでは各返信欄の直上の宛先、宛先を切り替えたときの下書き、IME 変換中と再同期中の Enter を確認する。失敗・中断のカードから履歴を開く。未読抜粋は閲覧権限がある場合だけ表示し、supervisor には有効なグループ名だけを表示する。
+3. 一文で新規起票する。既存の宛先を選ぶと配達待ちになる。タッチ端末やモバイルでは Group Coordinator への相談、新規起票、直接返信の各欄で Enter による改行を確認する。**送信** をタップするか、⌘+Enter または Ctrl+Enter で送信する。モバイルでは各返信欄の直上の宛先、宛先を切り替えたときの下書き、IME 変換中と再同期中の Enter を確認する。失敗・中断のカードから履歴を開く。未読抜粋は閲覧権限がある場合だけ表示し、supervisor には有効なグループ名だけを表示する。
 4. **グループの共有資産** を開いて Shared Context を編集する。発見事項は明示的に読み込む。**プロジェクトを完了** で `[data-blocker]` の残件を確認し、購読ごとに停止に同意する。追加差分を確認し `[data-close-confirm]` で確定する。元に戻すときは反映後の版を照合し、プロジェクトはアーカイブしたままにする。
 5. `[data-group-talk]` で **グループの Coordinator に相談** を開く。初回の `[data-group-send]` で専用の会話が始まる。実行中だけ表示される `[data-group-stop]` で停止し、途中までの返信を残したまま次の発話を送れることを確認する。応答が始まる前に失敗した場合も、会話を開き直すと `[data-group-turn-failed]` に失敗の通知が表示される。会話を閉じると配信が止まり、子の購読は変わらない。完了提案は `[data-group-review-close]` で確認画面を開き、人間が確定する。supervisor には会話と提案を表示しない。
 6. 人間の発話 `[data-group-message]` 直下の配送カード `[data-inline-key]` は、再接続しても同じ位置で更新される。`[data-dispatch-history]` で履歴に移り、返信は宛先の Coordinator に直接届く。`[data-dispatch-close]` で完了条件を確認する。**要対応・最新完了** `[data-group-strip]` には、直近 40 件から外れた依頼も `[data-strip-key]` で表示する。失敗、取消、中断、結果不明は成功と区別する。
@@ -120,7 +120,7 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 
 1. `button[aria-label="Attach files"]` で新規チャットと既存の Coordinator・Worker の会話に複数ファイルを添付する。幅390pxでチップと削除ボタンが収まることを確認する。
 2. デスクトップの履歴にファイルをドロップし、入力欄に画像を貼り付ける。プレーンテキストは本文に入る。SVG に画像プレビューは付かない。
-3. `button[aria-label^="Remove "]` で1件削除する。アップロード後に本文を空にして Enter または送信ボタンで残りを送る。再読み込みし、`[data-message-role="user"]` 内で画像と一般ファイルのチップを確認する。
+3. `button[aria-label^="Remove "]` で1件削除する。アップロード後に本文を空にして **送信** で残りを送る。デスクトップでは Enter でも送信できる。再読み込みし、`[data-message-role="user"]` 内で画像と一般ファイルのチップを確認する。
 4. 11件の選択または合計50 MiB を超える選択で入力欄にエラーが出る。監督者モードでは添付できない。
 
 - 背景起動の入力は `details[data-background-trigger]` に折りたたむ。展開すると原文を確認できる。
@@ -144,7 +144,7 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 
 ### 利用者の操作手順
 
-1. Coordinator の入力欄で「コマンド」を開いてスラッシュコマンド（`/btw`、`/ask`、`/fork`、`/arena`）を選ぶか、`/btw --engine codex --read-only Check token expiry` と入力して `Enter` を押す。
+1. Coordinator の入力欄で「コマンド」を開いてスラッシュコマンド（`/btw`、`/ask`、`/fork`、`/arena`）を選ぶか、`/btw --engine codex --read-only Check token expiry` と入力して **送信** を押す。デスクトップでは `Enter` でも送信できる。
 2. Coordinator のターンが始まらず履歴に小さな `btwChip` カードが現れることを確認する。クリックして `/btw` の Worker の会話を開く。
 3. `LeftSidebar` で任意の Worker を選び、`RightInspector` の「受信トレイ」で `+15m`、`+1h`、`Tomorrow 9:00` のいずれかを `"Remind Later"` から選ぶ。
 4. Worker が `Workers` から `Reminders` に移ったことを `LeftSidebar` で確認し、`"Wake"` で直ちに稼働中の一覧へ戻す。
@@ -168,7 +168,7 @@ Inbox の「操作待ちの画面」には各スレッドの操作画面ごと�
 - `/btw` では Coordinator を起動しない。`BtwRequested` は Coordinator のターンを開始せず、履歴に `user` の発言も挿入しない。追加するのは `btwChip` だけである。
 - 時刻の表示: `formatReminderTime` は `null` や `NaN` の場合に `"Scheduled"` を返し、`noNaNOrUndefinedText` の違反を防ぐ。
 - 構文エラーの表示: 不正なコマンドは入力欄の近くにヒント（`[data-slash-error="true"]`）を表示し、サーバーの `command.error` バナーは出さない。
-- Coordinator と Worker では、`/compare` を送信ボタンまたは Enter で確定すると Compare が開く。コマンドの後に入力した依頼文は Compare に引き継ぐ。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。
+- Coordinator と Worker では、`/compare` を**送信** で確定すると Compare が開く。デスクトップでは Enter でも確定できる。コマンドの後に入力した依頼文は Compare に引き継ぐ。大文字と小文字だけが異なる同名のエンジンコマンドも組み込み候補に統合する。レビュー対象のスレッドが未指定の場合は Task Board を開く。
 
 ## 保存済み画像
 

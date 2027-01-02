@@ -18,6 +18,7 @@ import {
   filterComposerCommandOptions,
   prioritizeRecentCommands,
 } from "../../command-options.js";
+import { shouldSubmitOnComposerEnter } from "../../composer-input.js";
 import { t as tr } from "../../i18n/index.js";
 import { getLiveSlashValidationError, matchLeadingSlashCommand } from "../../slash-commands.js";
 import { Button } from "../ui/index.js";
@@ -380,7 +381,7 @@ export function createComposerCommands(
   };
 
   const handleCommandPopoverKeyDown = (ev: KeyboardEvent): boolean => {
-    if (!showCommandPopover() || ev.isComposing) {
+    if (!showCommandPopover() || ev.isComposing || ev.keyCode === 229) {
       return false;
     }
     const options = filteredCommandOptions();
@@ -409,7 +410,7 @@ export function createComposerCommands(
         return true;
       }
     }
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    if (shouldSubmitOnComposerEnter(ev)) {
       if (diagramDraft() && activeCommandIndex() === 0) return false;
       const chosen = options[activeCommandIndex()];
       const tq = triggerQuery();
@@ -425,11 +426,13 @@ export function createComposerCommands(
     return false;
   };
 
-  const handleKeyDown = (ev: KeyboardEvent) => {
-    if (handleCommandPopoverKeyDown(ev)) {
+  const handleKeyDown = (ev: KeyboardEvent, composing: boolean) => {
+    if (composing || ev.isComposing || ev.keyCode === 229) return;
+    const explicitSend = ev.key === "Enter" && (ev.metaKey || ev.ctrlKey);
+    if (!explicitSend && handleCommandPopoverKeyDown(ev)) {
       return;
     }
-    if (ev.key === "Tab" && !ev.shiftKey && !ev.isComposing && showCommands()) {
+    if (ev.key === "Tab" && !ev.shiftKey && showCommands()) {
       const partial = partialSlashHint();
       if (partial) {
         ev.preventDefault();
@@ -438,7 +441,7 @@ export function createComposerCommands(
         return;
       }
     }
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+    if (shouldSubmitOnComposerEnter(ev, composing)) {
       ev.preventDefault();
       actions.submitPrompt();
     }

@@ -9,30 +9,7 @@ import {
   type MobilePlatformBridge,
   triggerMobileHaptic,
 } from "../src/mobile-bridge.js";
-
-function makeStubBridge(overrides: Partial<MobilePlatformBridge> = {}): MobilePlatformBridge {
-  return {
-    platform: "ios",
-    getHosts: () => [],
-    getActiveHostId: () => "host-1",
-    getActiveRouteLabel: () => "Tailscale",
-    selectHost: () => {},
-    scanPairingQr: async () => null,
-    removeHost: () => {},
-    updateHostSettings: () => {},
-    haptic: () => {},
-    onDeepLink: () => () => {},
-    onHostStateChanged: () => () => {},
-    getPushSettings: () => ({
-      enabled: true,
-      permissions: true,
-      taskCompleted: true,
-      errors: true,
-    }),
-    updatePushSettings: () => {},
-    ...overrides,
-  };
-}
+import { makeStubBridge } from "./stub-mobile-bridge.js";
 
 describe("mobile-bridge DI accessor", () => {
   afterEach(() => {

@@ -24,6 +24,7 @@ import {
 } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ulid } from "ulid";
+import { prefersNewlineOnEnter, shouldSubmitOnComposerEnter } from "../composer-input.js";
 import { t as tr } from "../i18n/index.js";
 import {
   activeGroup,
@@ -385,6 +386,10 @@ function CoordinatorPanel(
             value={draft()?.text ?? ""}
             disabled={draft()?.pending}
             onInput={(e) => edit(e.currentTarget.value)}
+            enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+            onBlur={() => {
+              composing = false;
+            }}
             onCompositionStart={() => {
               composing = true;
             }}
@@ -392,13 +397,7 @@ function CoordinatorPanel(
               composing = false;
             }}
             onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !composing &&
-                !e.isComposing &&
-                e.keyCode !== 229
-              ) {
+              if (shouldSubmitOnComposerEnter(e, composing)) {
                 e.preventDefault();
                 send();
               }
@@ -622,6 +621,10 @@ function GroupWorkspace(props: HomeProps) {
             }
             value={draft()?.text ?? ""}
             disabled={!valid() || draft()?.pending}
+            enterkeyhint={prefersNewlineOnEnter() ? "enter" : undefined}
+            onBlur={() => {
+              composing = false;
+            }}
             onCompositionStart={() => {
               composing = true;
             }}
@@ -638,13 +641,7 @@ function GroupWorkspace(props: HomeProps) {
               })
             }
             onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.isComposing &&
-                e.keyCode !== 229 &&
-                !composing
-              ) {
+              if (shouldSubmitOnComposerEnter(e, composing)) {
                 e.preventDefault();
                 send();
               }
