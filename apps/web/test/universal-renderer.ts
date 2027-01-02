@@ -54,6 +54,8 @@ export const universalRendererSource = `
         node.props[name] = value;
       },
       insertNode(parent, node, anchor) {
+        // 隣接要素の入れ替えで Solid が呼ぶ insertBefore(node, node) は DOM では位置を変えない。
+        if (node === anchor) return;
         if (node.parent) {
           const prevIdx = node.parent.children.indexOf(node);
           if (prevIdx !== -1) node.parent.children.splice(prevIdx, 1);

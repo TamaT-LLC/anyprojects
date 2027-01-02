@@ -1338,6 +1338,37 @@ it("着地を観測済みでも先行の Worker が untrusted なら自動解禁
   expect(open(h.dir).item("b").holdStatus).toBe("cancelled");
 });
 
+it.each(["close", "leave"])(
+  "先行が失敗後にグループから消えても、後続の参照は残し先行の会話リンクを除く（%s）",
+  async (change) => {
+    const h = await setup();
+    await h.accept();
+    await (await deliver(h, "a")).close("failed");
+    const firstId = h.item("a").id;
+    expect(h.item("a").settledOutcome).toBe("failed");
+    const result = await h.send(
+      change === "close"
+        ? { type: "CloseProject", projectId: "a" }
+        : { type: "AssignProjectRepoGroup", projectId: "a", repoGroupId: null },
+    );
+    const patch = changedIntakeCards(result).get("a");
+    const snapshot = groupProjection(result.state, false, "b").projectIntakes;
+    if (change === "close") {
+      expect(patch?.removedIntakeIds).toEqual([firstId]);
+      expect(snapshot?.[firstId]).toBeUndefined();
+    } else {
+      expect(patch?.projectIntakes?.[firstId]?.originMessageId).toBeNull();
+      expect(snapshot?.[firstId]?.originMessageId).toBeNull();
+    }
+    expect(snapshot?.[h.item("b").id]).toMatchObject({
+      holdStatus: "held",
+      afterIntakeIds: [firstId],
+      originMessageId: h.action().originMessageId,
+    });
+    expect(groupProjection(result.state, true, "b").projectIntakes).toBeUndefined();
+  },
+);
+
 it("複数先行の最後の決済時にも全 Project の信頼を再確認する", async () => {
   const h = await setup();
   await h.accept([first, { ...b, projectId: "b" }, { ...fresh, after: [a, b] }]);
@@ -1356,9 +1387,18 @@ it("複数先行の最後の決済時にも全 Project の信頼を再確認す�
     trustLevel: "untrusted",
     text: "外部通知",
   });
-  await (await deliver(h, "b")).close();
+  const result = await (await deliver(h, "b")).close();
   expect(h.item("a")).toEqual(settled);
   expect(h.item("b").settledOutcome).toBe("succeeded");
   expect(h.item(next).holdStatus).toBe("held");
   expect(h.state().inboxItems[h.item(next).id]).toBeUndefined();
+  const changes = changedIntakeCards(result);
+  expect(changes.get("b")?.projectIntakes?.[h.item("b").id]?.settledOutcome).toBe("succeeded");
+  expect(changes.has(next)).toBe(false);
+  const snapshot = groupProjection(result.state, false, next).projectIntakes;
+  for (const id of ["a", "b"]) expect(snapshot?.[h.item(id).id]?.settledOutcome).toBe("succeeded");
+  expect(snapshot?.[h.item(next).id]).toMatchObject({
+    holdStatus: "held",
+    afterIntakeIds: [h.item("a").id, h.item("b").id],
+  });
 });

@@ -11,10 +11,7 @@ export function inspectGroup(doc: Document) {
     return !!h.querySelector("[data-open-group]") && (expanded === "true" || expanded === "false");
   });
   const attention = (c: HTMLElement) =>
-    c.dataset.dispatchStatus === "waiting_on_user" ||
-    !!c.querySelector(
-      '[data-intake-outcome="failed"],[data-intake-outcome="cancelled"],[data-intake-outcome="blocked_untrusted"]',
-    );
+    c.dataset.dispatchStatus === "waiting_on_user" || !!c.querySelector("[data-intake-warning]");
   const waiting = cards.filter(attention).length;
   const locked = home?.getAttribute("data-group-ready") === "false";
   const limited = home?.getAttribute("data-group-access") === "supervisor";
@@ -36,7 +33,8 @@ export function inspectGroup(doc: Document) {
                 JSON.parse(c.dataset.dispatchKey ?? "[]")[0],
                 target.dataset.dispatchTarget,
               ])) &&
-        (status === "completed") === !!c.querySelector('[data-tone="success"]') &&
+        (status === "completed") ===
+          !!c.querySelector('[data-tone="success"]:not([data-intake-outcome])') &&
         (!(status === "failed" || status === "interrupted") ||
           !!c.querySelector('[data-tone="danger"]'))
       );
@@ -51,20 +49,23 @@ export function inspectGroup(doc: Document) {
     const send = c.querySelector<HTMLButtonElement>("[data-intake-release]");
     const cancel = c.querySelector<HTMLButtonElement>("[data-intake-cancel]");
     const before = c.querySelector("[data-intake-predecessor]");
+    const warning = c.querySelector<HTMLElement>("[data-intake-warning]");
     if (hold(c) !== "held")
       return (
         !send &&
         !cancel &&
         !before &&
+        !warning &&
         (hold(c) !== "cancelled" || !c.querySelector("[data-dispatch-input]"))
       );
     return (
       !!send &&
       !!cancel &&
-      !!before &&
-      !!before.textContent?.trim() &&
-      !!before.querySelector("[data-intake-gate]") &&
-      !!before.querySelector("[data-intake-outcome]") &&
+      (before
+        ? !!before.textContent?.trim() &&
+          !!before.querySelector("[data-intake-gate]") &&
+          !!before.querySelector("[data-intake-outcome]")
+        : warning?.dataset.intakeWarning === "unavailable") &&
       send.disabled === cancel.disabled &&
       (!locked || send.disabled)
     );
@@ -74,6 +75,18 @@ export function inspectGroup(doc: Document) {
   const last = strip.find((c) => c.dataset.stripKey === stage(3));
   const firstHome = cards.find((c) => c.dataset.dispatchKey === stage(1));
   const lastHome = cards.find((c) => c.dataset.dispatchKey === stage(3));
+  const warningInBoth = (i: number, reason: string) =>
+    [
+      cards.find((c) => c.dataset.dispatchKey === stage(i)),
+      strip.find((c) => c.dataset.stripKey === stage(i)),
+    ].every(
+      (c) =>
+        hold(c) === "held" &&
+        !!c?.querySelector(`[data-intake-warning="${reason}"]`)?.textContent?.trim() &&
+        (reason === "unavailable"
+          ? !c.querySelector("[data-intake-predecessor]")
+          : !!c.querySelector('[data-intake-outcome="succeeded"]')),
+    );
   const originalInline = inline.find(
     (c) => c.dataset.inlineKey === JSON.stringify(["dispatch1", "proj-studio"]),
   );
@@ -151,8 +164,12 @@ export function inspectGroup(doc: Document) {
     hold(last) === "held" &&
     first?.querySelector('[data-intake-predecessor="card1"] [data-intake-gate="work_completed"]') &&
     first.querySelector('[data-intake-outcome="failed"]') &&
+    first.querySelector('[data-intake-warning="stopped"]') &&
     last?.querySelector('[data-intake-predecessor="card3"] [data-intake-gate="landed"]') &&
     last.querySelector('[data-intake-outcome="blocked_untrusted"]') &&
+    last.querySelector('[data-intake-warning="untrusted"]') &&
+    warningInBoth(5, "review") &&
+    warningInBoth(6, "unavailable") &&
     strip.some((c) => c.dataset.stripKey === stage(1)) &&
     first.querySelector("[data-intake-release]:enabled") &&
     last.querySelector("[data-intake-cancel]:enabled")

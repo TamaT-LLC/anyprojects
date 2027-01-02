@@ -1708,16 +1708,29 @@ function createInitialState(origin) {
           },
         ]),
       ),
+      // 元発話が表示範囲外の予約。5 は成功済みでも保留、6 は先行カードが非公開。
+      card5: {
+        id: "card5",
+        projectId: second.id,
+        coordinatorThreadId: secondCoordinator.id,
+        createdAt: now - 5,
+        dispatchId: "dispatch5",
+        originMessageId: "earlier-5",
+        holdStatus: "ready",
+        settledOutcome: "succeeded",
+        status: "completed",
+        deliveredTurnId: "turn5",
+      },
       ...Object.fromEntries(
-        [1, 3].map((i) => [
+        [1, 3, 5, 6].map((i) => [
           `hold${i}`,
           {
             id: `hold${i}`,
             projectId: project.id,
             coordinatorThreadId: coordThread.id,
-            createdAt: now + i,
+            createdAt: i > 3 ? now - i : now + i,
             dispatchId: `dispatch${i}`,
-            originMessageId: i === 1 ? "studio-user" : "earlier-3",
+            originMessageId: i === 1 ? "studio-user" : `earlier-${i}`,
             holdStatus: "held",
             afterIntakeIds: [`card${i}`],
             status: "pending",

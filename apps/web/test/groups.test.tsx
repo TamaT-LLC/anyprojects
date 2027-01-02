@@ -30,7 +30,7 @@ interface Harness {
   setUnread: (turnId: string | undefined) => void;
   resync: () => void;
   reconnect: () => void;
-  switchScope: (limited: boolean, cards?: Record<string, unknown>) => void;
+  switchScope: (limited: boolean, cards?: Record<string, unknown>, includeThird?: boolean) => void;
   setReady: (ready: boolean) => void;
   loseNextAck: () => void;
   deferNext: () => void;
@@ -70,9 +70,9 @@ beforeAll(async () => {
   const update=frame=>socket.onmessage({data:JSON.stringify(frame)});
   const group={id:"g",name:"Studio",version:3,maxConcurrentWorkers:4};
   const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret",excerptTurnId:"report"};
-  const switchScope=(limited,cards)=>update({t:"snapshot",epoch:"e",seq:1,state:{
+  const switchScope=(limited,cards,includeThird=false)=>update({t:"snapshot",epoch:"e",seq:1,state:{
     authContext:limited?{mode:"remote",scope:"supervisor",deviceId:"x"}:{mode:"local",scope:"local"},
-    projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta",repoGroupId:"g"},c:{id:"c",name:"Hidden"}},
+    projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta",repoGroupId:"g"},c:{id:"c",name:"Hidden",repoGroupId:includeThird?"g":null}},
     threads:{},turns:{},timeline:{},items:{},permissions:{},repositories:{},repoGroups:{g:group},
     groupClosedCounts:{g:3},repoGroupRepositories:{r:{id:"r",rootPath:"secret",repoGroupId:"g"}},
     projectIntakes:cards??{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"late response",excerptTurnId:"late",createdAt:1}}
@@ -212,6 +212,105 @@ const reservations = (settledOutcome: string | null, holdStatus = "held") => {
 };
 const within = (root: TestNode, attr: string) => findOne(root, (n) => hasProp(n, attr));
 const lastKey = JSON.stringify(["split", "a"]);
+it.each(["close", "leave"])(
+  "失敗した先行が参照不能になっても、差分・再同期で元発話のない予約を要対応に残す（%s）",
+  (change) => {
+    ui = mount("home");
+    const { before, held, hidden } = reservations(null);
+    const next = {
+      ...held,
+      originMessageId: "earlier",
+      afterIntakeIds: change === "close" ? [hidden.id] : [before.id, hidden.id],
+    };
+    const visible = { ...before, originMessageId: "earlier" };
+    const failed = { ...hidden, originMessageId: "earlier", status: "failed", excerpt: "private" };
+    const cards = { visible, next };
+    ui.switchScope(false, { ...cards, failed }, true);
+    openConversation();
+    expect(collectNodes(ui.root, (n) => hasProp(n, "data-inline-key", lastKey))).toHaveLength(0);
+    expect(getText(by("data-strip-key", lastKey))).toContain("failed or was cancelled");
+
+    const detached = { ...failed, originMessageId: null };
+    ui.update({
+      t: "threadSummaries",
+      summaries: [],
+      groupPatch: true,
+      ...(change === "close"
+        ? { removedIntakeIds: [hidden.id] }
+        : { projectIntakes: { [hidden.id]: detached } }),
+    });
+    const check = (reason: string) => {
+      for (const attr of ["data-dispatch-key", "data-strip-key"]) {
+        const node = by(attr, lastKey);
+        expect(collectNodes(ui.root, (n) => typeof n.props[attr] === "string")[0]).toBe(node);
+        expect(getText(node)).toContain(reason);
+        expect(getText(node).includes("Beta")).toBe(change === "leave");
+        expect(within(node, "data-intake-warning").props["data-intake-warning"]).toBe(
+          "unavailable",
+        );
+        expect(getText(node)).not.toMatch(/Hidden|private|failed or was cancelled/);
+        expect(
+          collectNodes(node, (n) => hasProp(n, "data-intake-predecessor", hidden.id)),
+        ).toHaveLength(0);
+        expect(within(node, "data-intake-release").props.disabled).toBeFalsy();
+        expect(within(node, "data-intake-cancel").props.disabled).toBeFalsy();
+      }
+    };
+    check("could not be verified");
+    ui.resync();
+    ui.switchScope(false, change === "close" ? cards : { ...cards, detached });
+    ui.locale("ja");
+    check("先行条件を確認できません");
+    expect(commands()).toHaveLength(0);
+  },
+);
+
+it("複数の先行がすべて成功しても保留が続けば差分・再同期で手動確認を促す", () => {
+  ui = mount("home");
+  const { before, held: next, hidden } = reservations("succeeded");
+  const other = { ...hidden, settledOutcome: null };
+  ui.switchScope(false, { before, next, other }, true);
+  openConversation();
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-strip-key", lastKey))).toHaveLength(0);
+  const succeeded = { ...other, settledOutcome: "succeeded" };
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { [other.id]: succeeded },
+  });
+  const check = (reason: string) => {
+    const home = by("data-dispatch-key", lastKey);
+    expect(collectNodes(ui.root, (n) => typeof n.props["data-dispatch-key"] === "string")[0]).toBe(
+      home,
+    );
+    for (const node of [home, by("data-inline-key", lastKey), by("data-strip-key", lastKey)]) {
+      expect(getText(node)).toContain(reason);
+      expect(getText(node)).not.toContain("became untrusted");
+      expect(
+        collectNodes(node, (n) => hasProp(n, "data-intake-outcome", "succeeded")),
+      ).toHaveLength(2);
+    }
+  };
+  check("automatic delivery is on hold");
+  ui.resync();
+  ui.switchScope(false, { before, next, succeeded }, true);
+  ui.locale("ja");
+  check("自動配送は保留中です");
+  fire(within(by("data-strip-key", lastKey), "data-intake-release"));
+  expect(commands()).toEqual([
+    { type: "ReleaseProjectIntake", repoGroupId: "g", projectId: "a", intakeId: "last" },
+  ]);
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { last: { ...next, holdStatus: "released" } },
+  });
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-strip-key", lastKey))).toHaveLength(0);
+  expect(getText(ui.root)).not.toContain("自動配送は保留中です");
+});
+
 it.each(["failed", "cancelled", "blocked_untrusted"])(
   "先行が %s なら保留カードを要対応の先頭と元発話に表示し、操作を共有する",
   (reason) => {
@@ -288,6 +387,7 @@ it("先行の予約が未配達のまま取り消されたら、決済結果が�
 it("先行の未配達中も手動解禁・取消を選べ、権限変更時はすべて隠す", () => {
   ui = mount("home");
   const cards = reservations(null);
+  cards.held.afterIntakeIds = [cards.before.id];
   cards.before.releaseGate = "landed";
   ui.switchScope(false, cards);
   openConversation();

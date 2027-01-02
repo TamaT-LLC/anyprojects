@@ -75,6 +75,10 @@ export const ja = {
   "Condition met": "条件達成",
   "Condition pending": "条件待ち",
   "Review required": "要確認",
+  "A prerequisite could not be verified. Review this reservation before sending.":
+    "先行条件を確認できません。送る前に予約内容を確認してください。",
+  "All preceding tasks succeeded, but automatic delivery is on hold. Review this reservation before sending.":
+    "先行作業はすべて成功しましたが、自動配送は保留中です。送る前に予約内容を確認してください。",
   "Automatic delivery stopped because a preceding project became untrusted. Review it before sending.":
     "先行プロジェクトが未信頼になったため、自動配送を停止しました。内容を確認してから送ってください。",
   "A preceding task failed or was cancelled. This reservation remains on hold.":

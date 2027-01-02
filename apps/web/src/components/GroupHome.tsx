@@ -440,6 +440,42 @@ function CoordinatorPanel(
   );
 }
 
+const reservationWarnings = {
+  unavailable: "A prerequisite could not be verified. Review this reservation before sending.",
+  untrusted:
+    "Automatic delivery stopped because a preceding project became untrusted. Review it before sending.",
+  stopped: "A preceding task failed or was cancelled. This reservation remains on hold.",
+  review:
+    "All preceding tasks succeeded, but automatic delivery is on hold. Review this reservation before sending.",
+} as const;
+
+function reservationDetails(card: ProjectIntakeCard, byId: ReadonlyMap<string, ProjectIntakeCard>) {
+  const ids = card.afterIntakeIds ?? [];
+  const before = ids.flatMap((id) => {
+    const item = byId.get(id);
+    // 離脱時は所属の更新に先立って元発話へのリンクが外れる。
+    return item?.dispatchId === card.dispatchId && item.originMessageId === card.originMessageId
+      ? [item]
+      : [];
+  });
+  const warnings: (keyof typeof reservationWarnings)[] = [];
+  if (!ids.length || before.length !== ids.length) warnings.push("unavailable");
+  // 決済後の信頼変更などで自動解禁されない場合も、成功の記録自体は変わらない。
+  else if (before.every((p) => p.settledOutcome === "succeeded")) warnings.push("review");
+  if (before.some((p) => p.settledOutcome === "blocked_untrusted")) warnings.push("untrusted");
+  // 未配達のまま取り消された先行には決済結果が付かない。
+  if (
+    before.some(
+      (p) =>
+        p.holdStatus === "cancelled" ||
+        p.settledOutcome === "failed" ||
+        p.settledOutcome === "cancelled",
+    )
+  )
+    warnings.push("stopped");
+  return { before, warnings };
+}
+
 function GroupWorkspace(props: HomeProps) {
   recoverDispatches(props);
   const [talk, setTalk] = createSignal(false);
@@ -452,25 +488,21 @@ function GroupWorkspace(props: HomeProps) {
     Object.values(state.projects).filter((p) => p.repoGroupId === props.id && !isHidden(p)),
   );
   const entries = createMemo(() =>
-    Object.entries(state.projectIntakes).filter(
-      ([, c]) => state.projects[c.projectId]?.repoGroupId === props.id,
-    ),
+    Object.entries(state.projectIntakes).filter(([, c]) => {
+      const project = state.projects[c.projectId];
+      return project?.repoGroupId === props.id && !isHidden(project);
+    }),
   );
-  const byId = createMemo(() => new Map(entries().map(([, card]) => [card.id, card])));
-  const predecessors = (card: ProjectIntakeCard) =>
-    (card.afterIntakeIds ?? []).flatMap((id) => {
-      const item = byId().get(id);
-      return item?.dispatchId === card.dispatchId ? [item] : [];
-    });
-  // 多段の予約で先行が未配達のまま取り消されると、決済結果は付かない。
-  const stopped = (item: ProjectIntakeCard) =>
-    item.holdStatus === "cancelled" ||
-    item.settledOutcome === "failed" ||
-    item.settledOutcome === "cancelled";
+  const reservations = createMemo(() => {
+    const byId = new Map(entries().map(([, card]) => [card.id, card]));
+    return new Map(
+      entries()
+        .filter(([, card]) => card.holdStatus === "held")
+        .map(([, card]) => [card.id, reservationDetails(card, byId)]),
+    );
+  });
   const attention = (card: ProjectIntakeCard) =>
-    card.status === "waiting_on_user" ||
-    (card.holdStatus === "held" &&
-      predecessors(card).some((p) => stopped(p) || p.settledOutcome === "blocked_untrusted"));
+    card.status === "waiting_on_user" || !!reservations().get(card.id)?.warnings.length;
   const cards = createMemo(() =>
     [...entries()].sort(
       ([, a], [, b]) => Number(attention(b)) - Number(attention(a)) || b.createdAt - a.createdAt,
@@ -639,7 +671,7 @@ function GroupWorkspace(props: HomeProps) {
   }
   function Reservation(propsCard: { card: ProjectIntakeCard }) {
     const card = () => propsCard.card;
-    const before = createMemo(() => predecessors(card()));
+    const details = () => reservations().get(card().id);
     const operation = () => operations[card().id];
     const disabled = () =>
       !props.actions.ready() || !props.actions.allowed() || !!operation()?.busy;
@@ -651,7 +683,7 @@ function GroupWorkspace(props: HomeProps) {
     } as const;
     return (
       <div class="grid min-w-0 gap-2">
-        <For each={before()}>
+        <For each={details()?.before}>
           {(item) => (
             <div
               class="flex min-w-0 flex-wrap items-center gap-2"
@@ -684,18 +716,13 @@ function GroupWorkspace(props: HomeProps) {
             </div>
           )}
         </For>
-        <Show when={before().some((p) => p.settledOutcome === "blocked_untrusted")}>
-          <Notice tone="caution">
-            {tr(
-              "Automatic delivery stopped because a preceding project became untrusted. Review it before sending.",
-            )}
-          </Notice>
-        </Show>
-        <Show when={before().some(stopped)}>
-          <Notice tone="caution">
-            {tr("A preceding task failed or was cancelled. This reservation remains on hold.")}
-          </Notice>
-        </Show>
+        <For each={details()?.warnings}>
+          {(reason) => (
+            <Notice tone="caution" data-intake-warning={reason}>
+              {tr(reservationWarnings[reason])}
+            </Notice>
+          )}
+        </For>
         <div class="flex flex-wrap gap-2">
           <Button
             data-intake-release=""
