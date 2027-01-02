@@ -137,9 +137,19 @@ export function decideResolveDecision(
     );
   }
 
+  // 採用結果を Decision と同じイベントで確定する。後続のベース観測は他の作業でも起こる。
+  const action = chosenOption.action ?? command.optionId;
+  const adoption =
+    decision.kind === "adopt" &&
+    command.gitActionCompleted &&
+    (action === "merge" || action === "merge_local")
+      ? command.verifiedAdoption
+      : undefined;
   emitResolveDecisionEvent(
     ctx,
-    decision,
+    adoption
+      ? { ...decision, evidence: { ...decision.evidence, verifiedAdoption: adoption } }
+      : decision,
     command.optionId,
     command.responseNote ?? null,
     command.recordToDecisionsDoc === true,
@@ -558,7 +568,6 @@ export function decideResolveDecision(
     }
 
     case "repair_exhausted": {
-      const action = chosenOption.action ?? command.optionId;
       if (action === "dismiss") {
         break;
       }
@@ -1603,7 +1612,6 @@ export function decideResolveDecision(
     }
 
     case "adopt": {
-      const action = chosenOption.action ?? command.optionId;
       const targetThread = decision.threadId ? state.threads[decision.threadId] : undefined;
       const arena =
         state.arenas[decision.sourceRefId] ??

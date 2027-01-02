@@ -1676,7 +1676,7 @@ function createInitialState(origin) {
       updatedAt: now,
     },
     intakes: Object.fromEntries(
-      ["waiting_on_user", "failed", "interrupted", "completed"].map((status, i) => [
+      ["waiting_on_user", "failed", "interrupted", "completed", "cancelled"].map((status, i) => [
         `card${i}`,
         {
           id: `card${i}`,
@@ -1684,6 +1684,17 @@ function createInitialState(origin) {
           coordinatorThreadId: secondCoordinator.id,
           createdAt: now + i,
           dispatchId: `dispatch${i}`,
+          originMessageId: i === 1 ? "studio-user" : `earlier-${i}`,
+          ...(status === "waiting_on_user"
+            ? {}
+            : {
+                terminalAt: now + (i === 3 ? 10 : i),
+                result: {
+                  projectName: i === 3 ? second.name : null,
+                  mergedPrNumbers: i === 3 ? [42] : [],
+                  landedShas: i === 3 ? ["a".repeat(40)] : [],
+                },
+              }),
           deliveredTurnId: `turn${i}`,
           status,
           excerpt: "Studio reply",
@@ -2452,7 +2463,7 @@ export async function startHarnessServer(options = {}) {
           activeTurnId: view.activeTurnId,
           latestTurn: view.latestTurn,
           busy: view.activeTurnId !== null,
-          messages: view.messages,
+          messages: view.messages.slice(-40),
         },
       },
     });

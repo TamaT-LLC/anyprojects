@@ -32,6 +32,7 @@ import {
   isSurfaceId,
   isValidGithubRepoSlug,
   isWindowsNamedPipePath,
+  isWorkRequestOutcome,
   MAX_ARTIFACTS_PER_SOURCE,
   MAX_SOURCE_TOTAL_ARTIFACT_BYTES,
   type McpUdsRequest,
@@ -294,6 +295,7 @@ function isWorkRequestUpdate(
     "title",
     "next",
     "awaitReply",
+    "outcome",
     "summary",
   ];
   return (
@@ -303,6 +305,8 @@ function isWorkRequestUpdate(
     ["workRequestId", "userMessageId", "title", "summary"].every(
       (k) => value[k] === undefined || typeof value[k] === "string",
     ) &&
+    (value.outcome === undefined ||
+      (value.action === "close" && isWorkRequestOutcome(value.outcome))) &&
     (value.next == null || typeof value.next === "string") &&
     (value.awaitReply == null ||
       typeof value.awaitReply === "boolean" ||

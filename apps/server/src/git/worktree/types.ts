@@ -127,6 +127,8 @@ export interface AdoptWorktreeBranchOptions {
 
 export interface AdoptWorktreeBranchResult {
   readonly adoptedCommit: string;
+  /** 検証したツリーから採用コミットを作った場合のみ。再試行でも元の run を保持する。 */
+  readonly verificationRunId?: string;
   readonly mergedIntoBranch: string;
   readonly fastForward: boolean;
   readonly committedWorktreeChanges: boolean;

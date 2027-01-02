@@ -254,6 +254,13 @@ export interface DecisionOption {
   readonly action?: string;
 }
 
+/** 通常の Worker 採用でベースに反映したコミットと、採用したツリーの検証記録。 */
+export interface VerifiedAdoption {
+  readonly repoId: string;
+  readonly verificationRunId: string;
+  readonly adoptedCommit: string;
+}
+
 export interface DecisionEvidenceRef {
   readonly expectedSubscription?: string;
   readonly proposedChange?: import("./commands.js").ProposedChange;
@@ -278,6 +285,7 @@ export interface DecisionEvidenceRef {
   /** `reason: "routing_update_proposal"` の Decision が適用する変更案。 */
   readonly routingPatch?: RoutingUpdatePatch | null;
   readonly adoptedCommitsByRepoId?: Readonly<Record<string, string>> | null;
+  readonly verifiedAdoption?: VerifiedAdoption;
   /** `kind: "permission"` の Decision が承認を求めた理由。 */
   readonly escalationReason?: PermissionEscalationReason | null;
 }

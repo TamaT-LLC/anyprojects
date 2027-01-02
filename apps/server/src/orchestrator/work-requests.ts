@@ -3,8 +3,10 @@ import {
   type CoordinatorPromptIntake,
   type DomainEvent,
   getGithubPrOneShotWatch,
+  isWorkRequestOutcome,
   parseGithubPrWatchRun,
   type WorkRequest,
+  type WorkRequestOutcome,
   type WorkRequestWait,
 } from "@anyprojects/contracts";
 import { OrchestratorError } from "./errors.js";
@@ -61,8 +63,11 @@ function close(
   request: WorkRequest,
   now: number,
   closedBy: "user" | "coordinator",
+  outcome: WorkRequestOutcome = "completed",
   summary?: string,
 ): WorkRequest {
+  if (!isWorkRequestOutcome(outcome))
+    throw new OrchestratorError("INVALID_INPUT", "Invalid close outcome");
   if (request.closure) throw new OrchestratorError("INVALID_STATE", "Already closed");
   const latest = latestUserMessage(state, request.projectId);
   const blockers = [...deriveWorkRequestView(state, request, latest).closeBlockers];
@@ -75,6 +80,7 @@ function close(
     ...request,
     closure: {
       closedBy,
+      outcome,
       closedAt: now,
       summary: summary ?? null,
       closedAfterUserMessageId: latest?.userMessageId ?? null,
@@ -298,7 +304,7 @@ export function workRequestEvents(
       const request = lookup(command.workRequestId);
       save(
         command.type === "CloseWorkRequest"
-          ? close(state, request, ctx.now, "user")
+          ? close(state, request, ctx.now, "user", command.outcome)
           : { ...request, closure: null },
       );
       break;
@@ -321,6 +327,8 @@ export function workRequestEvents(
           !["create", "update", "close", "reopen", "chat_only"].includes(update.action)
         )
           throw new OrchestratorError("INVALID_INPUT", "Invalid update action");
+        if (update.action !== "close" && update.outcome !== undefined)
+          reject("Only close accepts an outcome");
         const prompt =
           update.userMessageId !== undefined ? prompts.get(update.userMessageId) : undefined;
         if (update.userMessageId !== undefined && prompt?.status !== "unrouted")
@@ -356,7 +364,7 @@ export function workRequestEvents(
         if (update.action === "close") {
           if (typeof update.summary !== "string" || !update.summary.trim())
             reject("A close summary is required");
-          r = close(state, r, ctx.now, "coordinator", update.summary.trim());
+          r = close(state, r, ctx.now, "coordinator", update.outcome, update.summary.trim());
         }
         save({ ...r, latestCoordinatorTurnId: command.coordinatorTurnId });
       }

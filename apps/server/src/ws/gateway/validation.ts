@@ -1,4 +1,8 @@
-import { isEngineAccountOverridesPatch, normalizeWorktreeCopyPaths } from "@anyprojects/contracts";
+import {
+  isEngineAccountOverridesPatch,
+  isWorkRequestOutcome,
+  normalizeWorktreeCopyPaths,
+} from "@anyprojects/contracts";
 import { CommandQueueError } from "../../runtime/command-queue.js";
 import {
   ALL_ENGINE_IDS,
@@ -92,7 +96,12 @@ export function validateClientCommandPayloadFields(payload: ClientCommandPayload
       break;
     case "CloseWorkRequest":
     case "ReopenWorkRequest":
-      if (!isNonEmptyString(payload.projectId) || !isNonEmptyString(payload.workRequestId))
+      if (
+        !isNonEmptyString(payload.projectId) ||
+        !isNonEmptyString(payload.workRequestId) ||
+        ("outcome" in payload &&
+          (payload.type !== "CloseWorkRequest" || !isWorkRequestOutcome(payload.outcome)))
+      )
         throw new CommandQueueError("INVALID_COMMAND", "Invalid work request");
       break;
     case "ClearQueuedThreadPrompt":

@@ -1735,6 +1735,33 @@ describe("WorkRequest と MCP・SQLite・WS の連携", () => {
     expect(reloaded.workRequests[requestId]).not.toHaveProperty("derivedStatus");
   });
 
+  it.each([undefined, "completed", "cancelled", "failed"])(
+    "MCP の終了結果 %s を台帳に保存し、他の操作や列挙外を拒否する",
+    async (outcome) => {
+      const h = await setup();
+      await h.run(prompt);
+      const send = (item: Record<string, unknown>) => h.callTool({ updates: [item] }, update);
+      expect((await send({ action: "create", title: "調査", userMessageId: "m" })).isError).toBe(
+        false,
+      );
+      const workRequestId = h.queue.getState().promptIntakes.m?.workRequestId;
+      if (!workRequestId) throw Error("作業がありません");
+      const close = { action: "close", workRequestId, summary: "終了" };
+      for (const invalid of ["ok", null, 1])
+        expect((await send({ ...close, outcome: invalid })).isError).toBe(true);
+      expect((await send({ action: "update", workRequestId, outcome: "failed" })).isError).toBe(
+        true,
+      );
+      const result = await send({ ...close, ...(outcome ? { outcome } : {}) });
+      expect(result.isError).toBe(false);
+      const closure = { outcome: outcome ?? "completed", closedBy: "coordinator" };
+      expect(result.payload.workRequests).toMatchObject([{ closure }]);
+      expect(h.db.readOrchestratorState().workRequests[workRequestId]?.closure).toMatchObject(
+        closure,
+      );
+    },
+  );
+
   it("同一ミリ秒の未整理発話はターン順で返信待ちの前後を判定する", async () => {
     const h = await setup();
     await h.run(prompt);

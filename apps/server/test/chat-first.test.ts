@@ -63,7 +63,12 @@ import {
 } from "../src/runtime/session-manager/turn-prompt.js";
 import { removeManagedWorkspaces } from "../src/runtime/session-manager/workspace.js";
 import { ensureWorkspace } from "../src/runtime/session-manager.js";
-import { groupDetails, groupProjection, scopedOps } from "../src/ws/gateway/subscriptions.js";
+import {
+  changedIntakeCards,
+  groupDetails,
+  groupProjection,
+  scopedOps,
+} from "../src/ws/gateway/subscriptions.js";
 import { WsGateway } from "../src/ws/gateway.js";
 
 const dirs: string[] = [];
@@ -2824,6 +2829,231 @@ describe("RepoGroup の保存と配送", () => {
     expect(body("a")).toBe(
       `共通：今週\n担当は「請求」。${label} は別の Project に配送済み。\n😀請求を直す`,
     );
+  });
+
+  it("配送ターンで別件も閉じたとき、その失敗やマージ済み PR を配送結果に含めない", async () => {
+    const h = await groupSession();
+    const run = (command: import("@anyprojects/contracts").Command) =>
+      h.queue.enqueue({ source: "runtime", command });
+    const child = { projectId: "a", threadId: "main" };
+    const update = (
+      coordinatorTurnId: string,
+      ...updates: import("@anyprojects/contracts").WorkRequestUpdate[]
+    ) =>
+      run({
+        type: "UpdateWorkRequests",
+        projectId: child.projectId,
+        coordinatorThreadId: child.threadId,
+        coordinatorTurnId,
+        trustLevel: "trusted",
+        updates,
+      });
+    const old = { ...child, turnId: "old" };
+    await h.send({ type: "SendPrompt", ...old, userMessageId: "prior", text: "別件" });
+    await run({ type: "DispatchTurn", ...old, engineSessionId: null });
+    await update(old.turnId, { action: "create", title: "別件", userMessageId: "prior" });
+    const other = h.queue.getState().promptIntakes.prior?.workRequestId;
+    if (!other) throw Error("別件なし");
+    await run({ type: "CompleteTurn", ...old });
+    await h.send({ type: "CreateThread", projectId: "a", threadId: "worker", title: "別件の担当" });
+    await h.call("list_group_projects");
+    expect((await h.call("send_to_project", h.args)).error).toBeUndefined();
+    await run({ type: "CompleteTurn", ...h.ids });
+    await run({ type: "StartIntakeTurn", ...child });
+    const turnId = h.queue.getActiveTurnForThread(child.threadId)?.id;
+    const userMessageId = h.db
+      .listMessagesForThread(child.threadId)
+      .find((m) => m.turnId === turnId)?.id;
+    if (!turnId || !userMessageId) throw Error("配達なし");
+    await run({ type: "DispatchTurn", ...child, turnId, engineSessionId: null });
+    await update(
+      turnId,
+      { action: "create", title: "配送分", userMessageId },
+      { action: "close", workRequestId: other, summary: "別件失敗", outcome: "failed" },
+    );
+    const workRequestId = h.queue.getState().promptIntakes[userMessageId]?.workRequestId;
+    if (!workRequestId) throw Error("配送分なし");
+    await update(turnId, { action: "close", workRequestId, summary: "配送分完了" });
+    const completed = await run({ type: "CompleteTurn", ...child, turnId });
+    const state = h.db.readOrchestratorState();
+    const unrelated = state.workRequests[other];
+    if (!unrelated) throw Error("別件なし");
+    expect(unrelated.latestCoordinatorTurnId).toBe(turnId);
+    const projection = groupProjection(
+      {
+        ...state,
+        workRequests: { ...state.workRequests, [other]: { ...unrelated, threadIds: ["worker"] } },
+        prs: {
+          worker: [
+            {
+              threadId: "worker",
+              repoId: "r",
+              prUrl: "https://github.com/acme/repo/pull/91",
+              branchName: "other",
+              title: "別件",
+              createdAt: 1,
+              mergedAt: 2,
+            },
+          ],
+        },
+      },
+      false,
+      "@global",
+    );
+    for (const cards of [
+      projection.projectIntakes,
+      changedIntakeCards(completed).get("a")?.projectIntakes,
+    ]) {
+      expect(Object.values(cards ?? {}).find((c) => c.projectId === "a")).toMatchObject({
+        status: "completed",
+        result: { mergedPrNumbers: [], landedShas: [] },
+      });
+    }
+  });
+
+  it.each(["completed", "cancelled", "failed"] as const)(
+    "配達先の %s を元発話に投影し、再起動と旧版のイベント再生でも結果を取り違えない",
+    async (outcome) => {
+      const h = await groupSession();
+      await h.call("list_group_projects");
+      expect((await h.call("send_to_project", h.args)).error).toBeUndefined();
+      await h.queue.enqueue({ source: "runtime", command: { type: "CompleteTurn", ...h.ids } });
+      const projectId = outcome === "cancelled" ? "b" : "a";
+      const threadId = projectId === "b" ? "b-main" : "main";
+      const run = (command: import("@anyprojects/contracts").Command) =>
+        h.queue.enqueue({ source: "runtime", command });
+      await run({ type: "StartIntakeTurn", projectId, threadId });
+      const turnId = h.queue.getActiveTurnForThread(threadId)?.id;
+      const userMessageId = h.db.listMessagesForThread(threadId)[0]?.id;
+      if (!turnId || !userMessageId) throw Error("配達なし");
+      const ids = { projectId, threadId, turnId };
+      await run({ type: "DispatchTurn", ...ids, engineSessionId: null });
+      await run({
+        type: "UpdateWorkRequests",
+        projectId,
+        coordinatorThreadId: threadId,
+        coordinatorTurnId: turnId,
+        trustLevel: "trusted",
+        updates: [{ action: "create", title: "子の非公開作業", userMessageId }],
+      });
+      const workRequestId = h.queue.getState().promptIntakes[userMessageId]?.workRequestId;
+      if (!workRequestId) throw Error("作業なし");
+      await run({ type: "CompleteTurn", ...ids });
+      const before = h.queue.getState();
+      const close = await h.send({
+        type: "CloseWorkRequest",
+        projectId,
+        workRequestId,
+        ...(outcome === "completed" ? {} : { outcome }),
+      });
+      const event = close.events.find((e) => e.eventType === "WorkRequestUpserted");
+      if (!event?.payload.workRequest.closure) throw Error("クローズなし");
+      const wr = event.payload.workRequest;
+      expect(event.projectId).toBe(projectId);
+      expect(wr.closure?.outcome).toBe(outcome);
+      const cards = (state: typeof before) =>
+        Object.values(groupProjection(state, false, "@global").projectIntakes ?? {}).filter(
+          (c) => c.projectId === projectId,
+        );
+      expect(cards(before)).toMatchObject([
+        { status: "running", originMessageId: h.args.originMessageId },
+      ]);
+      const expected = {
+        originMessageId: h.args.originMessageId,
+        status: outcome,
+        result: {
+          projectName: projectId === "a" ? "請求" : null,
+          mergedPrNumbers: [],
+          landedShas: [],
+        },
+      };
+      for (const state of [
+        applyEventToState(before, event),
+        close.state,
+        h.db.readOrchestratorState(),
+      ]) {
+        expect(cards(state)).toMatchObject([expected]);
+        expect(groupProjection(state, true, "a").projectIntakes).toBeUndefined();
+        expect(
+          Object.values(state.turns).filter((t) => t.threadId === h.ids.threadId),
+        ).toHaveLength(1);
+      }
+      expect(
+        Object.values(changedIntakeCards(close).get(projectId)?.projectIntakes ?? {}),
+      ).toMatchObject([expected]);
+      const patch = changedIntakeCards(close).get(projectId);
+      expect(
+        scopedOps(close.state, true, projectId, [{ op: "repoGroups.changed", ...patch }]),
+      ).toEqual([]);
+      const renamed = await h.send({
+        type: "ManageLibraryItem",
+        projectId,
+        target: { kind: "project" },
+        action: { kind: "rename", name: "確認済み" },
+        expectedVersion: projectId === "a" ? 1 : 0,
+      });
+      expect(
+        Object.values(changedIntakeCards(renamed).get(projectId)?.projectIntakes ?? {}),
+      ).toMatchObject([{ status: outcome, result: { projectName: "確認済み" } }]);
+      const { outcome: stored, ...legacy } = event.payload.workRequest.closure;
+      expect(stored).toBe(outcome);
+      const old = { ...wr, closure: legacy };
+      h.db.writer
+        .prepare("UPDATE work_requests SET data_json = ? WHERE id = ?")
+        .run(JSON.stringify(old), wr.id);
+      for (const state of [
+        applyEventToState(before, { ...event, payload: { workRequest: old } }),
+        h.db.readOrchestratorState(),
+      ]) {
+        expect(state.workRequests[wr.id]?.closure).not.toHaveProperty("outcome");
+        expect(cards(state)).toMatchObject([{ status: "outcome_unknown" }]);
+      }
+      const text = `${JSON.stringify({ project: "確認済み", outcome })}\n結果を確認したい`;
+      await h.send({ ...prompt, text });
+      const next = h.queue.getActiveTurnForThread(h.ids.threadId);
+      expect(next?.triggerKind).toBe("user");
+      if (!next) throw Error("相談なし");
+      const restored = await composeGroupPrompt(h, h.ids.threadId, next.id, true);
+      expect(restored.body.endsWith(text)).toBe(true);
+      expect(restored.body).not.toMatch(
+        /子の非公開作業|private\/secret|mergedPrNumbers|landedShas|split/,
+      );
+    },
+  );
+
+  it("元発話が直近 40 件から外れても配送の投影は残り、会話の履歴にカードを加えない", async () => {
+    const h = await groupSession();
+    await h.call("list_group_projects");
+    expect((await h.call("send_to_project", h.args)).error).toBeUndefined();
+    const state = h.db.readOrchestratorState();
+    const original = state.messages[h.args.originMessageId];
+    if (!original) throw Error("元発話なし");
+    const messages = { ...state.messages };
+    const read = () =>
+      groupDetails(
+        { ...state, messages },
+        {
+          t: "requestGroupDetails",
+          view: "group",
+          id: "g",
+          requestId: "root",
+          coordinator: true,
+          discoveries: false,
+        },
+      ).coordinator?.messages;
+    expect(read()?.[0]?.id).toBe(original.id);
+    for (let n = 1; n <= 40; n++) {
+      const id = `later-${n}`;
+      messages[id] = { ...original, id, ordinal: (original.ordinal ?? 0) + n, text: id };
+    }
+    expect(read()).toHaveLength(40);
+    expect(read()?.[0]?.id).toBe("later-1");
+    const projection = groupProjection({ ...state, messages }, false, "@global");
+    expect(Object.values(projection.projectIntakes ?? {}).map((c) => c.originMessageId)).toEqual([
+      original.id,
+      original.id,
+    ]);
+    expect(JSON.stringify(read())).not.toMatch(/dispatchId|originMessageId|excerpt/);
   });
 
   it("Group Coordinator は子の完了、質問、権限、判断、購読、クローズで再起動しない", async () => {

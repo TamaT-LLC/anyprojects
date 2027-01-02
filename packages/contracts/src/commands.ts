@@ -32,6 +32,7 @@ import type {
   TurnExecutionRoute,
   TurnTriggerKind,
   WorkerFinishStatus,
+  WorkRequestOutcome,
 } from "./domain.js";
 import type {
   ElicitationAction,
@@ -57,6 +58,7 @@ import type {
   VerificationRun,
   VerificationRunStatus,
   VerificationSandboxMode,
+  VerifiedAdoption,
   WorkspaceVerificationRun,
 } from "./evidence.js";
 import type { LibraryAction, LibraryTarget } from "./library.js";
@@ -329,6 +331,7 @@ export interface WorkRequestUpdate {
   readonly title?: string;
   readonly next?: string | null;
   readonly awaitReply?: boolean | string | null;
+  readonly outcome?: WorkRequestOutcome;
   readonly summary?: string;
 }
 
@@ -350,6 +353,7 @@ export interface SetExecutionPlanHoldCommand {
 
 export interface CloseWorkRequestCommand {
   readonly type: "CloseWorkRequest";
+  readonly outcome?: WorkRequestOutcome;
   readonly projectId: string;
   readonly workRequestId: string;
 }
@@ -1155,6 +1159,8 @@ export interface ResolveDecisionCommand {
   readonly extraAllowedCommands?: readonly ExtraAllowedCommandRule[];
   /** Internal runtime-only flag set after side-effecting Git adopt/PR/merge succeeded. */
   readonly gitActionCompleted?: boolean;
+  /** Git 採用が成功した後にランタイムだけが付与する。 */
+  readonly verifiedAdoption?: VerifiedAdoption;
 }
 
 export interface ObserveRepositoryBaseCommand {
