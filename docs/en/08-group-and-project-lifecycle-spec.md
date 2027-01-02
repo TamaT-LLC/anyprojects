@@ -2,7 +2,7 @@
 
 [日本語](../08-group-and-project-lifecycle-spec.md) · [Specification index](./README.md)
 
-This document defines the design contract for AnyProjects. PR-0 establishes the specification and formal checks. The database, server and UI follow the sequence in §4.
+This document defines the design contract for AnyProjects. PR-0 and PR-S3-0 establish the specification and formal checks for their respective stages. The database, server and UI follow the sequence in §4.
 
 ## 1. Architecture and invariants
 
@@ -45,13 +45,13 @@ Change membership of an existing Project only with no active operations or undel
 ### 1.3 One-sentence creation and non-interrupting delivery (INV-GRP-003)
 
 1. In Group Home, a sentence without a target requests a new Project. Selecting a Project addresses it directly. Check the whole dispatch as described below before allocating an ID. Only on first acceptance derive an editable title from the first nonempty line and create the Project without a dialog.
-2. For a new dispatch, verify membership, active status, Coordinator and provenance for every target. Follow [06 §3.3](./06-global-home-and-portfolio-plane-spec.md) for per-recipient checks and `EnqueueProjectIntake`. Commit the Group receipt, any Project creation, `project_intakes`, `user_message` entries in `coordinator_inbox` and any fuel reset in one transaction.
-3. Never invoke `SendPrompt` or `CancelTurn`. Let an active autonomous turn finish. Keep text and summaries out of `_pendingNotifications`, normal conversations and autonomous Inbox delivery. At a turn boundary the idle Coordinator consumes the head in `created_at ASC, id ASC` order. Allocate equal-timestamp IDs in acceptance order.
-4. In `StartIntakeTurn`, atomically commit the dedicated turn, full user message, Inbox delivery and `delivered_turn_id`. Consume only a FIFO prefix fitting 32,768 characters including separators. Retain the rest until the next boundary. Reject oversized individual inputs before acceptance. On restart reconsider undelivered rows and never automatically resend an interrupted turn after delivery.
+2. For a new dispatch, verify membership, active status, Coordinator and provenance for every target. Follow [06 §3.3](./06-global-home-and-portfolio-plane-spec.md) for per-recipient checks and `EnqueueProjectIntake`. Commit the Group receipt, any Project creation, `project_intakes`, `user_message` entries in `coordinator_inbox` for immediate delivery and any fuel reset in one transaction.
+3. Never invoke `SendPrompt` or `CancelTurn`. Let an active autonomous turn finish. Keep text and summaries out of `_pendingNotifications`, normal conversations and autonomous Inbox delivery. At a turn boundary the idle Coordinator selects the first eligible row (§1.7) in `created_at ASC, id ASC` order. Allocate equal-timestamp IDs in acceptance order.
+4. In `StartIntakeTurn`, atomically commit the dedicated turn, full user message, Inbox delivery and `delivered_turn_id`. Consume only a FIFO prefix fitting 32,768 characters including separators. Retain the rest until the next boundary. Reject oversized individual inputs before acceptance. On restart reconsider eligible undelivered rows and never automatically resend an interrupted turn after delivery.
 
 An open Decision blocks autonomous wakeups and closure. At an idle turn boundary the Project Coordinator can still receive a human intake, including a card reply. Delivery alone never resolves a Decision or grants permission.
 
-Live Dispatch Cards project SQLite state at zero tokens. An accepted row without a delivery turn is pending. Once delivered, follow the linked turn and its work, showing requests for human input before ordinary progress. Mark completion only after the corresponding work finishes. The usual path is `pending → running → waiting_on_user → completed`. Skip waiting when no decision is needed and allow execution to resume after a reply. Show an unread reply excerpt and an input addressed directly to the Project Coordinator. Show failures and interruptions distinctly and link to the target history.
+Live Dispatch Cards project SQLite state at zero tokens. An eligible row without a delivery turn is pending. Distinguish held and cancelled reservations. Once delivered, follow the linked turn and its work, showing requests for human input before ordinary progress. Mark completion only after the corresponding work finishes. The usual path is `pending → running → waiting_on_user → completed`. Skip waiting when no decision is needed and allow execution to resume after a reply. Show an unread reply excerpt and an input addressed directly to the Project Coordinator. Show failures and interruptions distinctly and link to the target history.
 
 #### Group dispatch receipts
 
@@ -99,12 +99,37 @@ When different Projects in the same Group modify one physical repository, compar
 
 **Close procedure**
 
-1. Require zero undelivered intakes, open `WorkRequest` records, active or queued threads (including reserved prompts), pending Decisions or permissions, outstanding verifications and PR watches. Show remaining blockers by kind and count.
+1. Require zero eligible undelivered intakes, blocking reservations (§1.7), open `WorkRequest` records, active or queued threads (including reserved prompts), pending Decisions or permissions, outstanding verifications and PR watches. Show remaining blockers by kind and count.
 2. List standing Subscriptions to disable and leave the Project open if the human declines. Optionally propose a diff promoting Project `decisions` into Group `architecture`. Only one-click human acceptance permits a section-level CAS. Undo also checks the post-application revision.
 3. Serialize dispatch, launch and closure through the command queue. Recheck membership, versions and all blockers in the same write transaction. An intake committed first prevents closure. Closure committed first rejects the intake. Roll back and refresh on revision conflicts.
 4. Atomically disable Subscriptions, apply selected promotions and archive the Project, finished Workers and Arenas. Recheck active status on late wakeups. Preserve history and Group assets while siblings continue working.
 
-## 2. SQLite schema and online migration (DB v30)
+### 1.7 Stage 3 ②-A Dispatch after prerequisites (INV-GRP-003–006)
+
+**Batch acceptance and delivery order**
+
+1. Register UTF-16 source spans and `after` dependencies for all targets, including new Projects, in one batch from the same `trusted` human message (`originMessageId`) in one Group. Under §1.4–1.5, resolve predecessor intakes within that batch and verify a directed acyclic graph (DAG). Reject the entire batch before commit, including Project creation, for self-references, cycles, missing references or references across Groups or messages. Include spans, normalized dependencies and gates in the retry comparison in §1.3.
+2. Set intakes without dependencies to `ready` and those with dependencies to `held`. Keep `held` out of `coordinator_inbox`. Order only undelivered `ready` and `released` rows by acceptance. A prior reservation cannot block ordinary delivery to the same Project. Release leaves running turns uninterrupted.
+3. End a batch before any intake with successors. When it reaches the head, deliver it alone via `StartIntakeTurn`. Use `WorkRequest.closure.outcome` (`completed` / `cancelled` / `failed`) for settlement only if the delivery turn identifies a unique `WorkRequest`. Neither `chat_only`, `unrouted`, a missing outcome nor a card state subject to `reopen` establishes success.
+
+**Settlement and release**
+
+Fix each predecessor intake’s `release_gate` at acceptance. Default to `landed` and allow `work_completed` only when explicitly selected. Apply the following rules in order. Record `settled_outcome` and `settled_at` once. Reopening or retrying never reverses settlement.
+
+| Predecessor Project and work | Settlement |
+| --- | --- |
+| The Project became `untrusted` at any point through settlement, including via external input | `blocked_untrusted`. Human confirmation is required even after landing |
+| `closure.outcome` is `failed` or `cancelled` | `failed` or `cancelled`, respectively |
+| `completed` with research requiring no code changes or with `work_completed` | `succeeded` |
+| `completed` with Git changes and the `landed` gate | `succeeded` upon observing the corresponding `PullRequestMerged` or a default branch advance containing those changes |
+| All other cases, including closure with changes only in an unmerged worktree | Unsettled pending evidence or a human decision |
+
+- Release automatically only when all predecessors have settled as `succeeded`, remained `trusted` and met their gates. The pure `Orchestrator` decides from recorded facts. Commit that settlement, each eligible `held → released` transition and a single Inbox insertion per release in one transaction. Keep Git observation and database writes outside the decision function.
+- Leave other reservations `held`. One human click on “Send now (manual release)” commits `released` and one Inbox entry in the same transaction. “Cancel reservation” sets `cancelled`. Both require `local` or `full`. Reject `supervisor` with `REMOTE_SCOPE_FORBIDDEN`. Recheck authorization, membership and hold status at commit to allow just one transition even under races. Never deliver cancelled rows.
+- Both release paths use zero relay LLM tokens. The successor body consists only of the `trusted` human source slice fixed at first acceptance. Exclude predecessor outputs and summaries. Keep the scope header in §1.4 separate from the body. Refill fuel only once at first acceptance.
+- Reject `CloseProject` while a `held` intake targets the Project or any `held` intake depends on an unsettled intake in that Project. Recheck all of §1.6 after release or cancellation.
+
+## 2. SQLite schema and online migration (DB v30 and v31)
 
 ### 2.1 New tables
 
@@ -260,6 +285,26 @@ All new columns on existing rows remain NULL. Avoid bulk rewrites, table rebuild
 
 Attribution to `@global` never authorizes broadcasting raw payloads. Apply the visibility rules in §1.5 and the subscription boundaries in §1.1 before sending a projection.
 
+### 2.4 Stage 3 online migration (DB v31)
+
+From v30, add only missing nullable columns and advance the version last in the same write transaction. Follow the same steps for a fresh database. Avoid table rebuilds and rewrites of existing rows.
+
+```ts
+ensureColumnsIdempotent(db, "project_intakes", [
+  ["hold_status", "TEXT CHECK (hold_status IN ('ready','held','released','cancelled'))"],
+  ["after_intake_ids_json", "TEXT"],
+  ["release_gate", "TEXT CHECK (release_gate IN ('landed','work_completed'))"],
+  ["settled_outcome", "TEXT CHECK (settled_outcome IN ('succeeded','failed','cancelled','blocked_untrusted'))"],
+  ["settled_at", "INTEGER"],
+]);
+```
+
+```sql
+PRAGMA user_version = 31;
+```
+
+Treat legacy `hold_status IS NULL` as immediately eligible (`ready`). Never resend delivered rows. Store a validated array of predecessor intake IDs in `after_intake_ids_json`. The settlement time `settled_at` uses Unix milliseconds and stays NULL alongside the outcome until settlement. Roll back the version on failure. Repeating the migration must duplicate neither columns nor deliveries.
+
 ## 3. Interface and interactions
 
 ### 3.1 LeftSidebar and Group Home
@@ -274,6 +319,12 @@ Following [07 §2 and §4](./07-space-view-spec.md), add a Group badge to the ro
 
 On mobile select a Group from the list and check target and status in a single column of cards. Keep the target above the reply input and suppress sending during IME composition. Disable sending during resynchronization and preserve drafts per target. Show `supervisor` only the metadata in §1.5 and omit inputs and mutations.
 
+### 3.3 Stage 3 ① Inline dispatch cards and consultation
+
+- Pin each dispatch card directly below the original human message (`originMessageId`) in the Group Coordinator conversation, keyed as in §3.1. Show progress, requests for action, completion and hold status directly from the ledger at zero tokens. Update in place even on reconnect (Zero-Flicker). A fixed “Needs attention and recent completions” strip indexes requests even when the original message falls outside the latest 40 messages.
+- “Consult with result” on a terminal card inserts a structured draft into the composer. Include only the safe Project name from §1.5, terminal outcome enum and verified identifiers such as a merged PR number or landing SHA. Exclude untrusted free text. Only after the human reviews and sends it does the draft become a new ordinary `triggerKind === "user"` message.
+- Keep zero wakeup edges from Project to Group Coordinator. Exclude child Project free text from LLM rehydration Context as well. Automatic consultation on completion (②-B) violates the human UTF-16 source requirement in §1.4–1.5. Never send or display the conversation, cards, strip, consultation or reservation controls to `supervisor` on initial load, deltas or reconnect.
+
 ## 4. Rollout and verification
 
 | Stage | Scope | Acceptance criteria |
@@ -282,6 +333,10 @@ On mobile select a Group from the list and check target and status in a single c
 | Stage 1 / PR-1 | DB v30, grouping, inherited creation, dispatch, budget, conflict Decisions and server-side closure | Test repeated migration, retries, restart, concurrent arrivals, competing reservations, authorization failures and Ungrouped compatibility |
 | Stage 1 / PR-2 | Sidebar, Group Home, Space, mobile, Group Shared Context, closure and promotion UI | Verify CAS and Undo, direct replies, reconnects and visibility. Run Bombadil in both languages at three widths |
 | Stage 2 / PR-3 | Optional Group Coordinator and Project orchestration MCP | Check prompt origin, scope slicing, tool restrictions and zero reverse wakeups |
+| Stage 3 / PR-S3-0 | Bilingual specification, TLA+ and Lean 4 | Zero artifact drift. Mutations detect premature release and text injection |
+| Stage 3 / PR-S3-1 | DB v31 and server handling of holds, settlement, release and closure | Check legacy rows, repeat migration, solo delivery, restart, concurrent settlement and races with manual actions |
+| Stage 3 / PR-S3-2 | Inline projections, index and consultation drafts | Check requests outside the 40-message window, reconnects, zero reverse wakeups and free-text exclusion |
+| Stage 3 / PR-S3-3 | Reservation MCP and controls, manual release and cancellation | Check whole-batch DAG validation, multiple predecessors, scope denial and end-to-end delivery in both languages at three widths |
 
 **PR-1 regression cases**
 
@@ -289,4 +344,4 @@ On mobile select a Group from the list and check target and status in a single c
 - Lose the acknowledgement for a targetless creation, restart and retry the same `dispatchId` with a new `commandId`. Require the original IDs, exactly one Project, Coordinator, Intake and Inbox entry, and no second fuel reset.
 - Verify that an existing `@global` Project or a pre-existing NULL intake ID stops migration without advancing the version. After successful migration, reject reserved Project IDs and both insertion and update of NULL intake IDs.
 
-[GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, wakeups, fuel and closure for two Projects. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget and conflict predicates. Later PRs test SQL atomicity, real authentication and UI behavior.
+[GroupProjectIntake](../../verification/tla/group-project-intake/GroupProjectIntake.tla) checks bounded delivery order, reservation release, wakeups, fuel and closure for two Projects. [GroupIsolationAndDispatch](../../verification/lean/GroupIsolationAndDispatch.lean) proves provenance, visibility, inheritance, aggregate budget, conflicts, gates across all predecessors, source preservation, FIFO and closure predicates. Later PRs test SQL atomicity, real authentication and UI behavior.

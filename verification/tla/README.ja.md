@@ -20,7 +20,7 @@ AnyProjects の非同期オーケストレーション、Outbox 配送、障害�
 | ExecutionPlanBarrier | [`execution-plan-barrier/ExecutionPlanBarrier.tla`](./execution-plan-barrier/ExecutionPlanBarrier.tla) | 430 状態 / 1328 ステップ | [`out/chart.mmd`](./execution-plan-barrier/out/chart.mmd) (40 状態・116 矢印) | 単親の合成監査（`INV-PLN-003`）と、手動監査を含む静的 Execution Plan (`contract` → 並列 `impl1` / `impl2` → `audit`) と Verified Fan-In Barrier、採用前の承認撤回、差し戻し中の Base 追従と上流修正後の再監査、判断待ち中の兄弟ブランチ継続、`running`/`verifying` 中のクラッシュ・検証承認拒否による `blocked` 遷移と復帰/キャンセル、`audit` 実行中および完了後（未決 `adopt` 失効）の Base 追従再監査と遅延 `superseded_by_reverification` 中断の無害回収 |
 | MediaCasLifecycle | [`media-cas-lifecycle/MediaCasLifecycle.tla`](./media-cas-lifecycle/MediaCasLifecycle.tla) | 27 状態 / 94 ステップ | [`out/chart.mmd`](./media-cas-lifecycle/out/chart.mmd) (11 状態・21 矢印) | Phase 9 Media Artifact CAS ライフサイクル (`absent` → `staging` → `published` → `evicted`)、メモリ上 Lease (`leaseCount`)・アクティブ配信ストリーム (`activeStreams`)・永続 DB 参照数 (`dbRefCount`, `availability = "available"`)・`MediaArtifactsEvicted` イベント記録 (`evictionEventRecorded`) の順序制約、重複 SHA-256 取り込み時の退避キャンセル、および起動時孤立ファイル回収・クラッシュ耐性 |
 | SpaceSubscriptionAndLockSync | [SpaceSubscriptionAndLockSync.tla](./space-subscription-and-lock-sync/SpaceSubscriptionAndLockSync.tla) | 483 状態 / 4,315 ステップ | [out/chart.mmd](./space-subscription-and-lock-sync/out/chart.mmd) | Space の単一購読・ロック・描画停止 |
-| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 362 状態 / 1,889 ステップ | [out/chart.mmd](./group-project-intake/out/chart.mmd)（21 状態・71 矢印） | 非割り込み FIFO、一方向の取り次ぎ、クローズと自律ターン燃料 |
+| GroupProjectIntake | [GroupProjectIntake.tla](./group-project-intake/GroupProjectIntake.tla) | 497 状態 / 2,122 ステップ | [out/chart.mmd](./group-project-intake/out/chart.mmd)（28 状態・88 矢印） | 非割り込み FIFO、依存予約の解禁、一方向の取り次ぎ、クローズと自律ターン燃料 |
 
 いずれのモデルも到達状態数は `statechart` の上限（500 状態）以内に収めており、終端アクション `Done` に非終端状態を含めずに TLC の標準デッドロック検査 (`NoDeadlock`) を有効化しています。
 
@@ -132,7 +132,13 @@ P1 → P2 → P1 の遅延受信、単一購読、カタログ保持、決裁、
 - `OneWayNoCoordinatorPingPong` は Group Coordinator の起動を `HumanGroupPrompt` に限定する。`AutonomousFuelResetOnlyOnHumanOrigin` は燃料の増加に新規の人間起点 Intake を要求する。
 - `CloseRequiresQuiescenceAndDrainedIntakes` と `CloseCommitGuard` は確定前後の待機・空キュー・阻害条件なしと、閉じた後の再開禁止を検査する。`Done` は両案件が閉じ、親が待機中の時だけ許す。
 
-`workOpen` は未決 Decision などの阻害条件を代表する。プレビューは状態を変えず、確定時に再検査する。PR-0 では配達単位を 1 件とし、公平性、実 DB の排他、再起動、文字数によるバッチ分割は検査しない。
+Stage 3 では、通常配送の 2 個の ID とは別に P1 の予約 ID `Reserved` を固定し、P2 の先行 Intake 1 件と同時に受理する。P2 の単独配達とターン完了を経て、Git 変更を伴う既定の `landed` 判定を検査する。
+
+- `HeldNeverBlocksFIFO` は予約中・取消済みの ID がキューにも実行中にもなく、待機時に配達可能な先頭を取り出せることを検査する。解禁時はより新しい未配達分の前に戻す。
+- `AtomicTrustedRelease` は決済の不可逆性、成功・着地・信頼を満たす観測と同時の自動解禁、Inbox 投入と燃料維持を照合する。`ManualChoiceAvailable` は失敗、取消、未着地、`untrusted` で人間が手動解禁と予約取消を選べることを検査する。
+- `HeldBlocksClose` は宛先と未決済の先行 Project のクローズを阻む。`ZeroReverseWakes` は人間の発話以外の遷移で親が起きた回数を 0 に保つ。
+
+`workOpen` は未決 Decision などを代表する。先行処理中に P1 の通常配送や自律起動を挟み、自動解禁は P1 の実行中・未配達中も検査する。手動判断の例は P1 が待機しキューが空の時に限る。配達は 1 件単位で、公平性、実 DB の排他、再起動、バッチ分割は対象外。複数先行の判定は Lean で扱う。
 
 ## 3. 実行方法
 

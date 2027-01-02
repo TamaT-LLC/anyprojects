@@ -8,11 +8,21 @@ flowchart TD
   b3("#21488;#24115;#12398;#12479;#12452;#12488;#12523;#12434;#25152;#23646;#12392;#20986;#25152;#12391;#32094;#12426;#36796;#12416;<br/>────────<br/>coordinator_redacts_untrusted_titles")
   b4("#27177;#38480;#12398;#19978;#38480;#12392;#20491;#21029;#25215;#35469;#12434;#32173;#25345;<br/>────────<br/>inherited_permissions_never_exceed_group_or_grant_privilege")
   b5("Worker #12398;#21512;#35336;#19978;#38480;#12392;#31478;#21512;#26178;#12398;#20154;#38291;#21028;#26029;<br/>────────<br/>group_worker_budget_and_sibling_conflict_safety")
+  b6("#20840;#20808;#34892;#12398;#25104;#21151;#12539;#20449;#38972;#12539;#35299;#31105;#26465;#20214;#12434;#29031;#21512;<br/>────────<br/>automatic_release_requires_all_gates")
+  b7("untrusted #12398;#22580;#21512;#12399;#20154;#38291;#12364;#30906;#35469;<br/>────────<br/>untrusted_release_requires_owner_confirmation")
+  b8("#20154;#38291;#12398;#21407;#25991;#12434;#22266;#23450;#12375;#20808;#34892;#20986;#21147;#12434;#38500;#22806;<br/>────────<br/>release_preserves_human_slice_and_ignores_outputs")
+  b9("#20104;#32004;#12434;#39131;#12400;#12375;#12390;#37197;#36948;#21487;#33021;#12394;#20808;#38957;#12434;#36984;#25246;<br/>────────<br/>held_intakes_do_not_block_fifo")
+  b10("#23451;#20808;#12392;#26410;#27770;#28168;#12398;#20808;#34892;#26696;#20214;#12398;#12463;#12525;#12540;#12474;#12434;#38459;#27490;<br/>────────<br/>held_blocks_target_and_unsettled_predecessor_close")
   b0 -->|"dispatch"| b1
   b0 -->|"scope"| b2
   b0 -->|"titles"| b3
   b0 -->|"inheritance"| b4
   b0 -->|"workers"| b5
+  b0 -->|"gates"| b6
+  b0 -->|"manual"| b7
+  b0 -->|"body"| b8
+  b0 -->|"fifo"| b9
+  b0 -->|"close"| b10
   subgraph lg ["Legend"]
     lg0["Theorem"]
     lg1["Proven"]
@@ -25,5 +35,10 @@ flowchart TD
   class b3 closed
   class b4 closed
   class b5 closed
+  class b6 closed
+  class b7 closed
+  class b8 closed
+  class b9 closed
+  class b10 closed
   class lg0 goalRoot
   class lg1 closed

@@ -5,11 +5,13 @@ stateDiagram-v2
   state "Legend" as legend {
     lg0: 待機
     lg1: 配送
-    lg2: 完了
+    lg2: 予約
+    lg3: 完了
   }
   class lg0 blue
   class lg1 purple
-  class lg2 teal
+  class lg2 orange
+  class lg3 teal
   state "Group Coordinator 待機中" as s0 {
     s1: 待機
     s2: 自律実行
@@ -35,6 +37,16 @@ stateDiagram-v2
     s21: 判断待ちで指示を実行#12539;未配達あり
   }
   s22: P1 クローズ済み
+  state "P1 予約中" as s23 {
+    s24: 先行作業中
+    s25: 信頼を確認できず
+    s26: 先行作業を取消
+    s27: 先行作業が失敗
+    s28: 着地待ち
+    [*] --> s24
+  }
+  s29: 解禁済み
+  s30: 予約取消済み
   [*] --> s1
   s1 --> s12: 人間の発話
   s1 --> s2: 自律起動
@@ -45,6 +57,7 @@ stateDiagram-v2
   s12 --> s13: 自律起動
   s12 --> s22: クローズ
   s12 --> s14: 直接配送
+  s12 --> s23: P2 に配送し P1 を予約
   s2 --> s13: 人間の発話
   s2 --> s1: ターン完了
   s2 --> s4: 判断を依頼
@@ -88,6 +101,11 @@ stateDiagram-v2
   s18 --> s14: 判断を確定
   s18 --> s7: 取り次ぎ終了 or 取り次ぎ
   s18 --> s20: 先頭を配達
+  s24 --> s25: 先行結果を確認
+  s24 --> s26: 先行結果を確認
+  s24 --> s27: 先行結果を確認
+  s24 --> s28: 先行結果を確認
+  s24 --> s29: 着地して自動解禁
   s7 --> s10: 先頭を配達
   s19 --> s14: ターン完了
   s19 --> s8: 取り次ぎ終了
@@ -96,6 +114,15 @@ stateDiagram-v2
   s9 --> s20: 人間の発話
   s9 --> s10: 直接配送
   s18 --> s21: 先頭を配達
+  s25 --> s30: 予約を取消
+  s25 --> s29: 手動解禁
+  s26 --> s30: 予約を取消
+  s26 --> s29: 手動解禁
+  s27 --> s30: 予約を取消
+  s27 --> s29: 手動解禁
+  s28 --> s25: 先行結果を確認
+  s28 --> s29: 着地して自動解禁 or 手動解禁
+  s28 --> s30: 予約を取消
   s20 --> s17: 判断を確定
   s20 --> s9: 取り次ぎ終了 or 取り次ぎ
   s20 --> s10: 取り次ぎ
@@ -104,9 +131,11 @@ stateDiagram-v2
   s10 --> s7: ターン完了
   s10 --> s8: 判断を確定
   s10 --> s21: 人間の発話
+  s30 --> s22: クローズ
   s21 --> s18: ターン完了
   s21 --> s19: 判断を確定
   s21 --> s10: 取り次ぎ終了
+  s29 --> s22: クローズ
   class s1 blue
   class s2 blue
   class s3 blue
@@ -128,3 +157,10 @@ stateDiagram-v2
   class s20 purple
   class s21 purple
   class s22 teal
+  class s24 orange
+  class s25 orange
+  class s26 orange
+  class s27 orange
+  class s28 orange
+  class s29 purple
+  class s30 blue

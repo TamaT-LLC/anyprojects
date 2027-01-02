@@ -2,7 +2,7 @@
 
 [English](./en/08-group-and-project-lifecycle-spec.md) · [仕様索引](./README.md)
 
-本書は AnyProjects の設計上の契約を定める。PR-0 では仕様と形式検証を先に確定し、DB、サーバー、画面は §4 の順に導入する。
+本書は AnyProjects の設計上の契約を定める。PR-0 と PR-S3-0 でそれぞれ仕様と形式検証を先に確定し、DB、サーバー、画面は §4 の順に導入する。
 
 ## 1. 構成と不変条件
 
@@ -45,13 +45,13 @@ flowchart TD
 ### 1.3 一文での起票と非割り込み配送（INV-GRP-003）
 
 1. Group Home で宛先を選ばずに一文を送ると新規起票を依頼できる。宛先を選ぶとその Project に届ける。ID の採番前に以下の手順で配送全体を照合する。新規起票の初回受理時だけ、先頭の空行を除いた最初の行から変更可能な表示名を付け、ダイアログを挟まず Project を作る。
-2. 新規配送では全宛先の所属・稼働状態・Coordinator・出所を検査し、[06 §3.3](./06-global-home-and-portfolio-plane-spec.md) の宛先別の検査と `EnqueueProjectIntake` を適用する。グループの受理記録、必要な Project 作成、`project_intakes`、`coordinator_inbox` の `user_message`、必要な燃料補充を同一トランザクションで確定する。
-3. `SendPrompt` や `CancelTurn` は呼ばない。実行中の自律ターンはそのまま完了させる。`_pendingNotifications`、通常の会話、自律 Inbox に本文も要約も混ぜない。待機中の Coordinator がターン境界で `created_at ASC, id ASC` の先頭から配達する。同時刻の ID は受理順で採番する。
-4. `StartIntakeTurn` で専用ターン、ユーザーの全文、Inbox 配達済み記録と `delivered_turn_id` を原子的に確定する。区切りを含め 32,768 文字以内の FIFO 先頭部分だけを取り出し、残りを次の境界まで保つ。単体で上限を超す入力は受理前に拒否する。再起動時は未配達分を再評価し、配達後に中断したターンは自動再送しない。
+2. 新規配送では全宛先の所属・稼働状態・Coordinator・出所を検査し、[06 §3.3](./06-global-home-and-portfolio-plane-spec.md) の宛先別の検査と `EnqueueProjectIntake` を適用する。グループの受理記録、必要な Project 作成、`project_intakes`、即時配達分の `user_message`（`coordinator_inbox`）、必要な燃料補充を同一トランザクションで確定する。
+3. `SendPrompt` や `CancelTurn` は呼ばない。実行中の自律ターンはそのまま完了させる。`_pendingNotifications`、通常の会話、自律 Inbox に本文も要約も混ぜない。待機中の Coordinator がターン境界で配達可能な行（§1.7）を `created_at ASC, id ASC` の先頭から配達する。同時刻の ID は受理順で採番する。
+4. `StartIntakeTurn` で専用ターン、ユーザーの全文、Inbox 配達済み記録と `delivered_turn_id` を原子的に確定する。区切りを含め 32,768 文字以内の FIFO 先頭部分だけを取り出し、残りを次の境界まで保つ。単体で上限を超す入力は受理前に拒否する。再起動時は配達可能な未配達分を再評価し、配達後に中断したターンは自動再送しない。
 
 未決の Decision がある間は自律起動とクローズを禁止する。Project Coordinator が待機状態に戻ったターン境界では、カードからの返信を含む人間の Intake を配達できる。配達だけで Decision を解決したり権限を付与したりしない。
 
-ライブ配送カードは SQLite の状態を 0 トークンで投影する。受理後に配達先ターンが未確定なら未配達とする。配達後は紐づくターンと作業を追跡し、人間の判断待ちを通常の進捗より優先して表示する。対象の作業が終わって初めて完了とする。基本経路は `pending → running → waiting_on_user → completed`。判断が不要なら待機を省き、回答後は実行に戻れる。未読の返信抜粋と Project Coordinator 直通の返信欄を表示する。失敗・中断を成功扱いせず、対象の履歴に案内する。
+ライブ配送カードは SQLite の状態を 0 トークンで投影する。配達可能で配達先ターンが未確定なら未配達とする。予約中と取消済みは区別する。配達後は紐づくターンと作業を追跡し、人間の判断待ちを通常の進捗より優先して表示する。対象の作業が終わって初めて完了とする。基本経路は `pending → running → waiting_on_user → completed`。判断が不要なら待機を省き、回答後は実行に戻れる。未読の返信抜粋と Project Coordinator 直通の返信欄を表示する。失敗・中断を成功扱いせず、対象の履歴に案内する。
 
 #### グループ配送の受理記録
 
@@ -99,12 +99,37 @@ flowchart TD
 
 **クローズの確定手順**
 
-1. 未配達 Intake、未完了の `WorkRequest`、稼働中またはキューに残るスレッド（予約プロンプトを含む）、未決 Decision・権限要求、未完了の検証、PR 監視がすべて 0 件であることを確認する。残っていれば種類と件数を表示する。
+1. 配達可能な未配達 Intake、クローズを阻む予約（§1.7）、未完了の `WorkRequest`、稼働中またはキューに残るスレッド（予約プロンプトを含む）、未決 Decision・権限要求、未完了の検証、PR 監視がすべて 0 件であることを確認する。残っていれば種類と件数を表示する。
 2. 継続中の Subscription は停止対象として明示し、停止に同意しない場合は閉じない。任意で Project の `decisions` からグループの `architecture` へ昇格する差分を提案する。人間が 1 クリックで採用した時だけ対象セクションを CAS 更新する。Undo も適用後の版を照合する。
 3. コマンドキューで配送・起動・クローズを直列化し、同じ書き込みトランザクション内で所属、版、全阻害条件を再検査する。新着が先なら閉じず、クローズが先なら新着を拒否する。版の競合時は変更をロールバックして再表示する。
 4. Subscription を無効化し、選択した昇格と Project・終了済み Worker・Arena のアーカイブを一括確定する。遅れて届いた起動通知も有効状態を再確認する。履歴とグループ資産を保持し、兄弟は稼働を続ける。
 
-## 2. SQLite スキーマと無停止移行（DB v30）
+### 1.7 Stage 3 ②-A 先行作業を条件とする予約配送（INV-GRP-003〜006）
+
+**一括受理と配達順**
+
+1. 同じグループで、同じ `trusted` の人間発話（`originMessageId`）から、新規起票を含む全宛先の UTF-16 原文範囲と `after` を一括登録する。§1.4〜1.5 に従い、同じ一括依頼内で先行 Intake を特定し、依存関係が有向非巡回グラフ（DAG）になることを検査する。自己参照、循環、存在しない参照、別グループ・別発話への参照があれば起票も含め全件を確定前に拒否する。§1.3 の再送照合には原文範囲、正規化した依存関係と解禁条件も含める。
+2. 依存なしは `ready`、依存ありは `held` とする。`held` を `coordinator_inbox` に入れない。配達時は未配達の `ready` と `released` だけを受理順に並べる。古い予約があっても同じ Project の通常配送は進む。解禁前に始まったターンは中断しない。
+3. 後続を持つ先行 Intake の手前でバッチを切り、先頭に来たら `StartIntakeTurn` で単独配達する。配達ターンから対象の `WorkRequest` を一意にたどれる場合だけ、`WorkRequest.closure.outcome`（`completed` / `cancelled` / `failed`）を決済に使う。`chat_only`、`unrouted`、結果の欠落、`reopen` で変わるカード表示は成功の根拠にしない。
+
+**決済と解禁**
+
+受理時に先行 Intake ごとの `release_gate` を固定する。既定は `landed`。明示指定時だけ `work_completed` を許す。次の順で判定し、`settled_outcome` と `settled_at` を一度だけ確定する。再開や再送で決済を覆さない。
+
+| 先行 Project と作業の状態 | 決済 |
+| --- | --- |
+| 決済までに一度でも外部入力などで `untrusted` になった | `blocked_untrusted`。着地しても人間の確認が必要 |
+| `closure.outcome` が `failed` または `cancelled` | それぞれ `failed` または `cancelled` |
+| `completed` で、コード変更のない調査または `work_completed` | `succeeded` |
+| `completed` で Git の変更を伴い、`landed` を要求 | 対象の `PullRequestMerged` または当該変更を含む既定ブランチの前進を確認した時点で `succeeded` |
+| それ以外（未マージの worktree だけで完了した場合を含む） | 未決済。証拠の到着または人間の判断を待つ |
+
+- 先行 Intake がすべて `trusted` のまま各条件を満たし、全件が `succeeded` になった時だけ自動解禁する。純粋な `Orchestrator` が記録済みの事実から判断し、最後の決済、対象の `held → released`、Inbox への 1 回の投入を同一トランザクションで確定する。Git の観測と DB 書き込みは判断の外で行う。
+- 条件がそろわない予約は `held` に保つ。人間がカードの「今すぐ送る（手動解禁）」を 1 クリックすると、`released` への更新と Inbox への 1 回の投入を同時に確定する。「予約を取り消す」を選ぶと `cancelled` になる。両操作は `local` / `full` 限定で、`supervisor` は `REMOTE_SCOPE_FORBIDDEN`。確定時に権限・所属・予約状態を再検査し、競合しても一度しか遷移させない。取消済みの行は配達しない。
+- 自動・手動とも中継 LLM は 0 トークン。後続の本文は初回受理時に固定した `trusted` な人間の原文スライスだけとし、先行の出力や要約を加えない。§1.4 の担当境界は本文と分けて扱う。燃料補充は初回受理時の 1 回に限る。
+- `CloseProject` は、対象 Project 宛ての `held` または対象 Project の未決済 Intake を先行条件とする `held` が 1 件でも残る間は拒否する。解禁・取消後も §1.6 の全条件を再検査する。
+
+## 2. SQLite スキーマと無停止移行（DB v30・v31）
 
 ### 2.1 追加テーブル
 
@@ -260,6 +285,26 @@ PRAGMA user_version = 30;
 
 `@global` に帰属してもペイロードをそのまま一斉配信しない。§1.5 の閲覧制限と §1.1 の購読範囲を適用してから投影を配信する。
 
+### 2.4 Stage 3 の無停止移行（DB v31）
+
+v30 から同一書き込みトランザクションで不足する NULL 許容列だけを追加し、最後に版を進める。新規 DB も同じ手順を通す。テーブル再構築と既存行の書き戻しは行わない。
+
+```ts
+ensureColumnsIdempotent(db, "project_intakes", [
+  ["hold_status", "TEXT CHECK (hold_status IN ('ready','held','released','cancelled'))"],
+  ["after_intake_ids_json", "TEXT"],
+  ["release_gate", "TEXT CHECK (release_gate IN ('landed','work_completed'))"],
+  ["settled_outcome", "TEXT CHECK (settled_outcome IN ('succeeded','failed','cancelled','blocked_untrusted'))"],
+  ["settled_at", "INTEGER"],
+]);
+```
+
+```sql
+PRAGMA user_version = 31;
+```
+
+既存行の `hold_status IS NULL` は即時配達の `ready` と同じ扱いとし、配達済みの行は再送しない。`after_intake_ids_json` は検証済みの先行 Intake ID 配列。`settled_at` は決済時刻（Unix ミリ秒）で、未決済なら結果とともに NULL。失敗時は版も戻し、再実行時に列や配送を重複させない。
+
 ## 3. 画面と操作
 
 ### 3.1 LeftSidebar と Group Home
@@ -274,6 +319,12 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 
 モバイルでは一覧からグループを選び、1 列のカードで宛先と状態を確認する。返信欄の直上に宛先を残し、IME 変換中には送信しない。再同期中は送信を止め、下書きを宛先別に保持する。`supervisor` には §1.5 のメタデータだけを表示し、入力欄や変更操作を出さない。
 
+### 3.3 Stage 3 ① 会話内の配送カードと相談
+
+- Group Coordinator の会話では、元の人間発話（`originMessageId`）直下に §3.1 と同じキーで配送カードを固定する。進捗、要対応、完了、予約状態を台帳から 0 トークンで投影し、再接続時も同じ位置で更新する（Zero-Flicker）。画面固定の「要対応・最新完了」ストリップを索引とし、直近 40 件に元発話がない依頼も載せる。
+- 終端カードの「結果をもとに相談」（Consult with result）を押すと、§1.5 の安全な Project 名、終端結果の列挙値、マージを確認した PR の番号や検証済みの着地 SHA だけを構造化して入力欄の下書きに挿入する。未信頼の自由記述を含めない。人間が確認して送信した時だけ、通常の `triggerKind === "user"` の新しい発話となる。
+- Project から Group Coordinator への起動経路は 0 本のまま保つ。子 Project の自由記述は LLM の再開用 Context にも入れない。人間の UTF-16 原文を必要とする §1.4〜1.5 に従い、完了時に自動で相談を始める方式（②-B）は採用しない。`supervisor` には会話、カード、索引、相談・予約操作を初期表示、差分、再接続のいずれでも配信・表示しない。
+
 ## 4. 段階導入と検証
 
 | 段階 | 変更範囲 | 受け入れ条件 |
@@ -282,6 +333,10 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 | Stage 1 / PR-1 | DB v30、グループ化、継承作成、配送、予算、競合 Decision、クローズのサーバー処理 | 移行の再実行、再送、再起動、同時到着、予約の競合、権限拒否と未所属の互換性を検査する |
 | Stage 1 / PR-2 | サイドバー、Group Home、Space、モバイル、グループの Shared Context、完了と昇格 UI | CAS と Undo、直通返信、再接続、表示制限を確認する。日英 × 3 画面幅で Bombadil を実行する |
 | Stage 2 / PR-3 | 任意の Group Coordinator と Project 編成 MCP | 発話の起点、担当範囲の分割、ツール制限、逆方向の起動が 0 件であることを検査する |
+| Stage 3 / PR-S3-0 | 日英正本、TLA+、Lean 4 | 生成差分ゼロ、誤解禁と本文混入を変異検査で検出する |
+| Stage 3 / PR-S3-1 | DB v31、予約・決済・解禁とクローズのサーバー処理 | 旧行互換、移行再実行、単独配達、再起動、同時決済、手動操作との競合を検査する |
+| Stage 3 / PR-S3-2 | 会話への投影、索引、相談下書き | 40 件の範囲外、再接続、逆方向起動ゼロ、自由記述の除外を確認する |
+| Stage 3 / PR-S3-3 | 依存予約の MCP と操作画面、手動解禁・取消 | DAG 全件検査、複数先行、権限拒否、一連の配送を日英 × 3 画面幅で検査する |
 
 **PR-1 の回帰検査**
 
@@ -289,4 +344,4 @@ Group Home には一文入力、既存の宛先選択、ライブ配送カード
 - 宛先未指定の起票で応答を失い、再起動後に同じ `dispatchId` と新しい `commandId` で再送する。元の ID が返り、Project、Coordinator、Intake、Inbox 項目が各 1 件のまま、燃料の再補充もないことを確認する。
 - 既存 Project の `@global` 衝突や既存 Intake の NULL ID で版を進めず移行を中止する。移行成功後も予約 ID による Project 作成と、Intake ID が NULL になる挿入・更新を拒否する。
 
-[GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、起動、燃料とクローズを有限範囲で検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算と競合判定を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。
+[GroupProjectIntake](../verification/tla/group-project-intake/GroupProjectIntake.tla) は 2 件の Project の配送順、予約解禁、起動、燃料とクローズを有限範囲で検査する。[GroupIsolationAndDispatch](../verification/lean/GroupIsolationAndDispatch.lean) は出所、表示、権限継承、合計予算、競合判定、全先行の解禁条件、原文の保全、FIFO とクローズ条件を証明する。SQL の原子性、実際の認証や画面挙動は後続 PR で検査する。

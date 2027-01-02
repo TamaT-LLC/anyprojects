@@ -137,16 +137,23 @@ SpaceSafety.spaceSafety_invariants combines six lemmas on URIs, bounds and human
 
 ### 8. [`GroupIsolationAndDispatch.lean`](./GroupIsolationAndDispatch.lean) ([`out/group-isolation/`](./out/group-isolation/report.md))
 
-The `GroupIsolation` namespace covers [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md) §1.4–1.6 with a primary theorem and five individual audits.
+The `GroupIsolation` namespace covers [spec 08](../../docs/en/08-group-and-project-lifecycle-spec.md) §1.4–1.7 with a primary theorem and ten individual audits.
 
 | Theorem | Guarantee |
 | --- | --- |
-| `groupIsolationAndDispatch_invariants` | Conjunction of the five properties below |
+| `groupIsolationAndDispatch_invariants` | Conjunction of the ten properties below |
 | `untrusted_never_dispatches_across_projects` | Reject dispatch if either the turn or the ledger is untrusted |
-| `supervisor_cannot_mutate_or_dispatch_group` | Reject creation, membership changes, settings, dispatch, closure and promotion and expose rows only for active parents and children |
+| `supervisor_cannot_mutate_or_dispatch_group` | Reject creation, membership changes, settings, dispatch, closure, promotion, manual release and cancellation. Expose rows only for active parents and children |
 | `coordinator_redacts_untrusted_titles` | The Group Coordinator ledger exposes a title exactly when it is trusted and both the selected Group and its Project are active. External and unknown origins count as untrusted |
 | `inherited_permissions_never_exceed_group_or_grant_privilege` | Inheritance cannot widen permissions, share writes on unapproved folders or auto-approve privileged or untrusted operations |
 | `group_worker_budget_and_sibling_conflict_safety` | Bound total active and reserved Workers across arbitrary siblings and require a human decision for intersecting paths in the same repository |
+| `automatic_release_requires_all_gates` | Automatically release a held intake exactly when it has predecessors and all succeeded, remain trusted and meet their gates |
+| `untrusted_release_requires_owner_confirmation` | Any untrusted or `blocked_untrusted` predecessor requires human confirmation under `local` or `full` |
+| `release_preserves_human_slice_and_ignores_outputs` | Preserve the accepted human message ID and UTF-16 slice. Replacing every predecessor output arbitrarily leaves the release result unchanged |
+| `held_intakes_do_not_block_fifo` | Skip held, cancelled and other-target rows to select the first `ready` or `released` intake |
+| `held_blocks_target_and_unsettled_predecessor_close` | A hold blocks closure exactly for the recipient or an unsettled predecessor Project |
+
+PR-S3-0 proves a design model. It assumes validated Group, source ranges and DAG, complete predecessor lists, trust history through settlement, landing evidence and undelivered rows in acceptance order. Later PRs test input validation, Git observation and persistence.
 
 PR-0 assumes authenticated inputs, canonical repositories and paths, and serialized reservations covering every Project. Later implementation tests must check real authentication, text provenance and locking.
 

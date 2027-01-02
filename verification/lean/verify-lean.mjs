@@ -112,6 +112,31 @@ const AUXILIARY_AUDIT_TARGETS = [
     theorem: "GroupIsolation.group_worker_budget_and_sibling_conflict_safety",
   },
   {
+    id: "aux-group-gates",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.automatic_release_requires_all_gates",
+  },
+  {
+    id: "aux-group-confirmation",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.untrusted_release_requires_owner_confirmation",
+  },
+  {
+    id: "aux-group-provenance",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.release_preserves_human_slice_and_ignores_outputs",
+  },
+  {
+    id: "aux-group-fifo",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.held_intakes_do_not_block_fifo",
+  },
+  {
+    id: "aux-group-close",
+    file: "GroupIsolationAndDispatch.lean",
+    theorem: "GroupIsolation.held_blocks_target_and_unsettled_predecessor_close",
+  },
+  {
     id: "aux-space-0",
     file: "SpaceSafetyInvariants.lean",
     theorem: "SpaceSafety.glb_policy_rejects_any_uri_and_non_vrm",
