@@ -12,6 +12,8 @@ import { Badge, Button, CodeWell, Dialog, FieldLabel, Input, Notice } from "./ui
 
 const checks = {
   intakes: "Undelivered requests",
+  heldIntakes: "Held reservations for this project",
+  dependentReservations: "Reservations waiting on this project",
   workRequests: "Open work requests",
   threads: "Active or queued threads",
   decisions: "Pending decisions",

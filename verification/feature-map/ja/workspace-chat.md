@@ -39,7 +39,11 @@ Desktop では `[data-desktop-host-switcher]` から `[data-desktop-hosts-dialog
 5. `[data-group-talk]` で **グループの Coordinator に相談** を開く。初回の `[data-group-send]` で専用の会話が始まる。実行中だけ表示される `[data-group-stop]` で停止し、途中までの返信を残したまま次の発話を送れることを確認する。応答が始まる前に失敗した場合も、会話を開き直すと `[data-group-turn-failed]` に失敗の通知が表示される。会話を閉じると配信が止まり、子の購読は変わらない。完了提案は `[data-group-review-close]` で確認画面を開き、人間が確定する。supervisor には会話と提案を表示しない。
 6. 人間の発話 `[data-group-message]` 直下の配送カード `[data-inline-key]` は、再接続しても同じ位置で更新される。`[data-dispatch-history]` で履歴に移り、返信は宛先の Coordinator に直接届く。`[data-dispatch-close]` で完了条件を確認する。**要対応・最新完了** `[data-group-strip]` には、直近 40 件から外れた依頼も `[data-strip-key]` で表示する。失敗、取消、中断、結果不明は成功と区別する。
 7. 終端項目の **結果をもとに相談** `[data-group-consult]` は、確認済みのプロジェクト名（未確認なら伏せ字）、結果、マージ確認済みの PR 番号、検証済みの着地 SHA だけを `[data-group-draft]` に追記する。抜粋は含めない。送信するまでグループの Coordinator は起動しない。supervisor には会話・カード・索引・相談操作を配信しない。
-8. Bombadil は日英の各 3 画面幅で Space から Studio を開き、実行中のターンを停止して完了提案を確認する。`groupDispatchIntegrity` で開閉、配送キーの一意性、元発話直下の位置、回答待ちの優先、状態、履歴、返信先と下書きの内容を検査する。`exercisesGroupHome` は停止ボタンが消え、索引から範囲外の結果を下書きに追加できたときに成立する。
+8. **保留中（先行待ち）** `[data-intake-hold="held"]` で先行プロジェクト `[data-intake-predecessor]`、作業完了後または着地後の条件 `[data-intake-gate]` と結果 `[data-intake-outcome]` を確認する。先行作業の失敗・取消・未信頼に加え、先行条件を確認できない場合 `[data-intake-warning="unavailable"]` と、全件成功後も保留が続く場合 `[data-intake-warning="review"]` はホームと索引の上位に表示する。参照できない先行の名前や本文は表示しない。
+9. ホーム・会話・索引で **今すぐ送る（手動解禁）** `[data-intake-release]` または **予約を取り消す** `[data-intake-cancel]` を選ぶ。先行作業中も選択できる。送信中は同じ予約の操作をすべて無効にする。**予約取消済み** `[data-intake-hold="cancelled"]` では未配達表示と返信欄が消え、索引に結果が残る。
+10. 完了条件の `[data-blocker="heldIntakes"]` はこのプロジェクト宛ての保留件数、`[data-blocker="dependentReservations"]` はこのプロジェクトの未確定の作業結果を待つ後続予約の件数を示す。どちらかが残る間は完了できない。
+11. 起票や直通返信の応答を失うと、再同期後に `requestGroupDispatchReceipt` で受理記録を照会する。受理済みなら下書きを消し、未受理なら同じ配送 ID で人間が再送できる。競合時はエラーを表示する。自動再送はしない。
+12. Bombadil は日英の各 3 画面幅で Space から Studio を開き、実行中のターンを停止して完了提案を確認する。`groupDispatchIntegrity` で配送キー、発話直下の位置、要対応の優先、状態、履歴、返信先と下書きを検査する。`exercisesReservations` は会話内での手動解禁と索引での取消、`exercisesGroupHome` はさらに範囲外の結果の下書きへの追加を要求する。別接続の `supervisorIsolation` で会話・カード・索引・予約操作の非表示を確認し、スタブで詳細・操作・受理照会の送信も検出する。
 
 ## HTML の確認
 

@@ -35,6 +35,8 @@ While connected, the weighted explorer can choose `languageActions` (weight 28).
 
 The English 1280×800 run uses `web.spec.ts` for 30 seconds by default. Five 6-second runs of `shell-responsive.spec.ts` follow at 1280×800 in Japanese and at 800×800 and 390×844 in both languages. Before startup the harness writes `?lang=en` or `?lang=ja` to `anyprojects.ui.locale` in `localStorage`. Panel interactions check that `aria-expanded`, the backdrop and `main[inert]` agree.
 
+Each run releases a held reservation inline and cancels another from the index. Then `group-supervisor.spec.ts` runs for six seconds per language and width. It opens Studio as the stub supervisor and checks that the conversation, cards and controls stay hidden. The harness also checks that no details, reservation commands or receipt queries are sent.
+
 `--time-limit` applies to the first run. An explicit width or height selects a single English responsive run. Using `--headed` or `--reproduce` alone selects only the full workflow.
 
 Tailwind v4 disables its default palette with `@theme { --color-*: initial; }`. Use color tokens directly or through `color-mix()`. The style ledger has empty `counts`, so every file has a zero allowance.
@@ -47,7 +49,7 @@ The shell uses a narrow layout below 640px and drawers for both panels below 106
 # Check repository disconnect guards and /btw targeting over WebSocket
 node --test verification/bombadil/harness-server.test.mjs
 
-# Typecheck both specs (fast, runs in standard CI)
+# Typecheck all specs (fast, runs in standard CI)
 pnpm verify:ui:typecheck
 
 # Run Bombadil with a 20s first pass in headless Chromium

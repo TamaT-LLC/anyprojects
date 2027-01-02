@@ -713,7 +713,20 @@ export function decideStartIntake(
     const body = ctx.intakeBodies?.get(i.id);
     if (body === undefined) break;
 
-    const joined = text ? `${text}\n\n${body}` : body;
+    const receipt = state.groupDispatchReceipts[i.dispatchId];
+    let part = body;
+    if (
+      receipt &&
+      receipt.deliveries.length > 1 &&
+      receipt.allocation?.spans.some((s) => s.after.length)
+    ) {
+      const ids = receipt.deliveries.map((d) => d.projectId);
+      let header = scopeHeader(state, receipt.repoGroupId, projectId, ids);
+      if (header.length + body.length > MAX_PROJECT_INTAKE_TEXT_LENGTH)
+        header = scopeHeader(state, receipt.repoGroupId, projectId, ids, true);
+      part = header + body;
+    }
+    const joined = text ? `${text}\n\n${part}` : part;
     if (joined.length > MAX_PROJECT_INTAKE_TEXT_LENGTH) break;
     text = joined;
     itemIds.push(i.id);
@@ -1094,21 +1107,23 @@ export function safeTitle(state: State, p: Project) {
 export function ledgerProjectId(id: string) {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : `ref.${sha256Hex(id)}`;
 }
-// 予約配送は担当境界を原文に連結しない。固定 ID だけから別枠の案内を作る。
-export function reservationBoundary(state: State, projectId: string, turnId: string) {
-  const lines: string[] = [];
-  for (const key of getStateIndex(state).intakeKeysByProject.get(projectId) ?? []) {
-    const item = state.projectIntakeReceipts[key];
-    if (item?.deliveredTurnId !== turnId) continue;
-    const receipt = state.groupDispatchReceipts[item.dispatchId];
-    if (!receipt?.allocation?.spans.some((s) => s.after.length)) continue;
-    const label = (id: string) => `Project ${sha256Hex(id).slice(0, 10)}`;
-    const others = receipt.deliveries
-      .filter((d) => d.projectId !== projectId)
-      .map((d) => label(d.projectId));
-    lines.push(`担当は「${label(projectId)}」。${others.join("、")} は別の Project の担当です。`);
-  }
-  return lines.join("\n");
+// 離脱・非公開・未確認の名前や、受理後に長くなった名前は固定長の識別子で代替する。
+function scopeHeader(
+  state: State,
+  groupId: string,
+  projectId: string,
+  projectIds: readonly string[],
+  opaque = false,
+) {
+  if (projectIds.length < 2) return "";
+  const label = (id: string) => {
+    const p = state.projects[id];
+    const title =
+      !opaque && p?.repoGroupId === groupId && !isHidden(p) ? safeTitle(state, p) : "untrusted";
+    return title === "untrusted" ? `Project ${sha256Hex(id).slice(0, 10)}` : title;
+  };
+  const others = projectIds.filter((id) => id !== projectId).map(label);
+  return `担当は「${label(projectId)}」。${others.join("、")} は別の Project に配送済み。\n`;
 }
 
 export function groupProjects(state: State, groupId: string) {
@@ -1392,18 +1407,16 @@ export function decideGroupAction(
     if (!fresh) invalid("INVALID_GROUP_PROJECT");
     return { startOffset: start, endOffset: end, text, project: fresh, createProject: true };
   });
-  const label = (p: Project) => {
-    const title = safeTitle(next, p);
-    return title === "untrusted" ? `Project ${sha256Hex(p.id).slice(0, 10)}` : title;
-  };
+  const projectIds = assignments.map((a) => a.project.id);
   const reserved = ranges.some((r) => r.after.length);
   const targets = assignments.map(({ text, project }) => {
-    const others = assignments.filter((r) => r.project !== project).map((r) => label(r.project));
-    const header =
-      !reserved && others.length
-        ? `担当は「${label(project)}」。${others.join("、")} は別の Project に配送済み。\n`
-        : "";
-    return { projectId: project.id, text: common + header + text };
+    const header = scopeHeader(next, repoGroupId, project.id, projectIds);
+    if (reserved) {
+      // 予約の本文・ハッシュは原文のみ。改名後も単独配達できる長さを受理時に確保する。
+      validateText(header + common + text);
+      validateText(scopeHeader(next, repoGroupId, project.id, projectIds, true) + common + text);
+    }
+    return { projectId: project.id, text: common + (reserved ? "" : header) + text };
   });
   const { request } = inspectDispatch(
     state,

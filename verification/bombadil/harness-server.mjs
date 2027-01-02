@@ -4,6 +4,7 @@ import http from "node:http";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { WebSocketServer } from "ws";
 import { chatHandoffPrompt } from "../../packages/contracts/src/chat-handoff.ts";
 import {
@@ -362,6 +363,7 @@ function createInitialState(origin) {
   const project = {
     id: DEFAULT_FIXTURE.projectId,
     name: DEFAULT_FIXTURE.projectName,
+    repoGroupId: "studio",
     defaultCoordinatorEngine: "claude",
     defaultWorkerEngine: "codex",
     autoFailoverEnabled: true,
@@ -1675,33 +1677,68 @@ function createInitialState(origin) {
       createdAt: now,
       updatedAt: now,
     },
-    intakes: Object.fromEntries(
-      ["waiting_on_user", "failed", "interrupted", "completed", "cancelled"].map((status, i) => [
-        `card${i}`,
-        {
-          id: `card${i}`,
-          projectId: second.id,
-          coordinatorThreadId: secondCoordinator.id,
-          createdAt: now + i,
-          dispatchId: `dispatch${i}`,
-          originMessageId: i === 1 ? "studio-user" : `earlier-${i}`,
-          ...(status === "waiting_on_user"
-            ? {}
-            : {
-                terminalAt: now + (i === 3 ? 10 : i),
-                result: {
-                  projectName: i === 3 ? second.name : null,
-                  mergedPrNumbers: i === 3 ? [42] : [],
-                  landedShas: i === 3 ? ["a".repeat(40)] : [],
-                },
-              }),
-          deliveredTurnId: `turn${i}`,
-          status,
-          excerpt: "Studio reply",
-          excerptTurnId: `turn${i}`,
-        },
-      ]),
-    ),
+    dispatchReceipts: new Map(),
+    intakes: {
+      ...Object.fromEntries(
+        ["waiting_on_user", "failed", "interrupted", "completed", "cancelled"].map((status, i) => [
+          `card${i}`,
+          {
+            id: `card${i}`,
+            projectId: second.id,
+            coordinatorThreadId: secondCoordinator.id,
+            createdAt: now + i,
+            dispatchId: `dispatch${i}`,
+            ...(i === 1 ? { releaseGate: "work_completed", settledOutcome: "failed" } : {}),
+            ...(i === 3 ? { releaseGate: "landed", settledOutcome: "blocked_untrusted" } : {}),
+            originMessageId: i === 1 ? "studio-user" : `earlier-${i}`,
+            ...(status === "waiting_on_user"
+              ? {}
+              : {
+                  terminalAt: now + (i === 3 ? 10 : i),
+                  result: {
+                    projectName: i === 3 ? second.name : null,
+                    mergedPrNumbers: i === 3 ? [42] : [],
+                    landedShas: i === 3 ? ["a".repeat(40)] : [],
+                  },
+                }),
+            deliveredTurnId: `turn${i}`,
+            status,
+            excerpt: "Studio reply",
+            excerptTurnId: `turn${i}`,
+          },
+        ]),
+      ),
+      // 元発話が表示範囲外の予約。5 は成功済みでも保留、6 は先行カードが非公開。
+      card5: {
+        id: "card5",
+        projectId: second.id,
+        coordinatorThreadId: secondCoordinator.id,
+        createdAt: now - 5,
+        dispatchId: "dispatch5",
+        originMessageId: "earlier-5",
+        holdStatus: "ready",
+        settledOutcome: "succeeded",
+        status: "completed",
+        deliveredTurnId: "turn5",
+      },
+      ...Object.fromEntries(
+        [1, 3, 5, 6].map((i) => [
+          `hold${i}`,
+          {
+            id: `hold${i}`,
+            projectId: project.id,
+            coordinatorThreadId: coordThread.id,
+            createdAt: i > 3 ? now - i : now + i,
+            dispatchId: `dispatch${i}`,
+            originMessageId: i === 1 ? "studio-user" : `earlier-${i}`,
+            holdStatus: "held",
+            afterIntakeIds: [`card${i}`],
+            status: "pending",
+            deliveredTurnId: null,
+          },
+        ]),
+      ),
+    },
     epoch: DEFAULT_FIXTURE.epoch,
     seq: 1,
     activeProjectId: DEFAULT_FIXTURE.projectId,
@@ -2268,11 +2305,14 @@ function serveStaticFile(res, method, filePath, injectedLocalWsToken = null) {
   const ext = path.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
   let content = fs.readFileSync(filePath);
-  if (ext === ".html" && injectedLocalWsToken) {
+  if (ext === ".html") {
     const html = content.toString("utf8");
+    const tokenScript = injectedLocalWsToken
+      ? `window.__ANYPROJECTS_DEV_LOCAL_TOKEN__=${JSON.stringify(injectedLocalWsToken)};`
+      : "";
     const scriptTag = `<script>const lang = new URLSearchParams(location.search).get("lang");
       if (lang === "en" || lang === "ja") localStorage.setItem("anyprojects.ui.locale", lang);
-      window.__ANYPROJECTS_DEV_LOCAL_TOKEN__=${JSON.stringify(injectedLocalWsToken)};</script>`;
+      ${tokenScript}</script>`;
     const injected = html.includes("</head>")
       ? html.replace("</head>", `${scriptTag}</head>`)
       : `${scriptTag}${html}`;
@@ -2314,6 +2354,9 @@ export async function startHarnessServer(options = {}) {
     http_errors: 0,
     ws_connections: 0,
     ws_subscribes: 0,
+    reservations_released: 0,
+    reservations_cancelled: 0,
+    supervisor_group_requests: 0,
     ws_body_requests: 0,
     ws_diff_requests: 0,
     review_guide_reads: 0,
@@ -2417,6 +2460,22 @@ export async function startHarnessServer(options = {}) {
   let baseWsUrl = `ws://${host}:${port}/ws`;
   let wsUrl = `${baseWsUrl}?${LOCAL_WS_TOKEN_QUERY_PARAM}=${encodeURIComponent(localWsToken)}`;
   let state = createInitialState(origin);
+  // スタブの人間による単独配送も、再接続時は元の宛先・本文ハッシュで照合する。
+  function rememberDispatch({ dispatchId, projectId, coordinatorThreadId, id }, route, text) {
+    const hash = crypto.hash("sha256", text);
+    state.dispatchReceipts.set(dispatchId, {
+      request: {
+        dispatchId,
+        repoGroupId: state.group.id,
+        originKind: "human_direct",
+        originMessageId: null,
+        route,
+        targets: route === "existing" ? [{ projectId, wireBodySha256: hash }] : [],
+        createBodySha256: route === "create" ? hash : null,
+      },
+      deliveries: [{ projectId, coordinatorThreadId, intakeId: id }],
+    });
+  }
   const terminalSeqs = new Map(Object.keys(state.turns).map((id) => [id, state.seq]));
   const guides = new Map();
   const guideRevision = {
@@ -3679,6 +3738,32 @@ export async function startHarnessServer(options = {}) {
         safeSend(ws, { t: "command.ack", commandId, seq, ok: true });
         return;
       }
+      case "ReleaseProjectIntake":
+      case "CancelProjectIntakeReservation": {
+        const item = state.intakes[payload.intakeId];
+        if (
+          item?.holdStatus !== "held" ||
+          item.projectId !== payload.projectId ||
+          payload.repoGroupId !== state.group.id ||
+          state.projects[item.projectId]?.repoGroupId !== state.group.id
+        )
+          return rejectRepository("Reservation unavailable.");
+        const release = payload.type === "ReleaseProjectIntake";
+        item.holdStatus = release ? "released" : "cancelled";
+        if (release) counters.reservations_released += 1;
+        else counters.reservations_cancelled += 1;
+        for (const client of subscribedClients) {
+          if (clientAuthContexts.get(client)?.scope === "supervisor") continue;
+          safeSend(client, {
+            t: "threadSummaries",
+            summaries: [],
+            groupPatch: true,
+            projectIntakes: { [item.id]: item },
+          });
+        }
+        safeSend(ws, { t: "command.ack", commandId, seq: state.seq, ok: true });
+        return;
+      }
       case "EnqueueProjectIntake": {
         const target = payload.targets[0];
         const p = state.projects[target.projectId];
@@ -3697,6 +3782,7 @@ export async function startHarnessServer(options = {}) {
           status: "pending",
           deliveredTurnId: null,
         };
+        rememberDispatch(state.intakes[id], "existing", target.text);
         safeSend(ws, {
           t: "threadSummaries",
           summaries: [],
@@ -3825,6 +3911,7 @@ export async function startHarnessServer(options = {}) {
             status: "pending",
             deliveredTurnId: null,
           };
+          rememberDispatch(state.intakes[id], "create", payload.initialIntake.text);
           refreshWorkspace(ws, commandId);
           return;
         }
@@ -7041,6 +7128,28 @@ export async function startHarnessServer(options = {}) {
           counters.ws_errors += 1;
           return;
         }
+        if (
+          authContext.scope === "supervisor" &&
+          (frame.t === "requestGroupDispatchReceipt" ||
+            frame.t === "requestGroupDetails" ||
+            (frame.t === "command" &&
+              ["ReleaseProjectIntake", "CancelProjectIntakeReservation"].includes(
+                frame.payload?.type,
+              )))
+        )
+          counters.supervisor_group_requests += 1;
+        if (frame.t === "requestGroupDispatchReceipt") {
+          const reply = { t: "groupDispatchReceipt", requestId: frame.requestId };
+          if (authContext.scope === "supervisor") {
+            safeSend(ws, { ...reply, ok: false, code: "REMOTE_SCOPE_FORBIDDEN" });
+            return;
+          }
+          const record = state.dispatchReceipts.get(frame.request?.dispatchId);
+          if (record && !isDeepStrictEqual(record.request, frame.request))
+            safeSend(ws, { ...reply, ok: false, code: "DISPATCH_ID_CONFLICT" });
+          else safeSend(ws, { ...reply, ok: true, deliveries: record?.deliveries ?? null });
+          return;
+        }
         if (frame.t === "requestGroupDetails") {
           if (authContext.scope === "supervisor") return;
           if (frame.coordinator === true) {
@@ -7078,6 +7187,18 @@ export async function startHarnessServer(options = {}) {
                       blockers: {
                         threads: 1,
                         intakes: 0,
+                        heldIntakes: Object.values(state.intakes).filter(
+                          (i) => i.projectId === p.id && i.holdStatus === "held",
+                        ).length,
+                        dependentReservations: Object.values(state.intakes).filter(
+                          (i) =>
+                            i.holdStatus === "held" &&
+                            i.afterIntakeIds.some(
+                              (id) =>
+                                state.intakes[id]?.projectId === p.id &&
+                                !state.intakes[id]?.settledOutcome,
+                            ),
+                        ).length,
                         workRequests: 0,
                         decisions: 0,
                         permissions: 0,
@@ -8006,6 +8127,15 @@ export async function startHarnessServer(options = {}) {
     localWsToken,
     port: address.port,
     getCounters: () => ({ ...counters }),
+    // 画面幅・言語ごとに同じ予約と権限から始める。接続中の再購読では初期化しない。
+    resetFixtures() {
+      for (const handle of activeTimers) clearTimeout(handle);
+      activeTimers.clear();
+      activeTurns.clear();
+      state = createInitialState(origin);
+      terminalSeqs.clear();
+      for (const id of Object.keys(state.turns)) terminalSeqs.set(id, state.seq);
+    },
     setDistDir: (nextDistDir) => {
       distDir = path.resolve(nextDistDir);
     },

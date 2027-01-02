@@ -93,6 +93,8 @@ export interface GroupDetails {
     readonly blockers: Readonly<
       Record<
         | "intakes"
+        | "heldIntakes"
+        | "dependentReservations"
         | "workRequests"
         | "threads"
         | "decisions"

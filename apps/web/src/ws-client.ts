@@ -16,6 +16,7 @@ import {
   type FormalVerificationCatalog,
   type GenerateReviewGuide,
   type GroupDetails,
+  type GroupDispatchQuery,
   HTML_ARTIFACT_MAX_BYTES,
   type HtmlArtifactSummary,
   isClientFrameAllowedForAuthContext,
@@ -292,6 +293,24 @@ function isServerFrame(value: unknown): value is ServerFrame {
   }
   const obj = value as { t?: unknown; requestId?: unknown };
   const t = obj.t;
+  if (t === "groupDispatchReceipt") {
+    const frame = value as Partial<Extract<ServerFrame, { t: "groupDispatchReceipt" }>>;
+    if (typeof frame.requestId !== "string") return false;
+    if (frame.ok === false)
+      return frame.code === "DISPATCH_ID_CONFLICT" || frame.code === "REMOTE_SCOPE_FORBIDDEN";
+    return (
+      frame.ok === true &&
+      (frame.deliveries === null ||
+        (Array.isArray(frame.deliveries) &&
+          frame.deliveries.length > 0 &&
+          frame.deliveries.every(
+            (d) =>
+              typeof d?.intakeId === "string" &&
+              typeof d.projectId === "string" &&
+              typeof d.coordinatorThreadId === "string",
+          )))
+    );
+  }
   if (t === "mcpReadiness") {
     const frame = value as Partial<import("@anyprojects/contracts").McpReadiness>;
     return (
@@ -680,6 +699,23 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   // 非プール接続では workspaceVerified が初期状態でも true。VRM は現接続の明示的な local snapshot を待つ。
   const [localAvatarSnapshot, setLocalAvatarSnapshot] = createSignal(false);
   const [groupsSynced, setGroupsSynced] = createSignal(false);
+  type ReceiptListener = (result: Extract<ServerFrame, { t: "groupDispatchReceipt" }>) => void;
+  const receiptListeners = new Map<string, ReceiptListener>();
+  function requestGroupDispatchReceipt(request: GroupDispatchQuery, receive: ReceiptListener) {
+    const requestId = ulid();
+    const frame = { t: "requestGroupDispatchReceipt", requestId, request } as const;
+    if (
+      !groupsSynced() ||
+      !isMobileWorkspaceCurrent() ||
+      !isClientFrameAllowedForAuthContext(frame, store.state.authContext) ||
+      !sendFrame(frame)
+    )
+      return;
+    receiptListeners.set(requestId, receive);
+    return () => {
+      receiptListeners.delete(requestId);
+    };
+  }
   const detailListeners = new Map<string, (details: GroupDetails) => void>();
   function requestGroupDetails(
     view: "group" | "project" | "coordinator",
@@ -2270,6 +2306,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
   }
 
   function clearPendingQueries() {
+    receiptListeners.clear();
     suspendPrivilegedSessions();
     failPendingPrivileged();
     for (const finish of draftRequests.values()) finish();
@@ -2695,6 +2732,12 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
         return;
       }
       if (acceptEpoch && !workspaceVerified() && parsed.t !== "snapshot") return;
+      if (parsed.t === "groupDispatchReceipt") {
+        const receive = receiptListeners.get(parsed.requestId);
+        receiptListeners.delete(parsed.requestId);
+        if (groupsSynced() && store.isCommandAllowed("UpdateRepoGroup")) receive?.(parsed);
+        return;
+      }
       if (parsed.t === "groupDetails") {
         if (store.isCommandAllowed("UpdateRepoGroup"))
           detailListeners.get(parsed.requestId)?.(parsed.details);
@@ -4621,6 +4664,7 @@ export function createWorkspaceWsClient(options: WorkspaceWsClientOptions) {
     groupsSynced,
     sendGroupCommand,
     requestGroupDetails,
+    requestGroupDispatchReceipt,
     reportWorkspaceNotSynced,
     duplicateOf,
     setForeground,

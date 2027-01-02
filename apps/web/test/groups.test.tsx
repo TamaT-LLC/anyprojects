@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { ClientFrame } from "@anyprojects/contracts";
+import { type ClientFrame, sha256Hex } from "@anyprojects/contracts";
 import { build } from "vite";
 import solidPlugin from "vite-plugin-solid";
 import { afterEach, beforeAll, expect, it } from "vitest";
@@ -18,14 +18,24 @@ interface Harness {
   store: WorkspaceStore;
   frames: ClientFrame[];
   update: (frame: unknown) => void;
-  details: (threads: number, version?: number, updatedAt?: number) => void;
+  details: (
+    threads: number,
+    version?: number,
+    updatedAt?: number,
+    heldIntakes?: number,
+    dependentReservations?: number,
+  ) => void;
   review: string[];
   opened: string[][];
   setUnread: (turnId: string | undefined) => void;
   resync: () => void;
-  switchScope: (limited: boolean, cards?: Record<string, unknown>) => void;
+  reconnect: () => void;
+  switchScope: (limited: boolean, cards?: Record<string, unknown>, includeThird?: boolean) => void;
   setReady: (ready: boolean) => void;
   loseNextAck: () => void;
+  deferNext: () => void;
+  settle: (error?: string, code?: string) => void;
+  locale: (lang: string) => void;
   dispose: () => void;
 }
 let mount: (panel: string) => Harness;
@@ -49,24 +59,32 @@ beforeAll(async () => {
   const [ready,setReady]=createSignal(true);
   const [unread,setUnread]=createSignal("report");
   const socket={readyState:1,close:noop,send(raw){frames.push(JSON.parse(raw))}};
-  const store=createWorkspaceStore({requestBody:noop,resubscribe:noop});
+  const unsettled=new Map();
+  const store=createWorkspaceStore({requestBody:noop,resubscribe:noop,onCommandSettled:(id,ok)=>{
+    const error=store.state.lastError;
+    unsettled.get(id)?.(ok?undefined:error?.message,error?.code);
+    unsettled.delete(id);
+  }});
   const ws=createWorkspaceWsClient({store,initialProjectId:"a",createSocket:()=>socket});
   socket.onopen({});
   const update=frame=>socket.onmessage({data:JSON.stringify(frame)});
   const group={id:"g",name:"Studio",version:3,maxConcurrentWorkers:4};
   const card={dispatchId:"d",id:"i",projectId:"a",status:"failed",createdAt:2,coordinatorThreadId:"t",excerpt:"secret",excerptTurnId:"report"};
-  const switchScope=(limited,cards)=>update({t:"snapshot",epoch:"e",seq:1,state:{
+  const switchScope=(limited,cards,includeThird=false)=>update({t:"snapshot",epoch:"e",seq:1,state:{
     authContext:limited?{mode:"remote",scope:"supervisor",deviceId:"x"}:{mode:"local",scope:"local"},
-    projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta"}},
+    projectId:"a",projects:{a:{id:"a",name:"Alpha",repoGroupId:"g"},b:{id:"b",name:"Beta",repoGroupId:"g"},c:{id:"c",name:"Hidden",repoGroupId:includeThird?"g":null}},
     threads:{},turns:{},timeline:{},items:{},permissions:{},repositories:{},repoGroups:{g:group},
     groupClosedCounts:{g:3},repoGroupRepositories:{r:{id:"r",rootPath:"secret",repoGroupId:"g"}},
     projectIntakes:cards??{i:card,j:{...card,id:"j",dispatchId:"later",status:"waiting_on_user",excerpt:"late response",excerptTurnId:"late",createdAt:1}}
   }});
   switchScope(false);
   const state=store.state;
-  let loseAck=false;
-  const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.groupsSynced(),
-    request:ws.requestGroupDetails,send:(cmd,settle)=>{if(ws.sendGroupCommand(cmd).sent){settle(loseAck?"Disconnected":undefined);loseAck=false}}};
+  let loseAck=false,defer=false,pending;
+  const actions={state,allowed:()=>store.isCommandAllowed("UpdateRepoGroup"),ready:()=>ready()&&ws.status()==="connected"&&ws.groupsSynced(),
+    request:ws.requestGroupDetails,requestGroupDispatchReceipt:ws.requestGroupDispatchReceipt,
+    send:(cmd,settle)=>{const result=ws.sendGroupCommand(cmd);if(result.sent){
+      if(defer){defer=false;pending=settle;unsettled.set(result.commandId,settle);return}
+      settle(loseAck?"Disconnected":undefined,loseAck?"CONNECTION_LOST":undefined);loseAck=false}}};
   const review=[],opened=[];
   const dispose=render(()=>panel==="home"?createComponent(GroupHome,{id:"g",actions,onOpen:(...args)=>opened.push(args),onReviewClose:id=>review.push(id),drafts:createDispatchDrafts(),unreadTurnId:id=>id==="t"?unread():undefined,focus:0,leftOpen:true}):
   panel==="trash"?createComponent(LibraryDialog,{
@@ -79,13 +97,13 @@ beforeAll(async () => {
     repositories:[],worktreesByThread:{},conflictsByThread:{},pendingPermissionCountByThread:{},visible:true,isConnected:true,
     onSelectProject:()=>{throw Error("selection changed")}}):
     createComponent(CloseProjectDialog,{id:"a",actions,onClose:noop}),root);
-  function details(threads,version=7,updatedAt=1){
+  function details(threads,version=7,updatedAt=1,heldIntakes=0,dependentReservations=0){
     const req=frames.findLast(f=>f.t==="requestGroupDetails");
     update({t:"groupDetails",requestId:req.requestId,details:{architecture:{docName:"architecture",repoGroupId:"g",version,sections:[]},
       project:{id:"a",repoGroupId:"g",subscriptions:[{id:"s",name:"Daily",updatedAt}],decisions:[{id:"1",title:"Rule",body:"Keep"}],
-      blockers:{threads,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
+      blockers:{threads,heldIntakes,dependentReservations,intakes:0,permissions:0,decisions:0,workRequests:0,elicitations:0,prWatches:0,verifications:0,openArenas:0,plans:0}}}});
   }
-  return {root,frames,review,opened,loseNextAck:()=>{loseAck=true},setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
+  return {root,frames,review,opened,reconnect:()=>{ws.disconnect();ws.connect();socket.onopen({})},locale:setLocalePreference,deferNext:()=>{defer=true},settle:(...args)=>pending(...args),loseNextAck:()=>{loseAck=true},setReady,setUnread,store,update,details,switchScope,resync:()=>ws.setSubscription("a",[],true),dispose(){dispose();ws.dispose();store.dispose()}};
  }`;
   const built = await build({
     root: resolve(import.meta.dirname, ".."),
@@ -157,6 +175,333 @@ function openConversation(initial: unknown = null) {
   refresh(initial);
   return refresh;
 }
+
+const reservations = (settledOutcome: string | null, holdStatus = "held") => {
+  const card = {
+    dispatchId: "split",
+    originMessageId: "question",
+    status: "pending",
+    createdAt: 1,
+  };
+  return {
+    before: {
+      ...card,
+      id: "first",
+      projectId: "b",
+      coordinatorThreadId: "b-main",
+      releaseGate: "work_completed",
+      settledOutcome,
+      createdAt: 10,
+    },
+    held: {
+      ...card,
+      id: "last",
+      projectId: "a",
+      coordinatorThreadId: "t",
+      afterIntakeIds: ["first", "hidden"],
+      holdStatus,
+    },
+    hidden: {
+      ...card,
+      id: "hidden",
+      projectId: "c",
+      coordinatorThreadId: "c-main",
+      settledOutcome: "failed",
+    },
+  };
+};
+const within = (root: TestNode, attr: string) => findOne(root, (n) => hasProp(n, attr));
+const lastKey = JSON.stringify(["split", "a"]);
+it.each(["close", "leave"])(
+  "失敗した先行が参照不能になっても、差分・再同期で元発話のない予約を要対応に残す（%s）",
+  (change) => {
+    ui = mount("home");
+    const { before, held, hidden } = reservations(null);
+    const next = {
+      ...held,
+      originMessageId: "earlier",
+      afterIntakeIds: change === "close" ? [hidden.id] : [before.id, hidden.id],
+    };
+    const visible = { ...before, originMessageId: "earlier" };
+    const failed = { ...hidden, originMessageId: "earlier", status: "failed", excerpt: "private" };
+    const cards = { visible, next };
+    ui.switchScope(false, { ...cards, failed }, true);
+    openConversation();
+    expect(collectNodes(ui.root, (n) => hasProp(n, "data-inline-key", lastKey))).toHaveLength(0);
+    expect(getText(by("data-strip-key", lastKey))).toContain("failed or was cancelled");
+
+    const detached = { ...failed, originMessageId: null };
+    ui.update({
+      t: "threadSummaries",
+      summaries: [],
+      groupPatch: true,
+      ...(change === "close"
+        ? { removedIntakeIds: [hidden.id] }
+        : { projectIntakes: { [hidden.id]: detached } }),
+    });
+    const check = (reason: string) => {
+      for (const attr of ["data-dispatch-key", "data-strip-key"]) {
+        const node = by(attr, lastKey);
+        expect(collectNodes(ui.root, (n) => typeof n.props[attr] === "string")[0]).toBe(node);
+        expect(getText(node)).toContain(reason);
+        expect(getText(node).includes("Beta")).toBe(change === "leave");
+        expect(within(node, "data-intake-warning").props["data-intake-warning"]).toBe(
+          "unavailable",
+        );
+        expect(getText(node)).not.toMatch(/Hidden|private|failed or was cancelled/);
+        expect(
+          collectNodes(node, (n) => hasProp(n, "data-intake-predecessor", hidden.id)),
+        ).toHaveLength(0);
+        expect(within(node, "data-intake-release").props.disabled).toBeFalsy();
+        expect(within(node, "data-intake-cancel").props.disabled).toBeFalsy();
+      }
+    };
+    check("could not be verified");
+    ui.resync();
+    ui.switchScope(false, change === "close" ? cards : { ...cards, detached });
+    ui.locale("ja");
+    check("先行条件を確認できません");
+    expect(commands()).toHaveLength(0);
+  },
+);
+
+it("複数の先行がすべて成功しても保留が続けば差分・再同期で手動確認を促す", () => {
+  ui = mount("home");
+  const { before, held: next, hidden } = reservations("succeeded");
+  const other = { ...hidden, settledOutcome: null };
+  ui.switchScope(false, { before, next, other }, true);
+  openConversation();
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-strip-key", lastKey))).toHaveLength(0);
+  const succeeded = { ...other, settledOutcome: "succeeded" };
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { [other.id]: succeeded },
+  });
+  const check = (reason: string) => {
+    const home = by("data-dispatch-key", lastKey);
+    expect(collectNodes(ui.root, (n) => typeof n.props["data-dispatch-key"] === "string")[0]).toBe(
+      home,
+    );
+    for (const node of [home, by("data-inline-key", lastKey), by("data-strip-key", lastKey)]) {
+      expect(getText(node)).toContain(reason);
+      expect(getText(node)).not.toContain("became untrusted");
+      expect(
+        collectNodes(node, (n) => hasProp(n, "data-intake-outcome", "succeeded")),
+      ).toHaveLength(2);
+    }
+  };
+  check("automatic delivery is on hold");
+  ui.resync();
+  ui.switchScope(false, { before, next, succeeded }, true);
+  ui.locale("ja");
+  check("自動配送は保留中です");
+  fire(within(by("data-strip-key", lastKey), "data-intake-release"));
+  expect(commands()).toEqual([
+    { type: "ReleaseProjectIntake", repoGroupId: "g", projectId: "a", intakeId: "last" },
+  ]);
+  ui.update({
+    t: "threadSummaries",
+    summaries: [],
+    groupPatch: true,
+    projectIntakes: { last: { ...next, holdStatus: "released" } },
+  });
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-strip-key", lastKey))).toHaveLength(0);
+  expect(getText(ui.root)).not.toContain("自動配送は保留中です");
+});
+
+it.each(["failed", "cancelled", "blocked_untrusted"])(
+  "先行が %s なら保留カードを要対応の先頭と元発話に表示し、操作を共有する",
+  (reason) => {
+    ui = mount("home");
+    ui.switchScope(false, reservations(reason));
+    openConversation();
+    const home = by("data-dispatch-key", lastKey);
+    const strip = by("data-strip-key", lastKey);
+    const inline = by("data-inline-key", lastKey);
+    expect(collectNodes(ui.root, (n) => typeof n.props["data-dispatch-key"] === "string")[0]).toBe(
+      home,
+    );
+    for (const node of [home, strip, inline]) {
+      expect(getText(node)).toContain("Held");
+      expect(getText(node)).toContain("Beta");
+      expect(getText(node)).not.toContain("Hidden");
+      expect(getText(node)).toContain("After work completes");
+      expect(getText(node)).toContain(
+        reason === "blocked_untrusted" ? "became untrusted" : "failed or was cancelled",
+      );
+      expect(within(node, "data-intake-outcome").props["data-intake-outcome"]).toBe(reason);
+    }
+    ui.setReady(false);
+    fire(within(strip, "data-intake-release"));
+    expect(commands()).toEqual([]);
+    ui.setReady(true);
+    ui.deferNext();
+    fire(within(strip, "data-intake-release"));
+    expect(within(home, "data-intake-cancel").props.disabled).toBe(true);
+    fire(within(inline, "data-intake-cancel"));
+    expect(commands()).toEqual([
+      { type: "ReleaseProjectIntake", repoGroupId: "g", projectId: "a", intakeId: "last" },
+    ]);
+    ui.settle("Could not release");
+    expect(getText(findOne(inline, (n) => hasProp(n, "role", "alert")))).toContain(
+      "Could not release",
+    );
+    fire(within(inline, "data-intake-cancel"));
+    expect(commands()[1]).toEqual({
+      type: "CancelProjectIntakeReservation",
+      repoGroupId: "g",
+      projectId: "a",
+      intakeId: "last",
+    });
+    ui.switchScope(false, reservations(reason, "cancelled"));
+    for (const node of [home, strip, inline]) {
+      expect(getText(node)).toContain("Reservation cancelled");
+      expect(getText(node)).not.toContain("Pending delivery");
+      expect(
+        collectNodes(
+          node,
+          (n) =>
+            hasProp(n, "data-dispatch-input") ||
+            hasProp(n, "data-intake-release") ||
+            hasProp(n, "data-intake-cancel"),
+        ),
+      ).toHaveLength(0);
+    }
+    ui.locale("ja");
+    expect(getText(home)).toContain("予約取消済み");
+  },
+);
+it("先行の予約が未配達のまま取り消されたら、決済結果がなくても後続を要対応にする", () => {
+  ui = mount("home");
+  const cards = reservations(null);
+  ui.switchScope(false, { ...cards, before: { ...cards.before, holdStatus: "cancelled" } });
+  openConversation();
+  const strip = by("data-strip-key", lastKey);
+  expect(getText(strip)).toContain("Reservation cancelled");
+  expect(getText(strip)).toContain("failed or was cancelled");
+  expect(within(strip, "data-intake-release").props.disabled).toBeFalsy();
+});
+
+it("先行の未配達中も手動解禁・取消を選べ、権限変更時はすべて隠す", () => {
+  ui = mount("home");
+  const cards = reservations(null);
+  cards.held.afterIntakeIds = [cards.before.id];
+  cards.before.releaseGate = "landed";
+  ui.switchScope(false, cards);
+  openConversation();
+  const home = by("data-dispatch-key", lastKey);
+  expect(getText(home)).toContain("After changes land");
+  expect(getText(home)).toContain("Condition pending");
+  expect(collectNodes(ui.root, (n) => hasProp(n, "data-strip-key", lastKey))).toHaveLength(0);
+  ui.locale("ja");
+  expect(getText(home)).toContain("今すぐ送る（手動解禁）");
+  expect(getText(home)).toContain("予約を取り消す");
+  fire(within(home, "data-intake-release"));
+  expect(commands()[0]).toMatchObject({ type: "ReleaseProjectIntake" });
+  ui.switchScope(true, cards);
+  for (const attr of [
+    "data-group-talk",
+    "data-group-conversation",
+    "data-group-strip",
+    "data-intake-hold",
+    "data-intake-cancel",
+    "data-intake-release",
+  ])
+    expect(collectNodes(ui.root, (n) => hasProp(n, attr))).toHaveLength(0);
+});
+it("クローズを阻む自分宛てと後続の保留件数を日英で表示する", () => {
+  ui = mount("close");
+  ui.details(0, 7, 1, 2, 3);
+  const held = by("data-blocker", "heldIntakes"),
+    dependent = by("data-blocker", "dependentReservations");
+  expect(getText(held)).toBe("Held reservations for this project2");
+  expect(getText(dependent)).toBe("Reservations waiting on this project3");
+  ui.locale("ja");
+  expect(getText(held)).toBe("このプロジェクト宛ての保留中の予約2");
+  expect(getText(dependent)).toBe("このプロジェクトの作業を待つ後続の予約3");
+  expect(by("data-close-confirm").props.disabled).toBe(true);
+});
+
+const queries = () => ui.frames.filter((f) => f.t === "requestGroupDispatchReceipt");
+it.each(["accepted", "absent", "conflict"])(
+  "応答を失った配送は再同期後に原文ハッシュで照会し、自動再送しない（%s）",
+  (result) => {
+    ui = mount("home");
+    const create = result === "accepted";
+    const editor = findOne(ui.root, (n) => n.tag === "textarea");
+    if (!create)
+      fire(
+        findOne(ui.root, (n) => n.tag === "select"),
+        "onChange",
+        "a",
+      );
+    const text = "  確認😀\\@here\n";
+    fire(editor, "onInput", text);
+    ui.deferNext();
+    fire(editor, "onKeyDown");
+    expect(queries()).toHaveLength(0);
+    const cmd = commands()[0];
+    const dispatchId =
+      cmd?.type === "CreateProject"
+        ? cmd.initialIntake?.dispatchId
+        : cmd?.type === "EnqueueProjectIntake"
+          ? cmd.dispatchId
+          : null;
+    ui.reconnect();
+    expect(queries()).toHaveLength(0);
+    ui.switchScope(false);
+    const first = queries()[0];
+    expect(first?.request).toEqual({
+      repoGroupId: "g",
+      dispatchId,
+      originKind: "human_direct",
+      originMessageId: null,
+      route: create ? "create" : "existing",
+      targets: create ? [] : [{ projectId: "a", wireBodySha256: sha256Hex(text) }],
+      createBodySha256: create ? sha256Hex(text) : null,
+    });
+    const deliveries = [{ projectId: "a", coordinatorThreadId: "t", intakeId: "last" }];
+    ui.setReady(false);
+    ui.setReady(true);
+    ui.update({ t: "groupDispatchReceipt", requestId: first?.requestId, ok: true, deliveries });
+    expect(editor.props.value).toBe(text);
+    expect(editor.props.disabled).toBe(true);
+    const last = queries()[1];
+    ui.update({
+      t: "groupDispatchReceipt",
+      requestId: last?.requestId,
+      ...(result === "conflict"
+        ? { ok: false, code: "DISPATCH_ID_CONFLICT" }
+        : { ok: true, deliveries: create ? deliveries : null }),
+    });
+    expect(commands()).toHaveLength(1);
+    expect(editor.props.disabled).toBeFalsy();
+    expect(editor.props.value).toBe(create ? "" : text);
+    if (result === "conflict") expect(getText(ui.root)).toContain("different request");
+    fire(editor, "onKeyDown");
+    if (result === "absent") expect(commands()[1]).toEqual(cmd);
+    else expect(commands()).toHaveLength(1);
+  },
+);
+it("応答のない直通返信を supervisor として再同期しても照会しない", () => {
+  ui = mount("home");
+  const reply = findOne(by("data-dispatch-input", "reply"), (n) => n.tag === "textarea");
+  fire(reply, "onInput", "確認");
+  ui.deferNext();
+  fire(reply, "onKeyDown");
+  ui.setReady(false);
+  ui.switchScope(true);
+  ui.setReady(true);
+  expect(queries()).toHaveLength(0);
+  ui.switchScope(false);
+  expect(queries()).toHaveLength(1);
+  expect(queries()[0]?.request).toMatchObject({
+    route: "existing",
+    targets: [{ projectId: "a", wireBodySha256: sha256Hex("確認") }],
+  });
+});
 
 it("40 件の会話では元発話直下のカードを再接続でも保ち、範囲外の要対応と最新完了を索引で開く", () => {
   ui = mount("home");

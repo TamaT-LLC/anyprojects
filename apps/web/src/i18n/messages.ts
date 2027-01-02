@@ -15,6 +15,7 @@ export const enOverrides = {
   "Space blocked": "Blocked",
   "Create new": "New",
   "Cancel queued prompt": "Cancel",
+  "Send now (manual release)": "Send now",
 } as const;
 
 export const ja = {
@@ -63,6 +64,28 @@ export const ja = {
   "Group settings changed. Reopen to review.":
     "グループ設定が変更されました。開き直して確認してください。",
   "Pending delivery": "未配達",
+  "Held reservations for this project": "このプロジェクト宛ての保留中の予約",
+  "Reservations waiting on this project": "このプロジェクトの作業を待つ後続の予約",
+  Held: "保留中（先行待ち）",
+  "Reservation cancelled": "予約取消済み",
+  "Send now (manual release)": "今すぐ送る（手動解禁）",
+  "Cancel reservation": "予約を取り消す",
+  "After work completes": "作業完了後",
+  "After changes land": "着地後",
+  "Condition met": "条件達成",
+  "Condition pending": "条件待ち",
+  "Review required": "要確認",
+  "A prerequisite could not be verified. Review this reservation before sending.":
+    "先行条件を確認できません。送る前に予約内容を確認してください。",
+  "All preceding tasks succeeded, but automatic delivery is on hold. Review this reservation before sending.":
+    "先行作業はすべて成功しましたが、自動配送は保留中です。送る前に予約内容を確認してください。",
+  "Automatic delivery stopped because a preceding project became untrusted. Review it before sending.":
+    "先行プロジェクトが未信頼になったため、自動配送を停止しました。内容を確認してから送ってください。",
+  "A preceding task failed or was cancelled. This reservation remains on hold.":
+    "先行作業が失敗または取り消されたため、予約を保留しています。",
+  "This dispatch ID is already in use for a different request. Review your draft before sending again.":
+    "この配送 ID は別の依頼で使われています。下書きを確認し、編集してから送り直してください。",
+  "Could not check whether the request was accepted.": "依頼が受理されたか確認できませんでした。",
   "Waiting for your response": "回答待ち",
   "To {p0}": "宛先　{p0}",
   "Unavailable project": "送信できないプロジェクト",
