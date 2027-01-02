@@ -11,6 +11,7 @@ import {
   type DomainEvent,
   type GroupCoordinatorAction,
   LOCAL_AUTH_CONTEXT,
+  MAX_PROJECT_INTAKE_TEXT_LENGTH,
   type RemoteScope,
   type ServerFrame,
   sha256Hex,
@@ -26,7 +27,6 @@ import {
 } from "../src/git/index.js";
 import { UdsMcpServer } from "../src/mcp/uds-mcp-server.js";
 import { runStartupRecovery } from "../src/orchestrator/recovery.js";
-import { reservationBoundary } from "../src/orchestrator/state-machine/decide-repo-groups.js";
 import {
   applyEventToState,
   createEmptyOrchestratorState,
@@ -82,7 +82,7 @@ function open(dir = mkdtempSync(join(tmpdir(), "baton-"))) {
 }
 type Harness = ReturnType<typeof open>;
 
-async function setup() {
+async function setup(text: string = prompt.text) {
   const h = open();
   cleanup.unshift(() => rmSync(h.dir, { recursive: true, force: true }));
   const rootPath = join(h.dir, "repo");
@@ -104,7 +104,7 @@ async function setup() {
       repoGroupId: "g",
       expectedGroupVersion: 1,
     });
-  await h.send(prompt);
+  await h.send({ ...prompt, text });
   const threadId = h.state().repoGroups.g?.coordinatorThreadId;
   const msg = Object.values(h.state().messages).find((m) => m.threadId === threadId);
   if (!msg || !threadId) throw Error("元発話なし");
@@ -129,6 +129,7 @@ async function deliver(
   h: Harness,
   projectId: string,
   route: "create" | "chat_only" | "unrouted" = "create",
+  output?: string,
 ) {
   const threadId = h.item(projectId).coordinatorThreadId;
   await h.run({ type: "StartIntakeTurn", projectId, threadId });
@@ -148,12 +149,140 @@ async function deliver(
         { action: route, userMessageId: m.id, ...(route === "create" ? { title: "作業" } : {}) },
       ],
     });
+  if (output) {
+    const messageId = randomUUID();
+    await h.run({ type: "StartMessage", ...ids, messageId, role: "assistant" });
+    await h.run({ type: "CompleteMessage", ...ids, messageId, text: output });
+  }
   await h.run({ type: "CompleteTurn", ...ids });
   const workRequestId = h.state().promptIntakes[m.id]?.workRequestId ?? "";
   const close = (outcome: WorkRequestOutcome = "completed") =>
     h.send({ type: "CloseWorkRequest", projectId, workRequestId, outcome });
   return { workRequestId, close, text: m.text, turnId };
 }
+
+it("専用 MCP で既存・新規の予約を一括受理し、配達時だけ安全な担当名を付ける", async () => {
+  const h = await setup();
+  const mcp = new UdsMcpServer({
+    mainDb: h.db,
+    commandQueue: h.queue,
+    sockPath: join(h.dir, "mcp.sock"),
+    gitWorktree: new GitWorktreeService(),
+  });
+  const grant = mcp.issueCapabilityToken({ ...h.ids, role: "chat", trustLevel: "trusted" });
+  const call = (name: string, args: object = {}) =>
+    mcp.handleRequest({
+      id: 1,
+      token: grant.token,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+  const list = await mcp.handleRequest({ id: 1, token: grant.token, method: "tools/list" });
+  expect(list.result).toMatchObject({
+    tools: [
+      { name: "list_group_projects" },
+      { name: "create_project_and_dispatch" },
+      {
+        name: "send_to_project",
+        inputSchema: {
+          properties: {
+            targets: {
+              items: {
+                additionalProperties: false,
+                properties: {
+                  releaseGate: { enum: ["landed", "work_completed"] },
+                  after: {
+                    type: "array",
+                    items: {
+                      additionalProperties: false,
+                      required: ["startOffset", "endOffset"],
+                      properties: {
+                        startOffset: { type: "integer", minimum: 0 },
+                        endOffset: { type: "integer", minimum: 1 },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      { name: "propose_project_close" },
+    ],
+  });
+  expect((await call("requestGroupDispatchReceipt")).error?.code).toBe(-32004);
+  const targets = [
+    { ...first, releaseGate: "work_completed" },
+    { ...second, releaseGate: "landed" },
+    fresh,
+  ];
+  const send = (items: object[]) => call("send_to_project", h.action(items).args);
+  await call("list_group_projects");
+  grant.trustLevel = "untrusted";
+  expect((await send(targets)).error?.code).toBe(-32004);
+  grant.trustLevel = "trusted";
+  await call("list_group_projects");
+  for (const bad of [
+    [first, { ...second, after: [b] }],
+    [{ ...first, after: [b] }, second],
+    [first, { ...second, after: [{ startOffset: 8, endOffset: 99 }] }],
+  ])
+    expect((await send(bad)).error?.message).toBe("INVALID_INTAKE_DEPENDENCIES");
+  expect(
+    (
+      await call("create_project_and_dispatch", {
+        originMessageId: h.action().originMessageId,
+        dispatchId: "only",
+        ...a,
+        after: [b],
+      })
+    ).error?.message,
+  ).toBe("INVALID_INTAKE_DEPENDENCIES");
+  expect(h.state().groupDispatchReceipts).toEqual({});
+  const sent = await send(targets);
+  const next = h.state().groupDispatchReceipts.split?.deliveries[2]?.projectId;
+  if (!next) throw Error("予約なし");
+  expect(sent.result).toMatchObject({
+    structuredContent: {
+      dispatchId: "split",
+      deliveries: ["a", "b", next].map((projectId, index) => ({
+        projectId,
+        intakeId: h.item(projectId).id,
+        holdStatus: index === 0 ? "ready" : "held",
+      })),
+    },
+  });
+  expect(JSON.stringify(sent.result)).not.toMatch(/調査|実装|検証|coordinatorThreadId|title/);
+  expect(h.item("a").releaseGate).toBe("work_completed");
+  expect(h.item("b").releaseGate).toBe("landed");
+  await h.send({
+    type: "ManageLibraryItem",
+    projectId: "a",
+    target: { kind: "project" },
+    action: { kind: "rename", name: "確認済みの担当名" },
+    expectedVersion: 0,
+  });
+  await (await deliver(h, "a", "create", "先行の出力")).close();
+  await (await deliver(h, "b", "create", "非公開の要約")).close();
+  expect(h.item(next).holdStatus).toBe("released");
+  expect((await deliver(h, next)).text).toBe(
+    `担当は「Project ${sha256Hex(next).slice(0, 10)}」。確認済みの担当名、Project ${sha256Hex("b").slice(0, 10)} は別の Project に配送済み。\n検証`,
+  );
+  expect(
+    h.db.writer
+      .prepare("SELECT body_text, wire_body_sha256 FROM project_intakes WHERE id=?")
+      .get(h.item(next).id),
+  ).toEqual({ body_text: "検証", wire_body_sha256: sha256Hex("検証") });
+});
+
+it("担当境界を含めて単独配達できない予約は一括拒否する", async () => {
+  const h = await setup(`調査${"x".repeat(MAX_PROJECT_INTAKE_TEXT_LENGTH - 2)}`);
+  await expect(
+    h.accept([first, { ...second, endOffset: MAX_PROJECT_INTAKE_TEXT_LENGTH }]),
+  ).rejects.toThrow("INVALID_INTAKE_TEXT");
+  expect(h.state().projectIntakeReceipts).toEqual({});
+});
 
 it.each([
   ["自己参照", [first, { ...fresh, after: [c] }]],
@@ -219,8 +348,9 @@ it("複数先行と多段の予約を原文順に照合し、最後の成功だ�
   expect(end.outboxEffects).toEqual([]);
   expect(r.item(last).holdStatus).toBe("held");
   const w = await deliver(r, next);
-  expect(w.text).toBe("検証");
-  expect(reservationBoundary(r.state(), next, w.turnId)).toContain("担当は");
+  expect(w.text).toMatch(/^担当は「Project [a-f0-9]{10}」。.+ は別の Project に配送済み。\n検証$/);
+  expect(w.text).not.toMatch(/調査|実装|報告|作業/);
+  expect(r.item(next).wireBodySha256).toBe(sha256Hex("検証"));
   await w.close();
   expect(r.item(last).holdStatus).toBe("released");
   const replay = r.sink
@@ -245,11 +375,13 @@ it("held を飛ばして FIFO で配達し、先行の前後でバッチを区�
   expect(h.item("b").deliveredTurnId).toBeNull();
   expect((await deliver(h, "a", "chat_only")).text).toBe("前1\n\n前2");
   const work = await deliver(h, "a");
-  expect(work.text).toBe("調査");
+  expect(work.text).toMatch(/^担当は「.+」。.+ は別の Project に配送済み。\n調査$/);
   expect(h.item("a").deliveredTurnId).toBe(work.turnId);
   expect((await deliver(h, "a", "chat_only")).text).toBe("後");
   await work.close();
-  expect((await deliver(h, "b")).text).toBe("実装");
+  expect((await deliver(h, "b")).text).toMatch(
+    /^担当は「.+」。.+ は別の Project に配送済み。\n実装$/,
+  );
   const r = open(h.dir);
   expect(
     (await r.run({ type: "StartIntakeTurn", projectId: "b", threadId: "b-main" })).events,
@@ -291,7 +423,9 @@ it.each(["completed", "failed", "cancelled"] as const)(
     expect(r.item("a").settledOutcome).toBe("blocked_untrusted");
     expect(r.item("b").holdStatus).toBe("held");
     await r.send(r.manual());
-    expect((await deliver(r, "b")).text).toBe("実装");
+    expect((await deliver(r, "b")).text).toMatch(
+      /^担当は「.+」。.+ は別の Project に配送済み。\n実装$/,
+    );
   },
 );
 
@@ -362,7 +496,7 @@ it.each(["自動", "手動"] as const)(
         .listMessagesForThread("b-main")
         .filter((m) => m.turnId === h.item("b").deliveredTurnId)
         .map((m) => m.text),
-    ).toEqual(["実装"]);
+    ).toEqual([expect.stringMatching(/^担当は「.+」。.+ は別の Project に配送済み。\n実装$/)]);
     expect(h.item("b").deliveredTurnId).toBe(h.queue.getActiveTurnForThread("b-main")?.id);
     expect(h.state().autonomousTurnsSinceUserByProject.b).toBe(1);
     expect(
@@ -620,8 +754,13 @@ it.each([true, false])(
       await call("list_group_projects", {});
       for (const dispatchId of ["split", "absent"])
         expect(
-          (await call("send_to_project", { ...h.action().args, dispatchId, targets: [first] }))
-            .error?.code,
+          (
+            await call("send_to_project", {
+              ...h.action().args,
+              dispatchId,
+              targets: [first, second, fresh],
+            })
+          ).error?.code,
         ).toBe(-32004);
     };
     await verifyForbidden(h.ids.turnId);

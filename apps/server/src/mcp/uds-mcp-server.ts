@@ -1208,12 +1208,12 @@ export class UdsMcpServer {
       });
       return { projects };
     }
-    // 予約の公開は次段。ツール定義にない引数を直接送っても予約できない。
+    // 依存関係は各宛先の範囲で指定する。呼び出し全体に付いた条件を黙って捨てない。
     if (
-      [args, ...(Array.isArray(args.targets) ? args.targets : [])].some(
-        (t) =>
-          t && typeof t === "object" && ("after" in t || "releaseGate" in t || "release_gate" in t),
-      )
+      "release_gate" in args ||
+      (tool !== "create_project_and_dispatch" && ("after" in args || "releaseGate" in args)) ||
+      (Array.isArray(args.targets) &&
+        args.targets.some((t) => t && typeof t === "object" && "release_gate" in t))
     )
       throw new OrchestratorError("FORBIDDEN", "forbidden");
     const ledger = this.groupLedgers.get(grant);
@@ -1258,7 +1258,13 @@ export class UdsMcpServer {
     if (tool === "propose_project_close") return { proposed: true };
     const dispatchId = String(args.dispatchId);
     const deliveries = result.state.groupDispatchReceipts[dispatchId]?.deliveries.map(
-      ({ projectId }) => ({ projectId: ledgerProjectId(projectId) }),
+      ({ projectId, intakeId }) => ({
+        projectId: ledgerProjectId(projectId),
+        intakeId,
+        holdStatus:
+          result.state.projectIntakeReceipts[JSON.stringify([projectId, dispatchId])]?.holdStatus ??
+          "ready",
+      }),
     );
     return { dispatchId, deliveries };
   }

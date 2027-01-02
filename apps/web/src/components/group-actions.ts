@@ -18,9 +18,10 @@ export interface GroupActions {
   ready: () => boolean;
   allowed: () => boolean;
   request: WorkspaceWsClient["requestGroupDetails"];
+  requestGroupDispatchReceipt: WorkspaceWsClient["requestGroupDispatchReceipt"];
   send: (
     command: RepoGroupCommand | Extract<ClientCommandPayload, { type: "CreateProject" }>,
-    settle: (failure?: string) => void,
+    settle: (failure?: string, code?: string) => void,
   ) => void;
 }
 export function fullGroup(group: Pick<RepoGroup, "id" | "name">): group is RepoGroup {

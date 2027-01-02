@@ -1,5 +1,4 @@
 import type { AcpSessionClient } from "@anyprojects/acp-adapters";
-import { reservationBoundary } from "../../orchestrator/state-machine/decide-repo-groups.js";
 import type { OrchestratorState } from "../../orchestrator/state-machine.js";
 import { workRequestViews } from "../../orchestrator/work-request-view.js";
 import {
@@ -173,7 +172,7 @@ export async function composePromptForTurn(
     const history = session.needsRehydration
       ? groupConversationHistory(state, thread.id, turnId)
       : "";
-    const body = `${history}グループの Coordinator として人間の発話を取り次いでください。まず list_group_projects で台帳を確認してください。コード変更や Worker の起動はできません。配送先や担当範囲が曖昧なときは人間に確認してください。配送は発話ごとに一度だけです。分割時は既存の宛先（projectId）も新規起票（createProject: true）も send_to_project の一回の呼び出しにまとめてください。今回の配送に使える原文は次の改行の直後から始まります。位置は UTF-16 単位です。originMessageId=${message.id}\n${message.text}`;
+    const body = `${history}グループの Coordinator として人間の発話を取り次いでください。まず list_group_projects で台帳を確認してください。コード変更や Worker の起動はできません。配送先や担当範囲が曖昧なときは人間に確認してください。配送は発話ごとに一度だけです。分割・段階依頼は既存（projectId）と新規（createProject: true）を含む全段階を 1 回の send_to_project にまとめてください。先行作業を待つ後続宛先の after に先行宛先の { startOffset, endOffset } を配列で指定します。先行宛先の releaseGate は既定の "landed" とし、人間が着地を待たず作業完了時点で進めるよう明示した場合だけ "work_completed" にします。今回の配送に使える原文は次の改行の直後から始まります。位置は UTF-16 単位です。originMessageId=${message.id}\n${message.text}`;
     return {
       preamble: null,
       body,
@@ -669,12 +668,7 @@ export async function composePromptForTurn(
           Object.values(targets.threads),
         )
       : null;
-  const boundary =
-    thread.role === "coordinator" && targets.projectIntakeReceipts
-      ? reservationBoundary(targets, thread.projectId, turnId)
-      : "";
   const composed = composeTurnPrompt({
-    ...(boundary ? { decisionResolutionPreamble: boundary } : {}),
     ...(thread.role === "coordinator"
       ? {
           activeWorkRequests: {

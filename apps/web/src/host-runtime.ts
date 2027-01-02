@@ -488,7 +488,7 @@ type PendingDraftSettlement =
     }
   | {
       readonly kind: "repository" | "library";
-      readonly settle: (error?: string) => void;
+      readonly settle: (error?: string, code?: string) => void;
     }
   | {
       readonly kind: "project";
@@ -856,7 +856,10 @@ function initializeHostRuntime(dispose: () => void, options: HostRuntimeOptions)
       }
       if (settlement.kind === "library") {
         const error = store.state.lastError;
-        settlement.settle(ok ? undefined : (error?.message ?? tr("Could not update this item.")));
+        settlement.settle(
+          ok ? undefined : (error?.message ?? tr("Could not update this item.")),
+          !ok && error?.commandId === commandId ? error.code : undefined,
+        );
         if (!ok && error?.commandId === commandId) store.clearError();
         return;
       }

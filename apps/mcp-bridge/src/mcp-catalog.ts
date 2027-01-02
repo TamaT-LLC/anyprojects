@@ -1410,6 +1410,12 @@ const range = {
   },
 } as const;
 const projectId = { type: "string", description: "同じグループの有効な Project ID" } as const;
+const releaseGate = {
+  type: "string",
+  enum: ["landed", "work_completed"],
+  description:
+    "この先行作業の解禁条件。既定は landed。人間が着地前の作業完了での引き継ぎを明示した場合だけ work_completed。",
+} as const;
 const GROUP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "list_group_projects",
@@ -1422,7 +1428,7 @@ const GROUP_TOOLS: readonly McpToolDefinition[] = [
       "宛先が新規 Project 1 件だけの場合に使う。分割時は新規分も send_to_project に含める。",
     inputSchema: {
       type: "object",
-      properties: { ...dispatch, ...range },
+      properties: { ...dispatch, ...range, releaseGate },
       required: [...Object.keys(dispatch), ...Object.keys(range)],
       additionalProperties: false,
     },
@@ -1452,6 +1458,17 @@ const GROUP_TOOLS: readonly McpToolDefinition[] = [
                 description: "新規 Project を作る場合のみ true",
               },
               ...range,
+              after: {
+                type: "array",
+                description: "同じ発話・同じ呼び出し内で先に完了を待つ宛先の原文範囲（UTF-16）",
+                items: {
+                  type: "object",
+                  properties: range,
+                  required: Object.keys(range),
+                  additionalProperties: false,
+                },
+              },
+              releaseGate,
             },
             required: Object.keys(range),
             oneOf: [{ required: ["projectId"] }, { required: ["createProject"] }],

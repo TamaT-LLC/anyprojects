@@ -2324,4 +2324,7 @@ export const exercisesElicitationResolution = eventually(
 );
 
 export const groupDispatchIntegrity = always(() => pageSnapshot.current.group.valid);
+export const exercisesReservations = eventually(
+  () => pageSnapshot.current.group.reservations,
+).within(4, "seconds");
 export const exercisesGroupHome = eventually(() => pageSnapshot.current.group.visited);

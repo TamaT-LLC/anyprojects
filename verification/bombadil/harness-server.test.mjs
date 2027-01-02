@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
 import { WebSocket } from "ws";
@@ -859,4 +860,66 @@ test("ルールファイルの走査は購読中の Project と full 以上に�
     `${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
   );
   assert.equal((await ask(supervisor, "denied", projectId)).code, "REMOTE_SCOPE_FORBIDDEN");
+});
+
+test("保留予約の操作・配信・受理記録照会を supervisor から隔離する", {
+  timeout: 5000,
+}, async (t) => {
+  const server = await startHarnessServer();
+  t.after(() => server.close());
+  const local = await openClient(server.wsUrl);
+  const supervisor = await openClient(
+    `${server.baseWsUrl}?token=${DEFAULT_FIXTURE.seedSupervisorToken}`,
+  );
+  const { projectId } = DEFAULT_FIXTURE;
+  const repoGroupId = "studio";
+  for (const [type, intakeId, status] of [
+    ["ReleaseProjectIntake", "hold1", "released"],
+    ["CancelProjectIntakeReservation", "hold3", "cancelled"],
+  ]) {
+    const cmd = { type, repoGroupId, intakeId };
+    assert.equal((await supervisor.command(cmd)).code, "REMOTE_SCOPE_FORBIDDEN");
+    assert.equal((await local.snapshot()).projectIntakes[intakeId].holdStatus, "held");
+    assert.equal((await local.command(cmd)).t, "command.ack");
+    assert.equal((await local.snapshot()).projectIntakes[intakeId].holdStatus, status);
+    assert.equal((await local.command(cmd)).t, "command.error");
+  }
+  const dispatchId = "human";
+  const text = "  引き継ぎ😀\n";
+  const request = {
+    dispatchId,
+    repoGroupId,
+    originKind: "human_direct",
+    originMessageId: null,
+    route: "existing",
+    targets: [{ projectId, wireBodySha256: hash("sha256", text) }],
+    createBodySha256: null,
+  };
+  const ask = (client, query = request) =>
+    client.exchange(
+      { t: "requestGroupDispatchReceipt", requestId: "lookup", request: query },
+      (f) => f.t === "groupDispatchReceipt",
+    );
+  assert.equal((await ask(local)).deliveries, null);
+  assert.equal(
+    (
+      await local.command({
+        type: "EnqueueProjectIntake",
+        repoGroupId,
+        dispatchId,
+        targets: [{ projectId, text }],
+      })
+    ).t,
+    "command.ack",
+  );
+  const other = await local.peer();
+  assert.equal((await ask(other)).deliveries[0].projectId, projectId);
+  assert.equal((await ask(other, { ...request, targets: [] })).code, "DISPATCH_ID_CONFLICT");
+  assert.equal((await ask(supervisor)).code, "REMOTE_SCOPE_FORBIDDEN");
+  assert.equal((await supervisor.snapshot()).projectIntakes, undefined);
+  assert.equal(
+    supervisor.frames.some((frame) => frame.projectIntakes),
+    false,
+  );
+  assert.equal(server.getCounters().supervisor_group_requests, 3);
 });

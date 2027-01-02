@@ -98,4 +98,8 @@ export const spaceShellAndDrawerIntegrity = always(() => shell.current.space.val
 export const exercisesSpaceView = eventually(() => shell.current.space.returned);
 
 export const groupDispatchIntegrity = always(() => shell.current.group.valid);
+export const exercisesReservations = eventually(() => shell.current.group.reservations).within(
+  4,
+  "seconds",
+);
 export const exercisesGroupHome = eventually(() => shell.current.group.visited);

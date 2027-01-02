@@ -1495,6 +1495,7 @@ function Workspace(props: {
     ready: () => isWorkspaceCurrent() && wsClient.groupsSynced() && !store.state.safeMode.active,
     allowed: () => !isRemoteSupervisor() && store.isCommandAllowed("UpdateRepoGroup"),
     request: wsClient.requestGroupDetails,
+    requestGroupDispatchReceipt: wsClient.requestGroupDispatchReceipt,
     send: (command, settle) => {
       if (groupActions.allowed() && groupActions.ready()) {
         const result = wsClient.sendGroupCommand(command);

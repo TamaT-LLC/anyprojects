@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { startHarnessServer } from "./harness-server.mjs";
+import { DEFAULT_FIXTURE, startHarnessServer } from "./harness-server.mjs";
 import { responsiveArgs } from "./responsive-args.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -286,10 +286,28 @@ async function main() {
     [390, 844, "en"],
     [390, 844, "ja"],
   ]) {
+    harness.resetFixtures();
     const args = responsiveArgs(raw, width, height, lang);
     const pass = buildBombadilArgs(`${harness.origin}/?lang=${lang}`, args, responsive);
     const code = await runPass(bombadilCmd, pass);
     if (code) return code;
+  }
+  // 同じ 6 条件で supervisor の初期表示を別の認証済み接続から検査する。
+  const supervisor = path.join(__dirname, "group-supervisor.spec.ts");
+  for (const [width, height] of [
+    [1280, 800],
+    [800, 800],
+    [390, 844],
+  ]) {
+    for (const lang of ["en", "ja"]) {
+      harness.resetFixtures();
+      const args = responsiveArgs(raw, width, height, `${lang}-supervisor`);
+      const url = `${harness.origin}/?lang=${lang}&token=${DEFAULT_FIXTURE.seedSupervisorToken}`;
+      const code = await runPass(bombadilCmd, buildBombadilArgs(url, args, supervisor));
+      if (code) return code;
+      if (harness.getCounters().supervisor_group_requests)
+        throw Error("supervisor がグループの詳細または予約操作を要求しました");
+    }
   }
   return 0;
 }

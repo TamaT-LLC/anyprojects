@@ -35,6 +35,8 @@
 
 英語の 1280×800 では `web.spec.ts` を既定で30秒実行する。続いて `shell-responsive.spec.ts` を日本語の 1280×800 と日英の 800×800・390×844 で各6秒実行する。ハーネスは起動前に `?lang=en` または `?lang=ja` を `localStorage` の `anyprojects.ui.locale` に設定する。パネル操作中に `aria-expanded`、背景、`main[inert]` の整合性を検査する。
 
+各条件で保留中の予約を会話内から手動解禁し、別の予約を索引から取り消す。続いて `group-supervisor.spec.ts` を同じ日英 3 画面幅で各 6 秒実行する。スタブの supervisor として Studio を開き、会話・配送カード・操作の非表示と、詳細・予約操作・受理照会の送信が 0 件であることを確認する。
+
 `--time-limit` は最初の実行に適用する。幅または高さを指定すると英語の画面幅検証のみ、`--headed` または `--reproduce` の単独指定では全機能検証のみを実行する。
 
 Tailwind v4 の標準色は `@theme { --color-*: initial; }` で無効化した。色はトークンまたはその `color-mix()` から選ぶ。スタイル台帳の `counts` は空で、全ファイルの許容違反数はゼロ。
@@ -47,7 +49,7 @@ Shell は幅 640px 未満で狭幅レイアウト、1060px 未満で左右のパ
 # リポジトリ切断の拒否条件と /btw の対象を WebSocket 経由で確認する
 node --test verification/bombadil/harness-server.test.mjs
 
-# 両方の仕様を高速に型検査する（通常の CI で実行）
+# すべての仕様を高速に型検査する（通常の CI で実行）
 pnpm verify:ui:typecheck
 
 # ヘッドレス Chromium で初回の探索を20秒にする

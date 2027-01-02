@@ -10,6 +10,7 @@ import {
   type ProjectIntakeCard,
   type RepoGroupContextDoc,
   type SharedContextSection,
+  sha256Hex,
 } from "@anyprojects/contracts";
 import {
   type Component,
@@ -17,6 +18,7 @@ import {
   createMemo,
   createSignal,
   For,
+  on,
   onCleanup,
   Show,
 } from "solid-js";
@@ -35,6 +37,8 @@ interface Draft {
   text: string;
   dispatchId: string;
   pending: boolean;
+  destination?: { repoGroupId: string; projectId: string };
+  conflict?: boolean;
   error?: string | undefined;
 }
 export function createDispatchDrafts() {
@@ -122,8 +126,77 @@ function resultDraft(card: ProjectIntakeCard) {
   });
 }
 
+// 再同期・再表示時だけ未確定の配送を照会する。通常の送信開始では照会しない。
+function recoverDispatches(props: HomeProps) {
+  const {
+    actions,
+    drafts: { drafts, setDrafts },
+  } = props;
+  createEffect(
+    on(
+      () => actions.allowed() && actions.ready(),
+      (ready) => {
+        if (!ready) return;
+        for (const [key, draft] of Object.entries(drafts)) {
+          if (!draft?.pending || draft.destination?.repoGroupId !== props.id) continue;
+          const {
+            dispatchId,
+            text,
+            destination: { repoGroupId, projectId },
+          } = draft;
+          const hash = sha256Hex(text);
+          const cancel = actions.requestGroupDispatchReceipt(
+            {
+              dispatchId,
+              repoGroupId,
+              originKind: "human_direct",
+              originMessageId: null,
+              route: projectId ? "existing" : "create",
+              targets: projectId ? [{ projectId, wireBodySha256: hash }] : [],
+              createBodySha256: projectId ? null : hash,
+            },
+            (result) => {
+              const current = drafts[key];
+              if (
+                !actions.allowed() ||
+                !actions.ready() ||
+                !current?.pending ||
+                current.dispatchId !== dispatchId
+              )
+                return;
+              if (!result.ok) {
+                const conflict = result.code === "DISPATCH_ID_CONFLICT";
+                setDrafts(key, {
+                  pending: false,
+                  conflict,
+                  error: conflict
+                    ? tr(
+                        "This dispatch ID is already in use for a different request. Review your draft before sending again.",
+                      )
+                    : tr("Could not check whether the request was accepted."),
+                });
+              } else if (result.deliveries !== null) setDrafts(key, undefined);
+              else setDrafts(key, { pending: false, error: undefined });
+            },
+          );
+          if (cancel) onCleanup(cancel);
+          else
+            setDrafts(key, {
+              pending: false,
+              error: tr("Could not check whether the request was accepted."),
+            });
+        }
+      },
+    ),
+  );
+}
+
 function CoordinatorPanel(
-  props: HomeProps & { cardKeys: readonly string[]; DispatchCard: Component<DispatchCardProps> },
+  props: HomeProps & {
+    cardKeys: readonly string[];
+    attention: (card: ProjectIntakeCard) => boolean;
+    DispatchCard: Component<DispatchCardProps>;
+  },
 ) {
   const {
     actions,
@@ -148,7 +221,12 @@ function CoordinatorPanel(
       const list = inline.get(card.originMessageId) ?? [];
       list.push(key);
       inline.set(card.originMessageId, list);
-      if (card.status === "waiting_on_user" || isIntakeTerminalStatus(card.status)) strip.push(key);
+      if (
+        props.attention(card) ||
+        card.holdStatus === "cancelled" ||
+        isIntakeTerminalStatus(card.status)
+      )
+        strip.push(key);
     }
     // 状態が変わっても元発話内の順番は動かさない。索引だけを要対応・終端時刻順に並べる。
     for (const list of inline.values()) list.sort();
@@ -157,7 +235,7 @@ function CoordinatorPanel(
         right = cards[b];
       if (!left || !right) return 0;
       return (
-        Number(right.status === "waiting_on_user") - Number(left.status === "waiting_on_user") ||
+        Number(props.attention(right)) - Number(props.attention(left)) ||
         (right.terminalAt ?? right.createdAt) - (left.terminalAt ?? left.createdAt)
       );
     });
@@ -363,6 +441,7 @@ function CoordinatorPanel(
 }
 
 function GroupWorkspace(props: HomeProps) {
+  recoverDispatches(props);
   const [talk, setTalk] = createSignal(false);
   const { state } = props.actions;
   const group = () => activeGroup(state, props.id);
@@ -372,15 +451,53 @@ function GroupWorkspace(props: HomeProps) {
   const projects = createMemo(() =>
     Object.values(state.projects).filter((p) => p.repoGroupId === props.id && !isHidden(p)),
   );
-  const cards = createMemo(() =>
-    Object.entries(state.projectIntakes)
-      .filter(([, c]) => state.projects[c.projectId]?.repoGroupId === props.id)
-      .sort(
-        ([, a], [, b]) =>
-          Number(b.status === "waiting_on_user") - Number(a.status === "waiting_on_user") ||
-          b.createdAt - a.createdAt,
-      ),
+  const entries = createMemo(() =>
+    Object.entries(state.projectIntakes).filter(
+      ([, c]) => state.projects[c.projectId]?.repoGroupId === props.id,
+    ),
   );
+  const byId = createMemo(() => new Map(entries().map(([, card]) => [card.id, card])));
+  const predecessors = (card: ProjectIntakeCard) =>
+    (card.afterIntakeIds ?? []).flatMap((id) => {
+      const item = byId().get(id);
+      return item?.dispatchId === card.dispatchId ? [item] : [];
+    });
+  // 多段の予約で先行が未配達のまま取り消されると、決済結果は付かない。
+  const stopped = (item: ProjectIntakeCard) =>
+    item.holdStatus === "cancelled" ||
+    item.settledOutcome === "failed" ||
+    item.settledOutcome === "cancelled";
+  const attention = (card: ProjectIntakeCard) =>
+    card.status === "waiting_on_user" ||
+    (card.holdStatus === "held" &&
+      predecessors(card).some((p) => stopped(p) || p.settledOutcome === "blocked_untrusted"));
+  const cards = createMemo(() =>
+    [...entries()].sort(
+      ([, a], [, b]) => Number(attention(b)) - Number(attention(a)) || b.createdAt - a.createdAt,
+    ),
+  );
+  // 同じ予約のホーム・会話・索引で送信中の状態とエラーを共有する。
+  const [operations, setOperations] = createStore<
+    Record<string, { busy: boolean; error?: string | undefined } | undefined>
+  >({});
+  function resolveReservation(
+    card: ProjectIntakeCard,
+    type: "ReleaseProjectIntake" | "CancelProjectIntakeReservation",
+  ) {
+    const { id, projectId } = card;
+    if (
+      !props.actions.ready() ||
+      !props.actions.allowed() ||
+      operations[id]?.busy ||
+      card.holdStatus !== "held" ||
+      state.projects[projectId]?.repoGroupId !== props.id
+    )
+      return;
+    setOperations(id, { busy: true, error: undefined });
+    props.actions.send({ type, projectId, repoGroupId: props.id, intakeId: id }, (error) =>
+      setOperations(id, error ? { busy: false, error } : undefined),
+    );
+  }
   const labels = {
     pending: "Pending delivery",
     running: "Running",
@@ -404,7 +521,13 @@ function GroupWorkspace(props: HomeProps) {
     const key = () => JSON.stringify([props.id, p.projectId, p.cardKey]);
     const draft = () => drafts[key()];
     const valid = () => !p.projectId || projects().some((item) => item.id === p.projectId);
-    const disabled = () => !valid() || !group() || !props.actions.ready() || !!draft()?.pending;
+    const disabled = () =>
+      !valid() ||
+      !group() ||
+      !props.actions.allowed() ||
+      !props.actions.ready() ||
+      !!draft()?.pending ||
+      !!draft()?.conflict;
     let composing = false;
     const send = () => {
       const k = key(),
@@ -412,7 +535,11 @@ function GroupWorkspace(props: HomeProps) {
         g = group();
       if (composing || disabled() || !item?.text.trim() || !g) return;
       const { text, dispatchId } = item;
-      setDrafts(k, { pending: true, error: undefined });
+      setDrafts(k, {
+        pending: true,
+        error: undefined,
+        destination: { repoGroupId: g.id, projectId: p.projectId },
+      });
       props.actions.send(
         p.projectId
           ? {
@@ -428,8 +555,13 @@ function GroupWorkspace(props: HomeProps) {
               expectedGroupVersion: g.version,
               initialIntake: { text, dispatchId },
             },
-        (error) => {
-          if (drafts[k]?.dispatchId !== dispatchId) return;
+        (error, code) => {
+          if (
+            drafts[k]?.dispatchId !== dispatchId ||
+            !drafts[k]?.pending ||
+            code === "CONNECTION_LOST"
+          )
+            return;
           if (error) setDrafts(k, { pending: false, error });
           else setDrafts(k, undefined);
         },
@@ -469,6 +601,7 @@ function GroupWorkspace(props: HomeProps) {
                 text: e.currentTarget.value,
                 dispatchId: ulid(),
                 pending: false,
+                conflict: false,
                 error: undefined,
               })
             }
@@ -504,6 +637,89 @@ function GroupWorkspace(props: HomeProps) {
       </div>
     );
   }
+  function Reservation(propsCard: { card: ProjectIntakeCard }) {
+    const card = () => propsCard.card;
+    const before = createMemo(() => predecessors(card()));
+    const operation = () => operations[card().id];
+    const disabled = () =>
+      !props.actions.ready() || !props.actions.allowed() || !!operation()?.busy;
+    const outcomes = {
+      succeeded: "Condition met",
+      blocked_untrusted: "Review required",
+      failed: "Failed",
+      cancelled: "Cancelled",
+    } as const;
+    return (
+      <div class="grid min-w-0 gap-2">
+        <For each={before()}>
+          {(item) => (
+            <div
+              class="flex min-w-0 flex-wrap items-center gap-2"
+              data-intake-predecessor={item.id}
+            >
+              <span class="wrap-anywhere">{state.projects[item.projectId]?.name}</span>
+              <small data-intake-gate={item.releaseGate ?? "landed"}>
+                {item.releaseGate === "work_completed"
+                  ? tr("After work completes")
+                  : tr("After changes land")}
+              </small>
+              <Badge
+                data-intake-outcome={
+                  item.holdStatus === "cancelled" ? "cancelled" : (item.settledOutcome ?? "pending")
+                }
+                tone={
+                  item.settledOutcome === "blocked_untrusted"
+                    ? "untrusted"
+                    : item.settledOutcome === "succeeded"
+                      ? "success"
+                      : "neutral"
+                }
+              >
+                {item.holdStatus === "cancelled"
+                  ? tr("Reservation cancelled")
+                  : item.settledOutcome
+                    ? tr(outcomes[item.settledOutcome])
+                    : tr("Condition pending")}
+              </Badge>
+            </div>
+          )}
+        </For>
+        <Show when={before().some((p) => p.settledOutcome === "blocked_untrusted")}>
+          <Notice tone="caution">
+            {tr(
+              "Automatic delivery stopped because a preceding project became untrusted. Review it before sending.",
+            )}
+          </Notice>
+        </Show>
+        <Show when={before().some(stopped)}>
+          <Notice tone="caution">
+            {tr("A preceding task failed or was cancelled. This reservation remains on hold.")}
+          </Notice>
+        </Show>
+        <div class="flex flex-wrap gap-2">
+          <Button
+            data-intake-release=""
+            size="sm"
+            disabled={disabled()}
+            onClick={() => resolveReservation(card(), "ReleaseProjectIntake")}
+          >
+            {tr("Send now (manual release)")}
+          </Button>
+          <Button
+            data-intake-cancel=""
+            size="sm"
+            disabled={disabled()}
+            onClick={() => resolveReservation(card(), "CancelProjectIntakeReservation")}
+          >
+            {tr("Cancel reservation")}
+          </Button>
+        </div>
+        <Show when={operation()?.error}>
+          <Notice tone="danger">{operation()?.error}</Notice>
+        </Show>
+      </div>
+    );
+  }
   function DispatchCard(p: DispatchCardProps) {
     const compact = p.position === "strip";
     return (
@@ -511,23 +727,26 @@ function GroupWorkspace(props: HomeProps) {
         {(card) => {
           const project = () => state.projects[card().projectId];
           const status = () => card().status;
+          const held = () => card().holdStatus === "held";
+          const cancelled = () => card().holdStatus === "cancelled";
+          const tone = () => {
+            if (cancelled()) return "neutral";
+            if (attention(card())) return "privileged";
+            if (status() === "completed") return "success";
+            if (status() === "failed" || status() === "interrupted") return "danger";
+            return "accent";
+          };
           const heading = (
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <strong class="min-w-16 flex-1 truncate" title={project()?.name}>
                 {project()?.name}
               </strong>
-              <Badge
-                tone={
-                  status() === "completed"
-                    ? "success"
-                    : status() === "failed" || status() === "interrupted"
-                      ? "danger"
-                      : status() === "waiting_on_user"
-                        ? "privileged"
-                        : "accent"
-                }
-              >
-                {tr(labels[status()])}
+              <Badge data-intake-hold={card().holdStatus} tone={tone()}>
+                {cancelled()
+                  ? tr("Reservation cancelled")
+                  : held()
+                    ? tr("Held")
+                    : tr(labels[status()])}
               </Badge>
               <Button
                 size="sm"
@@ -559,10 +778,16 @@ function GroupWorkspace(props: HomeProps) {
               </Show>
             </div>
           );
+          const reservation = (
+            <Show when={held()}>
+              <Reservation card={card()} />
+            </Show>
+          );
           if (compact)
             return (
               <div data-strip-key={p.cardKey} data-dispatch-status={status()}>
                 {heading}
+                {reservation}
               </div>
             );
           return (
@@ -573,6 +798,7 @@ function GroupWorkspace(props: HomeProps) {
             >
               <div class="grid min-w-0 gap-3">
                 {heading}
+                {reservation}
                 <Show
                   when={
                     card().excerptTurnId &&
@@ -586,7 +812,7 @@ function GroupWorkspace(props: HomeProps) {
                     </p>
                   )}
                 </Show>
-                <Show when={project() && !isHidden(project())}>
+                <Show when={!cancelled() && project() && !isHidden(project())}>
                   <DispatchInput projectId={card().projectId} cardKey={p.cardKey} />
                 </Show>
               </div>
@@ -624,6 +850,7 @@ function GroupWorkspace(props: HomeProps) {
           <CoordinatorPanel
             {...props}
             cardKeys={cards().map(([key]) => key)}
+            attention={attention}
             DispatchCard={DispatchCard}
           />
         </Show>
