@@ -80,7 +80,7 @@ it("v19 を再構築せず v30 に上げ、再起動後も 123 要素を満た�
   old.close();
   for (let i = 0; i < 2; i++) {
     const db = new MainDb(file);
-    expect(db.writer.pragma("user_version", { simple: true })).toBe(30);
+    expect(db.writer.pragma("user_version", { simple: true })).toBe(31);
     expect(db.writer.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 123 });
     expect(db.writer.prepare("SELECT * FROM sentinel").get()).toEqual({ a: 1 });
     expect(

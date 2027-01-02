@@ -123,6 +123,7 @@ export class EventDraft {
   private executionPlanNodesCloned = false;
   routingOutcomes: OrchestratorState["routingOutcomes"];
   private routingOutcomesCloned = false;
+  landedCheckpoints: OrchestratorState["landedCheckpoints"];
   repoBaseShaByRepoId: OrchestratorState["repoBaseShaByRepoId"];
   private repoBaseShaByRepoIdCloned = false;
   integrationTrains: OrchestratorState["integrationTrains"];
@@ -178,6 +179,7 @@ export class EventDraft {
     this.executionPlans = state.executionPlans;
     this.executionPlanNodes = state.executionPlanNodes;
     this.routingOutcomes = state.routingOutcomes;
+    this.landedCheckpoints = state.landedCheckpoints;
     this.repoBaseShaByRepoId = state.repoBaseShaByRepoId;
     this.integrationTrains = state.integrationTrains;
     this.workspaceVerificationRuns = state.workspaceVerificationRuns;
@@ -723,6 +725,7 @@ export class EventDraft {
       executionPlans: this.executionPlans,
       executionPlanNodes: this.executionPlanNodes,
       routingOutcomes: this.routingOutcomes,
+      ...(this.landedCheckpoints ? { landedCheckpoints: this.landedCheckpoints } : {}),
       repoBaseShaByRepoId: this.repoBaseShaByRepoId,
       integrationTrains: this.integrationTrains,
       workspaceVerificationRuns: this.workspaceVerificationRuns,

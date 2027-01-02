@@ -20,7 +20,9 @@ import type {
 } from "@anyprojects/contracts";
 import {
   CHAT_SCOPE,
+  getGithubPrOneShotWatch,
   isEngineAccountOverridesPatch,
+  isGitOid,
   isHidden,
   isPermissionMode,
 } from "@anyprojects/contracts";
@@ -32,6 +34,7 @@ import {
   btwStartedFromCheckpoint,
   readCheckpointPaths,
   readIntakeBodies,
+  readManualIntakeTarget,
 } from "../db/main-db/orchestrator-state.js";
 import type { MainDb } from "../db/main-db.js";
 import type { GitCheckpointService } from "../git/checkpoint.js";
@@ -45,6 +48,10 @@ import {
   coordinatorGroup,
   resolveGroupCancellation,
 } from "../orchestrator/state-machine/decide-repo-groups.js";
+import {
+  landingCandidates,
+  prLandingCandidates,
+} from "../orchestrator/state-machine/intake-reservations.js";
 import {
   canCarryWorkerChanges,
   retainedCheckpointRef,
@@ -64,6 +71,7 @@ import {
   threadRepository,
 } from "../orchestrator/state-machine.js";
 import { workRequestChanges } from "../orchestrator/work-request-view.js";
+import { parsePrWatchCursor } from "../subscriptions/github-pr-watch.js";
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const MAX_CHECKPOINT_HISTORY_MISSES = 256;
@@ -130,6 +138,9 @@ type ReservableCommandType = "FinalizeArenaAdoption" | "DiscardArena";
 
 function getReservedCommandTargetKey(command: Command): string | null {
   switch (command.type) {
+    case "ReleaseProjectIntake":
+    case "CancelProjectIntakeReservation":
+      return JSON.stringify([command.repoGroupId, command.projectId, command.intakeId]);
     case "FinalizeArenaAdoption": {
       const strategy =
         command.strategy ??
@@ -172,11 +183,12 @@ function doesReceiptMatchReservedCommand(
       arena.status === "discarded"
     );
   }
-  if (command.type === "CommitElicitationResolution") {
-    return (
-      receipt.commandType === "CommitElicitationResolution" &&
-      receipt.targetKey === expectedTargetKey
-    );
+  if (
+    command.type === "CommitElicitationResolution" ||
+    command.type === "ReleaseProjectIntake" ||
+    command.type === "CancelProjectIntakeReservation"
+  ) {
+    return receipt.commandType === command.type && receipt.targetKey === expectedTargetKey;
   }
   if (
     receipt.commandType === "FinalizeArenaAdoption" ||
@@ -330,6 +342,8 @@ export function normalizeClientCommand(
     case "UpdateRepoGroup":
     case "AssignProjectRepoGroup":
     case "SendGroupPrompt":
+    case "ReleaseProjectIntake":
+    case "CancelProjectIntakeReservation":
     case "EnqueueProjectIntake":
     case "CloseProject":
     case "CreateRepoGroupFromProject":
@@ -1781,6 +1795,9 @@ export class CommandQueue {
         case "GroupProjectCloseProposed":
         case "RepoGroupDispatchAccepted":
         case "RepoGroupContextUpdated":
+        case "ProjectIntakeSettled":
+        case "ProjectIntakeReleased":
+        case "ProjectIntakeReservationCancelled":
         case "ProjectIntakeEnqueued":
         case "ProjectGroupAssigned":
         case "ProjectClosed":
@@ -2379,6 +2396,7 @@ export class CommandQueue {
     }
   }
 
+  private containsChange?: GitCheckpointService["containsChange"];
   private checkpointReader?: (
     path: string,
     base: string,
@@ -2386,6 +2404,8 @@ export class CommandQueue {
   ) => Promise<readonly string[]>;
   private resolveCommit: GitWorktreeService["resolveCommit"] | undefined;
   setCheckpointServices(checkpoints: GitCheckpointService, worktrees: GitWorktreeService) {
+    this.containsChange = (path, ref, head, source) =>
+      checkpoints.containsChange(path, ref, head, source);
     // 競合判定にはリネーム元も必要なので、--no-renames の差分を使う。
     this.setCheckpointReader(
       (path, base, ref) => checkpoints.listChangedFiles(path, base, ref),
@@ -2440,10 +2460,77 @@ export class CommandQueue {
       );
   }
 
+  private async mergedPrEvidence(
+    cmd: Extract<Command, { type: "RecordSubscriptionTrigger" | "RecordSubscriptionPollState" }>,
+    contains: GitCheckpointService["containsChange"],
+  ): Promise<DecisionContext["mergedPr"]> {
+    const subId =
+      cmd.type === "RecordSubscriptionTrigger" ? cmd.trigger.subscriptionId : cmd.subscriptionId;
+    const subscription = this.state.subscriptions[subId];
+    if (subscription?.projectId !== cmd.projectId || subscription.config.source !== "github_pr")
+      return;
+    const { config } = subscription;
+    const watch = getGithubPrOneShotWatch(config);
+    if (!watch) return;
+    // 監視開始時の期待値や baseline は使わない。変化のないポーリングでは
+    // Runner が今回のカーソルを省略し、キューが照合する expectedCursorStateJson に同じ値を渡す。
+    const cursor =
+      cmd.cursorStateJson === undefined ? cmd.expectedCursorStateJson : cmd.cursorStateJson;
+    const observed = parsePrWatchCursor(cursor ?? null)?.head.oid;
+    const trigger = cmd.type === "RecordSubscriptionTrigger" ? cmd.trigger : undefined;
+    const headOid = trigger?.headOid ?? observed;
+    if (
+      !isGitOid(headOid) ||
+      (observed && observed !== headOid) ||
+      (trigger?.prNumber !== undefined && trigger.prNumber !== watch.prNumber)
+    )
+      return;
+    const prUrl = `https://github.com/${config.repo.toLowerCase()}/pull/${watch.prNumber}`;
+    const keys = new Set<string>();
+    for (const [key, { rootPath, ref }] of prLandingCandidates(this.state, cmd.projectId, prUrl)) {
+      if (ref === headOid || (await contains(rootPath, ref, headOid, "pr").catch(() => false)))
+        keys.add(key);
+    }
+    return keys.size ? { prUrl, headOid, keys } : undefined;
+  }
+
   enqueue(input: EnqueueCommandInput): Promise<ExecutedCommandResult> {
     // Git の参照はキューの外で解決し、確定時に最新の兄弟チェックポイント集合と照合する。
     const cmd = input.command;
     const group = this.state.projects[cmd.projectId]?.repoGroupId;
+    if (
+      group &&
+      this.containsChange &&
+      (cmd.type === "RecordSubscriptionPollState" || cmd.type === "RecordSubscriptionTrigger") &&
+      cmd.prMerged
+    ) {
+      return this.mergedPrEvidence(cmd, this.containsChange).then((mergedPr) =>
+        this.enqueuePrepared(input, mergedPr ? { mergedPr } : undefined),
+      );
+    }
+    if (group && cmd.type === "ObserveRepositoryBase" && this.containsChange) {
+      const contains = this.containsChange;
+      const repo = this.state.repositories[cmd.repoId];
+      const candidates = landingCandidates(this.state, cmd);
+      if (repo && candidates.size) {
+        const observe = async () => {
+          const landedCheckpoints: string[] = [];
+          for (const [key, refs] of candidates) {
+            for (const ref of refs) {
+              if (
+                ref === cmd.currentBaseSha ||
+                (await contains(repo.rootPath, ref, cmd.currentBaseSha).catch(() => false))
+              ) {
+                landedCheckpoints.push(key);
+                break;
+              }
+            }
+          }
+          return this.enqueuePrepared(input, { landedCheckpoints });
+        };
+        return observe();
+      }
+    }
     if (group && cmd.type === "StartArena" && HEX_COMMIT_SHA_RE.test(cmd.baseCommit))
       return this.arenaCheckpoint(cmd).then((ref) =>
         this.enqueuePrepared(input, ref ? { arenaCheckpointRef: ref } : undefined),
@@ -2546,11 +2633,35 @@ export class CommandQueue {
       : state;
   }
 
+  private commandReceipt(commandId: string) {
+    const receipt = this.mainDb.getCommandReceipt(commandId);
+    const type = receipt?.commandType;
+    if (!receipt || (type !== "ReleaseProjectIntake" && type !== "CancelProjectIntakeReservation"))
+      return receipt;
+    const target = readManualIntakeTarget(this.mainDb.reader, commandId, receipt.resultSeq, type);
+    // 所属変更後も初回のグループを使う。照合の根拠がなければ再送を拒否する。
+    const repoGroupId = target && this.state.groupDispatchReceipts[target.dispatchId]?.repoGroupId;
+    const targetKey =
+      target && repoGroupId
+        ? getReservedCommandTargetKey({
+            type,
+            repoGroupId,
+            projectId: target.projectId,
+            intakeId: target.intakeId,
+          })
+        : null;
+    return { ...receipt, targetKey };
+  }
+
   private enqueuePrepared(
     input: EnqueueCommandInput,
     checkpoint?: Pick<
       DecisionContext,
-      "checkpointPaths" | "checkpointDiffUnreadable" | "arenaCheckpointRef"
+      | "checkpointPaths"
+      | "checkpointDiffUnreadable"
+      | "arenaCheckpointRef"
+      | "landedCheckpoints"
+      | "mergedPr"
     >,
   ): Promise<ExecutedCommandResult> {
     const run = (): ExecutedCommandResult => {
@@ -2563,7 +2674,7 @@ export class CommandQueue {
 
       const commandId = input.commandId ?? this.nextId();
       this.assertCommandIdAvailable(commandId, input.command);
-      const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+      const existingReceipt = this.commandReceipt(commandId);
       if (existingReceipt) {
         checkRepeatedDispatch(this.state, input.command);
         if (!doesReceiptMatchReservedCommand(input.command, existingReceipt, this.state)) {
@@ -2663,6 +2774,8 @@ export class CommandQueue {
         move ||
         decisionCommand.type === "CloseProject" ||
         decisionCommand.type === "StartIntakeTurn" ||
+        decisionCommand.type === "ReleaseProjectIntake" ||
+        decisionCommand.type === "CancelProjectIntakeReservation" ||
         (decisionCommand.type === "RecordHtmlArtifact" && decisionCommand.surfaceId)
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
@@ -2798,8 +2911,12 @@ export class CommandQueue {
           "Server is shutting down and not accepting new external commands",
         );
       }
-      const existingReceipt = this.mainDb.getCommandReceipt(commandId);
+      const manual =
+        payload.type === "ReleaseProjectIntake" ||
+        payload.type === "CancelProjectIntakeReservation";
+      const existingReceipt = this.commandReceipt(commandId);
       if (existingReceipt) {
+        if (manual && typeof beforeNormalize === "function") beforeNormalize(this.state);
         const duplicateCommand = normalizeClientCommand(
           payload,
           this.state,
@@ -2832,7 +2949,7 @@ export class CommandQueue {
           state: this.state,
         };
       }
-      if (typeof beforeNormalize === "function") {
+      if (!manual && typeof beforeNormalize === "function") {
         beforeNormalize(this.state);
       }
       const command = normalizeClientCommand(
@@ -2864,6 +2981,7 @@ export class CommandQueue {
           : command;
 
       const execute = () => {
+        if (manual && typeof beforeNormalize === "function") beforeNormalize(this.state);
         const base = this.withCheckpointHistory(this.state, decisionCommand);
         const decision = decide(base, this.validatePrompt(decisionCommand), {
           surface: this.surfaceFor(decisionCommand),
@@ -2878,7 +2996,7 @@ export class CommandQueue {
         return { decision, commitRes };
       };
       const { decision, commitRes } =
-        command.type === "CloseProject"
+        command.type === "CloseProject" || manual
           ? this.mainDb.writer.transaction(execute).immediate()
           : execute();
 

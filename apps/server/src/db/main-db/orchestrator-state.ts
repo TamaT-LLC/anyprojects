@@ -6,7 +6,11 @@ import type {
   RepoGroupContextEntry,
   RepoGroupRepository,
 } from "@anyprojects/contracts";
-import { MAX_PROJECT_INTAKE_TEXT_LENGTH } from "@anyprojects/contracts";
+import {
+  isGitOid,
+  MAX_PROJECT_INTAKE_TEXT_LENGTH,
+  upcastGroupDispatchV1,
+} from "@anyprojects/contracts";
 import { retainedCheckpointRefs } from "../../orchestrator/state-machine/state-index.js";
 import type {
   OrchestratorState,
@@ -560,23 +564,40 @@ export function readOrchestratorStateImpl(
     mediaArtifacts[mapped.id] = mapped;
   }
 
+  const landedCheckpoints: Record<string, string> = {};
   const repoBaseShaByRepoId: Record<string, string> = {};
-  const baseAdvancedRows = db
+  const landingRows = db
     .prepareRead(
-      `SELECT payload_json
+      `SELECT event_type, payload_json
        FROM event_log
-       WHERE event_type = 'RepositoryBaseAdvanced'
+       WHERE event_type IN ('RepositoryBaseAdvanced','PullRequestMerged')
        ORDER BY seq ASC`,
     )
-    .all() as Array<{ payload_json: string }>;
-  for (const row of baseAdvancedRows) {
+    .all() as Array<{ event_type: string; payload_json: string }>;
+  for (const row of landingRows) {
     const parsed = parseJsonRecord(row.payload_json);
+    if (row.event_type === "PullRequestMerged") {
+      const proof = parsed?.landing;
+      if (
+        proof &&
+        typeof proof === "object" &&
+        "key" in proof &&
+        "headOid" in proof &&
+        typeof proof.key === "string" &&
+        isGitOid(proof.headOid)
+      )
+        landedCheckpoints[proof.key] = proof.headOid;
+      continue;
+    }
     if (
       parsed &&
       typeof parsed["repoId"] === "string" &&
       typeof parsed["currentBaseSha"] === "string"
     ) {
       repoBaseShaByRepoId[parsed["repoId"]] = parsed["currentBaseSha"];
+      if (Array.isArray(parsed.landedCheckpoints))
+        for (const key of parsed.landedCheckpoints)
+          if (typeof key === "string") landedCheckpoints[key] = parsed["currentBaseSha"];
     }
   }
 
@@ -624,6 +645,7 @@ export function readOrchestratorStateImpl(
     executionPlans,
     executionPlanNodes,
     routingOutcomes,
+    ...(Object.keys(landedCheckpoints).length ? { landedCheckpoints } : {}),
     repoBaseShaByRepoId,
     integrationTrains,
     workspaceVerificationRuns,
@@ -909,17 +931,29 @@ export function readGroupState(db: DbReader) {
   const projectIntakeReceipts: Record<string, ProjectIntakeReceipt> = {};
   for (const i of db
     .prepareRead(
-      `SELECT id,dispatch_id dispatchId,project_id projectId,coordinator_thread_id coordinatorThreadId,wire_body_sha256 wireBodySha256,created_at createdAt,delivered_turn_id deliveredTurnId,origin_kind originKind,origin_message_id originMessageId FROM project_intakes`,
+      `SELECT id,dispatch_id dispatchId,project_id projectId,coordinator_thread_id coordinatorThreadId,wire_body_sha256 wireBodySha256,created_at createdAt,delivered_turn_id deliveredTurnId,origin_kind originKind,origin_message_id originMessageId,
+        COALESCE(hold_status,'ready') holdStatus, after_intake_ids_json dependencies,
+        COALESCE(release_gate,'landed') releaseGate, settled_outcome settledOutcome, settled_at settledAt FROM project_intakes`,
     )
-    .all() as ProjectIntakeReceipt[])
-    projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = i;
+    .all() as (Omit<ProjectIntakeReceipt, "afterIntakeIds"> & { dependencies: string | null })[]) {
+    const { dependencies, ...row } = i;
+    const afterIntakeIds: unknown = JSON.parse(dependencies ?? "[]");
+    if (
+      !Array.isArray(afterIntakeIds) ||
+      !afterIntakeIds.every((id) => typeof id === "string" && id.length > 0) ||
+      (row.holdStatus === "held" && !afterIntakeIds.length)
+    )
+      throw new Error("INVALID_INTAKE_DEPENDENCIES");
+    projectIntakeReceipts[JSON.stringify([i.projectId, i.dispatchId])] = { ...row, afterIntakeIds };
+  }
   const groupDispatchReceipts: Record<string, RecordedGroupDispatch> = {};
   for (const row of db
     .prepareRead(
-      "SELECT payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
+      "SELECT event_version,payload_json FROM event_log WHERE project_id='@global' AND event_type='RepoGroupDispatchAccepted' ORDER BY seq",
     )
-    .all() as { payload_json: string }[]) {
-    const { receipt }: { receipt: RecordedGroupDispatch } = JSON.parse(row.payload_json);
+    .all() as { event_version: number; payload_json: string }[]) {
+    const payload: { receipt: RecordedGroupDispatch } = JSON.parse(row.payload_json);
+    const { receipt } = row.event_version === 1 ? upcastGroupDispatchV1(payload) : payload;
     groupDispatchReceipts[receipt.dispatchId] = receipt;
   }
   return {
@@ -933,6 +967,28 @@ export function readGroupState(db: DbReader) {
   };
 }
 
+// command_receipts の targetKey は既存の Arena 操作と同様に確定イベントから復元する。
+export function readManualIntakeTarget(
+  db: import("better-sqlite3").Database,
+  commandId: string,
+  resultSeq: number,
+  type: "ReleaseProjectIntake" | "CancelProjectIntakeReservation",
+) {
+  return db
+    .prepare(
+      `SELECT project_id projectId, aggregate_id intakeId, json_extract(payload_json, '$.dispatchId') dispatchId
+     FROM event_log WHERE command_id=? AND seq<=? AND event_type=?
+       AND json_extract(payload_json, '$.actor')='user' ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(
+      commandId,
+      resultSeq,
+      type === "ReleaseProjectIntake"
+        ? "ProjectIntakeReleased"
+        : "ProjectIntakeReservationCancelled",
+    ) as { projectId: string; intakeId: string; dispatchId: string } | undefined;
+}
+
 export function readIntakeBodies(
   db: import("better-sqlite3").Database,
   projectId: string,
@@ -942,7 +998,7 @@ export function readIntakeBodies(
   let size = 0;
   for (const { id, body } of db
     .prepare(
-      "SELECT id,body_text body FROM project_intakes WHERE project_id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL ORDER BY created_at,id",
+      "SELECT id,body_text body FROM project_intakes WHERE project_id=? AND coordinator_thread_id=? AND delivered_turn_id IS NULL AND COALESCE(hold_status,'ready') IN ('ready','released') ORDER BY created_at,id",
     )
     .iterate(projectId, threadId) as Iterable<{ id: string; body: string }>) {
     size += body.length + (size ? 2 : 0);

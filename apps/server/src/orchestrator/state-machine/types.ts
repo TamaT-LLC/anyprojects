@@ -52,6 +52,12 @@ export const DEFAULT_CIRCUIT_COOLDOWN_MS = 5 * 60 * 1_000;
 
 export interface DecisionContext {
   readonly arenaCheckpointRef?: string;
+  readonly landedCheckpoints?: readonly string[];
+  readonly mergedPr?: {
+    readonly prUrl: string;
+    readonly headOid: string;
+    readonly keys: ReadonlySet<string>;
+  };
   readonly checkpointPaths?: readonly string[];
   readonly checkpointDiffUnreadable?: boolean;
   readonly intakeBodies?: ReadonlyMap<string, string>;
@@ -165,6 +171,7 @@ export interface OrchestratorState {
   readonly executionPlans: Readonly<Record<string, ExecutionPlan>>;
   readonly executionPlanNodes: Readonly<Record<string, readonly ExecutionPlanNode[]>>;
   readonly routingOutcomes: Readonly<Record<string, RoutingOutcome>>;
+  readonly landedCheckpoints?: Readonly<Record<string, string>> | undefined;
   readonly repoBaseShaByRepoId: Readonly<Record<string, string>>;
   readonly integrationTrains: Readonly<Record<string, IntegrationTrain>>;
   readonly workspaceVerificationRuns: Readonly<Record<string, WorkspaceVerificationRun>>;

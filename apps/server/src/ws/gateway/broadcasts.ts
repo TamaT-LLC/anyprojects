@@ -255,6 +255,14 @@ export function handleCommittedCommand(gateway: GatewayState, result: ExecutedCo
     const affected = new Set<string>();
     for (const event of result.events) {
       affected.add(event.projectId);
+      // 後続の手動操作でも先行 Project のクローズ阻害件数が変わる。
+      if (
+        event.eventType === "ProjectIntakeReleased" ||
+        event.eventType === "ProjectIntakeReservationCancelled"
+      ) {
+        const receipt = result.state.groupDispatchReceipts[event.payload.dispatchId];
+        for (const d of receipt?.deliveries ?? []) affected.add(d.projectId);
+      }
       const group = result.state.projects[event.projectId]?.repoGroupId;
       if (group) affected.add(group);
     }

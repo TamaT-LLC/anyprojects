@@ -30,6 +30,7 @@ import {
   LOCAL_AUTH_CONTEXT,
   type RemoteScope,
   type ServerFrame,
+  sha256Hex,
   TRASH_RETENTION_MS,
 } from "@anyprojects/contracts";
 import { getToolsForRole } from "@anyprojects/mcp-bridge";
@@ -1401,7 +1402,7 @@ it.each([13, 14])("v%i から添付列を冪等に移行する", (version) => {
   db.close();
   for (let i = 0; i < 2; i++) {
     const next = open(dir).db;
-    expect(next.writer.pragma("user_version", { simple: true })).toBe(30);
+    expect(next.writer.pragma("user_version", { simple: true })).toBe(31);
     expect(next.writer.prepare("SELECT attachments_json FROM messages").all()).toEqual([]);
     next.close();
   }
@@ -2805,8 +2806,20 @@ describe("RepoGroup の保存と配送", () => {
     expect(receipt?.allocation).toEqual({
       sharedEndOffset: a.startOffset,
       spans: [
-        { ...a, createProject: false },
-        { ...fresh, projectId: newId },
+        {
+          ...a,
+          createProject: false,
+          after: [],
+          releaseGate: "landed",
+          wireBodySha256: sha256Hex("共通：今週\n😀請求を直す"),
+        },
+        {
+          ...fresh,
+          projectId: newId,
+          after: [],
+          releaseGate: "landed",
+          wireBodySha256: sha256Hex("共通：今週\n検索を速く"),
+        },
       ],
     });
     expect(Object.keys(state.projects)).toHaveLength(4);
@@ -4023,7 +4036,7 @@ describe("RepoGroup v30 移行", () => {
   function schema(db: MainDb) {
     const w = db.writer;
     expect(w.prepare(REQUIRED_SCHEMA_COUNT_SQL).get()).toEqual({ cnt: 123 });
-    expect(w.pragma("user_version", { simple: true })).toBe(30);
+    expect(w.pragma("user_version", { simple: true })).toBe(31);
     expect(w.pragma("foreign_key_check")).toEqual([]);
     return [
       w.pragma("table_info(project_intakes)"),
@@ -4035,7 +4048,90 @@ describe("RepoGroup v30 移行", () => {
         .all(),
     ];
   }
-  const removeGroups = `DROP INDEX idx_projects_group; DROP INDEX idx_project_repositories_group_repo;
+  const dropReservationColumns = `ALTER TABLE project_intakes DROP COLUMN settled_at;
+    ALTER TABLE project_intakes DROP COLUMN settled_outcome;
+    ALTER TABLE project_intakes DROP COLUMN release_gate;
+    ALTER TABLE project_intakes DROP COLUMN after_intake_ids_json;
+    ALTER TABLE project_intakes DROP COLUMN hold_status;`;
+  it("v30 の NULL 行と配達済み記録を保持し、再移行でも列・Inbox・配達を重複させない", async () => {
+    const h = open();
+    await h.send(create);
+    const queue = (dispatchId: string) =>
+      h.send({
+        type: "EnqueueProjectIntake",
+        projectId: "@global",
+        dispatchId,
+        targets: [{ projectId: "a", text: dispatchId }],
+      });
+    await queue("old");
+    const start = { type: "StartIntakeTurn", projectId: "a", threadId: "main" } as const;
+    await h.queue.enqueue({ source: "runtime", command: start });
+    const turnId = h.queue.getActiveTurnForThread("main")?.id;
+    if (!turnId) throw Error("配達なし");
+    await h.queue.enqueue({
+      source: "runtime",
+      command: {
+        type: "DispatchTurn",
+        projectId: "a",
+        threadId: "main",
+        turnId,
+        engineSessionId: null,
+      },
+    });
+    await h.queue.enqueue({
+      source: "runtime",
+      command: { type: "CompleteTurn", projectId: "a", threadId: "main", turnId },
+    });
+    await queue("next");
+    h.db.writer.exec(
+      "CREATE TRIGGER no_rewrite BEFORE UPDATE ON project_intakes BEGIN SELECT RAISE(ABORT,'rewrite'); END;",
+    );
+    const expected = schema(h.db);
+    const root = (db: MainDb) =>
+      db.writer.prepare("SELECT rootpage FROM sqlite_master WHERE name='project_intakes'").get();
+    const page = root(h.db);
+    h.db.writer.exec(`${dropReservationColumns} PRAGMA user_version=30;`);
+    h.db.close();
+    for (const v of [30, 31]) {
+      const r = open(h.dir);
+      expect(schema(r.db)).toEqual(expected);
+      expect(root(r.db)).toEqual(page);
+      expect(r.db.writer.prepare("SELECT hold_status FROM project_intakes").all()).toEqual([
+        { hold_status: null },
+        { hold_status: null },
+      ]);
+      expect(
+        Object.values(r.queue.getState().projectIntakeReceipts).map((i) => i.holdStatus),
+      ).toEqual(["ready", "ready"]);
+      expect(Object.keys(r.queue.getState().inboxItems)).toHaveLength(2);
+      r.db.writer.pragma(`user_version=${v}`);
+      r.db.close();
+    }
+    const r = open(h.dir);
+    r.db.writer.exec("DROP TRIGGER no_rewrite");
+    await r.queue.enqueue({ source: "runtime", command: start });
+    expect(r.db.listMessagesForThread("main").map((m) => m.text)).toEqual(["old", "next"]);
+    expect(
+      r.db.writer
+        .prepare("SELECT delivered_turn_id FROM project_intakes WHERE dispatch_id='old'")
+        .get(),
+    ).toEqual({ delivered_turn_id: turnId });
+  });
+  it("v31 の列不一致で追加分も版もロールバックする", () => {
+    const h = open();
+    h.db.writer.exec(
+      dropReservationColumns +
+        "ALTER TABLE project_intakes ADD COLUMN settled_at TEXT;PRAGMA user_version=30",
+    );
+    expect(() => new MainDb(join(h.dir, "main.db"))).toThrow("列定義");
+    expect(h.db.writer.pragma("user_version", { simple: true })).toBe(30);
+    expect(
+      h.db.writer
+        .prepare("SELECT 1 FROM pragma_table_info('project_intakes') WHERE name='hold_status'")
+        .get(),
+    ).toBeUndefined();
+  });
+  const removeGroups = `${dropReservationColumns} DROP INDEX idx_projects_group; DROP INDEX idx_project_repositories_group_repo;
  ALTER TABLE projects DROP COLUMN repo_group_id;
  ALTER TABLE project_repositories DROP COLUMN group_repo_id;
  DROP TABLE repo_group_context_entries;DROP TABLE repo_group_context_docs;

@@ -81,13 +81,54 @@ export type RecordedGroupDispatch = import("./domain.js").RepoGroupDispatchRecei
     readonly spans: readonly {
       readonly projectId: string;
       readonly createProject: boolean;
+      readonly after: readonly import("./domain.js").IntakeRange[];
+      readonly releaseGate: import("./domain.js").IntakeReleaseGate;
+      /** v1 は担当見出し込みのハッシュだけを持つ。 */
+      readonly wireBodySha256?: string;
       readonly startOffset: number;
       readonly endOffset: number;
     }[];
   };
 };
 
+export function upcastGroupDispatchV1({ receipt }: { receipt: RecordedGroupDispatch }) {
+  const allocation = receipt.allocation;
+  if (!allocation) return { receipt };
+  return {
+    receipt: {
+      ...receipt,
+      allocation: {
+        ...allocation,
+        spans: allocation.spans.map((s) => ({ ...s, after: [], releaseGate: "landed" as const })),
+      },
+    },
+  };
+}
+export function upcastProjectIntakeV1({ intake }: { intake: import("./domain.js").ProjectIntake }) {
+  return {
+    intake: {
+      ...intake,
+      holdStatus: "ready" as const,
+      afterIntakeIds: [],
+      releaseGate: "landed" as const,
+      settledOutcome: null,
+      settledAt: null,
+    },
+  };
+}
+
+type IntakeIdentity = { readonly dispatchId: string; readonly intakeId: string };
 type GroupEvents = {
+  ProjectIntakeSettled: IntakeIdentity & {
+    readonly settledOutcome: import("./domain.js").IntakeSettlement;
+    readonly settledAt: number;
+  };
+  ProjectIntakeReleased: IntakeIdentity &
+    (
+      | { readonly actor: "orchestrator"; readonly reason: "all_succeeded" }
+      | { readonly actor: "user"; readonly reason: "manual" }
+    );
+  ProjectIntakeReservationCancelled: IntakeIdentity & { readonly actor: "user" };
   GroupProjectCloseProposed: { repoGroupId: string; projectId: string; originMessageId: string };
   RepoGroupCreated: {
     group: import("./domain.js").RepoGroup;
@@ -467,7 +508,11 @@ export type PullRequestCreatedEvent = DomainEventBase<
 
 export type PullRequestMergedEvent = DomainEventBase<
   "PullRequestMerged",
-  { readonly pr: PullRequestInfo }
+  {
+    readonly pr: PullRequestInfo;
+    /** 監視した PR の HEAD と固定チェックポイントの対応を確認できた場合だけ記録する。 */
+    readonly landing?: { readonly key: string; readonly headOid: string };
+  }
 >;
 export type WorkRequestUpsertedEvent = DomainEventBase<
   "WorkRequestUpserted",
@@ -751,6 +796,8 @@ export type RepositoryBaseAdvancedEvent = DomainEventBase<
     readonly baseRef: string;
     readonly previousBaseSha: string | null;
     readonly currentBaseSha: string;
+    /** 既定ブランチが含むことを確認した予約配送の変更。 */
+    readonly landedCheckpoints?: readonly string[];
     readonly observedAt: number;
   }
 >;

@@ -1,4 +1,5 @@
 import type { AcpSessionClient } from "@anyprojects/acp-adapters";
+import { reservationBoundary } from "../../orchestrator/state-machine/decide-repo-groups.js";
 import type { OrchestratorState } from "../../orchestrator/state-machine.js";
 import { workRequestViews } from "../../orchestrator/work-request-view.js";
 import {
@@ -668,7 +669,12 @@ export async function composePromptForTurn(
           Object.values(targets.threads),
         )
       : null;
+  const boundary =
+    thread.role === "coordinator" && targets.projectIntakeReceipts
+      ? reservationBoundary(targets, thread.projectId, turnId)
+      : "";
   const composed = composeTurnPrompt({
+    ...(boundary ? { decisionResolutionPreamble: boundary } : {}),
     ...(thread.role === "coordinator"
       ? {
           activeWorkRequests: {

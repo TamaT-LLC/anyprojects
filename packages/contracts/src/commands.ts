@@ -232,6 +232,16 @@ export type RepoGroupCommand = { readonly projectId: string } & (
       readonly repositoryLinks?: Readonly<Record<string, string>>;
     }
   | {
+      readonly type: "ReleaseProjectIntake";
+      readonly repoGroupId: string;
+      readonly intakeId: string;
+    }
+  | {
+      readonly type: "CancelProjectIntakeReservation";
+      readonly repoGroupId: string;
+      readonly intakeId: string;
+    }
+  | {
       readonly type: "EnqueueProjectIntake";
       readonly repoGroupId?: string;
       readonly dispatchId: string;
